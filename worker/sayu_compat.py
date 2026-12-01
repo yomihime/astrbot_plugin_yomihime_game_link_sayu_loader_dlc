@@ -839,37 +839,31 @@ class Bot:
         self,
         reply=None,
         option_list=None,
-        unsuported_platform=None,
+        unsuported_platform=False,
         sep="\n",
         command_tips="请输入以下命令之一:",
         command_start_text="",
         at_sender=False,
     ):
-        if reply is None and option_list:
+        if not option_list:
+            if reply:
+                await self.send(reply, at_sender)
+            return
+        if reply is None:
             reply = "请在60秒内做出选择..."
-        if reply is not None:
+        # The native text-only adapter prints action data only on explicit fallback.
+        if not unsuported_platform:
             await self.send(reply, at_sender)
-        # An explicit False requests only the native reply on a text-only adapter.
-        if option_list and unsuported_platform is not False:
-            choices = []
-            for row in option_list:
-                for b in row if isinstance(row, (tuple, list)) else (row,):
-                    if isinstance(b, Button):
-                        data = b.data
-                        prefix = b.prefix or _prefix
-                    elif isinstance(b, str):
-                        data, prefix = b, _prefix
-                    else:
-                        raise UnsupportedMessage("unsupported button")
-                    if unsuported_platform is True:
-                        data = command_start_text + data
-                    elif data and not data.startswith((prefix, "https://", "http://")):
-                        data = prefix + data
-                    if data:
-                        choices.append(data)
-            if choices:
-                tips = f"\n{command_tips}\n" if unsuported_platform else ""
-                self._append(tips + sep.join(choices))
+            return
+        choices = []
+        for row in option_list:
+            for option in row if isinstance(row, list) else [row]:
+                if isinstance(option, Button):
+                    option = option.data
+                if not isinstance(option, str):
+                    raise UnsupportedMessage("unsupported button")
+                choices.append(command_start_text + option)
+        await self.send([reply, f"\n{command_tips}\n" + sep.join(choices)], at_sender)
 
 
 def get_res_path(_path=None):

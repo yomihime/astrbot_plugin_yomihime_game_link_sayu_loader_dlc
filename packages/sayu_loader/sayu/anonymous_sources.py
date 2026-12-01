@@ -6,7 +6,29 @@ from urllib.parse import urlencode
 
 # Each key selects one complete request. No input from a chat or from the
 # worker is interpolated into a host, path, query, header or body.
-PROFILE_MODULES = {"waves": "sayuww"}
+# Older fixed-IP reads apply wherever that module already holds a bound scope.
+# Catalog reads are restricted to top-level public-data commands.
+READ_POLICIES = {
+    "waves": ("sayuww", None, False),
+    "genshin": ("sayugs", frozenset({"query", "direct"}), True),
+}
+PROFILE_MODULES = {key: policy[0] for key, policy in READ_POLICIES.items()}
+
+
+def route_for_read(profile, context):
+    if context is None or profile not in READ_POLICIES:
+        return None
+    route, capabilities, root_command = READ_POLICIES[profile]
+    if capabilities is not None and context.capability_id not in capabilities:
+        return None
+    if root_command and (
+        getattr(context, "origin", None) != "command"
+        or getattr(context, "parent_id", None) is not None
+    ):
+        return None
+    return route
+
+
 SOURCES = {
     "sayuww": {
         "sayu_kuro_ip": ("event.kurobbs.com", "/event/ip", (), "ip_text"),

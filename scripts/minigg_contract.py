@@ -130,9 +130,25 @@ async def compare(work, worker):
     plugin_minigg.install_minigg(package, work / "worker-data")
     request = modules["gsuid_core.utils.api.minigg.request"]
     worker_requests = []
-    request.minigg_request.__self__.transport = transport_for(worker_requests)
+    registered = request.minigg_request.__self__
+    if getattr(registered, "catalog", False):
+        # This oracle exercises the transport-level native data model. The
+        # separate catalog contract exercises the registered public SDK route.
+        from types import SimpleNamespace
+
+        isolated = plugin_minigg.MiniGG(
+            registered.root, transport=transport_for(worker_requests)
+        )
+        tested = SimpleNamespace(
+            **{name: getattr(isolated, name) for name in plugin_minigg.FUNCTIONS},
+            minigg_request=isolated.minigg_request,
+            APILanguages=request.APILanguages,
+        )
+    else:
+        registered.transport = transport_for(worker_requests)
+        tested = request
     result = await exercise(
-        request, work / "worker-data/resources/test", worker_requests
+        tested, work / "worker-data/resources/test", worker_requests
     )
     if reference != result:
         for index, (original, actual) in enumerate(

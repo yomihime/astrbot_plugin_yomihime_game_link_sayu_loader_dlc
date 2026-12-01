@@ -1,0 +1,17 @@
+{
+  "GenshinUID": {
+    "characters": {
+      "path": "GenshinUID/GenshinUID/utils/map/data/avatarId2Name_mapping_6.4.0.json"
+    },
+    "weapons": {
+      "path": "GenshinUID/GenshinUID/utils/map/data/weaponId2Name_mapping_6.4.0.json"
+    },
+    "artifacts": {
+      "path": "GenshinUID/GenshinUID/utils/map/data/artifact2attr_mapping_6.4.0.json"
+    },
+    "enemies": {
+      "path": "GenshinUID/GenshinUID/utils/map/data/monster2entry_mapping_6.4.0.json",
+      "value_field": "name"
+    }
+  }
+}

@@ -6,15 +6,55 @@ import base64
 import hashlib
 import importlib
 import json
+from io import BytesIO
 import sys
 import tempfile
 import zipfile
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from build_local import ROOT, ROOT_NAME
+
+
+def verify_damage_chart_pages(original, document, renderer, sdk):
+    """Build the expected public pages independently from the locked native JPEG."""
+    from PIL import Image
+
+    with Image.open(BytesIO(original)) as image:
+        source = image.convert("RGB")
+    assert source.size == (1073, 1920)
+    expected_items = []
+    for top in range(0, source.height, 128):
+        for left in range(0, source.width, 90):
+            right = min(source.width, left + 90)
+            tile = source.crop((left, top, right, top + 128)).convert("RGBA")
+            pixels = Image.new("RGBA", (90, 128))
+            pixels.paste(tile, (0, 0))
+            with BytesIO() as stream:
+                pixels.save(stream, "PNG")
+                asset = sdk.cards.Asset("png", stream.getvalue())
+            rank = len(expected_items) + 1
+            expected_items.append(sdk.cards.DenseCollageItem(str(rank), 1, asset))
+    collage = sdk.cards.DenseCollage(
+        tuple(expected_items), columns=12, cell_width=90, cell_height=128,
+        max_height=1024, max_pages=8, fit="contain",
+    )
+    expected = replace(
+        document,
+        card=sdk.cards.Document(
+            "gs伤害乘区", (collage,), width=1080,
+            subtitle="同一张原图按从上到下的顺序阅读",
+        ),
+    )
+    audience = sdk.DisplayAudience.PUBLIC
+    observed = renderer(document, audience=audience).bitmaps
+    reference = renderer(expected, audience=audience).bitmaps
+    assert len(observed) == len(reference) == 2
+    assert [page.content for page in observed] == [page.content for page in reference]
+    return [hashlib.sha256(page.content).hexdigest() for page in observed]
 
 
 async def check(core, cases, list_commands=False):
@@ -109,19 +149,15 @@ async def check(core, cases, list_commands=False):
 
         async def verify(route, text, expected):
             doc = await invoke(route, text)
-            if doc.card:
-                raw = doc.card.blocks[0].asset.content
+            if route == "sayugs":
+                with zipfile.ZipFile(runtime.WORKERS["genshin"][3]) as original:
+                    raw = original.read(
+                        "GenshinUID/GenshinUID/genshinuid_etcimg/img_data/伤害乘区.jpg"
+                    )
                 assert hashlib.sha256(raw).hexdigest() == expected
                 renderer = load("presentation.command_card").CommandCardRenderer()
-                preview = renderer(doc, audience=sdk.DisplayAudience.PUBLIC)
-                if not preview.bitmap:
-                    presentation = load("presentation.command_card")
-                    presentation.render_document(
-                        presentation.apply_theme_selection(doc.card, "warm_paper"),
-                        font_provider=presentation.BundledFontProvider(),
-                    )
-                    raise AssertionError("Core renderer returned only fallback text")
-                return f"{route} JPEG bytes={len(raw)} sha256={expected}, Core PNG={len(preview.bitmap.content)} bytes"
+                pages = verify_damage_chart_pages(raw, doc, renderer, sdk)
+                return f"{route} JPEG bytes={len(raw)} sha256={expected}, Core pages={pages}"
             message = await rendered_text(doc)
             assert expected in message, (route, message)
             if route == "sayuww":
@@ -215,8 +251,7 @@ async def check(core, cases, list_commands=False):
             ),
             sep="\n",
         )
-        # Exercise the owner transport against the same upstream JPEG. The public
-        # card path retains the original bytes; the private path requires a PNG.
+        # The owner transport projects the same upstream JPEG into a bounded PNG.
         genshin = modules["sayugs"]
         private_handler = genshin.handlers().capabilities["direct"]
         uid = "000007319"
@@ -233,7 +268,7 @@ async def check(core, cases, list_commands=False):
             capability_id="direct",
             conversation_kind=sdk.InvocationConversationKind.DIRECT,
         )
-        bound = AsyncMock(return_value=SimpleNamespace(invocation=issued))
+        bound = AsyncMock(return_value=SimpleNamespace(invocation=issued, http=SimpleNamespace()))
         with patch.object(
             genshin, "services", SimpleNamespace(scopes=SimpleNamespace(bind=bound))
         ):

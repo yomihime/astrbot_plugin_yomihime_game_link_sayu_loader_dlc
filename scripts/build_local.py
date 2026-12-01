@@ -10,6 +10,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from catalog_assets import catalog_index
 from environments import selected
 from cookie_input_assets import verified_cookie_input
 from image_assets import verified_assets
@@ -82,6 +83,11 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
     files["player_sources.py"] = (
         ROOT / "packages/sayu_loader/sayu/player_sources.py"
     ).read_bytes()
+    files["catalog_sources.py"] = (ROOT / "packages/sayu_loader/sayu/catalog_sources.py").read_bytes()
+    if not offline and snapshot is not None:
+        index = catalog_index(snapshot, lock)
+        if index is not None:
+            files["catalog_index.py"] = index
     license_path = "licenses/gsuid_core-COPYING.txt"
     files["plugin_ai_resources/resource.py"] = verified_source(
         LOCAL / "reference",
@@ -216,6 +222,17 @@ def build(*, fresh_data=False, offline=False, public_resources_only=False):
     files["packages/sayu_loader/sayu/runtime.py"] = (
         "WORKERS = " + pprint.pformat(workers, width=100) + "\n"
     ).encode()
+    if not offline:
+        # The build binds one published catalog vocabulary to the shared SDK
+        # adapter. Profiles without a declaration do not contribute an index.
+        indexes = {
+            index for key, binding in workers.items()
+            if (index := catalog_index(binding[3], locks[key])) is not None
+        }
+        if len(indexes) > 1:
+            raise ValueError("conflicting public catalog vocabularies")
+        if indexes:
+            files["packages/sayu_loader/sayu/catalog_index.py"] = indexes.pop()
     rows = [
         {"path": name, "size": len(data), "sha256": digest(data)}
         for name, data in sorted(files.items())

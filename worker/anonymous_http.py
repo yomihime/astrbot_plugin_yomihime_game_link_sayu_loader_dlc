@@ -12,6 +12,15 @@ import sys
 from port_errors import Unsupported
 
 
+class CatalogSourceError(RuntimeError):
+    """The SDK withheld the response body. Keep its sanitized status and cause."""
+
+    def __init__(self, code, status):
+        self.code = code
+        self.status_code = status
+        super().__init__(f"catalog source failed ({code}, HTTP {status})")
+
+
 _active = ContextVar("anonymous_read_invocation", default=None)
 
 
@@ -31,6 +40,17 @@ def read_scope(nonce, write):
 async def get(source, timeout):
     from anonymous_sources import MAX_BODY
 
+    return await _exchange(source, timeout, {}, MAX_BODY)
+
+
+async def get_catalog(selector):
+    from catalog_sources import MAX_BODY, SOURCE
+
+    return await _exchange(SOURCE, {"total": 1.3}, {"selector": selector}, MAX_BODY)
+
+
+async def _exchange(source, timeout, fields, max_body):
+
     lease = _active.get()
     if lease is None or lease[0] is not asyncio.current_task():
         raise Unsupported("anonymous HTTP requires the live invocation")
@@ -45,6 +65,7 @@ async def get(source, timeout):
     lease[3] = sequence
     write(
         {
+            **fields,
             "get": source,
             "invocation": nonce,
             "seq": sequence,
@@ -52,7 +73,7 @@ async def get(source, timeout):
         }
     )
     reading = asyncio.create_task(
-        asyncio.to_thread(sys.stdin.buffer.readline, MAX_BODY * 2)
+        asyncio.to_thread(sys.stdin.buffer.readline, max_body * 2)
     )
     try:
         line = await asyncio.shield(reading)
@@ -76,6 +97,13 @@ async def get(source, timeout):
             from httpx import RequestError, TimeoutException
 
             code = frame["error"]
+            if fields:
+                status = frame.get("status")
+                if type(code) is not str or (status is not None and (
+                    type(status) is not int or not 100 <= status <= 599
+                )):
+                    raise Unsupported("invalid catalog error")
+                raise CatalogSourceError(code, status)
             if code == "timeout":
                 raise TimeoutException("anonymous source timeout")
             # Source errors are finite, sanitized SDK codes. Do not relay server messages.
@@ -88,7 +116,10 @@ async def get(source, timeout):
                     else ""
                 )
             )
-        if set(frame) != {"source", "invocation", "seq", "body"} or (
+        expected = {"source", "invocation", "seq", "body"}
+        if fields:
+            expected.add("status")
+        if set(frame) != expected or (
             frame["source"] != source
             or frame["invocation"] != nonce
             or frame["seq"] != sequence
@@ -97,6 +128,11 @@ async def get(source, timeout):
         body = base64.b64decode(frame["body"], validate=True)
     except (TypeError, ValueError, binascii.Error):
         raise Unsupported("anonymous response unavailable") from None
-    if not 0 < len(body) <= MAX_BODY:
+    if fields:
+        status = frame.get("status")
+        if type(status) is not int or not 100 <= status <= 599 or len(body) > max_body:
+            raise Unsupported("invalid catalog response")
+        return status, body
+    if not 0 < len(body) <= max_body:
         raise Unsupported("invalid anonymous response size")
     return body

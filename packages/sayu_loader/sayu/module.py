@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from .. import _api_v2 as ygl
 from .runtime import WORKERS
 from .anonymous_http import AnonymousReads
-from .anonymous_sources import PROFILE_MODULES
+from .anonymous_sources import PROFILE_MODULES, route_for_read
 from .player_http import PlayerReads
 from .player_sources import MODULES as PLAYER_MODULES
 
@@ -257,8 +257,8 @@ class Module:
                     nonce = os.urandom(16).hex()
                     player = PlayerReads(route, nonce, getattr(scope, "http", None))
                     request["player_invocation"] = nonce
-                if context is not None and self.key in PROFILE_MODULES:
-                    route = PROFILE_MODULES[self.key]
+                route = route_for_read(self.key, context)
+                if route is not None:
                     if (
                         context.module_id != f"sayu_loader/{route}"
                         or context.capability_id != request.get("capability_id")

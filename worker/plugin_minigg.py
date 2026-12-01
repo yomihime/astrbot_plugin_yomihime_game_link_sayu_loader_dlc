@@ -3,7 +3,6 @@
 import asyncio
 import functools
 import json
-import os
 import re
 import tempfile
 import warnings
@@ -78,20 +77,21 @@ def _write_cache(path, result):
     try:
         with stream:
             stream.write(raw)
+        from worker_storage import publish_new_config
+
         try:
-            if os.name == "nt":
-                # On Windows rename publishes only if the destination is absent.
-                temp.rename(path)
-            else:
-                os.link(temp, path)
-        except (FileExistsError, PermissionError):
-            # Another process may already have published and opened the entry.
-            # Never replace a completed cache entry currently being read.
+            if publish_new_config(temp, path):
+                return result
+        except PermissionError:
+            # Windows may report sharing violation for an existing open target.
             hit, existing = _read_cache(path)
             if not hit:
                 raise
             return existing
-        return result
+        hit, existing = _read_cache(path)
+        if not hit:
+            raise FileNotFoundError("concurrent cache publication disappeared")
+        return existing
     finally:
         temp.unlink(missing_ok=True)
 
@@ -133,7 +133,8 @@ def _level(stats):
 
 
 class MiniGG:
-    def __init__(self, resource_root, transport=None):
+    def __init__(self, resource_root, transport=None, *, catalog=False):
+        self.catalog = catalog
         self.root = Path(resource_root).resolve()
         self.transport = transport
 
@@ -153,6 +154,10 @@ class MiniGG:
         return target
 
     async def _get(self, url, params, timeout):
+        if self.catalog:
+            from port_errors import Unsupported
+
+            raise Unsupported("no declared public catalog source for this request")
         from httpx2 import AsyncClient
 
         async with AsyncClient(
@@ -185,22 +190,38 @@ class MiniGG:
         }
         if match_categories:
             params["matchCategories"] = "1"
-        response, body = await self._get(
-            "https://info.minigg.cn/" + endpoint.lstrip("/"), params, 1.3
-        )
+        if self.catalog:
+            from anonymous_http import get_catalog
+            from catalog_sources import selector_for
+            from port_errors import Unsupported
+
+            if match_categories:
+                raise Unsupported("category matching is outside the published catalog")
+            try:
+                selector = selector_for(
+                    endpoint, query, query_languages.value, result_languages.value, kwargs
+                )
+            except ValueError as exc:
+                raise Unsupported("query is outside the published catalog") from exc
+            status, body = await get_catalog(selector)
+        else:
+            response, body = await self._get(
+                "https://info.minigg.cn/" + endpoint.lstrip("/"), params, 1.3
+            )
+            status = response.status_code
         try:
             data = json.loads(body)
         except json.JSONDecodeError:
             return -11
         if "retcode" in data:
             return data["retcode"]
-        if response.status_code == 404:
+        if status == 404:
             raise MiniggNotFoundError(**data)
-        if response.status_code == 502:
+        if status == 502:
             raise Exception("Minigg API is unavailable.")
-        if response.status_code != 200:
+        if status != 200:
             raise Exception(
-                f"Minigg API is unavailable. (Error code: {response.status_code})"
+                f"Minigg API is unavailable. (Error code: {status})"
             )
         return data
 
@@ -330,7 +351,13 @@ def install_minigg(package, data_root):
     resources = profile / "resources"
     if resources.resolve() != resources:
         raise ValueError("unexpected MiniGG resource root")
-    port = MiniGG(resources)
+    try:
+        import game_profile
+    except ImportError:
+        catalog = False
+    else:
+        catalog = not game_profile.OFFLINE
+    port = MiniGG(resources, catalog=catalog)
     request.minigg_request = port.minigg_request
     for name in FUNCTIONS:
         setattr(request, name, getattr(port, name))

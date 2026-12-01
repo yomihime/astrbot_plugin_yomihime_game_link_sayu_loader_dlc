@@ -236,6 +236,14 @@
           "host": "bbs-api-os.hoyolab.com",
           "authorization_only": true,
           "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_minigg",
+          "host": "info.minigg.cn",
+          "timeout_seconds": 2,
+          "requests_per_minute": 30,
+          "requests_per_hour": 240,
+          "max_redirects": 0
         }
       ]
     },

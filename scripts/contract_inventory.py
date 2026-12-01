@@ -282,6 +282,15 @@ def proof_index():
             "utils.database.models.CoreUser.get_names_by_ids",
         ],
         "minigg_contract": ["utils.api.minigg.request.minigg_request"],
+        "minigg_catalog_contract": [
+            "utils.api.minigg.request." + name
+            for name in (
+                "get_weapon_info", "get_weapon_costs", "get_weapon_stats",
+                "get_character_info", "get_character_costs", "get_character_stats",
+                "get_talent_info", "get_constellation_info", "get_others_info",
+            )
+        ],
+        "waves_owner_preference_contract": ["bot.Bot.send_option"],
         "core_config_log_contract": ["config.core_config", "logger.logger"],
         "native_contract": [
             "server.GsServer.load_plugin",
@@ -413,6 +422,8 @@ PROBE_LIMITS = {
     "push_model": "Compared the original SrPush subclass, UID lookup, mutations and reopening in isolated databases. Sending or scheduling notifications is separate.",
     "sqlite_transaction": "Compared reads during a write, nested transactions, rollback, concurrent updates and reopening. First-savepoint rollback and cross-owner visibility differ.",
     "minigg": "Compared controlled external responses and errors. Live availability depends on the publisher.",
+    "minigg_catalog": "Compared finite public catalog queries and success bodies. Core can withhold provider error bodies.",
+    "waves_owner_preference": "Compared text-only option replies, including hiding the button action for owned UID lists; rich adapters remain open.",
     "core_config_log": "Compared local configuration and logging. Host-wide configuration changes require host authorization.",
     "native": "Two generations of the same self-owned test plugin. Unexercised event shapes remain open.",
     "service": "Compared local service gates and priority. Cross-profile management requires host authorization.",

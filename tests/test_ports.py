@@ -172,11 +172,33 @@ class PortsTests(unittest.TestCase):
                 {"text": "middle"},
                 {"image": encoded},
                 {"text": "after"},
-                {"text": "exselection"},
             ],
         )
         with self.assertRaises(host.UnsupportedMessage):
             self.dispatch("exsample file")
+
+    def test_text_only_send_option(self):
+        buttons = [[host.Button("display", "action", prefix="unused"), "literal"]]
+        prompt = "请在60秒内做出选择..."
+
+        async def send(**kwargs):
+            bot = host.Bot()
+            await bot.send_option(**kwargs)
+            return [part["text"] for part in bot.messages]
+
+        for fallback in ({}, {"unsuported_platform": False}):
+            self.assertEqual(asyncio.run(send(option_list=buttons, **fallback)), [prompt])
+            self.assertEqual(
+                asyncio.run(send(reply="caption", option_list=buttons, **fallback)),
+                ["caption"],
+            )
+        self.assertEqual(
+            asyncio.run(send(option_list=buttons, unsuported_platform=True,
+                             command_tips="choices", sep=" | ", command_start_text="!")),
+            [prompt, "\nchoices\n!action | !literal"],
+        )
+        self.assertEqual(asyncio.run(send()), [])
+        self.assertEqual(asyncio.run(send(reply="caption", option_list=[])), ["caption"])
 
     def test_thread_port_resolves_coroutines_on_another_thread(self):
         import threading

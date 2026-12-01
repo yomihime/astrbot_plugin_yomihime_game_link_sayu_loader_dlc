@@ -784,9 +784,6 @@ def compare(key, native_result, loader_result):
         ), label
         parts = [p for p in left["parts"] if p.get("segment") != "log_INFO"]
         actual = right["parts"]
-        if key == "waves" and label in ("bound_query", "switch_second", "switch"):
-            assert len(actual) == 2 and actual[1]["text"].startswith("ww切换")
-            actual = actual[:1]
         if label == "credential_get":
             parts = parts[0]["node"]
             assert any("<fixture-token>" in p.get("text", "") for p in parts)
