@@ -49,7 +49,7 @@ async def run(core, interpreter):
         module = importlib.import_module("sayu_loader.sayu.module").Module(plugin, None)
         trace = data / "resources" / plugin / "trace.jsonl"
         phases = []
-        retired = None
+        registered_query = module.handlers().capabilities["query"]
         offset = 0
         prior_identity = None
         for phase_index, commands in enumerate(PHASES):
@@ -71,16 +71,6 @@ async def run(core, interpreter):
                 else:
                     await overlapping.stop()
                     raise AssertionError("two workers claimed one profile")
-                if retired:
-                    try:
-                        await retired.invoke(None, {"text": "cpstate"})
-                    except sdk.ServiceUnavailable:
-                        pass
-                    else:
-                        raise AssertionError(
-                            "retired handler entered replacement generation"
-                        )
-                retired = module.handlers().capabilities["query"]
                 report = await module.exchange(
                     {"op": "inventory", "list_triggers": True}
                 )
@@ -116,6 +106,12 @@ async def run(core, interpreter):
                         await asyncio.sleep(0.05)
             finally:
                 await module.stop()
+            try:
+                await registered_query.invoke(None, {"text": "cpstate"})
+            except sdk.ServiceUnavailable:
+                pass
+            else:
+                raise AssertionError("a stopped module accepted a command")
             before = trace.read_bytes()
             await asyncio.sleep(0.35)
             lines = before.decode("utf-8").splitlines()

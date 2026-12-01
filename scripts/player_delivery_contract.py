@@ -345,25 +345,28 @@ async def check(args, root, scenario=None):
             resources=core.admin_operations.module_resources(),
             operations={AdminOperation.SET_ENABLED},
         )
-        request = object()
-        proof = source.issue(
-            subject="synthetic",
-            request=request,
-            expiry=time.time() + 60,
-            operations=source.operations,
-            resources=source.resources,
-            live=lambda actual: actual is request,
-        )
-        try:
-            await core.admin_operations.set_enabled(
-                None,
-                owner,
-                True,
-                expected_registry_revision=core.registry.snapshot().revision,
-                authorization=proof,
+        async def enable(enabled):
+            request = object()
+            proof = source.issue(
+                subject="synthetic",
+                request=request,
+                expiry=time.time() + 60,
+                operations=source.operations,
+                resources=source.resources,
+                live=lambda actual: actual is request,
             )
-        finally:
-            source.end(proof)
+            try:
+                await core.admin_operations.set_enabled(
+                    None,
+                    owner,
+                    enabled,
+                    expected_registry_revision=core.registry.snapshot().revision,
+                    authorization=proof,
+                )
+            finally:
+                source.end(proof)
+
+        await enable(True)
 
         async def command(text, who="alice"):
             event = _Event("FriendMessage", message="/ygl " + route + " account")
@@ -373,11 +376,16 @@ async def check(args, root, scenario=None):
             )
             return outcome.result
 
-        assert (await command("fixture-begin")).status.value == "success"
-        state.code = peer.confirm(
-            state.session, ACCOUNT, cookie.encode(), role=UID, region=region
-        )
-        assert (await command("fixture-confirm")).status.value == "success"
+        async def login():
+            assert (await command("fixture-begin")).status.value == "success"
+            state.code = peer.confirm(
+                state.session, ACCOUNT, cookie.encode(), role=UID, region=region
+            )
+            assert (await command("fixture-confirm")).status.value == "success"
+
+        await login()
+        if getattr(scenario, "check_restart", None):
+            return await scenario.check_restart(command, enable, login, binding, digest)
         if scenario is not None:
             return await scenario.observe(command, peer, binding, digest)
         if getattr(args, "check_enrollment_errors", False):

@@ -459,26 +459,60 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.records("written"), [first.pid])
         self.assertEqual(self.records("unsent"), [])
 
+    async def test_cached_handler_accepts_new_invocation_after_reenable(self):
+        from unittest.mock import AsyncMock
+
+        sdk = self.adapter.ygl
+        sdk.ResultStatus = SimpleNamespace(SUCCESS="success")
+        sdk.CapabilityResult = lambda kind, status, doc, **kwargs: (status, doc)
+        command = self.module.handlers().capabilities["query"]
+        context = SimpleNamespace(origin="command", actor_id="actor", adapter_id="local")
+        first = self.module.process
+        with patch.object(command, "document", AsyncMock(return_value="delivered")):
+            self.assertEqual(
+                await command.invoke(context, {"text": "first"}), ("success", "delivered")
+            )
+            await self.module.stop()
+            with self.assertRaises(sdk.ServiceUnavailable):
+                await command.invoke(context, {"text": "while-disabled"})
+            await self.module.start()
+            second = self.module.process
+            self.assertEqual(
+                await command.invoke(context, {"text": "second"}), ("success", "delivered")
+            )
+        self.assertIsNotNone(first.returncode)
+        self.assertEqual(self.records("first"), [first.pid])
+        self.assertEqual(self.records("second"), [second.pid])
+        self.assertEqual(self.records("while-disabled"), [])
+
     async def test_retired_generation_and_queued_exchange_cannot_restart(self):
-        retired = self.adapter.Command(self.module, "query", True)
+        command = self.module.handlers().capabilities["query"]
+        revision = self.module.revision
+        original = self.module.process
         gate = self.data / "delay-reply"
         gate.touch()
         active = asyncio.create_task(self.request("written"))
         await self.wait_for("written")
         queued = asyncio.create_task(self.request("queued"))
+        queued_command = asyncio.create_task(command.invoke(None, {"text": "queued-command"}))
         await asyncio.sleep(0)
+        self.assertIn(queued_command, self.module.tasks)
         await self.module.stop()
         with self.assertRaises(asyncio.CancelledError):
             await active
         with self.assertRaises(self.adapter.ygl.ServiceUnavailable):
             await queued
+        with self.assertRaises(asyncio.CancelledError):
+            await queued_command
         with self.assertRaises(self.adapter.ygl.ServiceUnavailable):
             await self.request("after")
         self.assertEqual(len(self.records("boot")), 1)
         gate.unlink()
         await self.module.start()
         with self.assertRaises(self.adapter.ygl.ServiceUnavailable):
-            await retired.invoke(None, {"text": "stale"})
+            await self.module.exchange({"text": "stale"}, revision=revision)
+        self.assertEqual(self.records("written"), [original.pid])
+        self.assertFalse(self.records("queued-command"))
         self.assertEqual(
             self.records("queued") + self.records("after") + self.records("stale"), []
         )

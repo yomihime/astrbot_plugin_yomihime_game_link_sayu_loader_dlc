@@ -198,8 +198,11 @@ class Module:
             {key: ygl.CapabilityHealth(status) for key in self.handlers().capabilities}
         )
 
-    async def exchange(self, request, *, owner_context=None, invocation_context=None):
-        revision = self.revision
+    async def exchange(
+        self, request, *, revision=None, owner_context=None, invocation_context=None
+    ):
+        if revision is None:
+            revision = self.revision
         async with self.io:
             if self.generation is None or revision != self.revision:
                 raise ygl.ServiceUnavailable()
@@ -210,6 +213,8 @@ class Module:
                         await asyncio.shield(self._begin_recovery())
                     except (RuntimeError, OSError, EOFError, ValueError) as exc:
                         raise ygl.ServiceUnavailable() from exc
+                    if self.generation is None or revision != self.revision:
+                        raise ygl.ServiceUnavailable()
                 # This bit is minted only after binding the live SDK invocation.
                 request = {
                     k: v for k, v in request.items()
@@ -475,7 +480,6 @@ class Command:
         self.module = module
         self.capability_id = capability_id
         self.private = private
-        self.revision = module.revision
 
     async def document(self, context, text, parts, privacy):
         if self.capability_id == "account":
@@ -606,7 +610,10 @@ class Command:
 
     async def invoke(self, context, parameters):
         module = self.module
-        if module.generation is None or self.revision != module.revision:
+        # Core can retain the handler while its module is disabled and enabled.
+        # Each invocation belongs to the generation active when it enters.
+        revision = module.revision
+        if module.generation is None:
             raise ygl.ServiceUnavailable()
         privacy = ygl.Privacy.PRIVATE if self.private else ygl.Privacy.PUBLIC
         task = asyncio.current_task()
@@ -635,12 +642,12 @@ class Command:
                 or request["event"]["conversation_kind"] != "direct"
             ):
                 raise ygl.AccessDenied()
-            if owner_command:
-                reply = await module.exchange(request, owner_context=context)
-            elif module.key in PROFILE_MODULES:
-                reply = await module.exchange(request, invocation_context=context)
-            else:
-                reply = await module.exchange(request)
+            reply = await module.exchange(
+                request,
+                revision=revision,
+                owner_context=context if owner_command else None,
+                invocation_context=context if module.key in PROFILE_MODULES else None,
+            )
             if "error" not in reply:
                 document = await self.document(
                     context, text, reply["parts"], privacy
