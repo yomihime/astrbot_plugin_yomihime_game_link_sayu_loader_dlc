@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, closing
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -19,6 +19,92 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def account_tables(profile):
+    """Compare every stored field locally, returning only row counts in reports."""
+    snapshot = {}
+    for db in [
+        profile / "bindings.sqlite3",
+        *sorted((profile / "orm").glob("*.sqlite3")),
+    ]:
+        if not db.is_file():
+            continue
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            names = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            for name in ("bindings", "binding_extra", "gsuid", "gsuser", "gscache"):
+                if name in names:
+                    cursor = conn.execute(f"SELECT * FROM {name} ORDER BY rowid")
+                    columns = [item[0] for item in cursor.description]
+                    # The first account-table read may add a nullable schema
+                    # column to a legacy UID binding. Compare its stored values.
+                    rows = tuple(
+                        tuple(
+                            (key, value)
+                            for key, value in zip(columns, row)
+                            if value is not None
+                        )
+                        for row in cursor
+                    )
+                    if rows:
+                        snapshot[(db.name, name)] = rows
+    return snapshot
+
+
+async def check_enrollment_errors(
+    command, peer, valid, reply, profile, prefix, uid, cookie, card_path
+):
+    await command(prefix + "绑定UID " + uid)
+    original = account_tables(profile)
+    assert (
+        sum(len(rows) for (_, table), rows in original.items() if table == "bindings")
+        == 1
+    )
+    assert not any(table in ("gsuser", "gsuid", "gscache") for _, table in original)
+    roles = valid["data"]["list"]
+    cases = {
+        "missing_code": {"data": {"list": roles}},
+        "bare_array": roles,
+        "boolean_code": {**valid, "retcode": False},
+        "decimal_code": {**valid, "retcode": 0.0},
+        "provider_error": {**valid, "retcode": -100},
+    }
+    observations = {}
+    for label, payload in cases.items():
+        reply["body"] = payload
+        offset = len(peer.receipts)
+        result = await command("core添加 " + cookie)
+        calls = [(stage, path) for stage, path, _ in peer.receipts[offset:]]
+        assert calls == [("material", card_path), ("resource", card_path)], label
+        assert result.status.value == "error", label
+        assert account_tables(profile) == original, label
+        observations[label] = {
+            "status": "error",
+            "resource_reads": 1,
+            "new_account_rows": 0,
+        }
+    reply["body"] = valid
+    offset = len(peer.receipts)
+    result = await command("core添加 " + cookie)
+    assert [(s, p) for s, p, _ in peer.receipts[offset:]] == [
+        ("material", card_path),
+        ("resource", card_path),
+    ]
+    assert result.status.value == "success"
+    assert [b.kind for b in result.document.ordered_blocks] == ["image"]
+    stored = account_tables(profile)
+    assert (
+        sum(len(rows) for (_, table), rows in stored.items() if table == "gsuser") == 1
+    )
+    return {
+        "rejected": observations,
+        "valid_control": {"status": "success", "credential_rows": 1},
+    }
 
 
 def offline_worker(archive, source, data):
@@ -101,7 +187,8 @@ async def check(args, root, scenario=None):
     binding = loader.WORKERS[state.key]
     for filename, expected in (binding[1:3], binding[3:5]):
         assert sha256(Path(filename).read_bytes()).hexdigest() == expected
-    loader.WORKERS[state.key] = (*binding[:-1], str(root / "profile"))
+    profile = getattr(scenario, "profile", None) or root / "profile"
+    loader.WORKERS[state.key] = (*binding[:-1], str(profile))
     extension = root / "extensions/sayu_loader"
     extension.mkdir(parents=True)
     (spec,) = (m for m in manifest["modules"] if m["route"] == route)
@@ -171,6 +258,8 @@ async def check(args, root, scenario=None):
                     )
         return rows
 
+    enrollment_reply = {}
+
     def game_response(path, query):
         expected = (
             {"uid": ACCOUNT}
@@ -178,6 +267,9 @@ async def check(args, root, scenario=None):
             else {"role_id": UID, "server": region}
         )
         assert path in (card_path, role_path) and query == expected
+        if "body" in enrollment_reply:
+            assert path == card_path
+            return enrollment_reply["body"]
         return (
             scenario.payload
             if scenario is not None
@@ -288,6 +380,25 @@ async def check(args, root, scenario=None):
         assert (await command("fixture-confirm")).status.value == "success"
         if scenario is not None:
             return await scenario.observe(command, peer, binding, digest)
+        if getattr(args, "check_enrollment_errors", False):
+            checks = await check_enrollment_errors(
+                command,
+                peer,
+                account_response(card_path, args.profile),
+                enrollment_reply,
+                root / "profile",
+                prefix,
+                UID,
+                cookie,
+                card_path,
+            )
+            return {
+                "package": digest,
+                "profile": args.profile,
+                "worker": binding[2],
+                "snapshot": binding[4],
+                **checks,
+            }
         steps = {}
         for case, who, text in [
             ("bind", "alice", prefix + "绑定UID " + UID),
@@ -391,6 +502,11 @@ def main():
         help="Original package's mys-session oracle",
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--check-enrollment-errors",
+        action="store_true",
+        help="Verify rejected provider response formats and a valid control in a fresh profile",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sayu-core-test-", dir=Path.cwd()) as tmp:
         result = asyncio.run(check(args, Path(tmp)))

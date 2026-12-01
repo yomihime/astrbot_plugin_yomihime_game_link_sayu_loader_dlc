@@ -8,7 +8,9 @@ import hashlib
 from importlib import import_module
 import json
 from pathlib import Path
+import random
 from random import choice
+import string
 import sys
 import time
 from typing import Callable
@@ -555,6 +557,46 @@ class BaseMysApi:
             models.GsUser, account.uid, game, self.get_device_id(), expected=expected
         )
 
+    async def _read_stored_note(self, account, game, url, params, header, stored, authorized):
+        from player_http import read_account
+        from player_sources import ROUTES
+
+        is_os = self.check_os(account.uid, game)
+        module = {"gs": "sayugs", "sr": "sayusr"}.get(game)
+        territory = "os" if is_os else "cn"
+        if not any(
+            owner == module and zone == territory and kind == "role" and url == f"https://{host}{path}"
+            for (owner, _), (host, path, zone, kind) in ROUTES.items()
+        ):
+            raise NotImplementedError("account request authorization unavailable")
+        region = self.get_server_id(account.uid, game)
+        if params != {"role_id": account.uid, "server": region}:
+            return -51
+        users = _owner_models().GsUser
+        uid_field, region_field = ("uid", "region") if game == "gs" else ("sr_uid", "sr_region")
+
+        def matches(row):
+            return (
+                row is not None and row.id == stored[0] and row.cookie == account.cookie
+                and getattr(row, uid_field) == account.uid and getattr(row, region_field) == region
+                and (stored[2] != "RANDOM" or not row.status)
+            )
+
+        row = await users.select_data_by_uid(account.uid, game)
+        if not matches(row) or not row.mys_id:
+            return -51
+        if header:
+            from port_errors import Unsupported
+
+            # The host's delivery contract binds the query and publisher-issued
+            # Cookie/proof. It cannot attest additional caller header fields.
+            raise Unsupported("the player source cannot deliver caller-supplied headers")
+        raw = await read_account(url, params, row.mys_id, account.cookie)
+        after = await users.select_data_by_uid(account.uid, game)
+        if not authorized() or not matches(after) or after.mys_id != row.mys_id:
+            return -51
+        return _decode_response(raw, complete_json=True)
+
     async def _send_owner(
         self,
         account,
@@ -616,31 +658,13 @@ class BaseMysApi:
             )
         if ds_mode != "none" or (header and any(key.lower() == "ds" for key in header)):
             if not account.authorize:
-                from player_http import has_player_lease, read_account
+                from player_http import has_player_lease
 
-                if (
-                    has_player_lease() and stored and stored[1] == "cookie" and game == "gs"
-                    and url == ENDPOINTS["DAILY_NOTE"].get(self.check_os(requested_uid, "gs"))
-                    and ds_mode == "auto" and not header and ds_q is None and ds_body is None
-                    and params == {"role_id": requested_uid, "server": self.get_server_id(requested_uid, "gs")}
-                ):
-                    users = _owner_models().GsUser
-
-                    def matches(row):
-                        return (
-                            row is not None and row.id == stored[0] and row.cookie == credential
-                            and row.uid == requested_uid and (stored[2] != "RANDOM" or not row.status)
+                if has_player_lease() and stored and stored[1] == "cookie":
+                    if ds_mode == "auto" and ds_q is None and ds_body is None:
+                        return await self._read_stored_note(
+                            account, game, url, params, header, stored, authorized
                         )
-
-                    row = await users.select_data_by_uid(requested_uid, game)
-                    if not matches(row):
-                        return -51
-                    if row.mys_id:
-                        raw = await read_account(url, params, row.mys_id, credential)
-                        after = await users.select_data_by_uid(requested_uid, game)
-                        if not authorized() or not matches(after) or after.mys_id != row.mys_id:
-                            return -51
-                        return _decode_response(raw, complete_json=True)
                 raise NotImplementedError("account request authorization unavailable")
             supplied = account.authorize(
                 method, url, params.copy(), data, ds_mode, ds_q, ds_body
@@ -815,7 +839,7 @@ def _decode_response(raw, *, complete_json=False):
 class MysApi(BaseMysApi):
     _authorize_public_bbs = None
 
-    async def get_mihoyo_bbs_info(self, mys_id, cookie=None, is_os=False):
+    async def _read_role_card(self, mys_id, cookie, is_os):
         from gsuid_core.utils.api.mys.api import MIHOYO_BBS_PLAYER_INFO
         from player_http import MissingPlayerAuthority, read_account
 
@@ -824,10 +848,15 @@ class MysApi(BaseMysApi):
         if not cookie:
             cookie = await self.get_ck(mys_id, "OWNER")
         if not cookie:
-            return -51
-        raw = await read_account(
+            return None
+        return await read_account(
             MIHOYO_BBS_PLAYER_INFO.get(is_os), {"uid": mys_id}, mys_id, cookie
         )
+
+    async def get_mihoyo_bbs_info(self, mys_id, cookie=None, is_os=False):
+        raw = await self._read_role_card(mys_id, cookie, is_os)
+        if raw is None:
+            return -51
         result = _decode_response(raw, complete_json=True)
         return result["data"]["list"] if isinstance(result, dict) else result
 
@@ -902,6 +931,21 @@ class MysApi(BaseMysApi):
         return await self._record("GCG_DECK", uid)
 
 
+def random_hex(length):
+    result = format(random.randint(0, 16**length), "X")
+    if len(result) < length:
+        result = "0" * (length - len(result)) + result
+    return result
+
+
+def random_text(num: int) -> str:
+    return "".join(random.sample(string.ascii_lowercase + string.digits, num))
+
+
+def md5(text):
+    return hashlib.md5(text.encode()).hexdigest()
+
+
 def install_mys(package):
     regions = package("gsuid_core.utils.database.utils")
     regions.SERVER, regions.SR_SERVER, regions.ZZZ_SERVER = (
@@ -939,6 +983,7 @@ def install_mys(package):
     package(prefix + ".request").MysApi = MysApi
     signing = package(prefix + ".tools")
     signing.mys_version = BaseMysApi.mysVersion
+    signing.random_hex, signing.random_text, signing.md5 = random_hex, random_text, md5
     # Package modules import these eagerly, even for tasks that never sign.
     # Only a complete, owner-bound request can receive host authorization.
     signing.get_ds_token = signing.get_web_ds_token = signing.generate_os_ds = (

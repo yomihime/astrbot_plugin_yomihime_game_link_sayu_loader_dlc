@@ -17,7 +17,7 @@ from help_assets import verified_help
 from locale_assets import verified_locales
 from orm_assets import verified_orm_models
 from snapshot import file_digest, pinned_snapshot, zip_entry
-from sign_assets import verified_sign
+from sign_assets import verified_sign, verified_source
 from scheduler_assets import verified_scheduler
 
 
@@ -83,6 +83,11 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
         ROOT / "packages/sayu_loader/sayu/player_sources.py"
     ).read_bytes()
     license_path = "licenses/gsuid_core-COPYING.txt"
+    files["plugin_ai_resources/resource.py"] = verified_source(
+        LOCAL / "reference",
+        "gsuid_core/ai_core/resource.py",
+        "490c5e2fd7c44a1b74ffd42323c6a40e36a43d2cbdd401762f6b41a8fcb55eff",
+    )
     files.update(verified_assets(LOCAL / "reference"))
     files.update(verified_cookie_input(LOCAL / "reference"))
     files.update(verified_help(LOCAL / "reference"))

@@ -2,6 +2,7 @@
 
 import asyncio
 from importlib import import_module
+import json
 from pathlib import Path
 import sys
 
@@ -12,6 +13,27 @@ from port_errors import Unsupported
 class IssuerUnavailable(Unsupported):
     def __init__(self):
         super().__init__("account intake requires a trusted host issuer")
+
+
+def _confirmed_role_list(raw):
+    """Require an unambiguous publisher success before persisting a credential."""
+    def distinct_keys(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate response field")
+        return obj
+
+    try:
+        body = json.loads(raw.decode("utf8"), object_pairs_hook=distinct_keys) if raw is not None else None
+    except (ValueError, RecursionError):
+        raise Unsupported("invalid account role response") from None
+    if isinstance(body, dict):
+        codes = [body[name] for name in ("retcode", "code") if name in body]
+        data = body.get("data")
+        if codes and all(type(code) is int and code == 0 for code in codes):
+            if isinstance(data, dict) and isinstance(data.get("list"), list):
+                return data["list"]
+    raise Unsupported("the account service did not confirm any game roles")
 
 
 class _CookieIssuer:
@@ -33,7 +55,7 @@ class _CookieIssuer:
 
         if not has_player_lease():
             raise IssuerUnavailable()
-        roles = await mys_api.get_mihoyo_bbs_info(mys_id, cookie, is_os)
+        roles = _confirmed_role_list(await mys_api._read_role_card(mys_id, cookie, is_os))
         # The native intake continues after some integer API errors. Enrollment
         # needs an authenticated role response before it may write any rows.
         supported = {1, 2, 3, 4, 6, 8}

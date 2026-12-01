@@ -1,4 +1,4 @@
-"""Compare plugin AI declarations with the fixed native AI configuration switched off."""
+"""Compare plugin resource paths, disabled AI declarations and public string helpers."""
 
 import argparse
 import asyncio
@@ -6,6 +6,7 @@ from dataclasses import fields
 import hashlib
 import json
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -22,12 +23,18 @@ async def observe(kind, archive):
         sys.path.insert(0, str(Path.cwd()))
     else:
         sys.path.insert(0, str(archive))
+        from plugin_runtime import PluginRuntime
         from sayu_compat import install
 
-        install("fixture", "", Path.cwd() / "data")
+        data = Path.cwd() / "data"
+        install("fixture", "", data)
+        PluginRuntime(data).install(Path.cwd(), "fixture")
     from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.models import KnowledgePoint, ImageEntity, ToolContext
     from gsuid_core.ai_core import register
+    from gsuid_core.ai_core import resource
+    from gsuid_core.data_store import AI_CORE_PATH
+    from gsuid_core.utils.api.mys.tools import md5, random_hex, random_text
     from gsuid_core.ai_core.rag import query_knowledge
     from gsuid_core.ai_core.rag.knowledge import sync_knowledge
 
@@ -63,7 +70,26 @@ async def observe(kind, archive):
         register.ai_alias("two", ["alias"], scope="fixture"),
     ]
     answer = await configured(ToolContext(extra={"key": "read"}), "key")
-    return {
+    paths = {
+        name: [value.relative_to(AI_CORE_PATH).as_posix(), value.is_dir()]
+        for name, value in vars(resource).items()
+        if isinstance(value, Path) and name != "AI_CORE_PATH"
+    }
+    memory_db = Path(resource.MEM_DB_URL)
+    assert len(paths) == 16 and all(item[1] for item in paths.values())
+    assert memory_db.parent == resource.MEM_PATH and not memory_db.exists()
+    random.seed(29)
+    helpers = [random_hex(n) for n in (0, 1, 6, 8)]
+    helpers += [random_text(n) for n in (0, 8, 36)]
+    try:
+        random_text(37)
+    except ValueError as exc:
+        helpers.append(type(exc).__name__)
+    helpers.append(md5("空目录"))
+    observation = {
+        "resource_directories": paths,
+        "memory_db": memory_db.relative_to(AI_CORE_PATH).as_posix(),
+        "mys_helpers": helpers,
         "flag": [flag.title, flag.desc, flag.data],
         "context_fields": [f.name for f in fields(ToolContext)],
         "registry_calls": registry,
@@ -78,6 +104,19 @@ async def observe(kind, archive):
         "sync": await sync_knowledge(),
         "query": await query_knowledge("example", limit=2, plugin_filter=["fixture"]),
     }
+    if kind == "loader":
+        from importlib import import_module
+
+        next_data = Path.cwd() / "next-data"
+        install("fixture", "", next_data)
+        next_resources = import_module("gsuid_core.ai_core.resource")
+        assert next_resources is not resource
+        for name in paths:
+            first = getattr(resource, name)
+            second = getattr(next_resources, name)
+            assert first.is_relative_to(data) and second.is_relative_to(next_data)
+            assert first.relative_to(data) == second.relative_to(next_data)
+    return observation
 
 
 def main():
@@ -89,6 +128,7 @@ def main():
     )
     parser.add_argument("--child", choices=("loader", "native"))
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--archive-sha256")
     args = parser.parse_args()
     if args.child:
         result = asyncio.run(observe(args.child, args.archive))
@@ -97,12 +137,17 @@ def main():
             root = Path(temp)
             manifest = copy_reference(args.reference.resolve(), root / "native")
             (root / "loader").mkdir()
-            archive = root / "worker.pyz"
-            archive.write_bytes(
-                worker_archive(
-                    json.loads((ROOT / "profiles/lock.json").read_bytes())["waves"]
+            if args.archive:
+                archive = args.archive.resolve()
+                if hashlib.sha256(archive.read_bytes()).hexdigest() != args.archive_sha256:
+                    parser.error("worker archive does not match the supplied SHA-256")
+            else:
+                archive = root / "worker.pyz"
+                archive.write_bytes(
+                    worker_archive(
+                        json.loads((ROOT / "profiles/lock.json").read_bytes())["waves"]
+                    )
                 )
-            )
             result = {
                 "reference": REFERENCE_COMMIT,
                 "manifest": manifest,

@@ -1,6 +1,8 @@
 """GsCore plugin declarations when its AI switch is off and no vector backend exists."""
 
 from dataclasses import dataclass, field
+from pathlib import Path
+import sys
 from typing import Any, NotRequired, TypedDict
 
 from port_errors import Unsupported
@@ -90,7 +92,8 @@ async def query_knowledge(
 
 
 def install_ai(package):
-    package("gsuid_core.ai_core")
+    sys.modules.pop("gsuid_core.ai_core.resource", None)
+    package("gsuid_core.ai_core", Path(__file__).parent / "plugin_ai_resources")
     package("gsuid_core.ai_core.configs")
     package("gsuid_core.ai_core.configs.ai_config").ai_config = DisabledAI()
     models = package("gsuid_core.ai_core.models")
