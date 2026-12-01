@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 import hashlib
 from importlib.metadata import version
 import json
@@ -96,6 +96,121 @@ def driver_control(directory):
             a.rollback()
             result["explicit_begin" if explicit else "driver_default"] = observation
     return result
+
+
+async def writer_gate_contract(base, write_in_scope):
+    from gsuid_core.utils.database import write_gate
+
+    gate = write_gate.sqlite_write_gate
+    visits = []
+
+    async def append(session):
+        visits.append("plugin")
+
+    async def contender(label):
+        async with base.sqlite_gated_write(label):
+            visits.append(label)
+
+    async with base.sqlite_gated_write("outer"):
+        async with gate.hold(core=False, label="inner"):
+            await write_in_scope(append)
+        queued_plugin = asyncio.create_task(write_in_scope(append))
+        await asyncio.sleep(0)
+        cancelled = asyncio.create_task(contender("cancelled-waiter"))
+        queued_core = asyncio.create_task(contender("core"))
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        try:
+            await cancelled
+        except asyncio.CancelledError:
+            pass
+        before_release = visits.copy()
+    await asyncio.gather(queued_core, queued_plugin)
+
+    held = asyncio.Event()
+
+    async def occupy():
+        async with base.sqlite_gated_write("slow-owner"):
+            held.set()
+            await asyncio.Event().wait()
+
+    from unittest.mock import patch
+
+    with patch.object(write_gate, "GATE_WAIT_S", 0.15):
+        holder = asyncio.create_task(occupy())
+        try:
+            await held.wait()
+            try:
+                await contender("expired-waiter")
+            except write_gate.WriteGateTimeout:
+                expired = True
+            else:
+                expired = False
+            await asyncio.sleep(0)
+            evicted = holder.cancelled()
+        finally:
+            holder.cancel()
+            await asyncio.gather(holder, return_exceptions=True)
+    await contender("recovered")
+    return {
+        "same_gate": base.sqlite_write_gate is gate,
+        "same_timeout": base.WriteGateTimeout is write_gate.WriteGateTimeout,
+        "before_release": before_release,
+        "order": visits,
+        "expired": expired,
+        "owner_evicted": evicted,
+    }
+
+
+async def write_budget_contract(base, owner, put, view):
+    from sqlalchemy import text
+
+    @base.with_session_budget(0.25)
+    async def limited(cls, session, body):
+        return await body(session)
+
+    async def invoke(body):
+        with owner("first", "adapter", True):
+            return await limited(None, body)
+
+    async def waiting(session):
+        await put(session, "budget-rolled-back")
+        await asyncio.Event().wait()
+
+    async def grace(session):
+        await put(session, "budget-committed")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return "finished during grace"
+
+    async def sql(session):
+        await session.execute(text(
+            "WITH RECURSIVE n(v) AS (VALUES (0) UNION ALL SELECT v+1 FROM n WHERE v < 1000000000) "
+            "SELECT max(v) FROM n"
+        ))
+
+    async def outcome(body):
+        try:
+            return await invoke(body)
+        except base.DatabaseWriteTimeout as exc:
+            return [type(exc).__name__, str(exc)]
+
+    async with base.sqlite_gated_write("hold before budget"):
+        queued = asyncio.create_task(invoke(lambda s: put(s, "budget-after-queue")))
+        await asyncio.sleep(0.35)
+        still_queued = not queued.done()
+    await queued
+    waiting_result = await outcome(waiting)
+    grace_result = await outcome(grace)
+    sql_result = await outcome(sql)
+    await invoke(lambda s: put(s, "budget-after-interrupt"))
+    visible = await view("first")
+    return {
+        "queued": still_queued,
+        "wait": waiting_result, "grace": grace_result, "sql": sql_result,
+        "rows": sorted(name for name in visible if name.startswith("budget-")),
+    }
 
 
 async def workload(base, owner, phase, trace):
@@ -201,6 +316,29 @@ async def workload(base, owner, phase, trace):
     await operation("outer_rollback", outer_abort)
     await operation("first_savepoint_outer_rollback", nested_first_abort)
 
+    async def session_identity(outer):
+        return await read(None, lambda inner: compare_session(outer, inner))
+
+    async def compare_session(outer, inner):
+        return outer is inner
+
+    async def from_read(outer):
+        before = await state(outer)
+        try:
+            await write(None, lambda inner: put(inner, "independent-writer"))
+        except Exception as exc:
+            outcome = type(exc).__name__
+        else:
+            outcome = "committed"
+        after = await state(outer)
+        return [outcome, "independent-writer" in before, "independent-writer" in after]
+
+    with owner("first", "adapter", True):
+        facts["read_inside_read_same_session"] = await read(None, session_identity)
+        facts["read_inside_write_same_session"] = await write(None, session_identity)
+        facts["write_inside_read"] = await read(None, from_read)
+        facts["write_visible_on_fresh_read"] = "independent-writer" in await read(None, state)
+
     ready, release = asyncio.Event(), asyncio.Event()
 
     async def hold(session):
@@ -211,6 +349,46 @@ async def workload(base, owner, phase, trace):
     async def write_in_scope(action):
         with owner("first", "adapter", True):
             return await write(None, action)
+
+    facts["write_gate"] = await writer_gate_contract(base, write_in_scope)
+    facts["write_budget"] = await write_budget_contract(base, owner, put, view)
+
+    occupied, release_slot = asyncio.Event(), asyncio.Event()
+    async def occupy_reader(session):
+        await state(session)
+        occupied.set()
+        await release_slot.wait()
+
+    async def reserve_last_slot():
+        with owner("first", "adapter", False):
+            await read(None, occupy_reader)
+
+    async with AsyncExitStack() as reserved:
+        for _ in range(23):
+            await reserved.enter_async_context(base.sqlite_read_semaphore)
+        reader_task = asyncio.create_task(reserve_last_slot())
+        try:
+            await asyncio.wait_for(occupied.wait(), 5)
+            extra = asyncio.create_task(view("first"))
+            await asyncio.sleep(0)
+            facts["read_limit"] = {
+                "saturated": base.sqlite_read_semaphore.locked(),
+                "extra_waits": not extra.done(),
+            }
+            await asyncio.wait_for(write_in_scope(state), 5)
+        finally:
+            release_slot.set()
+            await reader_task
+        facts["read_limit"]["extra_resumed"] = "implicit-commit" in await asyncio.wait_for(extra, 5)
+    with owner("first", "adapter", False):
+        ddl = await base.get_all_table_ddl(base.engine)
+        columns = await base.get_simple_schema_info(base.engine)
+        facts["reflection"] = {
+            "sqlite": base.is_sqlite_backend(),
+            "ddl": ddl["transaction_sample"],
+            "columns": columns["transaction_sample"],
+            "private_ledger": "_sayu_migrations" in ddl or "_sayu_migrations" in columns,
+        }
 
     pending = asyncio.create_task(write_in_scope(hold))
     try:
@@ -492,6 +670,33 @@ def verify(report):
             == {"outcome": "CancelledError", "persisted": False}
             and "post-cancel" in rows["before_reopen"]["a"],
             "independent_process_reopen": run["persistent_after_process_restart"],
+            "session_ownership": not rows["read_inside_read_same_session"]
+            and rows["read_inside_write_same_session"]
+            and rows["write_inside_read"] == ["committed", False, key != "native_explicit_begin"]
+            and rows["write_visible_on_fresh_read"],
+            "writer_queue": rows["write_gate"] == {
+                "same_gate": True,
+                "same_timeout": True,
+                "before_release": ["plugin"],
+                "order": ["plugin", "core", "plugin", "recovered"],
+                "expired": True,
+                "owner_evicted": True,
+            },
+            "read_slots": rows["read_limit"] == {"saturated": True, "extra_waits": True, "extra_resumed": True},
+            "budget_and_sql_interrupt": (
+                rows["write_budget"] == report["runs"]["native"]["transaction"]["results"]["write_budget"]
+                and rows["write_budget"]["queued"]
+                and rows["write_budget"]["wait"][0] == rows["write_budget"]["sql"][0] == "DatabaseWriteTimeout"
+                and rows["write_budget"]["grace"] == "finished during grace"
+                and rows["write_budget"]["rows"] == ["budget-after-interrupt", "budget-after-queue", "budget-committed"]
+            ),
+            "schema_reflection": (
+                rows["reflection"] == report["runs"]["native"]["transaction"]["results"]["reflection"]
+                and rows["reflection"]["sqlite"]
+                and not rows["reflection"]["private_ledger"]
+                and "PRIMARY KEY" in rows["reflection"]["ddl"]
+                and [col["name"] for col in rows["reflection"]["columns"]] == ["label", "amount"]
+            ),
         }
         visible = run["reopen"]["results"]
         checks[key]["owner_visibility"] = (

@@ -13,6 +13,10 @@ PATH = "gsuid_core/utils/database/base_models.py"
 DIGEST = "b8f734e4c17f67a58f7ca02ac6ff9d3a8eba6b886701905303e74be0211daba2"
 ACCOUNT_PATH = "gsuid_core/utils/database/models.py"
 ACCOUNT_DIGEST = "83a2f078e6373106b62519c48b958e937d13dc956a42f08405b088dbcecbcb4a"
+GATE_PATH = "gsuid_core/utils/database/write_gate.py"
+GATE_DIGEST = "32c0b8fe5fbcc6517224f3c1152d7d83d1f8035fed8c6d782a7375f1c9f06833"
+SWITCH_PATH = "gsuid_core/utils/database/config_switch.py"
+SWITCH_DIGEST = "1d9be8888b018e51d4e1199292a30a5d0e75d80a553b70c5c8eca9916459b1c8"
 CLASSES = ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push")
 PRELUDE = '''"""Native SQLModel classes from Genshin-bots/gsuid_core, commit
 96cd7353be3100ff982bccc33e554961837c778e. Source gsuid_core/utils/database/base_models.py.
@@ -20,8 +24,10 @@ GPL-3.0, see licenses/gsuid_core-COPYING.txt. Session and driver supplied by Loa
 """
 from typing import Any, Dict, List, Optional, Sequence, Type, TypeVar
 from sqlmodel import SQLModel, Field, col, and_, delete, select, update
-from sqlalchemy import inspect
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import MetaData, inspect
+from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm.attributes import InstrumentedAttribute
 from sqlalchemy.sql.expression import func, null, true
 from plugin_orm import with_read_session, with_session, logger
@@ -53,11 +59,13 @@ def _verified_source(reference, path, digest):
 
 def verified_orm_models(reference=None):
     source = _verified_source(reference, PATH, DIGEST)
-    names = ("_mapped_column", *CLASSES)
+    names = (
+        "_mapped_column", "get_all_table_ddl", "get_simple_schema_info", "is_sqlite_backend", *CLASSES
+    )
     nodes = {
         node.name: node
         for node in ast.parse(source).body
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef, ast.ClassDef))
     }
     body = (
         PRELUDE
@@ -122,7 +130,36 @@ def verified_orm_models(reference=None):
         + "\n\n".join(declarations)
         + "\n"
     )
+    budget_port = [
+        '"""SQLite driver cancellation from pinned GsCore 0.12.2. GPL-3.0."""',
+        "import asyncio",
+        "from collections.abc import Coroutine",
+        "import aiosqlite",
+        "from sqlalchemy.ext.asyncio import AsyncSession",
+        "from gsuid_core.logger import logger",
+        "from gsuid_core.i18n import t as i18n_t",
+    ]
+    budget_names = {
+        "DatabaseWriteTimeout", "_SqliteDriverLease", "_budget_label", "_consume_task_exception",
+        "_capture_sqlite_driver", "_interrupt_driver", "_close_driver", "_track_close",
+        "_run_driver_op", "_close_driver_bounded", "_stop_write_task",
+        "_WRITE_BUDGET_S", "_WRITE_ABORT_GRACE_S", "_CLOSE_DEADLINE_S", "_LINGERING_CLOSES",
+    }
+    for node in ast.parse(source).body:
+        name = getattr(node, "name", None)
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name = node.target.id
+        if name in budget_names:
+            budget_port.append(ast.get_source_segment(source, node))
+            budget_names.remove(name)
+    if budget_names:
+        raise ValueError("missing pinned SQLite cancellation implementation")
     return {
         "plugin_orm_models.py": body.encode("utf-8"),
         "plugin_account_models.py": account_models.encode("utf-8"),
+        "plugin_db_ports/config_switch.py": _verified_source(reference, SWITCH_PATH, SWITCH_DIGEST).encode("utf-8"),
+        "plugin_db_ports/write_gate.py": _verified_source(reference, GATE_PATH, GATE_DIGEST).encode("utf-8"),
+        "plugin_db_budget.py": "\n\n".join(budget_port).encode("utf-8"),
     }

@@ -21,7 +21,7 @@ MODEL = "StarRailUID/StarRailUID/utils/database/model.py"
 UID = "100000081"
 
 
-async def check(mode, phase, archive):
+async def check(mode, phase, archive, config_switch=False):
     sys.addaudithook(offline)
     work = Path.cwd()
     if mode == "native":
@@ -73,6 +73,24 @@ async def check(mode, phase, archive):
     table = model.SrPush
     assert model.SrPushAdmin.model is table
     assert model.SrPushAdmin in site.plugins_page[PLUGIN]
+    if config_switch:
+        from sqlmodel import Field
+        from gsuid_core.utils.database.config_switch import set_database_value
+
+        class AlternateOptions(Push, table=True):
+            __module__ = name
+            sample_uid: str
+            status_flag: str = Field(default="off", schema_extra={"json_schema_extra": {"hint": "set-mode"}})
+
+            @classmethod
+            async def update_data_by_uid(cls, uid, bot_id=None, game_name=None, **data):
+                if data.get("status_flag") not in ("on", "off"):
+                    return -1
+                return await super().update_data_by_uid(uid, bot_id, game_name, **data)
+
+        async def change(model, uid, game, prefix, suffix, value="on"):
+            return await set_database_value(model, game, prefix, suffix, uid, "adapter", value)
+
     if mode == "loader":
         assert not site.is_start
         with management_scope(writable=True):
@@ -87,7 +105,7 @@ async def check(mode, phase, archive):
         async with base.engine.begin() as conn:
             await conn.run_sync(
                 lambda sync: SQLModel.metadata.create_all(
-                    sync, tables=[table.__table__]
+                    sync, tables=[table.__table__] + ([AlternateOptions.__table__] if config_switch else [])
                 )
             )
 
@@ -114,6 +132,33 @@ async def check(mode, phase, archive):
             result["missing_field"] = str(exc)
         else:
             raise AssertionError("undefined game column accepted")
+    if config_switch:
+        with scope(write=True):
+            if phase == "seed":
+                await AlternateOptions.full_insert_data(bot_id="adapter", sample_uid=UID)
+                other = await change(AlternateOptions, UID, "sample", "set-", "mode")
+                assert other == "✅status_flag\n📝已设置为on"
+                actual = await change(table, UID, "sr", "sr开启", "派遣")
+                assert actual == "✅派遣推送\n📝已设置为on"
+                assert await change(table, UID, "sr", "sr开启", "未知") is None
+                rejected = await change(AlternateOptions, UID, "sample", "set-", "mode", "invalid")
+                assert rejected == "❌status_flag\n📝设置失败"
+                result["switch_messages"] = [actual, other, rejected]
+            result["stored_switches"] = [
+                (await table.select_data_by_uid(UID, "sr")).go_push,
+                (await AlternateOptions.select_data_by_uid(UID, "sample")).status_flag,
+            ]
+            assert result["stored_switches"] == ["on", "on"]
+        if mode == "loader":
+            with scope():
+                try:
+                    await change(table, UID, "sr", "sr开启", "派遣", "off")
+                except Unsupported:
+                    pass
+                else:
+                    raise AssertionError("a read-only delivery changed a switch")
+            with scope("peer", "adapter"):
+                assert await AlternateOptions.select_data_by_uid(UID, "sample") is None
     if mode == "loader":
         for actor, adapter in (("peer", "adapter"), ("current", "second-adapter")):
             with scope(actor, adapter):
@@ -161,6 +206,7 @@ async def check(mode, phase, archive):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config-switch", action="store_true", help="also exercise the pinned field-hint helper")
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument(
@@ -176,7 +222,7 @@ def main():
             # This plugin imports fastapi-amis-admin, which needs the plugin's
             # pinned FastAPI version on both sides of the offline comparison.
             sys.path.insert(0, str(args.libraries))
-        report = asyncio.run(check(args.child, args.phase, args.worker))
+        report = asyncio.run(check(args.child, args.phase, args.worker, args.config_switch))
     else:
         lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
         snapshot = (
@@ -234,6 +280,7 @@ def main():
                             __file__,
                             "--child",
                             mode,
+                            *(["--config-switch"] if args.config_switch else []),
                             "--libraries",
                             libraries,
                             "--phase",

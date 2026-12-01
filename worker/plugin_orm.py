@@ -1,12 +1,13 @@
 """Profile-local SQLModel sessions. Owner data has a separate SQLite file per actor and adapter."""
 
 import asyncio
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 import hashlib
 import inspect
+from importlib import import_module
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import tempfile
 from types import SimpleNamespace
 
 from sqlalchemy import Index, event
+from sqlalchemy.dialects.sqlite.aiosqlite import SQLiteDialect_aiosqlite
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -52,6 +54,36 @@ _COLUMN_OP = re.compile(
 
 
 @dataclass
+class _StartupLease:
+    parent: object
+    task: asyncio.Task
+    active: bool = True
+    budgeted_write: bool = False
+
+    @property
+    def writable(self):
+        return (
+            self.active and self.parent.writable
+            and (self.budgeted_write or not self.task.cancelling())
+        )
+
+    def require(self):
+        if not self.writable or asyncio.current_task() is not self.task:
+            raise Unsupported("database startup requires the current lifecycle task")
+
+
+@contextmanager
+def _startup_scope(parent, *, budgeted_write=False):
+    lease = _StartupLease(parent, asyncio.current_task(), budgeted_write=budgeted_write)
+    token = _boot.set(lease)
+    try:
+        yield lease
+    finally:
+        lease.active = False
+        _boot.reset(token)
+
+
+@dataclass
 class Access:
     root: object
     path: Path
@@ -65,9 +97,20 @@ class Access:
     cache: bool = False
     checking_cache_owner: bool = False
     role: str | None = None
+    write_caller: asyncio.Task | None = None
+    revoked: bool = False
+
+    def live(self):
+        if self.revoked or self.root is not _runtime:
+            return False
+        if self.write_caller is not None and self.write_caller.cancelling():
+            return False
+        if self.startup:
+            return self.origin.writable and self.origin.task is self.task
+        return self.origin.active and self.origin.task is self.task
 
     def check(self):
-        if self.root is not _runtime or asyncio.current_task() is not self.task:
+        if not self.live() or asyncio.current_task() is not self.task:
             raise Unsupported(
                 "database access is owned by a different task or generation"
             )
@@ -75,7 +118,9 @@ class Access:
             if _boot.get() is not self.origin or not self.origin.writable:
                 raise Unsupported("database startup grant expired")
         elif (
-            plugin_bindings._current.get() is not self.origin or not self.origin.active
+            plugin_bindings._current.get() is not self.origin
+            or not self.origin.active
+            or self.origin.task is not self.task
         ):
             raise Unsupported("database owner grant expired")
 
@@ -86,7 +131,69 @@ def _validate_values(owner, values):
             raise Unsupported("database operation is scoped to the current owner")
 
 
-def session_decorator(function, read_only):
+async def run_budgeted_write(access, run, operation, seconds):
+    import plugin_db_budget as budget
+    from gsuid_core.i18n import t
+    from gsuid_core.logger import logger as core_logger
+
+    driver = budget._SqliteDriverLease()
+    caller = access.task
+    access.write_caller = caller
+    parent = access.origin
+
+    def revoke():
+        access.revoked = True
+        if not access.startup:
+            parent.task = caller
+        elif access.origin is not parent:
+            access.origin.active = False
+
+    async def execute():
+        # Hand the existing invocation to exactly one managed task while its
+        # caller waits. Tasks spawned by plugin code inherit no task identity.
+        if not access.live():
+            raise Unsupported("database write grant expired")
+        access.task = asyncio.current_task()
+        if access.startup:
+            # The write budget cancels this child during native completion
+            # grace. Its caller's lifecycle lease remains the authority.
+            with _startup_scope(parent, budgeted_write=True) as child:
+                access.origin = child
+                return await run(driver)
+        parent.task = access.task
+        return await run(driver)
+
+    task = asyncio.create_task(execute(), name=f"db-write:{operation}")
+    stopping = None
+
+    def stop():
+        nonlocal stopping
+        if stopping is None:
+            stopping = asyncio.create_task(budget._stop_write_task(task, driver))
+            stopping.add_done_callback(budget._consume_task_exception)
+        return asyncio.shield(stopping)
+
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+        if task in done:
+            return task.result()
+        lingered = await stop()
+        if task.done() and not task.cancelled():
+            return task.result()
+        message = t("log.database.write_timeout", budget=budget._budget_label(seconds), operation=operation)
+        core_logger.error(message)
+        if lingered:
+            core_logger.error(t("log.database.write_timeout_linger", operation=operation))
+        raise budget.DatabaseWriteTimeout(message)
+    except asyncio.CancelledError:
+        revoke()
+        await stop()
+        raise
+    finally:
+        revoke()
+
+
+def session_decorator(function, read_only, budget_s=None):
     signature = inspect.signature(function)
 
     @wraps(function)
@@ -118,11 +225,13 @@ def session_decorator(function, read_only):
                 return await function(self, session, *args, **kwargs)
             async with session.begin_nested():
                 return await function(self, session, *args, **kwargs)
-        async with _runtime.connection_engine(access) as db:
+        async def run(driver):
+            import plugin_db_budget
+
             async with AsyncSession(
                 db, expire_on_commit=False, close_resets_only=False
             ) as session:
-                token = _bound.set((session, access))
+                token = _bound.set((session, access)) if not read_only else None
                 try:
                     if not access.startup:
 
@@ -131,6 +240,8 @@ def session_decorator(function, read_only):
                             for row in sync_session.new.union(sync_session.dirty):
                                 _validate_values(access.origin, vars(row))
 
+                    if driver is not None:
+                        await plugin_db_budget._capture_sqlite_driver(session, driver)
                     if access.cache:
                         result = await call_cache(
                             access, function, self, session, values, args, kwargs
@@ -141,13 +252,29 @@ def session_decorator(function, read_only):
                     await session.commit()
                     return result
                 finally:
-                    _bound.reset(token)
+                    if token is not None:
+                        _bound.reset(token)
+
+        async with _runtime.connection_engine(access, function, read_only=read_only) as db:
+            if read_only:
+                return await run(None)
+            from plugin_db_budget import _WRITE_BUDGET_S
+
+            seconds = _WRITE_BUDGET_S if budget_s is None else budget_s
+            return await run_budgeted_write(access, run, function.__qualname__, seconds)
 
     return wrapper
 
 
 def with_session(function):
     return session_decorator(function, False)
+
+
+def with_session_budget(budget_s):
+    def decorate(function):
+        return session_decorator(function, False, budget_s)
+
+    return decorate
 
 
 def with_read_session(function):
@@ -184,12 +311,13 @@ _INSPECTION = {
 
 
 class PluginORM:
-    def __init__(self, data, plugin):
+    def __init__(self, data, plugin, writer):
         self.root = Path(data).resolve() / "orm"
         self.plugin = plugin
         self.migrations = []
         self.report = {}
-        self.writer = asyncio.Lock()
+        self.writer = writer
+        self.readers = asyncio.Semaphore(24)
         self.writer_task = None
         self.preferences = {}
         self.bindings = {}
@@ -220,19 +348,30 @@ class PluginORM:
         if (
             not grant
             or not grant.writable
+            or _boot.get() is not None
             or plugin_bindings._current.get() is not None
         ):
             raise Unsupported("ORM startup requires plugin lifecycle permissions")
         self.path("schema.sqlite3")
         self.root.mkdir(parents=True, exist_ok=True)
-        boot = SimpleNamespace(writable=True)
-        token = _boot.set(boot)
-        try:
+        with _startup_scope(grant) as boot:
             yield self
+            boot.require()
             self.publish_empty_schema()
-        finally:
-            boot.writable = False
-            _boot.reset(token)
+
+    @staticmethod
+    def spawn_hook(invoke, callback):
+        parent = _boot.get()
+        if parent is None:
+            return asyncio.create_task(invoke(callback))
+        parent.require()
+
+        async def run():
+            with _startup_scope(parent) as grant:
+                grant.require()
+                return await invoke(callback)
+
+        return asyncio.create_task(run())
 
     def access(self, read_only=False, model=None, function=None, values=None):
         task = asyncio.current_task()
@@ -246,6 +385,7 @@ class PluginORM:
             grant = _boot.get()
             if grant is None or not grant.writable:
                 raise Unsupported("database requires a private owner or plugin startup")
+            grant.require()
             return Access(
                 self, self.path("schema.sqlite3"), not read_only, True, grant, task
             )
@@ -348,20 +488,33 @@ class PluginORM:
             Path(name).unlink(missing_ok=True)
 
     @asynccontextmanager
-    async def connection_engine(self, access):
-        if not access.writable:
-            async with self.open_engine(access) as db:
+    async def connection_engine(self, access, function=None, *, read_only=None):
+        if read_only is None:
+            read_only = not access.writable
+        if read_only:
+            slots = self.readers if function is not None else nullcontext()
+            async with slots, self.open_engine(access) as db:
                 yield db
             return
-        if asyncio.current_task() is self.writer_task:
+        if asyncio.current_task() is self.writer_task or _bound.get() is not None:
             raise Unsupported("nested writes must use the current ORM session")
-        async with self.writer:
+        label = function.__qualname__ if function is not None else "engine.begin"
+        module = function.__module__ if function is not None else "gsuid_core.engine"
+        core = isinstance(module, str) and (
+            module.startswith("gsuid_core.") or module in {"plugin_orm_models", "plugin_account_models"}
+        )
+        async with self.writer.hold(core=core, label=label):
             self.writer_task = asyncio.current_task()
             try:
                 async with self.open_engine(access) as db:
                     yield db
             finally:
                 self.writer_task = None
+
+    @asynccontextmanager
+    async def gated_write(self, label="sqlite_gated_write"):
+        async with self.writer.hold(core=True, label=label):
+            yield
 
     @asynccontextmanager
     async def open_engine(self, access):
@@ -378,8 +531,7 @@ class PluginORM:
         rejected = []
 
         def authorize(action, first, second, database, trigger):
-            live = access.origin.writable if access.startup else access.origin.active
-            if not live and not (
+            if not access.live() and not (
                 action == sqlite3.SQLITE_TRANSACTION and first == "ROLLBACK"
             ):
                 rejected.append(action)
@@ -475,7 +627,10 @@ class PluginORM:
 
         @event.listens_for(db.sync_engine, "begin")
         def begin(conn):
-            conn.exec_driver_sql("BEGIN")
+            # Native SQLite SELECTs see an intervening commit after their cursor
+            # closes. Owner/role validation and writes need a single snapshot.
+            if access.writable or access.account or access.binding or access.preference:
+                conn.exec_driver_sql("BEGIN")
             if access.role is not None:
                 # Validate legacy schema and row ownership against the snapshot used by
                 # the actual role method. The trusted setup itself installs TEMP triggers.
@@ -659,13 +814,40 @@ def install_orm(package, data_root, plugin):
         async def send(self, *args, **kwargs):
             raise Unsupported("subscription delivery requires a target transport")
 
-    _runtime = PluginORM(data_root, plugin)
+    database = sys.modules["gsuid_core.utils.database"]
+    database.__path__.append(str(Path(__file__).parent / "plugin_db_ports"))
+    gate = import_module("gsuid_core.utils.database.write_gate")
+    _runtime = PluginORM(data_root, plugin, gate.sqlite_write_gate)
     base = package("gsuid_core.utils.database.base_models")
     for name in ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push"):
         setattr(base, name, getattr(native, name))
     base.with_session = with_session
     base.with_read_session = with_read_session
-    base.engine = SimpleNamespace(begin=_runtime.begin, connect=_runtime.connect)
+    base.with_session_budget = with_session_budget
+    from plugin_db_budget import DatabaseWriteTimeout
+
+    base.DatabaseWriteTimeout = DatabaseWriteTimeout
+    base.sqlite_gated_write = _runtime.gated_write
+    base.sqlite_write_gate = gate.sqlite_write_gate
+    base.sqlite_read_semaphore = _runtime.readers
+    base.WriteGateTimeout = gate.WriteGateTimeout
+    base.engine = SimpleNamespace(
+        begin=_runtime.begin, connect=_runtime.connect, dialect=SQLiteDialect_aiosqlite()
+    )
+    base.is_sqlite_backend = native.is_sqlite_backend
+
+    def reflect_schema(function):
+        @wraps(function)
+        async def inspect_engine(engine):
+            tables = await function(engine)
+            if engine is base.engine:
+                tables.pop("_sayu_migrations", None)
+            return tables
+
+        return inspect_engine
+
+    base.get_all_table_ddl = reflect_schema(native.get_all_table_ddl)
+    base.get_simple_schema_info = reflect_schema(native.get_simple_schema_info)
     package("gsuid_core.utils.database.startup").exec_list = _runtime.migrations
     models = sys.modules["gsuid_core.utils.database.models"]
     models.GsUser, models.GsUID = GsUser, GsUID

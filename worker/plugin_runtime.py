@@ -142,15 +142,14 @@ class PluginRuntime:
     async def run_hooks(self, name, hooks):
         from gsuid_core.logger import logger
 
+        async def invoke(callback):
+            if inspect.iscoroutinefunction(callback):
+                return await callback()
+            return await asyncio.to_thread(callback)
+
         try:
             for _, group in groupby(sorted(hooks), key=lambda hook: hook.priority):
-                tasks = [
-                    asyncio.create_task(
-                        hook.func() if inspect.iscoroutinefunction(hook.func)
-                        else asyncio.to_thread(hook.func)
-                    )
-                    for hook in group
-                ]
+                tasks = [self.orm.spawn_hook(invoke, hook.func) for hook in group]
                 try:
                     await asyncio.gather(*tasks)
                 except asyncio.CancelledError:
