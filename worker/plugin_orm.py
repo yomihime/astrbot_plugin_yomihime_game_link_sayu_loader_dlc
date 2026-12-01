@@ -31,6 +31,7 @@ from plugin_orm_accounts import (
     ACCOUNT_ERROR,
     account_columns,
     guard_account,
+    is_role_record,
     permits_account,
 )
 from plugin_orm_preferences import (
@@ -63,6 +64,7 @@ class Access:
     account: tuple[str, dict[str, str]] | None = None
     cache: bool = False
     checking_cache_owner: bool = False
+    role: str | None = None
 
     def check(self):
         if self.root is not _runtime or asyncio.current_task() is not self.task:
@@ -89,9 +91,17 @@ def session_decorator(function, read_only):
 
     @wraps(function)
     async def wrapper(self, *args, **kwargs):
-        access = _runtime.access(read_only, self, function)
-        if not access.startup:
+        values = None
+        if (
+            plugin_bindings._current.get() is not None
+            and isinstance(self, type)
+            and self in _runtime.role_models
+        ):
             values = signature.bind(self, None, *args, **kwargs).arguments
+        access = _runtime.access(read_only, self, function, values)
+        if not access.startup:
+            if values is None:
+                values = signature.bind(self, None, *args, **kwargs).arguments
             _validate_values(access.origin, values)
             for key, parameter in signature.parameters.items():
                 if parameter.kind == parameter.VAR_KEYWORD:
@@ -102,6 +112,8 @@ def session_decorator(function, read_only):
             previous.check()
             if access.cache or previous.cache:
                 raise Unsupported("credential cache requires its own owner transaction")
+            if access.role is not None or previous.role is not None:
+                raise Unsupported("role records require their own owner transaction")
             if read_only:
                 return await function(self, session, *args, **kwargs)
             async with session.begin_nested():
@@ -184,6 +196,7 @@ class PluginORM:
         self.bind_tables = set()
         self.accounts = {}
         self.account_tables = set()
+        self.role_models = set()
         self.cache_tables = set()
 
     def path(self, name):
@@ -221,7 +234,7 @@ class PluginORM:
             boot.writable = False
             _boot.reset(token)
 
-    def access(self, read_only=False, model=None, function=None):
+    def access(self, read_only=False, model=None, function=None, values=None):
         task = asyncio.current_task()
         owner = plugin_bindings._current.get()
         from plugin_orm_models import Cache
@@ -238,6 +251,18 @@ class PluginORM:
             )
         if not owner.active or getattr(owner, "task", None) is not task:
             raise Unsupported("database requires the active private owner task")
+        role = None
+        if isinstance(model, type) and model in self.role_models:
+            role = (values or {}).get("uid")
+            if (
+                not owner.account_records
+                or not values
+                or values.get("user_id") != owner.actor
+                or values.get("bot_id") != owner.adapter
+                or type(role) is not str
+                or not role
+            ):
+                raise Unsupported("role records require the current owner, adapter and role")
         if cache:
             check_cache_call(model, function)
         identity = json.dumps([owner.adapter, owner.actor], ensure_ascii=True).encode()
@@ -252,7 +277,7 @@ class PluginORM:
             preference = self.preferences.get(model)
         binding = None
         account = None
-        if cache or (
+        if cache or role is not None or (
             not owner.writable and isinstance(model, type) and model in self.accounts
         ):
             account = self.accounts.get(model)
@@ -275,7 +300,8 @@ class PluginORM:
             else:
                 path = template
         return Access(
-            self, path, write, False, owner, task, preference, binding, account, cache
+            self, path, write, False, owner, task, preference, binding, account, cache,
+            role=role,
         )
 
     def publish_empty_schema(self):
@@ -433,7 +459,7 @@ class PluginORM:
                 connection.run_async(lambda driver: guard_preferences(driver, access))
             if access.binding:
                 connection.run_async(lambda driver: guard_bind(driver, access))
-            if access.account:
+            if access.account and access.role is None:
                 connection.run_async(lambda driver: guard_account(driver, access))
             if access.cache:
                 from plugin_account_models import GsUser
@@ -450,6 +476,17 @@ class PluginORM:
         @event.listens_for(db.sync_engine, "begin")
         def begin(conn):
             conn.exec_driver_sql("BEGIN")
+            if access.role is not None:
+                # Validate legacy schema and row ownership against the snapshot used by
+                # the actual role method. The trusted setup itself installs TEMP triggers.
+                async def guard_transaction(driver):
+                    await driver.set_authorizer(None)
+                    try:
+                        await guard_account(driver, access)
+                    finally:
+                        await driver.set_authorizer(authorize)
+
+                conn.connection.dbapi_connection.run_async(guard_transaction)
 
         @event.listens_for(db.sync_engine, "before_cursor_execute")
         def current(conn, cursor, statement, parameters, context, executemany):
@@ -493,6 +530,7 @@ class PluginORM:
         prefix = (self.plugin + ".", "plugins." + self.plugin + ".")
         models = sys.modules["gsuid_core.utils.database.models"]
         base_id = sys.modules["gsuid_core.utils.database.base_models"].BaseIDModel
+        base_model = sys.modules["gsuid_core.utils.database.base_models"].BaseModel
         bind = sys.modules["gsuid_core.utils.database.base_models"].Bind
         user = sys.modules["gsuid_core.utils.database.base_models"].User
         cache = sys.modules["gsuid_core.utils.database.base_models"].Cache
@@ -514,7 +552,9 @@ class PluginORM:
                 tables.add(table)
                 if issubclass(cls, cache):
                     self.cache_tables.add(table.name.casefold())
-                if issubclass(cls, (user, cache)) or cls is models.GsUID:
+                if is_role_record(cls, table, base_model):
+                    self.role_models.add(cls)
+                if issubclass(cls, (user, cache)) or cls is models.GsUID or cls in self.role_models:
                     self.accounts[cls] = account_columns(table)
                     self.account_tables.add(table.name.casefold())
                 if issubclass(cls, bind):

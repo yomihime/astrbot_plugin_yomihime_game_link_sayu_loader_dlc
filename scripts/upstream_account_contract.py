@@ -40,6 +40,26 @@ LOCK = json.loads((ROOT / "profiles/lock.json").read_bytes())
 UID_A, UID_B = "100000071", "100000082"
 SYNTHETIC = "TEST-ONLY-ACCOUNT-FIXTURE"
 DEVICE = "0" * 32
+SAFE_ERROR_DETAILS = frozenset({
+    "host merged-forward delivery unavailable",
+    "account request authorization unavailable",
+    "standalone account signatures require a trusted issuer",
+    "account intake requires a trusted host issuer",
+})
+
+
+def failure_metadata(exc):
+    # Upstream exceptions can quote request or response contents. Only fixed contract
+    # descriptions are useful to the comparison; record frames without source lines.
+    detail = exc.args[0] if len(exc.args) == 1 else None
+    return {
+        "error": type(exc).__name__,
+        **({"detail": detail} if type(detail) is str and detail in SAFE_ERROR_DETAILS else {}),
+        "stack": [
+            [Path(frame.filename).name, frame.name, frame.lineno]
+            for frame in traceback.extract_tb(exc.__traceback__)[-6:]
+        ],
+    }
 
 
 def scenarios(key):
@@ -135,6 +155,19 @@ def compact(kind, data):
     return {"segment": kind}
 
 
+def log_fingerprint(kind, data):
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf8")
+    return {"kind": kind, "content_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def compact_worker(parts):
+    return [
+        {"node": compact_worker(value)} if kind == "node" else compact(kind, value)
+        for part in parts
+        for kind, value in part.items()
+    ]
+
+
 @asynccontextmanager
 async def native(work, package, libraries, lifecycle, include_core_login=False):
     sys.path[:0] = [str(work), str(work / "gsuid_core")]
@@ -203,9 +236,10 @@ async def native(work, package, libraries, lifecycle, include_core_login=False):
             self.parts = []
 
         async def send_bytes(self, data):
-            self.parts.extend(
-                compact(p["type"], p["data"]) for p in json.loads(data)["content"]
-            )
+            for part in json.loads(data)["content"]:
+                if part["type"].startswith("log_"):
+                    send.diagnostics.append(log_fingerprint(part["type"], part["data"]))
+                self.parts.append(compact(part["type"], part["data"]))
 
     conn = Adapter()
     bot = _Bot("fixture", conn)
@@ -214,6 +248,7 @@ async def native(work, package, libraries, lifecycle, include_core_login=False):
 
     async def send(actor, text, n, adapter):
         conn.parts.clear()
+        send.diagnostics = []
         frame = {
             "bot_id": adapter,
             "bot_self_id": "fixture",
@@ -293,12 +328,28 @@ async def loader(work, key, lifecycle, anonymous=None):
                 "conversation_id": "fixture-group" if group else actor,
             },
         }
-        if anonymous is None:
+        adapter_port = getattr(api, "_adapter_log", None)
+        send.diagnostics = [] if adapter_port is not None else None
+        send.plugin_output = None
+        dispatch = api.dispatch
+        async def observe_dispatch(*args, **kwargs):
+            parts = await dispatch(*args, **kwargs)
+            send.plugin_output = compact_worker(parts)
+            return parts
+
+        send_frame = adapter_port.send_bytes if adapter_port is not None else None
+        async def observe_frame(payload):
+            await send_frame(payload)
+            for part in json.loads(payload)["content"]:
+                send.diagnostics.append(log_fingerprint(part["type"], part["data"]))
+
+        with (
+            patch.object(api, "dispatch", observe_dispatch),
+            patch.object(adapter_port, "send_bytes", observe_frame) if adapter_port is not None else nullcontext(),
+            anonymous.invocation() if anonymous is not None else nullcontext(),
+        ):
             reply = await worker.handle(request)
-        else:
-            with anonymous.invocation():
-                reply = await worker.handle(request)
-        return [compact(k, v) for p in reply["parts"] for k, v in p.items()]
+        return compact_worker(reply["parts"])
 
     try:
         yield send, handlers
@@ -630,15 +681,8 @@ async def child(
                                 send(actor, text, i, adapter), 25
                             )
                         }
-                except Exception as e:
-                    value = {
-                        "error": type(e).__name__,
-                        "detail": str(e)[:250],
-                        "stack": [
-                            [Path(f.filename).name, f.name, f.lineno]
-                            for f in traceback.extract_tb(e.__traceback__)[-6:]
-                        ],
-                    }
+                except Exception as exc:
+                    value = failure_metadata(exc)
                 rows.append(
                     {
                         "case": label,
@@ -650,6 +694,8 @@ async def child(
                             DEVICE, "<fixture-device>"
                         ),
                         **value,
+                        "adapter_diagnostics": send.diagnostics,
+                        **({"plugin_output": send.plugin_output} if mode == "loader" else {}),
                         **({"executed_handlers": calls} if include_core_login else {}),
                         "external_http": hits.copy(),
                         "http_details": http_details.copy(),
@@ -685,7 +731,7 @@ async def child(
                             denied[flag] = {"parts": parts}
                         assert (
                             "<fixture-token>" not in str(denied[flag]) and not hits
-                        ), (flag, denied[flag], hits)
+                        ), flag
             if anonymous is not None:
                 account_read_count = anonymous.count
                 fallback_proof = await anonymous.check_fallbacks()
@@ -708,7 +754,7 @@ async def child(
     }
 
 
-def compare(key, native_result, loader_result):
+def compare(key, native_result, loader_result, *, historical_forward=False):
     """Require real state changes and matching content while reporting segment adaptation."""
     native_cases, loader_cases = native_result["cases"], loader_result["cases"]
     labels = [label for label, _, _ in scenarios(key)]
@@ -733,11 +779,25 @@ def compare(key, native_result, loader_result):
             and result["lifecycle"]["scheduler_stopped"]
         )
     known_projection = {}
+    unsupported_delivery = {}
+    diagnostic_differences = []
+    diagnostics_unobserved = []
+    legacy_forward = []
     http_differences = {}
     request_field_differences = {}
     for left, right in zip(native_cases, loader_cases, strict=True):
         label = left["case"]
-        assert "error" not in left and "error" not in right, (label, left, right)
+        assert "error" not in left, label
+        if "error" in right:
+            assert label == "credential_get" and right["error"] == "UnsupportedMessage", label
+            assert right["detail"] == "host merged-forward delivery unavailable", label
+            assert "parts" not in right, label
+            unsupported_delivery[label] = right["error"]
+        diagnostics = right.get("adapter_diagnostics")
+        if diagnostics is None or left.get("adapter_diagnostics") is None:
+            diagnostics_unobserved.append(label)
+        elif left["adapter_diagnostics"] != diagnostics:
+            diagnostic_differences.append(label)
         if left["external_http"] != right["external_http"]:
             http_differences[label] = {
                 "native": left["external_http"],
@@ -782,28 +842,40 @@ def compare(key, native_result, loader_result):
         assert left["state"]["credential_rows"] == (
             [["A", UID_A, True, True]] if stored_credential else []
         ), label
-        parts = [p for p in left["parts"] if p.get("segment") != "log_INFO"]
-        actual = right["parts"]
+        parts = [p for p in left["parts"] if not p.get("segment", "").startswith("log_")]
+        actual = right["parts"] if "parts" in right else right["plugin_output"]
         if label == "credential_get":
-            parts = parts[0]["node"]
-            assert any("<fixture-token>" in p.get("text", "") for p in parts)
+            assert any("<fixture-token>" in p.get("text", "") for p in parts[0]["node"])
+            if historical_forward and label not in unsupported_delivery:
+                assert diagnostics is None and len(parts) == 1, label
+                assert right["parts"] == right["plugin_output"] == parts[0]["node"], label
+                legacy_forward.append(label)
+            else:
+                assert label in unsupported_delivery, label
+                assert actual == right["plugin_output"], label
         if label in (
             "credential_other",
             "credential_other_adapter",
             "credential_other_remove",
             "credential_final",
         ):
-            assert not left["external_http"] and "<fixture-token>" not in str(parts), (
-                label
-            )
-        assert parts and parts == actual, (label, parts, actual)
-        if left["parts"] != right["parts"]:
+            assert not left["external_http"] and "<fixture-token>" not in str(parts), label
+        if label not in legacy_forward:
+            assert parts and parts == actual, label
+        # The worker sends its reply only after dispatch. Adapter diagnostics
+        # were actually emitted during that call and never become chat text.
+        if label in diagnostics_unobserved:
+            continue
+        order = [{"segment": frame["kind"]} for frame in diagnostics]
+        if label not in unsupported_delivery:
+            order.extend(actual)
+        if left["parts"] != order:
             known_projection[label] = [
                 [
                     next(iter(p.values())) if "segment" in p else next(iter(p))
-                    for p in row["parts"]
+                    for p in row
                 ]
-                for row in (left, right)
+                for row in (left["parts"], order)
             ]
     return {
         "profile": key,
@@ -811,21 +883,31 @@ def compare(key, native_result, loader_result):
         "verified": [
             "committed_rows",
             "actor_isolation",
-            "response_content",
         ]
+        + ([] if legacy_forward else ["handler_response_content"])
         + ([] if http_differences or request_field_differences else ["http_requests"]),
         "http_differences": http_differences,
         "request_field_differences": request_field_differences,
         "matched_http_cases": len(labels)
         - len(http_differences.keys() | request_field_differences.keys()),
-        "status": "http_differences"
-        if http_differences or request_field_differences
-        else "matched",
+        "status": "differences" if (
+            unsupported_delivery or diagnostic_differences or diagnostics_unobserved or legacy_forward
+            or http_differences or request_field_differences or known_projection
+        ) else "matched",
+        "worker_responses_ready_for_host": len(labels) - len(unsupported_delivery) - len(legacy_forward),
         "lifecycle": {
             name: r["lifecycle"]
             for name, r in (("native", native_result), ("loader", loader_result))
         },
         "segment_differences": known_projection,
+        "adapter_diagnostic_differences": diagnostic_differences,
+        "adapter_diagnostics_unobserved": diagnostics_unobserved,
+        "diagnostic_frames": (
+            None if any(row.get("adapter_diagnostics") is None for row in loader_cases)
+            else sum(len(row["adapter_diagnostics"]) for row in loader_cases)
+        ),
+        "historical_credential_forward_flattened": legacy_forward,
+        "unsupported_delivery": unsupported_delivery,
         "commit": native_result["commit"],
         "worker_sha256": loader_result["worker_sha256"],
     }
@@ -902,7 +984,11 @@ def compare_waves_policies(native, frozen, offline):
     return {
         "frozen_worker": frozen["worker_sha256"],
         "offline_worker": offline["worker_sha256"],
-        "business_cases_matched": 22,
+        "handler_output_cases_matched": len(frozen_rows),
+        "frozen_worker_responses_ready_for_host": comparisons[0]["worker_responses_ready_for_host"],
+        "offline_worker_responses_ready_for_host": comparisons[1]["worker_responses_ready_for_host"],
+        "frozen_unsupported_delivery": comparisons[0]["unsupported_delivery"],
+        "offline_unsupported_delivery": comparisons[1]["unsupported_delivery"],
         "frozen_full_http_matches": 19,
         "offline_full_http_matches": 22,
         "changed_header": "devCode",
@@ -919,6 +1005,10 @@ def main():
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--child", action="store_true")
+    parser.add_argument(
+        "--historical-forward", action="store_true",
+        help="Report the legacy worker's delivered synthetic credential node as a difference.",
+    )
     parser.add_argument(
         "--mys-session",
         action="store_true",
@@ -995,6 +1085,7 @@ def main():
             args.profile,
             json.loads(args.native_result.read_bytes()),
             json.loads(args.loader_result.read_bytes()),
+            historical_forward=args.historical_forward,
         )
         exit_code = int(result["status"] != "matched")
     elif args.child:
@@ -1019,10 +1110,9 @@ def main():
             except Exception as exc:
                 result = {
                     "status": "child_failed",
-                    "error": type(exc).__name__,
+                    **failure_metadata(exc),
                     "lifecycle": lifecycle,
                 }
-                traceback.print_exc()
                 exit_code = 1
     else:
         spec = LOCK[args.profile]

@@ -5,11 +5,49 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
-from sayu_compat import Bot, Message, MessageSegment, UnsupportedMessage
+from sayu_compat import Bot, Event, Message, MessageSegment, UnsupportedMessage
 from target_transport import BoundTarget
 
 
 class TargetTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_forward_keeps_its_boundary_and_cannot_be_published_flat(self):
+        from images import display_parts
+
+        bot = Bot(ev=Event(user_type="direct", user_id="alice"))
+        await bot.send(["one", "two"])
+        self.assertEqual(bot.messages, [{"node": [{"text": "one"}, {"text": "two"}]}])
+        self.assertEqual(
+            display_parts(bot.messages, account=False),
+            [{"text": "one"}, {"text": "two"}],
+        )
+        with self.assertRaises(UnsupportedMessage):
+            display_parts(bot.messages, account=True)
+        with self.assertRaises(UnsupportedMessage):
+            display_parts([*bot.messages, {"text": "after"}], account=False)
+        seen = bot.messages.copy()
+        with self.assertRaises(UnsupportedMessage):
+            await bot.send(MessageSegment.node(["secret"] * 32))
+        self.assertEqual(bot.messages, seen)
+        self.assertEqual(bot.part_count, 3)
+
+    async def test_unrepresentable_send_options_leave_prior_calls_intact(self):
+        bot = Bot(ev=Event(user_type="group", group_id="room", user_id="alice"))
+        await bot.send("before")
+        for options in (
+            {"wait_recall": True},
+            {"extra_metadata": {"ref": "x"}},
+            {"at_sender": True},
+        ):
+            with self.assertRaises(UnsupportedMessage):
+                await bot.send("after", **options)
+        with self.assertRaises(UnsupportedMessage):
+            await bot.send(["no partial", Message("at", "alice")])
+        with self.assertRaises(UnsupportedMessage):
+            await bot.send("file://private/fixture.png")
+        self.assertEqual(
+            (bot.messages, bot.text_size, bot.part_count), ([{"text": "before"}], 6, 1)
+        )
+
     async def test_attachment_failure_has_no_partial_reply_or_target_send(self):
         emit = AsyncMock()
         bot = Bot(target_transport=BoundTarget("direct", "recipient", emit))
@@ -32,7 +70,9 @@ class TargetTransportTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(UnsupportedMessage):
             MessageSegment.file(Path("local.txt"), "fixture.bin")
         link = MessageSegment.file("https://example.invalid/resource", "fixture.bin")
-        self.assertEqual(link.data, "fixture.bin|link://https://example.invalid/resource")
+        self.assertEqual(
+            link.data, "fixture.bin|link://https://example.invalid/resource"
+        )
         with self.assertRaises(UnsupportedMessage):
             await bot.target_send(link, "direct", "recipient")
         emit.assert_not_awaited()

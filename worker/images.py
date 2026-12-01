@@ -175,6 +175,21 @@ def _encode(image, scale, budget, *, public=False, minimum=MIN_SCALE):
         scale = max(minimum, scale * min(0.9, sqrt(budget / stream.tell())))
 
 
+def display_parts(parts, *, account):
+    """Project a single plain-text forward into one ordered YGL document.
+
+    The account channel can read credentials and requires a real forward port.
+    Mixing a node with siblings would erase its grouping in a display document.
+    """
+    if not any("node" in part for part in parts):
+        return parts
+    if not account and len(parts) == 1 and parts[0].keys() == {"node"}:
+        children = parts[0]["node"]
+        if children and all(child.keys() == {"text"} for child in children):
+            return children
+    raise UnsupportedMessage("host merged-forward delivery unavailable")
+
+
 def prepare_public_parts(parts, source, package):
     if sum("image" in part for part in parts) > 1:
         # The public command card has one 640 px image slot for this

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import subprocess
 import sys
@@ -37,11 +38,47 @@ async def interaction_cases(bot, deliver):
     return responses
 
 
+async def direct_cases(bot, segment, observe):
+    results = []
+    at = segment.at("origin-user")
+    for action in (
+        bot.send([at, segment.text("hello"), at], at_sender=True),
+        bot.send(at),
+        bot.send(segment.node([at, segment.text("inside")])),
+        bot.send(["first", "second"]),
+        bot.receive_resp("one-way", is_recive=False, at_sender=True),
+        bot.receive_resp(None, ["a", "b"], is_recive=False, timeout=7),
+        bot.receive_resp("choose", ["a", "b"], True, is_recive=False, sep="/"),
+    ):
+        assert await action is None
+        results.append(await observe())
+    return results
+
+
+def summaries(convert, message):
+    return [
+        convert([]),
+        convert(
+            [
+                message("text", "first"),
+                message("image", "private-image"),
+                message("record", "private-audio"),
+                message("video", "private-video"),
+                message("file", "name.txt|private-file"),
+                message("file", None),
+                message("node", [message("text", "inner")]),
+                message("at", "actor"),
+                message("text", 9),
+            ]
+        ),
+    ]
+
+
 async def native():
     sys.addaudithook(offline)
     sys.path.insert(0, str(Path.cwd()))
-    from gsuid_core.bot import Bot, _Bot
-    from gsuid_core.models import Event
+    from gsuid_core.bot import Bot, _Bot, message_list_to_str
+    from gsuid_core.models import Event, Message
     from gsuid_core.segment import MessageSegment
     from starlette.websockets import WebSocketState
 
@@ -83,15 +120,51 @@ async def native():
                 bot.set_event()
 
         responses = await interaction_cases(bot, deliver)
+        saved_frames = frames.copy()
+        frames.clear()
+        direct = Bot(
+            transport,
+            Event(
+                bot_id="astrbot",
+                real_bot_id="astrbot",
+                bot_self_id="fixture",
+                user_type="direct",
+                user_id="origin-user",
+            ),
+        )
+
+        async def observe_direct():
+            await asyncio.wait_for(transport._send_queue.join(), 5)
+            assert all(
+                f["target_type"] == "direct" and f["target_id"] == "origin-user"
+                for f in frames
+            )
+            parts = [part for frame in frames for part in frame["content"]]
+            frames.clear()
+            return parts
+
+        direct_messages = await direct_cases(direct, MessageSegment, observe_direct)
     finally:
         transport._send_task.cancel()
         await asyncio.gather(transport._send_task, return_exceptions=True)
-    return {"frames": frames, "interactive": responses}
+    return {
+        "frames": saved_frames,
+        "interactive": responses,
+        "direct": direct_messages,
+        "summaries": summaries(message_list_to_str, Message),
+    }
 
 
-async def loader():
-    sys.path.insert(0, str(ROOT / "worker"))
-    from sayu_compat import Bot, Event, MessageSegment, UnsupportedMessage
+async def loader(worker):
+    sys.path.insert(0, str(worker or ROOT / "worker"))
+    from sayu_compat import (
+        Bot,
+        Event,
+        Message,
+        MessageSegment,
+        UnsupportedMessage,
+        message_list_to_str,
+    )
     from target_transport import BoundTarget
 
     frames = []
@@ -138,9 +211,26 @@ async def loader():
         else:
             raise AssertionError(f"unexpected success for {name}")
     assert not production.messages and not bound.messages and len(frames) == 2
+    direct = Bot(ev=Event(user_type="direct", user_id="origin-user"))
+
+    def as_wire(part):
+        kind, data = next(iter(part.items()))
+        return {
+            "type": kind,
+            "data": [as_wire(p) for p in data] if kind == "node" else data,
+        }
+
+    async def observe_direct():
+        parts = [as_wire(p) for p in direct.messages]
+        direct.messages.clear()
+        return parts
+
+    direct_messages = await direct_cases(direct, MessageSegment, observe_direct)
     return {
         "frames": frames,
         "interactive": responses,
+        "direct": direct_messages,
+        "summaries": summaries(message_list_to_str, Message),
         "explicitly_unsupported": refused,
     }
 
@@ -151,6 +241,9 @@ def main():
         "--reference", type=Path, default=ROOT / ".sayu-local/reference"
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--worker", type=Path, help="Use the exact packaged worker archive"
+    )
     parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.native_child:
@@ -176,15 +269,20 @@ def main():
                 check=True,
             )
             observed = json.loads(output.read_bytes())
-        projected = asyncio.run(loader())
+        projected = asyncio.run(loader(args.worker))
         if (
             observed["frames"] != projected["frames"]
             or observed["interactive"] != projected["interactive"]
+            or observed["direct"] != projected["direct"]
+            or observed["summaries"] != projected["summaries"]
         ):
             raise AssertionError("native and Loader transport observations differ")
         receipt = {
             "reference": REFERENCE_COMMIT,
             "sources": sources,
+            "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest()
+            if args.worker
+            else None,
             "native": observed,
             "loader": projected,
         }

@@ -7,7 +7,6 @@ import inspect
 import re
 import sys
 import uuid
-from collections import Counter, deque
 from contextlib import contextmanager
 from copy import deepcopy
 from io import BytesIO
@@ -24,6 +23,7 @@ from plugin_downloads import install_downloads
 from plugin_i18n import install_i18n
 from plugin_core_config import install_core_config
 from plugin_logger import install_logger
+from plugin_adapter_log import GsLogger, LocalLogAdapter, log_segment
 from plugin_minigg import install_minigg
 from plugin_public_api import install_public_api
 from plugin_public_http import PublishedImages
@@ -44,6 +44,7 @@ from plugin_qrlogin import install_qrlogin
 from plugin_status import install_status
 from plugin_pool import install_pool
 from plugin_user_language import bot_get_lang, bot_t
+from plugin_outbound import message_list_to_str, without_direct_at
 import plugin_trigger
 import plugin_text_image
 from port_errors import Unsupported
@@ -521,9 +522,7 @@ class MessageSegment:
     def at(user):
         return Message("at", user)
 
-    @staticmethod
-    def log(type, content):
-        return Message(f"log_{type}", content)
+    log = staticmethod(log_segment)
 
     @staticmethod
     def record(content):
@@ -550,35 +549,11 @@ def process_buttons(buttons):
     return [prepare(item) for item in buttons]
 
 
-# Log frames belong to the adapter, not to a chat recipient. Keep a bounded,
-# generation-local channel. The management inventory exposes only level counts.
-_adapter_frames = deque(maxlen=32)
-_adapter_counts = Counter()
-
-
-class _BotLog:
-    @staticmethod
-    def emit(level, message):
-        if not isinstance(message, str):
-            raise TypeError("expected a log message")
-        _adapter_frames.append((level, message[:1024]))
-        _adapter_counts[level] += 1
-
-    async def info(self, msg):
-        self.emit("INFO", msg)
-
-    async def warning(self, msg):
-        self.emit("WARNING", msg)
-
-    async def error(self, msg):
-        self.emit("ERROR", msg)
-
-    async def success(self, msg):
-        self.emit("SUCCESS", msg)
+_adapter_log = LocalLogAdapter()
 
 
 def adapter_log_counts():
-    return dict(_adapter_counts)
+    return dict(_adapter_log.counts)
 
 
 def _image_bytes(value):
@@ -718,9 +693,14 @@ class Bot:
         self._target_transport = target_transport
         self._interaction = interaction
         self.messages = []
-        self.logger = bot.logger if bot is not None else _BotLog()
+        self.part_count = 0
+        self._local_logger = GsLogger(self.bot_id, _adapter_log) if bot is None else None
         self.image_size = 0
         self.text_size = 0
+
+    @property
+    def logger(self):
+        return self.bot.logger if self.bot is not None else self._local_logger
 
     async def target_send(
         self,
@@ -751,6 +731,13 @@ class Bot:
         command_start_text="",
         at_sender=False,
     ):
+        if not is_mutiply and not is_recive:
+            if option_list and reply is None:
+                reply = f"请在{timeout}秒内做出选择..."
+            return await self.send_option(
+                reply, option_list, unsuported_platform, sep, command_tips,
+                command_start_text, at_sender,
+            )
         if self._interaction is None:
             raise UnsupportedMessage("host interactive replies unavailable")
         if (
@@ -793,47 +780,70 @@ class Bot:
             command_start_text,
         )
 
-    def _append(self, value):
+    def _append(self, value, output, depth=0):
         if isinstance(value, (list, tuple)):
             for part in value:
-                self._append(part)
+                self._append(part, output, depth)
             return
+        self.part_count += 1
+        if self.part_count > _MAX_PARTS:
+            raise UnsupportedMessage("too many message parts")
         if isinstance(value, Message):
             if value.type == "node":
-                self._append(value.data)
+                if depth >= 8 or not isinstance(value.data, list):
+                    raise UnsupportedMessage("unsupported forward node")
+                children = []
+                self._append(value.data, children, depth + 1)
+                output.append({"node": children})
                 return
             kind, value = value.type, value.data
+        elif isinstance(value, str) and value.startswith("file://"):
+            raise UnsupportedMessage("adapter-local image references cannot be delivered")
         elif isinstance(value, str) and not value.startswith("base64://"):
             kind = "text"
         else:
             kind = "image"
 
-        if len(self.messages) >= _MAX_PARTS:
-            raise UnsupportedMessage("too many message parts")
         if kind == "text" and isinstance(value, str):
             if not value.strip():
                 return
             self.text_size += len(value)
             if self.text_size > _MAX_TEXT:
                 raise UnsupportedMessage("text exceeds response limit")
-            self.messages.append({"text": value})
+            output.append({"text": value})
         elif kind == "image":
             raw = _image_bytes(value)
             self.image_size += len(raw)
             if self.image_size > MAX_INPUT_IMAGE_BYTES:
                 raise UnsupportedMessage("images exceed response limit")
-            self.messages.append({"image": base64.b64encode(raw).decode("ascii")})
+            output.append({"image": base64.b64encode(raw).decode("ascii")})
         else:
             raise UnsupportedMessage("unsupported message segment")
 
-    async def send(self, message, at_sender=False):
-        previous = len(self.messages), self.text_size, self.image_size
+    async def send(self, message, at_sender=False, extra_metadata=None, wait_recall=False):
+        if wait_recall or extra_metadata:
+            raise UnsupportedMessage("host reply metadata or recall unavailable")
+        if at_sender and self.ev.user_id and self.ev.user_type != "direct":
+            raise UnsupportedMessage("host reply cannot mention the sender")
+        if isinstance(message, list) and all(isinstance(item, str) for item in message):
+            message = MessageSegment.node(message)
+        if self.ev.user_type == "direct":
+            parts = message if isinstance(message, (list, tuple)) else [message]
+            message = []
+            for part in parts:
+                if isinstance(part, Message):
+                    cleaned, _ = without_direct_at([part])
+                    message.extend(cleaned)
+                else:
+                    message.append(part)
+        outgoing = []
+        previous = self.part_count, self.text_size, self.image_size
         try:
-            self._append(message)
-        except UnsupportedMessage:
-            count, self.text_size, self.image_size = previous
-            del self.messages[count:]
+            self._append(message, outgoing)
+        except Exception:
+            self.part_count, self.text_size, self.image_size = previous
             raise
+        self.messages.extend(outgoing)
 
     async def send_option(
         self,
@@ -863,7 +873,12 @@ class Bot:
                 if not isinstance(option, str):
                     raise UnsupportedMessage("unsupported button")
                 choices.append(command_start_text + option)
-        await self.send([reply, f"\n{command_tips}\n" + sep.join(choices)], at_sender)
+        if isinstance(reply, list) and all(isinstance(item, str) for item in reply):
+            reply = MessageSegment.node(reply)
+        await self.send(
+            [reply, MessageSegment.text(f"\n{command_tips}\n" + sep.join(choices))],
+            at_sender,
+        )
 
 
 def get_res_path(_path=None):
@@ -915,12 +930,11 @@ def flush_loaded_service_settings():
 
 
 def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
-    global _plugin, _prefix, _data_root, _source, _service_store
+    global _plugin, _prefix, _data_root, _source, _service_store, _adapter_log
     _routes.clear()
     plugin_trigger.bump_registry_version()
     _account_routes.clear()
-    _adapter_frames.clear()
-    _adapter_counts.clear()
+    _adapter_log = LocalLogAdapter()
     _plugin_settings.clear()
     _services.clear()
     _plugin, _prefix = plugin, prefix
@@ -969,7 +983,10 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     from msgspec import json as msgjson
 
     bot = package("gsuid_core.bot")
+    package("gsuid_core.gs_logger").GsLogger = bot.GsLogger = GsLogger
     bot.Bot = Bot
+    bot.message_list_to_str = message_list_to_str
+    bot._without_direct_at = without_direct_at
     bot.call_bot = call_bot
     bot.msgjson = msgjson
     models = package("gsuid_core.models")
@@ -1129,14 +1146,14 @@ async def dispatch_event(incoming, *, mapped):
                 matched.append(route)
         except re.error:
             # A malformed upstream regex must not suppress unrelated callbacks.
-            _BotLog.emit("ERROR", "invalid trigger regex")
+            _adapter_log.counts["ERROR"] += 1
     listeners = [route for route in matched if route.type == "message"]
     commands = sorted(
         (route for route in matched if route.type != "message"),
         key=lambda r: plugin_trigger.dispatch_sort_key(r, r.sv.priority),
     )
     parts = []
-    bytes_used = text_used = 0
+    bytes_used = text_used = part_count = 0
     first_error = None
     for route in (*listeners, *commands):
         event = deepcopy(incoming)
@@ -1147,6 +1164,7 @@ async def dispatch_event(incoming, *, mapped):
         event.task_id = str(uuid.uuid4())
         bot = Bot(ev=event)
         bot.messages = parts
+        bot.part_count = part_count
         bot.text_size, bot.image_size = text_used, bytes_used
         try:
             await route.func(bot, event)
@@ -1155,8 +1173,9 @@ async def dispatch_event(incoming, *, mapped):
         except Exception as exc:
             if first_error is None:
                 first_error = exc
-            _BotLog.emit("ERROR", type(exc).__name__)
+            _adapter_log.counts["ERROR"] += 1
         text_used, bytes_used = bot.text_size, bot.image_size
+        part_count = bot.part_count
         if route.block and route.type != "message":
             break
     if not parts:

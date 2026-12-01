@@ -380,9 +380,17 @@ def proof_index():
             for method in ("get", "get_all", "set", "mark_dirty", "save", "save_dirty", "save_all")
         ],
         "target_contract": [
+            "bot.message_list_to_str",
+            "bot.Bot.send",
             "bot.Bot.target_send",
             "bot.Bot.receive_resp",
             "bot.Bot.receive_mutiply_resp",
+        ],
+        "adapter_log_contract": [
+            "bot.Bot.logger",
+            *["gs_logger.GsLogger." + name for name in (
+                "__init__", "get_msg_send", "_send", "info", "warning", "error", "success"
+            )],
         ],
     }
     return {
@@ -433,6 +441,7 @@ PROBE_LIMITS = {
     "config_manager": "Compared profile-local config sets, file operations and cache identity. Shared host ACL is separate.",
     "profile_store": "Compared local service switches, priority, deferred writes and migration. Input aliasing and live routing updates differ.",
     "target": "Controlled target adapter and ordered frames. Real target authorization and receipts remain open.",
+    "adapter_log": "Four native wire levels, connection replacement and native error behavior. The local adapter retains level counts only.",
 }
 
 

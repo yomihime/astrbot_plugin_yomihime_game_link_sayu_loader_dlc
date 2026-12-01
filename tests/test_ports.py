@@ -169,8 +169,7 @@ class PortsTests(unittest.TestCase):
             self.dispatch("exsample"),
             [
                 {"text": "before"},
-                {"text": "middle"},
-                {"image": encoded},
+                {"node": [{"text": "middle"}, {"image": encoded}]},
                 {"text": "after"},
             ],
         )
@@ -216,7 +215,7 @@ class PortsTests(unittest.TestCase):
         asyncio.run(bot.logger.info("fixture diagnostic"))
         self.assertEqual(bot.messages, [])
         self.assertEqual(host.adapter_log_counts(), {"INFO": 1})
-        self.assertEqual(host._adapter_frames[-1], ("INFO", "fixture diagnostic"))
+        self.assertNotIn("fixture diagnostic", repr(vars(bot.logger.bot)))
 
     def test_resources_and_public_prefix(self):
         expected = self.root / "data" / "resources" / "Example" / "nested"
