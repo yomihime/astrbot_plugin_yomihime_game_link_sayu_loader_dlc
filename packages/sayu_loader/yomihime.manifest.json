@@ -75,7 +75,11 @@
           },
           "invocation_policy": "command_only",
           "effect": "write",
-          "privacy_floor": "owner"
+          "privacy_floor": "owner",
+          "required_sources": [
+            "sayu_player_cn",
+            "sayu_player_os"
+          ]
         }
       ],
       "commands": [
@@ -102,6 +106,20 @@
           "parameter_mode": "raw_tail",
           "raw_tail_parameter": "text",
           "help_text": "在私聊管理当前用户的插件账户记录"
+        }
+      ],
+      "sources": [
+        {
+          "source_id": "sayu_player_cn",
+          "host": "api-takumi-record.mihoyo.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_player_os",
+          "host": "bbs-api-os.hoyolab.com",
+          "authorization_only": true,
+          "max_redirects": 0
         }
       ]
     },
@@ -173,7 +191,11 @@
           },
           "invocation_policy": "command_only",
           "effect": "write",
-          "privacy_floor": "owner"
+          "privacy_floor": "owner",
+          "required_sources": [
+            "sayu_player_cn",
+            "sayu_player_os"
+          ]
         }
       ],
       "commands": [
@@ -200,6 +222,20 @@
           "parameter_mode": "raw_tail",
           "raw_tail_parameter": "text",
           "help_text": "在私聊管理当前用户的插件账户记录"
+        }
+      ],
+      "sources": [
+        {
+          "source_id": "sayu_player_cn",
+          "host": "api-takumi-record.mihoyo.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_player_os",
+          "host": "bbs-api-os.hoyolab.com",
+          "authorization_only": true,
+          "max_redirects": 0
         }
       ]
     },

@@ -172,6 +172,10 @@ def proof_index():
             "utils.api.mys.base_request.BaseMysApi.get_server_id",
             "utils.api.mys.api.ApiEndpoint.get",
         ],
+        "player_delivery_contract": [
+            "utils.api.mys.request.MysApi.get_mihoyo_bbs_info",
+            "utils.api.mys.request.MysApi.get_daily_data",
+        ],
         "mys_read_error_contract": [
             "utils.api.mys.base_request.BaseMysApi._mys_request",
             "utils.api.mys.base_request.BaseMysApi._mys_req_get",
@@ -376,6 +380,7 @@ PROBE_LIMITS = {
     "cache": "Compared owned credential cache reads, writes, role refresh and rollback. Cross-table cleanup is explicitly denied.",
     "image_tools": "Compared fixed drawing inputs, pixels and exceptions. Inputs and rendered surfaces are bounded.",
     "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
+    "player_delivery": "Original handlers with a private CoreRuntime grant, SQLite and a cooperating loopback issuer. The live scheduler host has no such player issuer. Standalone overseas Star Rail signing remains unavailable.",
     "mys_read_error": "Owner's read-only GET, connection refusal, malformed response, ordered messages, and no-Bot failure. Uncertain requests are not replayed.",
     "account_refresh": "Original owner handler, checked target lists, missing and malformed credentials, persisted rows and reopening. A valid Stoken still needs an external issuer.",
     "account_enumeration": "Compared raw lists with a private administrator grant. Ordinary production chat cannot enumerate.",

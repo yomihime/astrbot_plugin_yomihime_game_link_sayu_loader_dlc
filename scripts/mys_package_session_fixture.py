@@ -1,6 +1,7 @@
 """Inert role/card responses for the shared Core Cookie issuer and game consumers."""
 
-from urllib.parse import urlsplit
+from http.cookies import SimpleCookie
+from urllib.parse import parse_qsl, urlsplit
 from contextlib import contextmanager
 import sys
 
@@ -80,7 +81,7 @@ def install_test_issuer(key):
         await bot.send("synthetic record inserted")
 
 
-def reply(method, url, headers, key, calls):
+def reply(method, url, headers, key, calls, *, params=None):
     target = urlsplit(str(url))
     if target.hostname not in (
         "bbs-api-os.hoyolab.com",
@@ -89,25 +90,38 @@ def reply(method, url, headers, key, calls):
         "bbs-api-os.hoyoverse.com",
     ):
         return None
-    owns_cookie = any(k.lower() == "cookie" and COOKIE in v for k, v in headers.items())
+    lower = {name.lower(): value for name, value in headers.items()}
+    parsed = SimpleCookie(lower.get("cookie", ""))
+    owns_cookie = parsed.get("cookie_token") is not None and parsed["cookie_token"].value == COOKIE
+    query = dict(parse_qsl(target.query))
+    query.update(params or {})
     calls.append(
         {
             "method": method,
             "host": target.hostname,
             "path": target.path,
             "synthetic_cookie": owns_cookie,
+            "cookie_names": sorted(parsed),
+            "account_matched": parsed.get("account_id") is not None and parsed["account_id"].value == ACCOUNT,
+            "proof_present": bool(lower.get("ds")),
+            "query": query,
         }
     )
     if not owns_cookie:
         return {"retcode": -100, "message": "test account required"}
-    if target.path.endswith("/getGameRecordCard"):
+    return account_response(target.path, key)
+
+
+def account_response(path, key):
+    """Game records returned by the synthetic publisher after authenticating a read."""
+    if path.endswith("/getGameRecordCard"):
         return {
             "retcode": 0,
             "data": {
                 "list": [{"game_id": 2 if key == "genshin" else 6, "game_role_id": UID}]
             },
         }
-    if target.path.endswith("/dailyNote"):
+    if path.endswith("/dailyNote"):
         return {
             "retcode": 0,
             "data": {
@@ -126,7 +140,7 @@ def reply(method, url, headers, key, calls):
                 "max_home_coin": 2400,
             },
         }
-    if target.path.endswith("/note"):
+    if path.endswith("/note"):
         return {
             "retcode": 0,
             "data": {
@@ -218,13 +232,20 @@ def verify(profile, native, loader, stored, spec, reference):
         assert side["other_status"]["actor"] == "B"
         assert "还没有绑定过uid" in str(side["other_status"]["parts"])
 
-    def request_record(path):
-        return {
+    def check_request(rows, path):
+        (row,) = rows
+        expected = {
             "method": "GET",
             "host": "bbs-api-os.hoyolab.com",
             "path": path,
             "synthetic_cookie": True,
         }
+        assert all(row[key] == value for key, value in expected.items())
+        if "query" in row:
+            assert row["query"] == ({"uid": ACCOUNT} if path.endswith("getGameRecordCard") else {
+                "role_id": UID, "server": "os_usa" if profile == "genshin" else "prod_official_usa",
+            })
+            assert row["account_matched"] and row["proof_present"]
 
     path = (
         "/game_record/genshin/api/dailyNote"
@@ -232,7 +253,7 @@ def verify(profile, native, loader, stored, spec, reference):
         else "/game_record/hkrpg/api/note"
     )
     marker = "原粹树脂：174/200" if profile == "genshin" else "开拓力:185/300"
-    assert left["status"]["http_details"] == [request_record(path)]
+    check_request(left["status"]["http_details"], path)
     assert marker in str(left["status"]["parts"])
     if stored:
         for side in (left, right):
@@ -258,9 +279,7 @@ def verify(profile, native, loader, stored, spec, reference):
         assert "还没有绑定" in str(left["qr_without_uid"]["parts"])
         assert left["invalid_cookie"]["parts"][0]["image_bytes"] > 0
         assert left["cookie"]["parts"][0]["image_bytes"] > 0
-        assert left["cookie"]["http_details"] == [
-            request_record("/game_record/card/wapi/getGameRecordCard")
-        ]
+        check_request(left["cookie"]["http_details"], "/game_record/card/wapi/getGameRecordCard")
         assert right["qr_without_uid"]["error"] == "NoMatch"
         assert "还没有绑定过Cookie" in str(right["status"]["parts"])
         if intake_registered:

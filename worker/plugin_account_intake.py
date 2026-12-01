@@ -15,7 +15,7 @@ class IssuerUnavailable(Unsupported):
 
 
 class _CookieIssuer:
-    """Native issuer contract. No authenticated host transport is available."""
+    """Use owner-authorized role reads for enrollment."""
 
     __slots__ = ()
 
@@ -28,7 +28,28 @@ class _CookieIssuer:
         raise IssuerUnavailable()
 
     async def get_mihoyo_bbs_info(self, mys_id, cookie=None, is_os=False):
-        raise IssuerUnavailable()
+        from gsuid_core.utils.api.mys_api import mys_api
+        from player_http import has_player_lease
+
+        if not has_player_lease():
+            raise IssuerUnavailable()
+        roles = await mys_api.get_mihoyo_bbs_info(mys_id, cookie, is_os)
+        # The native intake continues after some integer API errors. Enrollment
+        # needs an authenticated role response before it may write any rows.
+        supported = {1, 2, 3, 4, 6, 8}
+        if not isinstance(roles, list) or not any(
+            isinstance(role, dict) and type(role.get("game_id")) is int
+            and role["game_id"] in supported for role in roles
+        ):
+            raise Unsupported("the account service did not confirm any game roles")
+        for role in roles:
+            if not isinstance(role, dict) or type(role.get("game_id")) is not int:
+                raise Unsupported("invalid account role response")
+            if role["game_id"] in supported:
+                uid = role.get("game_role_id")
+                if type(uid) is not str or not uid.isascii() or not uid.isdigit():
+                    raise Unsupported("invalid account role identifier")
+        return roles
 
     async def ck_in_new_device(self, uid, app_cookie=None, game_name=None):
         raise IssuerUnavailable()

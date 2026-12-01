@@ -3,10 +3,14 @@ import sys
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
+from packages.sayu_loader.sayu import player_sources
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
 import plugin_mys as mys
 from plugin_bindings import binding_scope
+
+# The builder packages this same module at the root of each worker.pyz.
+sys.modules.setdefault("player_sources", player_sources)
 
 
 class MysAccountTest(unittest.IsolatedAsyncioTestCase):

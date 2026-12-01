@@ -49,7 +49,7 @@ class Worker:
         with management_scope(writable=True), startup_resources():
             await self.plugin.start(self.source, PACKAGE)
 
-    async def handle(self, request):
+    async def handle(self, request, *, player_write=None):
         if request.get("op") == "inventory":
             report = {
                 "mode": RUNTIME_MODE,
@@ -80,6 +80,10 @@ class Worker:
             and not event.get("group_id")
             and bool(event.get("actor_id") and event.get("adapter_id"))
         )
+        from player_http import player_scope
+
+        account = owner_action and request["capability_id"] == "account"
+        nonce = request.get("player_invocation")
         with (
             management_scope(),
             stream_scope(),
@@ -91,8 +95,12 @@ class Worker:
                 preferences=owner_action,
                 uid_read=owner_action,
                 uid_write=owner_action,
-                account_records=owner_action and request["capability_id"] == "account",
+                account_records=account,
             ),
+            player_scope(
+                game_profile.MODULE_ROUTE, nonce, player_write, event["actor_id"], event["adapter_id"]
+            )
+            if account and nonce is not None and player_write is not None else nullcontext(),
         ):
             parts = await sayu_compat.dispatch(request["text"], **event)
         if request["private_image"]:
@@ -112,7 +120,10 @@ def send(output, message):
 
 def error_code(exc):
     from plugin_account_intake import IssuerUnavailable
+    from player_http import MissingPlayerAuthority
 
+    if isinstance(exc, MissingPlayerAuthority):
+        return "player_read_unavailable"
     if isinstance(exc, IssuerUnavailable):
         return "account_issuer_unavailable"
     if isinstance(exc, sayu_compat.NoMatch):
@@ -164,7 +175,7 @@ async def serve(output):
                 nonce = request.pop("anonymous_invocation", None)
                 with (read_scope(nonce, lambda frame: send(output, frame))
                       if nonce is not None else nullcontext()):
-                    reply = await worker.handle(request)
+                    reply = await worker.handle(request, player_write=lambda frame: send(output, frame))
             except Exception as exc:
                 reply = {"error": error_code(exc)}
             send(output, reply)

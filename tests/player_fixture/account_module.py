@@ -1,0 +1,58 @@
+"""Conformance fixture providing SDK login ceremonies at a real command ingress."""
+
+from dataclasses import replace
+
+from sayu_loader.sayu import module as loader
+from yomihime_game_link_sdk import (
+    CapabilityResult,
+    DisplayDocument,
+    Privacy,
+    ResultStatus,
+    TextBlock,
+)
+
+
+class Factory:
+    async def create(self, services):
+        import sayu_player_fixture_state as state
+
+        class Module(loader.Module):
+            def handlers(self):
+                handlers = super().handlers()
+                actual = handlers.capabilities["account"]
+
+                class Account:
+                    async def invoke(self, context, parameters):
+                        text = parameters["text"]
+                        state.identities[context.actor_id] = actual.module.event(
+                            context, True
+                        )
+                        if text == "fixture-begin":
+                            state.session = await services.accounts.begin_login(context)
+                        elif text == "fixture-confirm":
+                            await services.accounts.confirm_player_login(
+                                context, state.session, state.code
+                            )
+                        elif text == "fixture-revoke":
+                            ref = await services.accounts.status(context)
+                            await services.accounts.revoke(context, ref)
+                        else:
+                            return await actual.invoke(context, parameters)
+                        return CapabilityResult(
+                            "fixture-login",
+                            ResultStatus.SUCCESS,
+                            DisplayDocument(
+                                "fixture",
+                                "authorization",
+                                (TextBlock("completed"),),
+                                privacy=Privacy.PRIVATE,
+                            ),
+                            privacy=Privacy.PRIVATE,
+                        )
+
+                return replace(
+                    handlers,
+                    capabilities={**handlers.capabilities, "account": Account()},
+                )
+
+        return Module(state.key, services)

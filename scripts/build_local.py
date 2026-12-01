@@ -79,6 +79,9 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
     files["anonymous_sources.py"] = (
         ROOT / "packages/sayu_loader/sayu/anonymous_sources.py"
     ).read_bytes()
+    files["player_sources.py"] = (
+        ROOT / "packages/sayu_loader/sayu/player_sources.py"
+    ).read_bytes()
     license_path = "licenses/gsuid_core-COPYING.txt"
     files.update(verified_assets(LOCAL / "reference"))
     files.update(verified_cookie_input(LOCAL / "reference"))

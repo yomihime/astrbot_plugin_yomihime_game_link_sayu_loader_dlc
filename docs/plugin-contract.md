@@ -20,6 +20,12 @@
 
 同一脚本加 `--contracts` 会为每个符号生成一行 JSON，列出固定版的调用签名或类型、上游文档摘要（如有）、源文件及行号、三个插件的显式引用、对应对照脚本和仍然存在的行为差异。`sampled` 表示已有指定输入的双端验证，`unverified` 保留给缺少逐符号对照的项。对没有文档的接口，可按源位置检查原生实现。两种输出都只读取源码，无需加载原生服务。
 
+### 逐玩家授权的角色查询
+
+`MysApi.get_mihoyo_bbs_info` 也可从旧的 `mys_api` 单例调用。用同一个测试插件选择明确的境内或海外区服，核验带 Cookie、从已保存记录取 Cookie、角色列表、空表、两种整型错误和成功响应缺字段或为空时的异常。固定原生与冻结 28 的八组结果一致。受控服务只在 TLS 请求的固定路径、参数、玩家凭据和证明均有效后才返回测试数据。
+
+`scripts/mys_role_card_contract.py` 生成原生观察，`scripts/mys_role_card_loader_contract.py` 用正式 worker 及独立 Core 的回环发行方核对。整包业务使用 `scripts/upstream_account_contract.py --mode native --mys-session` 的原生结果，再由 `scripts/player_delivery_contract.py` 比较真实 DLC 入口、发包参数、提交的 SQLite 行和结果投影。成功图的凭据脱敏、非空已验证角色表的录入要求，以及逐次重验授权均是和原生有区别的行为。八种接口观察未验证原生跨调用的 360 秒缓存。
+
 ### 当前用户的账号记录
 
 固定版的 `GsUser`、`GsUID` 和插件声明的 `User` 子类通过 Loader 的 SQLite 会话执行。显式私聊 `account` 命令获得当前插件、当前适配器及当前发送人的文件。Loader 在等待 worker 后重新核对宿主签发的调用对象；普通查询、群聊、其他用户及延迟任务均无法取得同一记录。读取旧文件时会核对实际列、表类型、主键、触发器和已有行的用户字段。用户内的绑定和取消绑定保留上游回调以及原生返回值。

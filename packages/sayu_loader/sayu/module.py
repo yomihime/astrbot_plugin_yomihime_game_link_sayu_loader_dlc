@@ -15,6 +15,8 @@ from .. import _api_v2 as ygl
 from .runtime import WORKERS
 from .anonymous_http import AnonymousReads
 from .anonymous_sources import PROFILE_MODULES
+from .player_http import PlayerReads
+from .player_sources import MODULES as PLAYER_MODULES
 
 
 MAX_REPLY = 6 * 1024 * 1024
@@ -209,7 +211,10 @@ class Module:
                     except (RuntimeError, OSError, EOFError, ValueError) as exc:
                         raise ygl.ServiceUnavailable() from exc
                 # This bit is minted only after binding the live SDK invocation.
-                request = {k: v for k, v in request.items() if k not in ("owner_action", "anonymous_invocation")}
+                request = {
+                    k: v for k, v in request.items()
+                    if k not in ("owner_action", "anonymous_invocation", "player_invocation")
+                }
                 scope = None
                 if owner_context is not None:
                     # Recheck Core's live owner proof after waiting for the worker.
@@ -226,7 +231,27 @@ class Module:
                         raise ygl.AccessDenied()
                     request = {**request, "owner_action": True}
                 reads = None
+                player = None
                 context = owner_context if owner_context is not None else invocation_context
+                if (
+                    self.key in PLAYER_MODULES
+                    and owner_context is not None
+                    and request["capability_id"] == "account"
+                ):
+                    route = PLAYER_MODULES[self.key]
+                    event = request["event"]
+                    if (
+                        context.module_id != f"sayu_loader/{route}"
+                        or not context.actor_id
+                        or not context.adapter_id
+                        or not context.conversation_id
+                        or event["conversation_kind"] != "direct"
+                        or event["group_id"]
+                    ):
+                        raise ygl.AccessDenied()
+                    nonce = os.urandom(16).hex()
+                    player = PlayerReads(route, nonce, getattr(scope, "http", None))
+                    request["player_invocation"] = nonce
                 if context is not None and self.key in PROFILE_MODULES:
                     route = PROFILE_MODULES[self.key]
                     if (
@@ -249,7 +274,10 @@ class Module:
                 process = self.process
                 if revision != self.revision or process is None:
                     raise ygl.ServiceUnavailable()
-                deadline = getattr(context, "deadline", None) if reads is not None else None
+                deadline = (
+                    getattr(context, "deadline", None)
+                    if reads is not None or player is not None else None
+                )
                 if deadline is not None and deadline <= asyncio.get_running_loop().time():
                     raise TimeoutError
                 try:
@@ -258,11 +286,16 @@ class Module:
                         await process.stdin.drain()
                         while True:
                             reply = await read_frame(process)
-                            if "get" not in reply:
+                            if "player_get" in reply:
+                                if player is None:
+                                    raise ValueError("player read outside authorized account invocation")
+                                answer = await player.reply(reply)
+                            elif "get" in reply:
+                                if reads is None:
+                                    raise ValueError("worker read outside bound invocation")
+                                answer = await reads.reply(reply)
+                            else:
                                 return reply
-                            if reads is None:
-                                raise ValueError("worker read outside bound invocation")
-                            answer = await reads.reply(reply)
                             if revision != self.revision or process is not self.process:
                                 raise ygl.ServiceUnavailable()
                             process.stdin.write(json.dumps(answer).encode("ascii") + b"\n")
@@ -421,6 +454,7 @@ def text_blocks(parts, subject):
 
 
 ERRORS = {
+    "player_read_unavailable": (ygl.ErrorCode.UNSUPPORTED, "此玩家查询缺少当前账号与用途对应的宿主授权。"),
     "no_match": (ygl.ErrorCode.NOT_FOUND, "未匹配到当前已加载的上游指令。"),
     "account_issuer_unavailable": (
         ygl.ErrorCode.UNSUPPORTED,

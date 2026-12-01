@@ -1,0 +1,301 @@
+"""Exercise the packaged worker protocol with an offline SDK HTTP boundary."""
+
+import argparse
+import asyncio
+from dataclasses import replace
+import importlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+from build_local import ROOT, archive, digest, worker_archive
+
+
+class Services:
+    def __init__(self, sdk, route):
+        self.scopes = self
+        self.http = self
+        self.sdk = sdk
+        self.route = route
+        self.mode = "normal"
+        self.entered = asyncio.Event()
+        self.requests = []
+
+    async def bind(self, context):
+        return SimpleNamespace(invocation=context, http=self.http)
+
+    async def fetch(self, *args, **kwargs):
+        raise AssertionError("protected request reached ordinary HTTP service")
+
+    async def fetch_player(self, request, *, expected):
+        assert type(request) is self.sdk.HttpRequest
+        assert type(expected) is self.sdk.PlayerReadExpectation
+        assert (
+            request.method == "GET"
+            and not request.headers
+            and not request.query
+            and request.body is None
+        )
+        assert expected.account_id == "42" and expected.credential_sha256 == digest(
+            b"fixture-only-cookie"
+        )
+        territory = {"sayu_player_cn": "cn", "sayu_player_os": "os"}[request.source_id]
+        host = {"cn": "api-takumi-record.mihoyo.com", "os": "bbs-api-os.hoyolab.com"}[
+            territory
+        ]
+        if request.path == "/game_record/card/wapi/getGameRecordCard":
+            assert expected.role_id is None and expected.region is None
+        else:
+            note = {"sayugs": "genshin/api/dailyNote", "sayusr": "hkrpg/api/note"}[
+                self.route
+            ]
+            prefix = "/game_record/app/" if territory == "cn" else "/game_record/"
+            assert request.path == prefix + note and expected.role_id == "1000123"
+            regions = {
+                "sayugs": ("cn_gf01", "os_asia"),
+                "sayusr": ("prod_gf_cn", "prod_official_asia"),
+            }
+            assert expected.region == regions[self.route][territory == "os"]
+        self.requests.append((request.source_id, request.path))
+        if self.mode == "block":
+            self.entered.set()
+            await asyncio.Future()
+        if self.mode in {"credentials_unavailable", "upstream_error"}:
+            raise self.sdk.SourceHttpError(self.mode)
+        url = (
+            f"https://{host}{request.path}"
+            if self.mode != "redirect"
+            else "https://example.invalid/"
+        )
+        headers = {"Content-Type": "application/json; charset=UTF-8"}
+        if self.mode == "range":
+            headers["Content-Range"] = "bytes 0-3/100"
+        if self.mode == "media":
+            headers["Content-Type"] = "text/html"
+        body = b"" if self.mode == "empty" else b'{"complete":true}'
+        return self.sdk.HttpResponse(200, headers, body, url)
+
+
+async def exercise(sdk, loader, runtime, root, interpreter, key, route):
+    services = Services(sdk, route)
+    source = archive(
+        {
+            "probe/__init__.py": (
+                ROOT / "tests/player_fixture/probe/__init__.py"
+            ).read_bytes()
+        }
+    )
+    worker = worker_archive(
+        {"package": "probe", "prefix": "pr", "module_id": route}, offline=True
+    )
+    source_path, worker_path = root / "source.zip", root / "worker.pyz"
+    source_path.write_bytes(source)
+    worker_path.write_bytes(worker)
+    runtime.WORKERS[key] = (
+        str(interpreter),
+        str(worker_path),
+        digest(worker),
+        str(source_path),
+        digest(source),
+        str(root / "data"),
+    )
+    module = loader.Module(key, services)
+    context = sdk.InvocationView(
+        "test",
+        sdk.InvocationOrigin.COMMAND,
+        "owner",
+        "dm",
+        f"sayu_loader/{route}",
+        1,
+        1,
+        adapter_id="fixture",
+        capability_id="account",
+        conversation_kind=sdk.InvocationConversationKind.DIRECT,
+    )
+    frames = []
+    read_frame = loader.read_frame
+
+    async def observe(process):
+        frame = await read_frame(process)
+        if "player_get" in frame:
+            assert set(frame) == {
+                "player_get",
+                "invocation",
+                "seq",
+                "account_id",
+                "role_id",
+                "region",
+                "credential_sha256",
+            }
+            assert b"fixture-only-cookie" not in json.dumps(frame).encode()
+            frames.append(frame)
+        return frame
+
+    async def send(command, *, owner=context, event_context=context):
+        return await module.exchange(
+            {
+                "text": "prread " + command,
+                "capability_id": "account",
+                "private_image": True,
+                "event": module.event(event_context, True),
+                "player_invocation": "0" * 32,
+            },
+            owner_context=owner,
+        )
+
+    def success(reply):
+        assert reply.get("parts") == [{"text": '{"complete":true}'}], reply
+
+    await module.start()
+    try:
+        with patch.object(loader, "read_frame", observe):
+            for name in ("note-cn", "card-cn", "note-os", "card-os"):
+                success(await send(name))
+            assert len({f["invocation"] for f in frames}) == 4
+            assert all(f["seq"] == 1 and f["invocation"] != "0" * 32 for f in frames)
+            for name in (
+                "other-game",
+                "wrong-region",
+                "other-host",
+                "extra-query",
+                "other-account",
+                "child-task",
+            ):
+                assert (await send(name)).get("error") == "player_read_unavailable", (
+                    name
+                )
+            assert (await send("note-cn", owner=None)).get(
+                "error"
+            ) == "player_read_unavailable"
+            group = replace(
+                context, conversation_kind=sdk.InvocationConversationKind.GROUP
+            )
+            for bound, event in (
+                (group, group),
+                (context, replace(context, actor_id="other-owner")),
+                (context, replace(context, adapter_id="other-adapter")),
+                (replace(context, module_id="sayu_loader/other"), context),
+            ):
+                try:
+                    await send("note-cn", owner=bound, event_context=event)
+                except sdk.AccessDenied:
+                    pass
+                else:
+                    raise AssertionError(
+                        "unbound private identity entered the player port"
+                    )
+            assert len(frames) == len(services.requests) == 4
+            assert (await send("thread")).get("parts") == [{"text": "False"}]
+
+            for mode, expected in (
+                ("credentials_unavailable", "player_read_unavailable"),
+                ("upstream_error", "upstream_error"),
+                ("redirect", "upstream_error"),
+                ("range", "upstream_error"),
+                ("media", "upstream_error"),
+            ):
+                services.mode = mode
+                assert (await send("note-cn")).get("error") == expected
+            services.mode = "empty"
+            assert (await send("note-cn")).get("parts") == [
+                {"text": "empty complete body"}
+            ]
+            services.http = SimpleNamespace(fetch=services.fetch)
+            assert (await send("note-cn")).get("error") == "player_read_unavailable"
+
+            async def old_fetch_player(request):
+                raise AssertionError(
+                    "legacy player method used without expected identity"
+                )
+
+            services.http.fetch_player = old_fetch_player
+            assert (await send("note-cn")).get("error") == "player_read_unavailable"
+            services.http = services
+            with patch.object(sdk, "PlayerReadExpectation", None):
+                assert (await send("note-cn")).get("error") == "player_read_unavailable"
+            services.mode = "block"
+            pending = asyncio.create_task(send("note-cn"))
+            await asyncio.wait_for(services.entered.wait(), 10)
+            pending.cancel()
+            try:
+                await pending
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError("cancelled player request completed")
+            count = len(services.requests)
+            services.mode = "normal"
+            success(await send("card-cn"))
+            assert len(services.requests) == count + 1
+
+            # The host must independently reject forged, repeated and stale callback frames.
+            owner = loader.PlayerReads(route, frames[-1]["invocation"], services)
+            sample = frames[-1]
+            for delta in (
+                {"invocation": "0" * 32},
+                {"seq": True},
+                {"seq": 2},
+                {"extra": "x"},
+                {"player_get": "unknown"},
+                {"role_id": "123"},
+            ):
+                try:
+                    await owner.reply({**sample, **delta})
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("unapproved callback frame")
+            assert "body" in await owner.reply(sample)
+            try:
+                await owner.reply(sample)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("replayed callback accepted")
+    finally:
+        await module.stop()
+    return {
+        "worker_sha256": digest(worker),
+        "profile": route,
+        "approved_routes": sorted(set(services.requests)),
+        "unapproved_inputs": 11,
+        "old_sdk_rejected": True,
+        "cancelled_read_replayed": False,
+    }
+
+
+async def run(core, interpreter):
+    sys.path.insert(0, str(core.parent))
+    sdk = importlib.import_module(f"{core.name}.yomihime_game_link_sdk")
+    sys.path.insert(0, str(ROOT / "packages"))
+    sys.modules["sayu_loader._api_v2"] = sdk
+    runtime = ModuleType("sayu_loader.sayu.runtime")
+    runtime.WORKERS = {}
+    sys.modules[runtime.__name__] = runtime
+    loader = importlib.import_module("sayu_loader.sayu.module")
+    results = []
+    for key, route in (("genshin", "sayugs"), ("starrail", "sayusr")):
+        with tempfile.TemporaryDirectory(prefix="sayu-test-player-") as work:
+            results.append(
+                await exercise(
+                    sdk, loader, runtime, Path(work), interpreter, key, route
+                )
+            )
+    return results
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core", type=Path, required=True)
+    parser.add_argument("--python", type=Path, default=Path(sys.executable))
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    rows = asyncio.run(run(args.core.resolve(), args.python.resolve()))
+    report = json.dumps(rows, indent=2) + "\n"
+    if args.output:
+        args.output.write_text(report, encoding="utf8")
+    else:
+        print(report)

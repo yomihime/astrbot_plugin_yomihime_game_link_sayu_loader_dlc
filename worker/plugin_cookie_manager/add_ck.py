@@ -130,7 +130,17 @@ async def deal_ck(bot_id, mes, user_id, mode="PIC"):
     except CookieError:
         # SimpleCookie can embed arbitrary caller input in its exception text.
         raise Unsupported("invalid account input") from None
-    if message not in PUBLIC_ERRORS:
+    if message.endswith("你可以使用命令【绑定信息】检查你的账号绑定情况！") and any(
+        line.startswith("添加Cookies成功,account_id=") for line in message.splitlines()
+    ):
+        # The native post-commit summary embeds the submitted secrets. Project
+        # only its fixed success markers to both the text and image renderers.
+        message = (
+            "添加Stoken成功！\n添加Cookies成功！"
+            if message.startswith("添加Stoken成功!\n")
+            else "添加Cookies成功！"
+        )
+    elif message not in PUBLIC_ERRORS:
         raise Unsupported("credential-bearing status requires a trusted result projection")
     picture, count = await _deal_ck_to_pic(message)
     return (picture if mode == "PIC" else message), count
