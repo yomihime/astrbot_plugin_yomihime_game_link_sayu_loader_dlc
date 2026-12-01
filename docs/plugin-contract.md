@@ -4,6 +4,12 @@
 
 ## 如何核查范围
 
+候选 33 把绑定查询改为 SQLite 只读事务。另一连接正在写绑定时，原版原神的 UID 查询与星铁使用的公共查询在两端都读到上一次提交的值。回滚后仍是旧值，提交后读到新值。旧库缺少的 `mys_id` 列按空值读取，首次获准写入才迁移。对照脚本为 `scripts/binding_snapshot_contract.py`。
+
+插件可以从 `gsuid_core.utils.api.mys_api` 取得原生风格的 `_MysApi` 子类、单例和当前 profile 的配置对象。账号级角色卡经过可覆写的 `simple_mys_req_by_region`，明确指定 `game_name="account"` 时可以传 Cookie 参数或 Cookie 头。两者均提供时以参数为准。受信宿主仍须核对目的地、账号、凭据摘要和授权。底层返回完整响应，高层 `get_mihoyo_bbs_info` 提取角色列表。省略游戏类型会选择另一种设备身份，当前账号级授权拒绝这类请求。
+
+插件可以用 `GsServer.resolve_plugin_path`、`load_dir_plugins` 和 `should_load_plugin` 检查自己在该代的已安装包。正式加载入口使用同一套目录发现实现。`scripts/package_discovery_contract.py` 逐项比较文件名、模块名、类型及返回顺序，`scripts/startup_order_contract.py` 记录各启动钩子观察到的调度器状态、worker 就绪及取消后的清理。
+
 候选 32 保留 `Bot.send` 产生的转发节点与内容顺序。私聊过滤显式提及，纯字符串列表按原生规则包装为节点。无需等待回复的 `receive_resp` 可以发送普通提示或按调用参数选择是否显示按钮文字。请求群提及、撤回回执或附加历史元数据时，当前展示端口明确返回能力不足。`scripts/target_contract.py` 在固定原生适配器和指定 worker 上运行相同输入，并分别记录插件所见内容与宿主投递限制。
 
 公开的 `GsLogger` 使用原生消息结构编码四级诊断，`Bot.logger` 每次读取当前连接的 logger。受控适配器可检查消息字节以及连接关闭和异常。生产端只保存各级计数。账号对照在适配器边界比较日志级别、正文摘要和回包顺序，普通聊天不会收到日志正文。复跑使用 `scripts/adapter_log_contract.py`。

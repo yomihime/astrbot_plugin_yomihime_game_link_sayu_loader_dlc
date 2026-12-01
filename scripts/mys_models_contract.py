@@ -105,12 +105,9 @@ def check(reference, *, worker=None, worker_sha256=None):
     with tempfile.TemporaryDirectory(prefix="mys-schema-") as tmp:
         archive = Path(tmp) / "worker.pyz"
         if worker is None:
-            with zipfile.ZipFile(archive, "w") as output:
-                output.writestr("plugin_mys_schema/api.py", endpoint_source)
-                for name in ("plugin_mys.py", "plugin_bindings.py"):
-                    output.write(ROOT / "worker" / name, name)
-                for name, raw in product.items():
-                    output.writestr("plugin_mys_schema/models/" + name, raw)
+            from build_local import worker_archive
+
+            archive.write_bytes(worker_archive({"package": "models_probe", "prefix": "mp"}, offline=True))
         else:
             shutil.copyfile(worker, archive)
             with archive.open("rb") as stream:
@@ -146,8 +143,13 @@ def check(reference, *, worker=None, worker_sha256=None):
                 else:
                     from plugin_mys import install_mys
 
+                    add_namespace("gsuid_core.utils.plugins_config")
+                    config = add_namespace("gsuid_core.utils.plugins_config.gs_config")
+                    config.core_plugins_config = object()
                     install_mys(add_namespace)
                     parent = sys.modules[PREFIX]
+                    legacy = sys.modules["gsuid_core.utils.api.mys_api"]
+                    assert legacy.gsconfig is config.core_plugins_config
                     if any(
                         getattr(parent, name) is not getattr(parent.models, name)
                         for name in parent_names

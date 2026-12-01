@@ -45,6 +45,80 @@ def read_meta_plugin_info(plugin):
     return None
 
 
+class PackageLayout:
+    """Read package declarations only within the generation's pinned source."""
+
+    def __init__(self, source, owner):
+        if not owner.isidentifier() or owner.startswith("_"):
+            raise ValueError("invalid package name")
+        self.owner = owner
+        self.root = Path(source).resolve() / owner
+
+    def _checked(self, path):
+        # Snapshots are plain files. Reject a redirected directory or entry
+        # before opening it, including a junction inside the package.
+        if path.resolve() != path:
+            raise Unsupported("redirected plugin source")
+        return path
+
+    def resolve_plugin_path(self, plugin_name):
+        if plugin_name != self.owner:
+            return None
+        if self._checked(self.root).is_dir():
+            return self.root
+        single = self._checked(self.root.with_suffix(".py"))
+        return single if single.is_file() else None
+
+    def should_load_plugin(self, plugin, dev_mode):
+        path = Path(plugin).absolute()
+        if path not in (self.root, self.root.with_suffix(".py")):
+            raise Unsupported("plugin metadata outside this profile")
+        self._checked(path)
+        if not dev_mode:
+            return True
+        if path.is_dir():
+            self._checked(path / "__meta_plugin__.py")
+            self._checked(path / "pyproject.toml")
+        return read_meta_plugin_info(path) is not None
+
+    def load_dir_plugins(self, plugin, plugin_parent, nest=False, dev_mode=False):
+        directory = Path(plugin).absolute()
+        if plugin_parent != "plugins" or directory not in (
+            self.root,
+            self.root / self.owner,
+        ):
+            raise Unsupported("package discovery outside this profile")
+        self._checked(directory)
+        name = directory.name
+        parent = f"plugins.{name}-dev" if dev_mode else f"plugins.{name}"
+        primary = f"{parent}.{name}"
+        init = self._checked(directory / "__init__.py")
+        entries = [(primary, init, "plugin")] if init.is_file() else []
+        prefix = primary if nest else parent
+        for child in directory.iterdir():
+            if self._checked(child).is_dir():
+                init = self._checked(child / "__init__.py")
+                if init.is_file():
+                    entries.append((f"{prefix}.{child.name}", init, "module"))
+        return entries
+
+    def entrypoints(self):
+        path = self.resolve_plugin_path(self.owner)
+        namespace = f"plugins.{self.owner}"
+        if path is not None:
+            if path.is_file():
+                return [(namespace, path, "single")]
+            if self._checked(path / "__full__.py").is_file():
+                return self.load_dir_plugins(path, "plugins")
+            nested = self._checked(path / self.owner)
+            if self._checked(path / "__nest__.py").is_file() or nested.is_dir():
+                return self.load_dir_plugins(nested, "plugins", nest=True)
+            init = self._checked(path / "__init__.py")
+            if init.is_file():
+                return [(namespace, init, "plugin")]
+        raise ImportError(f"missing package initializer for {self.owner}")
+
+
 class MetaPluginNotFoundError(RuntimeError):
     def __init__(self, provides):
         self.provides = provides

@@ -392,6 +392,18 @@ def proof_index():
                 "__init__", "get_msg_send", "_send", "info", "warning", "error", "success"
             )],
         ],
+        "package_discovery_contract": [
+            "server.GsServer.resolve_plugin_path",
+            "server.GsServer.load_dir_plugins",
+            "server.should_load_plugin",
+        ],
+        "startup_order_contract": ["server.on_core_start_before", "server.core_start_before_execute"],
+        "binding_snapshot_contract": ["utils.database.base_models.Bind.get_uid_by_game"],
+        "mys_role_card_loader_contract": [
+            "utils.api.mys_api._MysApi", "utils.api.mys_api.gsconfig",
+            "utils.api.mys.base_request.BaseMysApi.simple_mys_req_by_region",
+            "utils.api.mys.base_request.BaseMysApi.simple_mys_req",
+        ],
     }
     return {
         "gsuid_core." + symbol: "scripts/" + script + ".py"
@@ -442,6 +454,10 @@ PROBE_LIMITS = {
     "profile_store": "Compared local service switches, priority, deferred writes and migration. Input aliasing and live routing updates differ.",
     "target": "Controlled target adapter and ordered frames. Real target authorization and receipts remain open.",
     "adapter_log": "Four native wire levels, connection replacement and native error behavior. The local adapter retains level counts only.",
+    "package_discovery": "Resolved the current pinned package and compared ordered package names, paths and entry types. Other profiles are isolated.",
+    "startup_order": "Compared the scheduler state in startup and shutdown hooks. The worker withholds ready until startup completes.",
+    "binding_snapshot": "Compared committed UID reads while a second SQLite connection holds a write transaction, and after commit or rollback.",
+    "mys_role_card_loader": "Compared account-level region requests and plugin subclass dispatch with a test identity and controlled service. Game-device authentication is a separate transport contract.",
 }
 
 

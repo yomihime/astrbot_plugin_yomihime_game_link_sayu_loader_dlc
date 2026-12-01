@@ -16,7 +16,7 @@ from plugin_mys import install_mys
 from plugin_enumeration import install_enumeration
 from plugin_sign import install_sign
 from plugin_gss import install_gss
-from plugin_meta import install_meta, read_meta_plugin_info
+from plugin_meta import PackageLayout, install_meta, read_meta_plugin_info
 from plugin_scheduler import GenerationScheduler, install_scheduler
 from plugin_backup import install_backup
 from plugin_mys_cache import install_cache
@@ -42,29 +42,7 @@ class Hook:
 
 def module_entries(source, plugin):
     """Resolve the entrypoints in native registration order inside one profile."""
-    if not plugin.isidentifier() or plugin.startswith("_"):
-        raise ValueError("invalid package name")
-    root = Path(source) / plugin
-    namespace = f"plugins.{plugin}"
-    single = root.with_suffix(".py")
-    if not root.exists() and single.is_file():
-        return [(namespace, single)]
-    full = (root / "__full__.py").is_file()
-    nested = (root / "__nest__.py").is_file() or (root / plugin).is_dir()
-    if not full and not nested:
-        if (root / "__init__.py").is_file():
-            return [(namespace, root / "__init__.py")]
-        raise ImportError(f"missing package initializer for {plugin}")
-    directory = root if full else root / plugin
-    primary = f"{namespace}.{plugin}"
-    entries = []
-    if (directory / "__init__.py").is_file():
-        entries.append((primary, directory / "__init__.py"))
-    for child in directory.iterdir():
-        init = child / "__init__.py"
-        if init.is_file():
-            entries.append((f"{namespace if full else primary}.{child.name}", init))
-    return entries
+    return [(name, path) for name, path, _ in PackageLayout(source, plugin).entrypoints()]
 
 
 def load_entry(name, path):
@@ -125,7 +103,7 @@ class PluginRuntime:
         package("plugins", source)
         server = package("gsuid_core.server")
         self.meta = install_meta(package("gsuid_core.meta_plugins"), server, plugin)
-        self.adapters = install_gss(package, server)
+        self.adapters = install_gss(package, server, layout=PackageLayout(source, plugin))
         for name, hooks in (
             ("start_before", self.before_hooks),
             ("start", self.start_hooks),
@@ -166,14 +144,22 @@ class PluginRuntime:
 
         try:
             for _, group in groupby(sorted(hooks), key=lambda hook: hook.priority):
-                await asyncio.gather(
-                    *(
-                        hook.func()
-                        if inspect.iscoroutinefunction(hook.func)
+                tasks = [
+                    asyncio.create_task(
+                        hook.func() if inspect.iscoroutinefunction(hook.func)
                         else asyncio.to_thread(hook.func)
-                        for hook in group
                     )
-                )
+                    for hook in group
+                ]
+                try:
+                    await asyncio.gather(*tasks)
+                except asyncio.CancelledError:
+                    # A cancelled child does not cancel its siblings in gather.
+                    # Finish their coroutine cleanup before retiring the scheduler.
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
         except Exception as exc:
             self.hook_errors[name] = type(exc).__name__
             logger.exception(exc)
@@ -220,13 +206,18 @@ class PluginRuntime:
 
     async def start(self, source, plugin):
         self.install(source, plugin)
-        async with self.orm.startup():
-            self.load(source, plugin)
-            self.aps.remove_repeat_job()
-            await self.orm.migrate()
-            await self.run_hooks("start_before", self.before_hooks)
-            await self.run_hooks("start", self.start_hooks)
-        self.scheduler.start()
+        try:
+            async with self.orm.startup():
+                self.load(source, plugin)
+                self.aps.remove_repeat_job()
+                await self.orm.migrate()
+                await self.run_hooks("start_before", self.before_hooks)
+                self.scheduler.start()
+                await self.run_hooks("start", self.start_hooks)
+        except BaseException:
+            if self.scheduler.running:
+                await self.stop()
+            raise
 
     async def stop(self):
         self.shutdown_event.set()

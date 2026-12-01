@@ -97,6 +97,11 @@ def _transaction(model, user_id, bot_id, *, write=False, uid_write=False, accoun
         )
     with closing(sqlite3.connect(model.path)) as db, db:
         db.row_factory = sqlite3.Row
+        if not write:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            yield db
+            return
         db.execute("BEGIN IMMEDIATE")
         db.execute(
             "CREATE TABLE IF NOT EXISTS bindings (user_id TEXT, bot_id TEXT, group_id TEXT, "
@@ -264,21 +269,27 @@ class GsBind:
             bot_id = owner.adapter
         account = filters is not None or bool(owner and owner.account_records)
         with _transaction(cls, user_id, bot_id, account=account) as db:
-            mys_id = "mys_id" if account else "NULL AS mys_id"
+            if filters and filters.keys() - {*_FIELDS, "id"}:
+                raise NotImplementedError("unsupported binding query fields")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(bindings)")}
+            if not columns:
+                return []
+            # Legacy rows predate the nullable account column. A lookup has the
+            # same result before the first account write migrates this database.
+            mys_id = "mys_id" if account and "mys_id" in columns else "NULL"
             where = ["user_id=?", "bot_id=?"]
             params = [user_id, bot_id]
             if filters:
-                if filters.keys() - {*_FIELDS, "id"}:
-                    raise NotImplementedError("unsupported binding query fields")
                 for field in (*_FIELDS, "id"):
                     if field in filters:
-                        where.append(f"{'rowid' if field == 'id' else field} IS ?")
+                        column = {"id": "rowid", "mys_id": mys_id}.get(field, field)
+                        where.append(f"{column} IS ?")
                         params.append(filters[field])
             rows = []
             for table in _tables(db):
                 cursor = db.execute(
                     "SELECT rowid AS id, user_id, bot_id, group_id, uid, sr_uid, bb_uid, "
-                    f"bbb_uid, zzz_uid, wd_uid, {mys_id} FROM {table} "
+                    f"bbb_uid, zzz_uid, wd_uid, {mys_id} AS mys_id FROM {table} "
                     f"WHERE {' AND '.join(where)} ORDER BY rowid", params
                 )
                 for row in cursor:

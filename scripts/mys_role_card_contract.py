@@ -2,7 +2,8 @@
 
 import argparse
 import asyncio
-from hashlib import sha256
+from hashlib import md5, sha256
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
@@ -12,13 +13,66 @@ import tempfile
 import traceback
 from unittest.mock import patch
 from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, uuid3
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_contract import REFERENCE_COMMIT, copy_reference, offline
 
 
+DEFAULT_GAME = "direct_default_game"
+
+
+def account_test_device(account):
+    """Controlled issuer's registry, limited to these fixed synthetic identities."""
+    if account not in {str(700000000 + index) for index in range(14)}:
+        raise ValueError("account is outside the synthetic issuer fixture")
+    device = str(uuid3(NAMESPACE_URL, account))
+    return {"id": device, "fp": md5(device.encode(), usedforsecurity=False).hexdigest()[:13]}
+
+
+def application_constants(overseas):
+    static = {"x-rpc-client_type": "5"}
+    if overseas:
+        static.update({
+            "x-rpc-app_version": "1.5.0", "x-rpc-language": "zh-cn",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.5563.116 Safari/537.36",
+        })
+    else:
+        static.update({
+            "x-rpc-app_version": "2.102.1", "X-Requested-With": "com.mihoyo.hyperion",
+            "Referer": "https://webstatic.mihoyo.com/", "Origin": "https://webstatic.mihoyo.com/",
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13; PHK110 Build/SKQ1.221119.001; wv)"
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/"
+                          "126.0.6478.133 Mobile Safari/537.36 miHoYoBBS/2.102.1",
+        })
+    return static
+
+
+def header_observation(headers, overseas, device_id, fp, account):
+    """Export names and predicate results only, including unexpected transport headers."""
+    actual = {key.lower(): value for key, value in headers.items()}
+    static = {key.lower(): value for key, value in application_constants(overseas).items()}
+    device = {"x-rpc-device_id": device_id, "x-rpc-device_fp": fp}
+    account_device = account_test_device(account)
+    return {
+        "present": sorted(actual),
+        "native_static_matches": {key: actual.get(key) == value for key, value in static.items()},
+        "stored_test_device_matches": {key: actual.get(key) == value for key, value in device.items()},
+        "issuer_account_device_matches": {
+            f"x-rpc-device_{k}": actual.get(f"x-rpc-device_{k}") == value for k, value in account_device.items()
+        },
+    }
+
+
+def device_boundary_case():
+    envelope = {"retcode": 0, "data": {"list": [{"game_id": 2}]}}
+    return DEFAULT_GAME, False, envelope, envelope
+
+
 def role_cases():
     roles = [{"game_id": 2, "game_role_id": "600000071"}, {"game_id": 6, "label": "fixture"}]
+    envelope = {"retcode": 0, "data": {"list": roles}, "message": "fixture"}
     return [
         ("cn", False, {"retcode": 0, "data": {"list": roles}}, roles),
         ("os", True, {"retcode": 0, "data": {"list": []}}, []),
@@ -28,6 +82,11 @@ def role_cases():
         ("missing_data", True, {"retcode": 0}, "KeyError"),
         ("missing_list", True, {"data": {}}, "KeyError"),
         ("null_data", True, {"data": None}, "TypeError"),
+        ("direct_explicit", False, envelope, envelope),
+        ("direct_header", True, envelope, envelope),
+        ("direct_precedence", False, envelope, envelope),
+        ("direct_error", True, {"retcode": -779}, -779),
+        ("subclass", True, envelope, roles),
     ]
 
 
@@ -44,6 +103,11 @@ async def check():
     from gsuid_core.utils.api.mys_api import mys_api
 
     assert MysApi is PublicClass and isinstance(mys_api, MysApi)
+    spec = spec_from_file_location(
+        "role_fixture", Path(__file__).resolve().parents[1] / "tests/player_fixture/role_card_plugin.py"
+    )
+    plugin = module_from_spec(spec)
+    spec.loader.exec_module(plugin)
     await create_core_tables()
     rows = []
     calls = []
@@ -64,20 +128,31 @@ async def check():
         assert location.path == "/game_record/card/wapi/getGameRecordCard"
         assert method == "GET" and kwargs["params"] == {"uid": account}
         assert headers.get("Cookie") == credential and headers.get("DS")
-        calls.append({"host": location.hostname, "credential_matched": True, "signed": True})
+        exposure = header_observation(headers, overseas, plugin.DEVICE_ID, plugin.DEVICE_FP, account)
+        assert all(exposure["native_static_matches"].values())
+        if name == DEFAULT_GAME:
+            assert all(exposure["stored_test_device_matches"].values())
+        else:
+            assert headers.get("x-rpc-device_id") == mys_api.get_overseas_device_id(account)
+            assert headers.get("x-rpc-device_fp") == mys_api.get_overseas_device_fp(account)
+            assert all(exposure["issuer_account_device_matches"].values())
+        calls.append({"host": location.hostname, "credential_matched": True, "signed": True,
+                      "headers": exposure})
         return Response()
 
     with patch.object(aiohttp.ClientSession, "_request", service):
-        for index, (name, overseas, payload, expected) in enumerate(role_cases()):
+        for index, (name, overseas, payload, expected) in enumerate([*role_cases(), device_boundary_case()]):
             account = str(700000000 + index)
             credential = "account_id=" + account + ";cookie_token=local-test-input"
             if name == "stored":
                 await GsUser.insert_data(user_id="reader", bot_id="test", uid=account,
                                          mys_id=account, cookie=credential)
+            if name == DEFAULT_GAME:
+                await plugin.seed_game_device("reader", "test", account, credential)
             supplied = None if name == "stored" else credential
             before = len(calls)
             try:
-                result = await mys_api.get_mihoyo_bbs_info(account, supplied, overseas)
+                result = await plugin.role_query(account, overseas, name, supplied)
             except (KeyError, TypeError) as exc:
                 result = type(exc).__name__
             assert len(calls) == before + 1 and result == expected, name
@@ -86,7 +161,9 @@ async def check():
             )
             rows.append({"case": name, "result": result, **calls[-1]})
     await base_models.engine.dispose()
-    return {"reference": REFERENCE_COMMIT, "calls": rows}
+    fixture = Path(spec.origin)
+    return {"reference": REFERENCE_COMMIT, "calls": rows[:-1], "device_boundary": rows[-1],
+            "fixture_sha256": sha256(fixture.read_bytes()).hexdigest()}
 
 
 def main():

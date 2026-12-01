@@ -66,7 +66,7 @@ class AdapterRegistry:
             self.server._bots.pop(bot_id)
 
 
-def install_gss(package, server_module):
+def install_gss(package, server_module, *, layout=None):
     registry = AdapterRegistry()
     instance = registry.server
 
@@ -75,6 +75,17 @@ def install_gss(package, server_module):
 
         def __new__(cls):
             return instance
+
+    if layout is not None:
+
+        def load_dir_plugins(self, plugin, plugin_parent, nest=False, dev_mode=False):
+            return layout.load_dir_plugins(plugin, plugin_parent, nest, dev_mode)
+
+        GsServer.resolve_plugin_path = staticmethod(layout.resolve_plugin_path)
+        GsServer.load_dir_plugins = load_dir_plugins
+        instance.resolve_plugin_path = layout.resolve_plugin_path
+        instance.load_dir_plugins = layout.load_dir_plugins
+        server_module.should_load_plugin = layout.should_load_plugin
 
     async def load_gss(dev_mode=False):
         if not instance.is_load:

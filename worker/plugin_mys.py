@@ -18,6 +18,8 @@ import uuid
 
 import plugin_bindings
 import plugin_logger
+from plugin_mys_schema import api as endpoint_schema
+from plugin_mys_schema.api import ApiEndpoint
 
 
 RECORD_BASE = "https://api-takumi-record.mihoyo.com"
@@ -53,34 +55,6 @@ ZZZ_SERVER = {
 }
 
 
-@dataclass(frozen=True, slots=True)
-class ApiEndpoint:
-    cn: str = ""
-    os: str = ""
-    name: str = ""
-
-    def get(self, is_os=False):
-        region = "os" if is_os else "cn"
-        url = self.os if is_os else self.cn
-        if not url:
-            raise ValueError(f"endpoint {self.name or '<unnamed>'} has no {region} URL")
-        return url
-
-    @property
-    def has_os(self):
-        return bool(self.os)
-
-    @property
-    def has_cn(self):
-        return bool(self.cn)
-
-    def format(self, *args, **kwargs):
-        return self.get().format(*args, **kwargs)
-
-    def __str__(self):
-        return self.cn or self.os
-
-
 def _record_endpoint(name, game, path):
     return ApiEndpoint(
         f"{RECORD_BASE}/game_record/app/{game}/api/{path}",
@@ -90,14 +64,8 @@ def _record_endpoint(name, game, path):
 
 
 ENDPOINTS = {
-    name: _record_endpoint(name, "genshin", path)
-    for name, path in (
-        ("DAILY_NOTE", "dailyNote"),
-        ("PLAYER_INFO", "index"),
-        ("PLAYER_ABYSS_INFO", "spiralAbyss"),
-        ("GCG_INFO", "gcg/basicInfo"),
-        ("GCG_DECK", "gcg/deckList"),
-    )
+    name: getattr(endpoint_schema, name)
+    for name in ("DAILY_NOTE", "PLAYER_INFO", "PLAYER_ABYSS_INFO", "GCG_INFO", "GCG_DECK")
 }
 PUBLIC_BBS_READ_ROUTES = {
     "BBS_DETAIL": BBS_URL + "/post/api/getPostFull",
@@ -355,15 +323,17 @@ class BaseMysApi:
     async def simple_mys_req(
         self, endpoint, uid, params=None, header=None, cookie=None, game_name=None
     ):
+        server = self.get_server_id(uid, game_name)
         params = params or {
             "role_id": uid,
-            "server": self.get_server_id(uid, game_name),
+            "server": server,
         }
         return await self.endpoint_request(
             endpoint,
             uid,
+            method="GET",
             params=params,
-            header=header,
+            header=header or None,
             cookie=cookie,
             cookie_mode="RANDOM",
             game_name=game_name,
@@ -454,6 +424,19 @@ class BaseMysApi:
     async def simple_mys_req_by_region(
         self, endpoint, is_os, params=None, header=None, cookie=None, game_name=None
     ):
+        url = endpoint.get(is_os)
+        if url == endpoint_schema.MIHOYO_BBS_PLAYER_INFO.get(is_os):
+            from player_http import MissingPlayerAuthority
+
+            # An omitted game selects the native game-device lookup. The
+            # account-scoped grant only covers the explicitly account-level read.
+            if game_name != "account" or type(params) is not dict or set(params) != {"uid"}:
+                raise MissingPlayerAuthority()
+            if set(header or ()) - {"Cookie"}:
+                raise MissingPlayerAuthority()
+            credential = cookie if cookie is not None else (header or {}).get("Cookie")
+            raw = await _role_card_response(url, params, credential)
+            return -51 if raw is None else _decode_response(raw, complete_json=True)
         uid = (params or {}).get("role_id") or (params or {}).get("uid")
         if not self._matches_role_region(uid, is_os, game_name):
             return -51
@@ -836,28 +819,33 @@ def _decode_response(raw, *, complete_json=False):
     return result if code == 0 else code
 
 
+async def _role_card_response(url, params, cookie):
+    from player_http import MissingPlayerAuthority, read_account
+
+    if _owner_models() is None:
+        raise MissingPlayerAuthority()
+    if not cookie:
+        return None
+    return await read_account(url, params, params["uid"], cookie)
+
+
 class MysApi(BaseMysApi):
     _authorize_public_bbs = None
 
     async def _read_role_card(self, mys_id, cookie, is_os):
         from gsuid_core.utils.api.mys.api import MIHOYO_BBS_PLAYER_INFO
-        from player_http import MissingPlayerAuthority, read_account
-
-        if _owner_models() is None:
-            raise MissingPlayerAuthority()
         if not cookie:
             cookie = await self.get_ck(mys_id, "OWNER")
-        if not cookie:
-            return None
-        return await read_account(
-            MIHOYO_BBS_PLAYER_INFO.get(is_os), {"uid": mys_id}, mys_id, cookie
-        )
+        return await _role_card_response(MIHOYO_BBS_PLAYER_INFO.get(is_os), {"uid": mys_id}, cookie)
 
     async def get_mihoyo_bbs_info(self, mys_id, cookie=None, is_os=False):
-        raw = await self._read_role_card(mys_id, cookie, is_os)
-        if raw is None:
-            return -51
-        result = _decode_response(raw, complete_json=True)
+        from gsuid_core.utils.api.mys.api import MIHOYO_BBS_PLAYER_INFO
+
+        if not cookie:
+            cookie = await self.get_ck(mys_id, "OWNER")
+        result = await self.simple_mys_req_by_region(
+            MIHOYO_BBS_PLAYER_INFO, is_os, {"uid": mys_id}, cookie=cookie, game_name="account"
+        )
         return result["data"]["list"] if isinstance(result, dict) else result
 
     async def _public_bbs(self, name, params):
@@ -884,16 +872,17 @@ class MysApi(BaseMysApi):
             return -500
         return result
 
-    async def _record(self, name, uid, cookie=None, params=None):
+    async def _record(self, name, uid, *args, **kwargs):
         result = await self.simple_mys_req(
-            ENDPOINTS[name], uid, params=params, cookie=cookie, game_name="gs"
+            ENDPOINTS[name], uid, *args, game_name="gs", **kwargs
         )
         return result["data"] if isinstance(result, dict) else result
 
     async def _cached_record(self, name, uid, ck, params=None):
         account = _account(uid, "gs")
+        args = () if params is None else (params,)
         if account is None and _owner_models() is not None:
-            return await self._record(name, uid, ck, params)
+            return await self._record(name, uid, *args, cookie=ck)
         if not account or (ck is not None and ck != account.cookie):
             return -51
         cache = _current_account.get().cache
@@ -901,7 +890,7 @@ class MysApi(BaseMysApi):
         cached = cache.get(key)
         if cached and time.monotonic() < cached[0]:
             return cached[1]
-        result = await self._record(name, uid, ck, params)
+        result = await self._record(name, uid, *args, cookie=ck)
         if result is not None:
             cache[key] = (time.monotonic() + 360, result)
         return result
@@ -929,6 +918,11 @@ class MysApi(BaseMysApi):
 
     async def get_gcg_deck(self, uid):
         return await self._record("GCG_DECK", uid)
+
+
+class _MysApi(MysApi):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
 
 
 def random_hex(length):
@@ -975,12 +969,17 @@ def install_mys(package):
     api.__all__ = ["models", "request"]
     # Publishing an endpoint describes its URL. Request admission stays in
     # _send_owner and does not use this public namespace as an allowlist.
-    import_module(prefix + ".api")
+    endpoints = import_module(prefix + ".api")
+    api.api = endpoints
+    ENDPOINTS.update({name: getattr(endpoints, name) for name in ENDPOINTS})
     base = package(prefix + ".base_request")
+    BaseMysApi.__module__ = base.__name__
     base.BaseMysApi = BaseMysApi
     base.RECOGNIZE_SERVER = SERVER
     base.SR_SERVER, base.ZZZ_SERVER = SR_SERVER, ZZZ_SERVER
-    package(prefix + ".request").MysApi = MysApi
+    request = package(prefix + ".request")
+    MysApi.__module__ = request.__name__
+    request.MysApi = MysApi
     signing = package(prefix + ".tools")
     signing.mys_version = BaseMysApi.mysVersion
     signing.random_hex, signing.random_text, signing.md5 = random_hex, random_text, md5
@@ -990,8 +989,13 @@ def install_mys(package):
         _unbound_signature
     )
     legacy = package("gsuid_core.utils.api.mys_api")
-    legacy._MysApi = MysApi
-    legacy.mys_api = MysApi()
+    from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
+
+    legacy.MysApi = MysApi
+    _MysApi.__module__ = legacy.__name__
+    legacy._MysApi = _MysApi
+    legacy.gsconfig = legacy.core_plugins_config = core_plugins_config
+    legacy.mys_api = legacy._MysApi()
     sys.modules["gsuid_core.utils.database.models"].GsUser = GsUser
 
 

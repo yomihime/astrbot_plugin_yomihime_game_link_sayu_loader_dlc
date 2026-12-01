@@ -221,7 +221,8 @@ async def check(args, root, scenario=None):
         "account",
         PlayerRoleQuery("role_id", "server", (region,)),
         PlayerDelivery(
-            card_path, cookie_names=("account_id", "cookie_token"), proof_header="DS"
+            card_path, cookie_names=("account_id", "cookie_token"), proof_header="DS",
+            **(scenario.delivery_options() if hasattr(scenario, "delivery_options") else {}),
         ),
     )
     cookie = f"account_id={ACCOUNT};cookie_token={COOKIE}"
