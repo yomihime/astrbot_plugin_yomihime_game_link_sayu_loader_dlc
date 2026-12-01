@@ -105,6 +105,16 @@ def observe(mode):
         if mode == "native"
         else [level for level, _ in diag.recent]
     )
+    for label, emit in (
+        ("no_event", lambda: logger.debug()),
+        ("null_event", lambda: logger.debug(None)),
+        ("bound_event", lambda: logger.bind(event="fixture").debug(None)),
+        ("bound_null_event", lambda: logger.bind(event=None).debug()),
+    ):
+        try:
+            results[label] = emit()
+        except KeyError as exc:
+            results[label] = [type(exc).__name__, exc.args]
     if mode == "loader":
         for key in ("masters", "superusers", "WS_TOKEN", "REGISTER_CODE"):
             with ctx():

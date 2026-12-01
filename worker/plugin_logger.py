@@ -74,6 +74,8 @@ class ProfileLogger:
 
 def _log_method(level):
     def log(self, event=None, *args, **kwargs):
+        if event is None and self._key("event") not in self._keys:
+            raise KeyError("event")
         self._diagnostics.record(level, sys._getframe(1))
 
     return log
@@ -86,8 +88,12 @@ ProfileLogger.exception = _log_method("ERROR")
 ProfileLogger.warn = ProfileLogger.warning
 
 
+logger = ProfileLogger(ProfileDiagnostics(None, "INFO"))
+
+
 def install_logger(module, core_config, *, source_root=None):
+    global logger
     settings = core_config.get_config("log")
     diagnostics = ProfileDiagnostics(source_root, settings.get("level", "INFO"))
-    module.logger = ProfileLogger(diagnostics)
+    logger = module.logger = ProfileLogger(diagnostics)
     return diagnostics

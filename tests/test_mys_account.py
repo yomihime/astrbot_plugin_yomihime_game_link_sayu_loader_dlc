@@ -42,6 +42,44 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
         )
         self.authorize.assert_not_called()
 
+    async def test_injected_session_rotation_withholds_completed_http_result(self):
+        import httpx2
+
+        for field, replacement in (
+            ("cookie", "replacement"),
+            ("uid", "100000002"),
+            ("authorize", None),
+        ):
+            with self.subTest(field=field):
+                session = mys.Account(self.uid, "fixture", self.authorize)
+                calls = []
+
+                def reply(request):
+                    calls.append(request.headers["Cookie"])
+                    setattr(session, field, replacement)
+                    return httpx2.Response(200, json={"retcode": 0, "data": "old"})
+
+                client = httpx2.AsyncClient
+                with (
+                    binding_scope("actor", "adapter", True, writable=True),
+                    mys.account_scope("gs", session),
+                    patch.object(
+                        httpx2,
+                        "AsyncClient",
+                        lambda **kw: client(
+                            transport=httpx2.MockTransport(reply), **kw
+                        ),
+                    ),
+                ):
+                    value = await self.api.endpoint_request(
+                        self.endpoint,
+                        self.uid,
+                        params={"uid": self.uid},
+                        ds_mode="none",
+                    )
+                    self.assertEqual(value, -51)
+                    self.assertEqual(calls, ["fixture"])
+
     async def test_lease_and_cache_are_isolated_from_other_actors_and_late_tasks(self):
         async def wait_and_read(event):
             await event.wait()

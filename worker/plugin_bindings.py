@@ -26,6 +26,7 @@ class Owner:
 _current = ContextVar("binding_owner", default=None)
 _COLUMNS = ("uid", "sr_uid", "bb_uid", "bbb_uid", "zzz_uid", "wd_uid")
 _ACCOUNT_COLUMNS = (*_COLUMNS, "mys_id")
+_FIELDS = (*_ACCOUNT_COLUMNS, "group_id")
 
 
 @contextmanager
@@ -111,27 +112,121 @@ def _transaction(model, user_id, bot_id, *, write=False, uid_write=False, accoun
         yield db
 
 
+def _tables(db):
+    extra = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='binding_extra'"
+    ).fetchone()
+    return ("bindings", "binding_extra") if extra else ("bindings",)
+
+
+def _enable_extra_rows(db):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS binding_extra (id INTEGER PRIMARY KEY, "
+        "user_id TEXT NOT NULL, bot_id TEXT NOT NULL, group_id TEXT, uid TEXT, "
+        "sr_uid TEXT, bb_uid TEXT, bbb_uid TEXT, zzz_uid TEXT, wd_uid TEXT, mys_id TEXT)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS binding_extra_owner ON binding_extra (user_id,bot_id)"
+    )
+    # A downgraded writer still allocates its implicit rowid from bindings alone.
+    # Move a newly inserted primary row beyond the IDs reserved by the extra table.
+    db.execute(
+        "CREATE TRIGGER IF NOT EXISTS bindings_reserve_extra_ids AFTER INSERT ON bindings "
+        "WHEN NEW.rowid <= (SELECT MAX(id) FROM binding_extra) BEGIN "
+        "UPDATE bindings SET rowid=(SELECT MAX(id)+1 FROM binding_extra) WHERE rowid=NEW.rowid; END"
+    )
+
+
+def _checked_fields(data):
+    if data.keys() - set(_FIELDS):
+        raise NotImplementedError("unsupported binding fields")
+    if any(v is not None and type(v) is not str for v in data.values()):
+        raise ValueError("binding fields require strings or null")
+    return {field: data[field] for field in _FIELDS if field in data}
+
+
+def _update_rows(db, owner_key, fields):
+    from sqlalchemy.exc import OperationalError
+
+    assignments = ", ".join(f"{field}=?" for field in fields)
+    params = (*fields.values(), *owner_key)
+    for table in _tables(db):
+        statement = f"UPDATE {table} SET {assignments} WHERE user_id=? AND bot_id=?"
+        try:
+            db.execute(statement, params)
+        except sqlite3.OperationalError as exc:
+            raise OperationalError(statement, params, exc) from exc
+
+
+def _insert_binding(model, user_id, bot_id, data, *, unconditional):
+    fields = _checked_fields(data)
+    owner_key = (user_id, bot_id)
+    with _transaction(model, *owner_key, write=True, account=True) as db:
+        rows = [
+            row for table in _tables(db)
+            for row in db.execute(
+                f"SELECT uid,mys_id,group_id FROM {table} WHERE user_id=? AND bot_id=?", owner_key
+            )
+        ]
+        key = next((field for field in ("mys_id", "uid") if field in fields), None)
+        update = not unconditional and any(key is None or r[key] == fields[key] for r in rows)
+        if "group_id" in fields and not _current.get().writable:
+            group = fields["group_id"]
+            if group or (update and any(r["group_id"] not in (None, "") for r in rows)):
+                raise NotImplementedError("account fields do not grant group association writes")
+        if update:
+            _update_rows(db, owner_key, fields)
+        else:
+            values = {"user_id": user_id, "bot_id": bot_id, **fields}
+            table = "bindings"
+            if rows:
+                _enable_extra_rows(db)
+                table = "binding_extra"
+                values["id"] = db.execute(
+                    "SELECT MAX(n)+1 FROM (SELECT MAX(rowid) n FROM bindings "
+                    "UNION ALL SELECT MAX(id) FROM binding_extra)"
+                ).fetchone()[0]
+            placeholders = ",".join("?" for _ in values)
+            db.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES ({placeholders})",
+                       tuple(values.values()))
+    return 0
+
+
 @contextmanager
 def _uid_list(model, user_id, bot_id, game_name, *, new_group=None):
-    column = model.get_gameid_name(game_name)
     with _transaction(model, user_id, bot_id, write=True, uid_write=True) as db:
         row = db.execute(
-            f"SELECT {column} FROM bindings WHERE user_id=? AND bot_id=?",
+            "SELECT uid,sr_uid,bb_uid,bbb_uid,zzz_uid,wd_uid FROM bindings "
+            "WHERE user_id=? AND bot_id=?",
             (user_id, bot_id),
         ).fetchone()
         if not _current.get().writable and new_group:
             raise NotImplementedError(
                 "UID authority does not include a group association"
             )
-        previous = (row[0] or "").split("_") if row and row[0] else []
-        values = previous.copy()
-        yield values
-        if previous != values:
-            db.execute(
-                f"INSERT INTO bindings (user_id, bot_id, group_id, {column}) VALUES (?, ?, ?, ?) "
-                f"ON CONFLICT(user_id,bot_id) DO UPDATE SET {column}=excluded.{column}",
-                (user_id, bot_id, new_group, "_".join(values) or None),
-            )
+        # Native validates the game only when a row exists or an insert proceeds.
+        column = model.get_gameid_name(game_name) if row else None
+        raw = row[column] if row and column in _COLUMNS else None
+        values = _split_uids(raw)
+
+        def save():
+            field = column or model.get_gameid_name(game_name)
+            if field not in _COLUMNS:
+                raise ValueError("not a stored game UID column")
+            value = "_".join(values) or None
+            if row:
+                _update_rows(db, (user_id, bot_id), {field: value})
+            else:
+                db.execute(
+                    f"INSERT INTO bindings (user_id,bot_id,group_id,{field}) VALUES (?,?,?,?)",
+                    (user_id, bot_id, new_group, value),
+                )
+
+        yield values, save
+
+
+def _split_uids(value):
+    return [uid for uid in value.split("_") if uid] if isinstance(value, str) else []
 
 
 class GsBind:
@@ -141,34 +236,86 @@ class GsBind:
         vars(row).update(values)
         return row
 
-    @staticmethod
-    def get_gameid_name(game_name=None):
+    @classmethod
+    def get_gameid_name(cls, game_name=None):
         column = "uid" if not game_name or game_name == "gs" else f"{game_name}_uid"
-        if column not in _COLUMNS:
-            raise ValueError("unknown game UID column")
+        if column not in _COLUMNS and not hasattr(cls, column):
+            raise ValueError(
+                f"{cls.__name__} 不存在字段 {column!r} (game_name={game_name!r})；"
+                "game_name 只能是模型上真实存在的游戏 UID 列短名"
+                "（如 None/'gs'/'sr'/'zzz'/'bb'/'bbb'/'wd'），"
+                "米游社账号维度请用 mys_id 等字段查询，不要传 game_name='account'"
+            )
         return column
 
     @classmethod
     async def select_data(cls, user_id, bot_id=None):
-        owner = _current.get()
-        if bot_id is None and owner is not None:
-            bot_id = owner.adapter
-        account = bool(owner and owner.account_records)
-        with _transaction(cls, user_id, bot_id, account=account) as db:
-            mys_id = "mys_id" if account else "NULL AS mys_id"
-            row = db.execute(
-                "SELECT rowid AS id, user_id, bot_id, group_id, uid, sr_uid, bb_uid, "
-                f"bbb_uid, zzz_uid, wd_uid, {mys_id} FROM bindings WHERE user_id=? AND bot_id=?",
-                (user_id, bot_id),
-            ).fetchone()
-            return cls._from_storage(dict(row)) if row else None
+        rows = cls._read_rows(user_id, bot_id, first=True)
+        return rows[0] if rows else None
 
     @classmethod
     async def select_data_list(cls, user_id, bot_id=None):
-        # This profile's binding key is (actor, adapter). Omitted adapters use
-        # the current delivery, as in select_data.
-        row = await cls.select_data(user_id, bot_id)
-        return [row] if row is not None else None
+        return cls._read_rows(user_id, bot_id) or None
+
+    @classmethod
+    def _read_rows(cls, user_id, bot_id, *, first=False, filters=None):
+        owner = _current.get()
+        if bot_id is None and owner is not None and filters is None:
+            bot_id = owner.adapter
+        account = filters is not None or bool(owner and owner.account_records)
+        with _transaction(cls, user_id, bot_id, account=account) as db:
+            mys_id = "mys_id" if account else "NULL AS mys_id"
+            where = ["user_id=?", "bot_id=?"]
+            params = [user_id, bot_id]
+            if filters:
+                if filters.keys() - {*_FIELDS, "id"}:
+                    raise NotImplementedError("unsupported binding query fields")
+                for field in (*_FIELDS, "id"):
+                    if field in filters:
+                        where.append(f"{'rowid' if field == 'id' else field} IS ?")
+                        params.append(filters[field])
+            rows = []
+            for table in _tables(db):
+                cursor = db.execute(
+                    "SELECT rowid AS id, user_id, bot_id, group_id, uid, sr_uid, bb_uid, "
+                    f"bbb_uid, zzz_uid, wd_uid, {mys_id} FROM {table} "
+                    f"WHERE {' AND '.join(where)} ORDER BY rowid", params
+                )
+                for row in cursor:
+                    rows.append(cls._from_storage(dict(row)))
+                    if first:
+                        return rows
+            return rows
+
+    @classmethod
+    async def select_rows(cls, distinct=False, *, user_id=None, bot_id=None, **filters):
+        # Each materialized row has a distinct database id.
+        return cls._read_rows(user_id, bot_id, filters=filters)
+
+    @classmethod
+    async def base_select_data(cls, *, user_id=None, bot_id=None, **filters):
+        rows = cls._read_rows(user_id, bot_id, first=True, filters=filters)
+        return rows[0] if rows else None
+
+    @classmethod
+    async def data_exist(cls, **filters):
+        return (await cls.base_select_data(**filters)) is not None
+
+    @classmethod
+    async def insert_data(cls, user_id, bot_id, **data):
+        return _insert_binding(cls, user_id, bot_id, data, unconditional=False)
+
+    @classmethod
+    async def full_insert_data(cls, *, user_id, bot_id, **data):
+        return _insert_binding(cls, user_id, bot_id, data, unconditional=True)
+
+    @classmethod
+    async def delete_data(cls, user_id, bot_id, **data):
+        from sqlalchemy.exc import InvalidRequestError
+
+        with _transaction(cls, user_id, bot_id, write=True, account=True):
+            # Native passes a newly constructed, unpersisted instance to Session.delete.
+            raise InvalidRequestError("binding instance is not persisted")
 
     @classmethod
     async def bind_exists(cls, user_id, bot_id):
@@ -187,19 +334,11 @@ class GsBind:
     @classmethod
     async def update_data(cls, user_id, bot_id, **data):
         if data.keys() != {"group_id"}:
-            if not data or data.keys() - {*_ACCOUNT_COLUMNS, "group_id"}:
-                raise NotImplementedError("unsupported binding update fields")
-            if any(v is not None and type(v) is not str for v in data.values()):
-                raise ValueError("binding fields require strings or null")
+            fields = _checked_fields(data)
             with _transaction(cls, user_id, bot_id, write=True, account=True) as db:
                 if "group_id" in data and not _current.get().writable:
                     raise NotImplementedError("account fields do not grant group association writes")
-                fields = [field for field in (*_ACCOUNT_COLUMNS, "group_id") if field in data]
-                assignments = ", ".join(f"{field}=?" for field in fields)
-                db.execute(
-                    f"UPDATE bindings SET {assignments} WHERE user_id=? AND bot_id=?",
-                    (*(data[field] for field in fields), user_id, bot_id),
-                )
+                _update_rows(db, (user_id, bot_id), fields)
                 # Native BaseModel.update_data does not inspect rowcount.
                 return 0
         owner = _current.get()
@@ -211,25 +350,19 @@ class GsBind:
         ):
             # The pinned get_uid refreshes an empty group on direct lookups.
             # A UID-only grant can acknowledge an existing, already-empty association.
-            row = await cls.select_data(user_id, bot_id)
-            if row is None:
-                return -1
-            if row.group_id in (None, ""):
+            rows = await cls.select_data_list(user_id, bot_id)
+            if all(row.group_id in (None, "") for row in rows or ()):
                 return 0
         with _transaction(cls, user_id, bot_id, write=True) as db:
-            updated = db.execute(
-                "UPDATE bindings SET group_id=? WHERE user_id=? AND bot_id=?",
-                (data["group_id"], user_id, bot_id),
-            )
-            return 0 if updated.rowcount else -1
+            _update_rows(db, (user_id, bot_id), data)
+            return 0
 
     @classmethod
     async def get_uid_list_by_game(cls, user_id, bot_id, game_name=None):
         row = await cls.select_data(user_id, bot_id)
-        value = getattr(row, cls.get_gameid_name(game_name), None)
-        if not value:
+        if row is None:
             return None
-        return [uid for uid in value.split("_") if uid] or None
+        return _split_uids(getattr(row, cls.get_gameid_name(game_name), None)) or None
 
     @classmethod
     async def get_uid_by_game(cls, user_id, bot_id, game_name=None):
@@ -247,7 +380,7 @@ class GsBind:
         is_digit=True,
         game_name=None,
     ):
-        with _uid_list(cls, user_id, bot_id, game_name, new_group=group_id) as values:
+        with _uid_list(cls, user_id, bot_id, game_name, new_group=group_id) as (values, save):
             if lenth_limit and len(uid) != lenth_limit:
                 return -1
             if not _current.get().writable and (
@@ -264,19 +397,21 @@ class GsBind:
             if uid in values:
                 return -2
             values.append(uid)
+            save()
         return 0
 
     @classmethod
     async def delete_uid(cls, user_id, bot_id, uid, game_name=None):
-        with _uid_list(cls, user_id, bot_id, game_name) as values:
+        with _uid_list(cls, user_id, bot_id, game_name) as (values, save):
             if uid not in values:
                 return -1
             values.remove(uid)
+            save()
         return 0
 
     @classmethod
     async def switch_uid_by_game(cls, user_id, bot_id, uid=None, game_name=None):
-        with _uid_list(cls, user_id, bot_id, game_name) as values:
+        with _uid_list(cls, user_id, bot_id, game_name) as (values, save):
             if not values:
                 return -1
             if len(values) < 2:
@@ -288,6 +423,7 @@ class GsBind:
             else:
                 values.remove(uid)
                 values.insert(0, uid)
+            save()
         return 0
 
 
@@ -313,6 +449,7 @@ def install(package, data_root):
             make_transient_to_detached(row)
             return row
 
+    ProfileBindings.__name__ = "GsBind"
     package("gsuid_core.utils.database")
     package("gsuid_core.utils.database.models").GsBind = ProfileBindings
     package("gsuid_core.utils.database.api").get_uid = get_uid

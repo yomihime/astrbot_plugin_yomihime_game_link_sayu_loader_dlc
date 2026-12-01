@@ -4,6 +4,7 @@ import base64
 import binascii
 import asyncio
 import inspect
+import re
 import sys
 import uuid
 from collections import Counter, deque
@@ -54,6 +55,8 @@ class NoMatch(LookupError):
 
 
 _routes = []
+_index = None
+_index_version = -1
 _account_routes = []
 _plugin_settings = {}
 _services = {}
@@ -81,11 +84,24 @@ def package(name, directory=None):
 
 @contextmanager
 def registration_scope():
-    start = len(_routes)
+    previous = _routes.copy()
     try:
         yield
     except BaseException:
-        del _routes[start:]
+        # A decorator can replace a route in another module's existing SV.
+        # Restore the lookup table together with the active route list.
+        old = {(r.sv, r.type, r.head): r for r in previous}
+        for route in _routes:
+            table = route.sv.TL[route.type]
+            prior = old.get((route.sv, route.type, route.head))
+            if prior is not None:
+                table[route.head] = prior
+            elif table.get(route.head) is route:
+                del table[route.head]
+                if not table:
+                    del route.sv.TL[route.type]
+        _routes[:] = previous
+        plugin_trigger.bump_registry_version()
         raise
 
 
@@ -907,6 +923,7 @@ def flush_loaded_service_settings():
 def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     global _plugin, _prefix, _data_root, _source, _service_store
     _routes.clear()
+    plugin_trigger.bump_registry_version()
     _account_routes.clear()
     _adapter_frames.clear()
     _adapter_counts.clear()
@@ -918,7 +935,9 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
         runtime_mode = getattr(
             sys.modules.get("game_profile"), "RUNTIME_MODE", "package"
         )
-    _service_store = select_service_profile(_data_root, plugin, runtime_mode == "package")
+    _service_store = select_service_profile(
+        _data_root, plugin, runtime_mode == "package"
+    )
     _source = (
         Path(source_root).resolve()
         if source_root
@@ -967,7 +986,9 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     segments = package("gsuid_core.segment")
     segments.MessageSegment = MessageSegment
     segments.process_buttons = process_buttons
-    core_config = install_core_config(package("gsuid_core.config"), _data_root, _service_store)
+    core_config = install_core_config(
+        package("gsuid_core.config"), _data_root, _service_store
+    )
     if _service_store is not None:
         sv.config_plugins = _service_store.get_all()
     install_ai(package)
@@ -1082,7 +1103,7 @@ async def dispatch(
 
 async def dispatch_event(incoming, *, mapped):
     """Dispatch a decoded adapter event. Only trusted adapter inputs can supply roles."""
-    routes = _routes
+    global _index, _index_version
     private = [route for route in _account_routes if route.check_command(incoming)]
     if private:
         # Never send a reserved account input to a game's generic message listeners.
@@ -1092,7 +1113,29 @@ async def dispatch_event(incoming, *, mapped):
             raise Unsupported("account intake requires a private conversation")
         require_account_owner(incoming.bot_id, incoming.user_id)
         routes = private
-    matched = [route for route in routes if _match(route, incoming, mapped)]
+    else:
+        version = plugin_trigger.registry_version()
+        if _index is None or _index_version != version:
+            active = set(_routes)
+            services = dict.fromkeys([*_services.values(), *(r.sv for r in _routes)])
+            ordered = (
+                route
+                for sv in services
+                for bucket in sv.TL.values()
+                for route in bucket.values()
+                if route in active
+            )
+            _index = plugin_trigger.TriggerIndex(ordered)
+            _index_version = version
+        routes = _index.candidates(incoming)
+    matched = []
+    for route in routes:
+        try:
+            if _match(route, incoming, mapped):
+                matched.append(route)
+        except re.error:
+            # A malformed upstream regex must not suppress unrelated callbacks.
+            _BotLog.emit("ERROR", "invalid trigger regex")
     listeners = [route for route in matched if route.type == "message"]
     commands = sorted(
         (route for route in matched if route.type != "message"),
@@ -1102,7 +1145,11 @@ async def dispatch_event(incoming, *, mapped):
     bytes_used = text_used = 0
     first_error = None
     for route in (*listeners, *commands):
-        event = await route.get_command(deepcopy(incoming))
+        event = deepcopy(incoming)
+        if route.type == "meta":
+            event.command = route.keyword
+        else:
+            event = await route.get_command(event)
         event.task_id = str(uuid.uuid4())
         bot = Bot(ev=event)
         bot.messages = parts

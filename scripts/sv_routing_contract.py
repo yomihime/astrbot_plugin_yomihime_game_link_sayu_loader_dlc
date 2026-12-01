@@ -156,6 +156,17 @@ async def phase(work, worker, reload):
                 assert observed == [expected], (tag, observed)
                 special[tag] = observed
 
+        async def competition():
+            with grant():
+                f.competing_triggers()
+            await check(
+                "equal_rank_and_malformed_regex",
+                {
+                    "tied services": ["first"],
+                    "overlap overlap": ["prefix"],
+                },
+            )
+
         def disk():
             saved = persisted()
             return [
@@ -219,6 +230,7 @@ async def phase(work, worker, reload):
                     "noprefix": ["noprefix"],
                 },
             )
+            await competition()
             return {"shared": shared, "backend_specific": special}
 
         await check(
@@ -306,6 +318,7 @@ async def phase(work, worker, reload):
                 "svonlylast": [],
             },
         )
+        await competition()
         return {"shared": shared, "backend_specific": special}
 
 

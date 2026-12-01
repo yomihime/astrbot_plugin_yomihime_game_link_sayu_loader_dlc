@@ -40,6 +40,65 @@ def dispatch_sort_key(trigger, priority):
     return (not trigger.prefix, priority, RANKS[trigger.type], -length)
 
 
+class _Head:
+    def __init__(self):
+        self.children = {}
+        self.routes = []
+        self.skip_gap = False
+
+
+class TriggerIndex:
+    """Keep the native candidate order for stable ties in dispatch_sort_key."""
+
+    def __init__(self, routes):
+        self.heads = _Head()
+        self.suffixes = {}
+        self.fallback = []
+        for route in routes:
+            head = route.trie_head()
+            if (
+                route.type in {"command", "fullmatch", "prefix"}
+                and head
+                and head[0] not in GAPS
+            ):
+                node = self.heads
+                gaps = route.gap_positions()
+                for pos, char in enumerate(head, 1):
+                    if char not in node.children:
+                        node.children[char] = _Head()
+                    node = node.children[char]
+                    node.skip_gap |= pos in gaps
+                node.routes.append(route)
+            elif route.type == "suffix" and (ending := route.keyword.rstrip(GAPS)):
+                self.suffixes.setdefault(ending[-1], []).append(route)
+            else:
+                self.fallback.append(route)
+
+    def candidates(self, event):
+        text = event.raw_text.strip(GAPS)
+        result = []
+        if text:
+            pending = [(self.heads, 0)]
+            seen = set()
+            while pending:
+                node, pos = pending.pop()
+                if (node, pos) in seen:
+                    continue
+                seen.add((node, pos))
+                result.extend(node.routes)
+                if pos < len(text):
+                    if text[pos] in node.children:
+                        pending.append((node.children[text[pos]], pos + 1))
+                    if node.skip_gap and text[pos] in GAPS:
+                        while pos < len(text) and text[pos] in GAPS:
+                            pos += 1
+                        if pos < len(text) and text[pos] in node.children:
+                            pending.append((node.children[text[pos]], pos + 1))
+            result.extend(self.suffixes.get(text[-1], ()))
+        result.extend(self.fallback)
+        return dict.fromkeys(result)
+
+
 def literal(keyword):
     pieces = []
     previous = ""
@@ -137,6 +196,12 @@ class Trigger:
                 ev.file and ev.file_name and ev.file_name.split(".")[-1] == self.keyword
             )
         raw = ev.raw_text
+        if mode == "command" and raw.startswith(self.head):
+            return True
+        if mode == "fullmatch" and raw == self.head:
+            return True
+        if mode == "prefix" and raw.startswith(self.head):
+            return bool(raw[len(self.head) :].lstrip(GAPS))
         body = self._body(raw)
         if body is None:
             return False

@@ -15,6 +15,7 @@ from typing import Callable
 import uuid
 
 import plugin_bindings
+import plugin_logger
 
 
 RECORD_BASE = "https://api-takumi-record.mihoyo.com"
@@ -434,40 +435,58 @@ class BaseMysApi:
                 ds_q,
                 ds_body,
                 stored=stored,
+                credential_field=cookie_type,
             )
+
+    def _matches_role_region(self, uid, is_os, game_name):
+        if (
+            type(uid) not in (str, int)
+            or not str(uid).isascii()
+            or not str(uid).isdigit()
+        ):
+            return False
+        if not _account(uid, game_name) and _owner_models() is None:
+            return False
+        return is_os == self.check_os(uid, game_name or "gs")
 
     async def simple_mys_req_by_region(
         self, endpoint, is_os, params=None, header=None, cookie=None, game_name=None
     ):
         uid = (params or {}).get("role_id") or (params or {}).get("uid")
-        if not _account(uid, game_name) or is_os != self.check_os(
-            uid, game_name or "gs"
-        ):
+        if not self._matches_role_region(uid, is_os, game_name):
             return -51
         credential = cookie if cookie is not None else (header or {}).get("Cookie")
         if not credential:
             return -51
+        headers = dict(header or {})
+        if cookie is not None:
+            # An explicit cookie takes precedence over the header. The
+            # endpoint still compares it with the current owner's session.
+            headers.pop("Cookie", None)
         return await self.endpoint_request(
             endpoint,
             uid,
             params=params,
-            header=header,
+            header=headers,
             cookie=credential,
             game_name=game_name,
         )
 
     async def _mys_req_get(self, endpoint, is_os, params, header=None, game_name=None):
         uid = params.get("role_id") or params.get("uid")
-        if not _account(uid, game_name) or is_os != self.check_os(
-            uid, game_name or "gs"
-        ):
+        if not self._matches_role_region(uid, is_os, game_name):
+            return -51
+        cookie = (header or {}).get("Cookie")
+        if cookie is None and "uid" not in params:
+            # Native does not look up a cookie for role_id-only input.
             return -51
         return await self.endpoint_request(
             endpoint,
             uid,
             params=params,
             header=header,
-            cookie=(header or {}).get("Cookie"),
+            cookie=cookie,
+            cookie_mode="RANDOM" if cookie is None else "OWNER",
             game_name=game_name,
             ds_mode="none",
         )
@@ -506,7 +525,7 @@ class BaseMysApi:
             time_out,
         )
 
-    async def _stored_device(self, stored, account, game, credential):
+    async def _stored_device(self, stored, account, game, credential, *, initialize):
         models = _owner_models()
         if models is None:
             return None
@@ -528,6 +547,8 @@ class BaseMysApi:
             raise NotImplementedError("account device fingerprint issuer unavailable")
         if row.device_id is not None:
             return row.device_id
+        if not initialize:
+            return None
         from plugin_account_devices import initialize_device
 
         return await initialize_device(
@@ -550,12 +571,22 @@ class BaseMysApi:
         timeout=300,
         *,
         stored=None,
+        credential_field=None,
     ):
-        if (
-            account is not _account(account.uid, game)
-            or not credential
-            or credential not in (account.cookie, account.stoken)
-        ):
+        requested_uid = account.uid
+        field = credential_field or (
+            "cookie" if credential == account.cookie else "stoken"
+        )
+        issuer = account.authorize
+
+        def authorized():
+            return (
+                account is _account(requested_uid, game)
+                and credential == getattr(account, field)
+                and account.authorize is issuer
+            )
+
+        if not credential or not authorized():
             return -51
         if method != "GET" or data or url not in READ_ROUTES:
             raise NotImplementedError("unsupported account record endpoint")
@@ -607,10 +638,12 @@ class BaseMysApi:
             k: str(v).lower() if isinstance(v, bool) else v for k, v in params.items()
         }
         for _ in range(2):
-            if account is not _account(account.uid, game):
+            if not authorized():
                 return -51
             if stored is not None:
-                device = await self._stored_device(stored, account, game, credential)
+                device = await self._stored_device(
+                    stored, account, game, credential, initialize=True
+                )
                 if device is None or any(
                     k.lower() == "x-rpc-device_id" and v != device
                     for k, v in (header or {}).items()
@@ -625,19 +658,17 @@ class BaseMysApi:
                 message = "[mys_request] 请求连接错误..."
                 fields = {}
             else:
-                if account is not _account(account.uid, game):
+                if not authorized():
                     return -51
-                if complete_json:
-                    raw = (
-                        raw.strip()
-                    )  # aiohttp.ClientResponse.json strips the wire body
-                    if not raw:
-                        raise ValueError("empty account API response")
+                if stored is not None and device != await self._stored_device(
+                    stored, account, game, credential, initialize=False
+                ):
+                    return -51
+                if not complete_json:
+                    raise ValueError("unconfirmed account API response")
                 try:
-                    return _decode_response(raw)
+                    return _decode_response(raw, complete_json=True)
                 except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                    if not complete_json:
-                        raise ValueError("invalid account error response") from None
                     # A completed body failed local JSON parsing. Only disclose
                     # parser coordinates and reviewed constant diagnostics.
                     detail = "invalid JSON response"
@@ -654,7 +685,7 @@ class BaseMysApi:
                         "[mys_request] 请求错误, 请联系Bot主人检查控制台! 错误信息: {e}"
                     )
                     fields = {"e": detail}
-            if account is not _account(account.uid, game):
+            if not authorized():
                 return -51
             from gsuid_core.bot import call_bot
 
@@ -738,8 +769,15 @@ async def _read_response(url, headers, params, timeout=300, *, owner=False):
     return (complete_json, raw) if owner else raw
 
 
-def _decode_response(raw):
-    result = json.loads(raw)
+def _decode_response(raw, *, complete_json=False):
+    if complete_json:
+        # ClientResponse.json decodes using the media charset and returns None
+        # for a completed empty body. Native logs the result before inspecting it.
+        body = raw.strip()
+        result = json.loads(body.decode("utf-8")) if body else None
+    else:
+        result = json.loads(raw)
+    plugin_logger.logger.debug(None if result is None else "account API response")
     if "retcode" in result:
         code = result["retcode"]
     elif "code" in result:
@@ -825,7 +863,11 @@ class MysApi(BaseMysApi):
 
 def install_mys(package):
     regions = package("gsuid_core.utils.database.utils")
-    regions.SERVER, regions.SR_SERVER, regions.ZZZ_SERVER = SERVER, SR_SERVER, ZZZ_SERVER
+    regions.SERVER, regions.SR_SERVER, regions.ZZZ_SERVER = (
+        SERVER,
+        SR_SERVER,
+        ZZZ_SERVER,
+    )
     prefix = "gsuid_core.utils.api.mys"
     api = package(prefix)
     # This directory contains the pinned type and endpoint declarations.

@@ -40,3 +40,19 @@ def late(word):
 
 def extra_service():
     return SV("additional")
+
+
+def competing_triggers():
+    first, second = SV("tie-first"), SV("tie-second")
+
+    def marker(label):
+        async def send(bot, event):
+            await bot.send(label)
+
+        return send
+
+    second.on_fullmatch("tied services", block=True, prefix=False)(marker("second"))
+    first.on_fullmatch("tied services", block=True, prefix=False)(marker("first"))
+    first.on_suffix("overlap", block=True, prefix=False)(marker("suffix"))
+    first.on_prefix("overlap", block=True, prefix=False)(marker("prefix"))
+    first.on_regex("(", prefix=False)(marker("malformed"))

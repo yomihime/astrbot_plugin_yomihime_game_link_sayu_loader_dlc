@@ -329,17 +329,17 @@ async def main_async(work, worker):
             )
         shapes = await response_shapes(api, mys.ENDPOINTS["DAILY_NOTE"], loader_capture)
         # With the reference's default logging configuration, logging a JSON
-        # null fails before the membership test. Preserve both exceptions.
+        # null fails before the membership test.
         assert native_shapes[2] == {
             "error": "KeyError",
             "message": "'event'",
             "requests": 1,
         }
-        assert shapes[:2] + shapes[3:] == native_shapes[:2] + native_shapes[3:]
+        assert shapes == native_shapes
         assert [r.get("value", r.get("error")) for r in shapes] == [
             ["notice"],
             "unavailable",
-            "TypeError",
+            "KeyError",
             None,
             "",
             {"retcode": 0, "code": -42},
@@ -388,7 +388,7 @@ def main():
                         "signature": "native generated its digest from the fixture; the signed loader cases used an explicitly synthetic issuer. No digest equality or online authorization was tested",
                         "unsigned": "ds_mode=none and _mys_req_get use the normal loader path without an issuer. Standard transport and upstream app headers may differ (listed per request)",
                         "returns": "matched the reported responses, missing-data exception, ordinary numeric errors and number of requests for the simulated inputs",
-                        "differences": "cross-owner credential fallback is denied and a challenge stops on its first reply. See mys_read_error_contract.py for confirmed connection and response failures. A JSON null triggers different exception types under native default logging.",
+                        "differences": "cross-owner credential fallback is denied and a challenge stops on its first reply. See mys_read_error_contract.py for confirmed connection and response failures.",
                     },
                     "loader_only": {
                         "second_actor": {"value": -51, "http_calls": 0},

@@ -54,6 +54,43 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Unsupported):
             host.SV("limited", unknown=True)
 
+    async def test_failed_registration_restores_replaced_and_indexed_routes(self):
+        service = host.SV("transaction")
+
+        @service.on_command("original")
+        async def original(bot, event):
+            await bot.send("original")
+
+        async def temporary(bot, event):
+            await bot.send("temporary")
+
+        with self.assertRaises(ValueError):
+            with host.registration_scope():
+                service.on_command("original")(temporary)
+                service.on_fullmatch("new")(temporary)
+                self.assertEqual(
+                    await host.dispatch("exoriginal"), [{"text": "temporary"}]
+                )
+                raise ValueError("module initialization failed")
+        self.assertEqual(await host.dispatch("exoriginal"), [{"text": "original"}])
+        with self.assertRaises(host.NoMatch):
+            await host.dispatch("exnew")
+
+    async def test_meta_callback_keeps_adapter_text(self):
+        service = host.SV("meta-event")
+
+        @service.on_meta("poke")
+        async def observe(bot, event):
+            await bot.send(event.command + ":" + event.text)
+
+        event = host.Event(
+            raw_text="poke raw", text="adapter text", meta_event_type="poke"
+        )
+        self.assertEqual(
+            await host.dispatch_event(event, mapped=True),
+            [{"text": "poke:adapter text"}],
+        )
+
     async def test_structured_triggers_require_compatible_event(self):
         service = host.SV("inputs")
 

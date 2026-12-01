@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 async def compare():
@@ -82,6 +83,52 @@ async def compare():
                         )
                 tested += 1
         stats[mode] = tested
+    # Compare candidate ordering before callback priority and block are applied.
+    from gsuid_core import trigger_index
+
+    entries = (
+        ("suffix", "图A"),
+        ("prefix", "图A"),
+        ("regex", "[A-Z]"),
+        ("keyword", "图"),
+        ("command", "图 A"),
+        ("fullmatch", "图A"),
+        ("prefix", " 图"),
+        ("message", "observer"),
+    )
+
+    def routes(module):
+        return [
+            module.Trigger(kind, keyword, None, prefix)
+            for kind, keyword in entries
+            for prefix in ("", "qx")
+        ]
+
+    native_routes, local_routes = routes(native), routes(loader)
+    service = SimpleNamespace(TL={"test": dict(enumerate(native_routes))})
+    with patch.object(trigger_index, "SL", SimpleNamespace(lst={"test": service})):
+        reference = trigger_index.TriggerIndex()
+    index = loader.TriggerIndex(local_routes)
+    count = 0
+    for head, gap, tail in product(
+        ("", " ", "qx", "qx\u3000"), ("", " ", "\t", "\u00a0"), ("", " body", "图A")
+    ):
+        e = Event(raw_text=head + "图" + gap + "A" + tail, is_tome=True)
+
+        def ordered(candidates):
+            return [
+                (t.type, t.prefix, t.keyword)
+                for t in dict.fromkeys(candidates)
+                if t.check_command(e)
+            ]
+
+        expected, actual = (
+            ordered(reference.candidates(e)),
+            ordered(index.candidates(e)),
+        )
+        assert expected == actual, (e.raw_text, expected, actual)
+        count += 1
+    stats["ordered_candidate_sets"] = count
     return stats
 
 

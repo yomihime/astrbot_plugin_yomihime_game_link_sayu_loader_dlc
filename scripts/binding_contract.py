@@ -260,19 +260,108 @@ async def binding_fields_probe(mode, phase, model):
     duplicate = "multiple-binding-rows"
     with scope(duplicate, adapter):
         if phase == "write":
-            if mode == "native":
-                for value in ("0009", "0010"):
-                    await model.insert_data(duplicate, adapter, group_id=None, uid=value)
-            else:
-                for value in ("0009", "0010"):
-                    assert await model.insert_uid(duplicate, adapter, value) == 0
+            for value in ("0009", "0010"):
+                assert await model.insert_data(duplicate, adapter, group_id=None, uid=value) == 0
             assert await model.update_data(duplicate, adapter, mys_id="0011") == 0
+            assert await model.full_insert_data(user_id=duplicate, bot_id=adapter,
+                                               uid="0012", mys_id="0013") == 0
         rows = await model.select_data_list(duplicate, adapter)
-        inventory = sorted((r.uid, r.mys_id) for r in rows)
-        expected = ([("0009", "0011"), ("0010", "0011")] if mode == "native"
-                    else [("0009_0010", "0011")])
-        assert inventory == expected
+        inventory = [(r.id, r.uid, r.mys_id) for r in rows]
+        assert [(r.uid, r.mys_id) for r in rows] == [
+            ("0009", "0011"), ("0010", "0011"), ("0012", "0013")
+        ]
+        query = {"user_id": duplicate, "bot_id": adapter, "mys_id": "0011"}
+        assert [r.id for r in await model.select_rows(True, **query)] == [r.id for r in rows[:2]]
+        assert (await model.base_select_data(**query)).id == rows[0].id
+        assert await model.data_exist(**query, id=rows[1].id)
+        assert not await model.data_exist(**query, id=rows[2].id)
+        if phase == "reopen":
+            # A matching account ID on the last row takes precedence over uid.
+            assert await model.insert_data(duplicate, adapter, mys_id="0013", uid="0099") == 0
+            assert await model.insert_uid(duplicate, adapter, "0098") == 0
+            from sqlalchemy.exc import InvalidRequestError
+
+            try:
+                await model.delete_data(duplicate, adapter, uid="0099")
+            except InvalidRequestError:
+                pass
+            else:
+                raise AssertionError("delete_data removed a persisted binding")
+            post = await model.select_data_list(duplicate, adapter)
+            assert [(r.id, r.uid, r.mys_id) for r in post] == [
+                (r.id, "0099_0098", "0013") for r in rows
+            ]
     return saved, inventory
+
+
+async def binding_edges_probe(mode, phase, model):
+    import sqlite3
+    from sqlalchemy.exc import OperationalError
+
+    owner, bot = "uid-list-edges", "edge-adapter"
+    if mode == "loader":
+        from plugin_bindings import binding_scope
+
+        lease = binding_scope(owner, bot, True, writable=True, account_records=True)
+    else:
+        lease = nullcontext()
+    result = {"columns": [], "errors": [], "mutations": []}
+    async def observe_empty_update(method):
+        before = [r.model_dump() for r in await model.select_data_list(owner, bot) or []]
+        try:
+            await method(owner, bot)
+        except OperationalError as exc:
+            assert type(exc.orig) is sqlite3.OperationalError
+            assert exc.orig.sqlite_errorcode == sqlite3.SQLITE_ERROR
+            assert str(exc.orig) == 'near "WHERE": syntax error'
+            result.setdefault("empty_fields", []).append([
+                method.__name__, len(before), type(exc).__name__, type(exc.orig).__module__,
+                type(exc.orig).__name__, exc.orig.sqlite_errorcode, str(exc.orig),
+            ])
+        else:
+            raise AssertionError("empty update did not raise the SQLite syntax error")
+        assert before == [r.model_dump() for r in await model.select_data_list(owner, bot) or []]
+
+    with lease:
+        for name in (None, "", "gs", "sr", "bb", "bbb", "wd", "zzz", "insert"):
+            result["columns"].append([name, model.get_gameid_name(name)])
+        for name in ("account", "sr_uid", "SR"):
+            try:
+                model.get_gameid_name(name)
+            except ValueError as exc:
+                result["errors"].append([name, str(exc)])
+            else:
+                raise AssertionError(name)
+        if phase == "write":
+            assert await model.update_data(owner, bot, group_id="group") == 0
+            assert await model.get_uid_list_by_game(owner, bot, "account") is None
+            assert await model.switch_uid_by_game(owner, bot, game_name="account") == -1
+            assert await model.delete_uid(owner, bot, "1", "account") == -1
+            assert await model.insert_uid(owner, bot, "", lenth_limit=3, game_name="account") == -1
+            assert await model.select_data(owner, bot) is None
+            await observe_empty_update(model.update_data)
+            assert await model.insert_data(owner, bot) == 0
+            assert await model.insert_uid(owner, bot, "1") == 0
+        await observe_empty_update(model.update_data)
+        await observe_empty_update(model.insert_data)
+        for raw, action, argument, status, stored in (
+            ("__", "switch", None, -1, "__"),
+            ("_1__1_2_", "insert", "1", -2, "_1__1_2_"),
+            ("_1__1_2_", "delete", "", -1, "_1__1_2_"),
+            ("_1__1_2_", "switch", "1", 0, "1_1_2"),
+            ("_1__1_2_", "switch", "", 0, "1_2_1"),
+            ("_1_", "delete", "1", 0, None),
+            ("__", "insert", "2", 0, "2"),
+        ):
+            await model.update_data(owner, bot, uid=raw)
+            assert await model.get_uid_list_by_game(owner, bot, "insert") is None
+            operation = {"switch": model.switch_uid_by_game, "delete": model.delete_uid,
+                         "insert": model.insert_uid}[action]
+            actual = await operation(owner, bot, argument)
+            row = await model.select_data(owner, bot)
+            assert (actual, row.uid) == (status, stored)
+            result["mutations"].append([actual, row.uid])
+    return result
 
 
 async def probe(mode, phase, worker):
@@ -398,12 +487,13 @@ async def probe(mode, phase, worker):
     result["binding_fields"], result["binding_cardinality"] = await binding_fields_probe(
         mode, phase, GsBind
     )
+    result["binding_edges"] = await binding_edges_probe(mode, phase, GsBind)
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--reference", type=Path, default=ROOT / ".sayu-local/reference")
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", required=True, type=Path)
@@ -462,10 +552,6 @@ def main():
         # results for both engines while comparing explicit-adapter rows directly.
         result["list_without_adapter"] = {
             mode: [phase.pop("list_without_adapter") for phase in result[mode]]
-            for mode in ("native", "loader")
-        }
-        result["binding_cardinality"] = {
-            mode: [phase.pop("binding_cardinality") for phase in result[mode]]
             for mode in ("native", "loader")
         }
         if result["native"] != result["loader"]:

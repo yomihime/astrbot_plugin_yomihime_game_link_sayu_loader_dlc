@@ -172,7 +172,10 @@ def proof_index():
             "utils.api.mys.base_request.BaseMysApi.get_server_id",
             "utils.api.mys.api.ApiEndpoint.get",
         ],
-        "mys_read_error_contract": ["utils.api.mys.base_request.BaseMysApi._mys_request"],
+        "mys_read_error_contract": [
+            "utils.api.mys.base_request.BaseMysApi._mys_request",
+            "utils.api.mys.base_request.BaseMysApi._mys_req_get",
+        ],
         "account_refresh_contract": [
             "utils.cookie_manager.add_ck.get_ck_by_stoken",
             "utils.cookie_manager.add_ck.refresh_ck_by_uid_list",
@@ -241,6 +244,7 @@ def proof_index():
             "app_life",
             "utils.cookie_manager.qrlogin.get_qrcode_base64",
         ],
+        "shutdown_event_contract": ["shutdown.shutdown_event", "app_life.lifespan"],
         "sign_contract": ["utils.sign.sign.sign_in"],
         "mys_bbs_contract": ["utils.api.mys.request.MysApi.get_bbs_post_detail"],
         "pool_contract": [
@@ -286,6 +290,11 @@ def proof_index():
         ],
         "binding_contract": [
             "utils.database.models.GsBind",
+            "utils.database.base_models.BaseIDModel.select_rows",
+            "utils.database.base_models.BaseIDModel.data_exist",
+            "utils.database.base_models.BaseIDModel.full_insert_data",
+            "utils.database.base_models.BaseModel.insert_data",
+            "utils.database.base_models.BaseModel.delete_data",
             "utils.database.base_models.BaseModel.select_data_list",
             "utils.database.api.get_uid",
             "utils.api.mys.base_request.BaseMysApi.get_overseas_device_id",
@@ -365,6 +374,7 @@ PROBE_LIMITS = {
     "scheduler": "Compared job registration and management. See scheduler_timing_contract.py for misfires and retirement.",
     "ai": "Disabled-AI registry behavior only. Enabled providers and live model calls remain open.",
     "app_life": "In-process ASGI and QR form behavior. Public HTTP exposure and real accounts remain open.",
+    "shutdown_event": "Same plugin completed background work at shutdown across two native lifespans and two worker generations.",
     "sign": "Controlled external HTTP and synthetic account data. Real account actions remain untested.",
     "mys_bbs": "Compared controlled public post responses. Production service acceptance remains open.",
     "pool": "Generation-owned thread executor. Isolated subprocess execution remains open.",

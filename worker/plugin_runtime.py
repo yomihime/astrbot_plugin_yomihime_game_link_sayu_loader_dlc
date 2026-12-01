@@ -86,6 +86,7 @@ def load_entry(name, path):
 class PluginRuntime:
     def __init__(self, data, *, on_import_error=None):
         self.data = data
+        self.shutdown_event = asyncio.Event()
         self.modules = {}
         self.on_import_error = on_import_error
         self.before_hooks = set()
@@ -114,6 +115,7 @@ class PluginRuntime:
         install_subscribe(package, self.orm)
         install_admin(package, source, plugin)
         self.plugin = plugin
+        package("gsuid_core.shutdown").shutdown_event = self.shutdown_event
         self.shutdown_pools = shutdown_pools
         sys.modules["gsuid_core.utils.error_reply"] = plugin_errors
         from plugin_account_intake import install_account_services
@@ -227,6 +229,7 @@ class PluginRuntime:
         self.scheduler.start()
 
     async def stop(self):
+        self.shutdown_event.set()
         if self.scheduler.running:
             self.scheduler.shutdown(wait=False)
             # AsyncIOScheduler schedules shutdown on the event loop.

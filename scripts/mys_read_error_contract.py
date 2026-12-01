@@ -39,6 +39,19 @@ class Exchange:
     def reset(self, faults):
         self.faults = list(faults)
         self.order = []
+        self.requests = []
+
+    def record(self, path, query, headers):
+        self.requests.append(
+            {
+                "path": path,
+                "query": list(query.items()),
+                "owner_cookie": headers.get("Cookie") == COOKIE,
+                "device": headers.get("x-rpc-device_id"),
+                "fp": headers.get("x-rpc-device_fp"),
+                "signed": "DS" in headers,
+            }
+        )
 
     def attempt(self):
         action = self.faults.pop(0)
@@ -51,6 +64,7 @@ class Exchange:
         async def open_connection(connector, req, traces, timeout):
             action = self.attempt()
             assert req.method == "GET" and req.headers["Cookie"] == COOKIE
+            self.record(req.url.path, req.url.query, req.headers)
             if action == "refused":
                 raise ClientConnectorError(req.connection_key, ConnectionRefusedError())
             payload = ACCOUNT_REPLIES[action]
@@ -96,6 +110,14 @@ class Exchange:
         async def reply(req):
             action = self.attempt()
             assert req.method == "GET" and req.headers["Cookie"] == COOKIE
+            self.record(req.url.path, req.url.params, req.headers)
+            if action == "rotate_while_reading":
+                from gsuid_core.utils.database.models import GsUser
+
+                await GsUser.update_data_by_uid_without_bot_id(
+                    UID, "gs", cookie="fixture-replacement"
+                )
+                action = "ok"
             if action == "refused":
                 raise httpx2.ConnectError(COOKIE) from ConnectionRefusedError()
             if action == "connect_unknown":
@@ -116,10 +138,19 @@ class Exchange:
                 return httpx2.Response(200, content=b"a" * (8 * 1024 * 1024 + 1))
             headers = {"Content-Type": "application/json"}
             if action in ("206", "403", "429"):
-                return httpx2.Response(int(action), content=BAD, headers=headers)
+                return httpx2.Response(int(action), content=OK, headers=headers)
+            if action == "range":
+                return httpx2.Response(
+                    200,
+                    content=OK,
+                    headers={
+                        **headers,
+                        "Content-Range": "bytes 0-10/30",
+                    },
+                )
             if action == "html":
                 return httpx2.Response(
-                    200, content=BAD, headers={"Content-Type": "text/html"}
+                    200, content=OK, headers={"Content-Type": "text/html"}
                 )
             return httpx2.Response(
                 200,
@@ -209,6 +240,28 @@ async def run(mode, worker):
         if not native:
             target.messages = Outbox()
         shared = {}
+        for name, params, header in (
+            ("implicit_by_uid", {"uid": UID}, None),
+            ("explicit_by_role", {"role_id": UID}, {"Cookie": COOKIE}),
+        ):
+            exchange.reset(["ok"])
+            result = await api._mys_req_get(endpoint, False, params, header, "gs")
+            assert result == json.loads(OK) and exchange.order == ["GET"]
+            assert exchange.requests == [
+                {
+                    "path": "/game_record/app/genshin/api/dailyNote",
+                    "query": list(params.items()),
+                    "owner_cookie": True,
+                    "device": "fixture",
+                    "fp": "fixture",
+                    "signed": False,
+                }
+            ]
+            shared[name] = {
+                "result": result,
+                "order": exchange.order,
+                "requests": exchange.requests,
+            }
         for name, faults, expected_result, order in (
             (
                 "reconnect",
@@ -259,14 +312,13 @@ async def run(mode, worker):
                 shared[f"no_bot_{fault}"] = {"error": str(exc), "order": exchange.order}
             else:
                 raise AssertionError("missing Bot was silently accepted")
-        # The native logger/parser may fail on None for a blank JSON body.
-        # Retain both observable exceptions; neither response is replayed.
+        # With default logging a missing event raises before result inspection.
         exchange.reset(["blank"])
         try:
             await plugin_callback(target, event)
-        except Exception as exc:
-            assert exchange.order == ["GET"]
-            blank = {"error": type(exc).__name__, "order": exchange.order}
+        except KeyError as exc:
+            assert exchange.order == ["GET"] and exc.args == ("event",)
+            shared["blank"] = {"error": str(exc), "order": exchange.order}
         else:
             raise AssertionError("unexpected success for whitespace-only JSON")
         denied = {}
@@ -277,6 +329,7 @@ async def run(mode, worker):
                 "403",
                 "429",
                 "206",
+                "range",
                 "html",
                 "permission",
                 "wrapped_permission",
@@ -304,7 +357,40 @@ async def run(mode, worker):
                     await plugin_callback(target, event) == -51 and not exchange.order
                 )
             denied["other_actor"] = "zero HTTP"
-        return {"common": shared, "guards": denied, "blank": blank}
+            for name, is_os, params, header in (
+                ("wrong_region", True, {"uid": UID}, None),
+                ("wrong_cookie", False, {"uid": UID}, {"Cookie": "foreign"}),
+                ("no_lookup_for_role_only", False, {"role_id": UID}, None),
+                ("unknown_role", False, {"uid": "100000099"}, None),
+                ("invalid_role", False, {"uid": "fixture-actor"}, None),
+            ):
+                exchange.reset([])
+                assert (
+                    await api._mys_req_get(endpoint, is_os, params, header, "gs") == -51
+                )
+                assert not exchange.order
+                denied[name] = "zero HTTP"
+            for role in ("fixture-actor", None):
+                assert (
+                    await api.simple_mys_req_by_region(
+                        endpoint, False, {"role_id": role}, cookie=COOKIE
+                    )
+                    == -51
+                )
+                with binding_scope("actor", "adapter", True):
+                    assert await api._mys_req_get(endpoint, False, {"uid": role}) == -51
+            assert not exchange.order
+            denied["invalid_region_input"] = "zero HTTP"
+            exchange.reset(["rotate_while_reading"])
+            assert (
+                await api._mys_req_get(endpoint, False, {"uid": UID}, game_name="gs")
+                == -51
+            )
+            assert exchange.order == ["GET"]
+            row = await GsUser.select_data_by_uid(UID, "gs")
+            assert row.cookie == "fixture-replacement"
+            denied["rotated_before_delivery"] = "one GET; reply withheld"
+        return {"common": shared, "guards": denied}
 
 
 def main():
