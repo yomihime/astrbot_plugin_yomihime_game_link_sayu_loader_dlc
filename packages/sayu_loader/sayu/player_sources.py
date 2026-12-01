@@ -19,24 +19,43 @@ REGIONS = {
         "prod_official_cht",
     },
 }
-for module, short, note in (
-    ("sayugs", "gs", "genshin/api/dailyNote"),
-    ("sayusr", "sr", "hkrpg/api/note"),
-):
+ROLE_RESOURCES = {
+    "sayugs": {"sayu_gs_note": "genshin/api/dailyNote"},
+    "sayusr": {"sayu_sr_note": "hkrpg/api/note"},
+}
+# Native overseas enrollment persists the account's published device identity
+# on the game-role row. Domestic device enrollment uses a different contract.
+OVERSEAS_ENROLLED_RECORDS = {
+    "sayugs": {
+        "sayu_gs_index_os": "/game_record/genshin/api/index",
+        "sayu_gs_gcg_info_os": "/game_record/genshin/api/gcg/basicInfo",
+        "sayu_gs_gcg_deck_os": "/game_record/genshin/api/gcg/deckList",
+    }
+}
+for module, resources in ROLE_RESOURCES.items():
     for territory, host in HOSTS.items():
         prefix = "/game_record/app/" if territory == "cn" else "/game_record/"
-        ROUTES[module, f"sayu_{short}_note_{territory}"] = (
-            host,
-            prefix + note,
-            territory,
-            "role",
-        )
+        for resource, path in resources.items():
+            ROUTES[module, f"{resource}_{territory}"] = (
+                host, prefix + path, territory, "role",
+            )
         ROUTES[module, f"sayu_record_card_{territory}"] = (
             host,
             "/game_record/card/wapi/getGameRecordCard",
             territory,
             "account",
         )
+for module, resources in OVERSEAS_ENROLLED_RECORDS.items():
+    for resource, path in resources.items():
+        ROUTES[module, resource] = (HOSTS["os"], path, "os", "role")
+
+
+def resolve_route(module, url):
+    for (owner, resource), spec in ROUTES.items():
+        host, path, _, _ = spec
+        if owner == module and url == f"https://{host}{path}":
+            return resource, spec
+    return None
 
 
 def digits(value):

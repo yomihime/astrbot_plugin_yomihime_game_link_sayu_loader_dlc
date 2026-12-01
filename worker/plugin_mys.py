@@ -540,18 +540,18 @@ class BaseMysApi:
             models.GsUser, account.uid, game, self.get_device_id(), expected=expected
         )
 
-    async def _read_stored_note(self, account, game, url, params, header, stored, authorized):
+    async def _read_stored_role(self, account, game, url, params, header, stored, authorized):
         from player_http import read_account
-        from player_sources import ROUTES
+        from player_sources import OVERSEAS_ENROLLED_RECORDS, resolve_route
+        from port_errors import Unsupported
 
         is_os = self.check_os(account.uid, game)
         module = {"gs": "sayugs", "sr": "sayusr"}.get(game)
         territory = "os" if is_os else "cn"
-        if not any(
-            owner == module and zone == territory and kind == "role" and url == f"https://{host}{path}"
-            for (owner, _), (host, path, zone, kind) in ROUTES.items()
-        ):
+        route = resolve_route(module, url)
+        if route is None or route[1][2:] != (territory, "role"):
             raise NotImplementedError("account request authorization unavailable")
+        enrolled_record = route[0] in OVERSEAS_ENROLLED_RECORDS.get(module, {})
         region = self.get_server_id(account.uid, game)
         if params != {"role_id": account.uid, "server": region}:
             return -51
@@ -569,14 +569,21 @@ class BaseMysApi:
         if not matches(row) or not row.mys_id:
             return -51
         if header:
-            from port_errors import Unsupported
-
             # The host's delivery contract binds the query and publisher-issued
             # Cookie/proof. It cannot attest additional caller header fields.
             raise Unsupported("the player source cannot deliver caller-supplied headers")
+        if enrolled_record and (
+            row.device_info or row.device_id != self.get_overseas_device_id(row.mys_id)
+            or row.fp != self.get_overseas_device_fp(row.mys_id)
+        ):
+            raise Unsupported("role record requires the enrolled overseas device profile")
         raw = await read_account(url, params, row.mys_id, account.cookie)
         after = await users.select_data_by_uid(account.uid, game)
         if not authorized() or not matches(after) or after.mys_id != row.mys_id:
+            return -51
+        if enrolled_record and (
+            after.device_info != row.device_info or after.device_id != row.device_id or after.fp != row.fp
+        ):
             return -51
         return _decode_response(raw, complete_json=True)
 
@@ -645,7 +652,7 @@ class BaseMysApi:
 
                 if has_player_lease() and stored and stored[1] == "cookie":
                     if ds_mode == "auto" and ds_q is None and ds_body is None:
-                        return await self._read_stored_note(
+                        return await self._read_stored_role(
                             account, game, url, params, header, stored, authorized
                         )
                 raise NotImplementedError("account request authorization unavailable")

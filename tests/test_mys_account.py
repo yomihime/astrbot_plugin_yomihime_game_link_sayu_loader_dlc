@@ -2,6 +2,7 @@ import asyncio
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from packages.sayu_loader.sayu import player_sources
 
@@ -269,3 +270,39 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
             self.api.get_server_id("700000001", "sr"), "prod_official_euro"
         )
         self.assertEqual(self.api.get_server_id("500000001"), "cn_qd01")
+
+    async def test_enrolled_record_device_before_and_after_authorized_read(self):
+        from port_errors import Unsupported
+
+        account = mys.Account("600000071", "test-session")
+        params = {"role_id": account.uid, "server": "os_usa"}
+        identity = "700000007"
+        original = {
+            "id": 7, "uid": account.uid, "region": "os_usa", "cookie": account.cookie,
+            "mys_id": identity, "status": 0, "device_info": None,
+            "device_id": self.api.get_overseas_device_id(identity),
+            "fp": self.api.get_overseas_device_fp(identity),
+        }
+        users = SimpleNamespace(select_data_by_uid=AsyncMock())
+        request = AsyncMock(return_value=b'{"retcode":0,"data":{"ok":true}}')
+        with (
+            patch.object(mys, "_owner_models", return_value=SimpleNamespace(GsUser=users)),
+            patch("player_http.read_account", request),
+        ):
+            for name in ("GCG_INFO", "GCG_DECK", "PLAYER_INFO"):
+                async def read():
+                    return await self.api._read_stored_role(
+                        account, "gs", mys.ENDPOINTS[name].os, params, None,
+                        (7, "cookie", "RANDOM"), lambda: True,
+                    )
+
+                for changes in ({"fp": None}, {"device_id": None}, {"device_info": "custom-device"}):
+                    changed = SimpleNamespace(**(original | changes))
+                    users.select_data_by_uid.side_effect = [changed]
+                    request.reset_mock()
+                    with self.assertRaises(Unsupported):
+                        await read()
+                    request.assert_not_awaited()
+                    users.select_data_by_uid.side_effect = [SimpleNamespace(**original), changed]
+                    self.assertEqual(await read(), -51)
+                    request.assert_awaited_once()

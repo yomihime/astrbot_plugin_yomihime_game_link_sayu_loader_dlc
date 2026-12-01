@@ -207,6 +207,7 @@ async def check(args, root, scenario=None):
     role_path = ("/game_record/" if overseas else "/game_record/app/") + (
         "genshin/api/dailyNote" if prefix == "gs" else "hkrpg/api/note"
     )
+    role_path = getattr(scenario, "role_path", role_path)
     card_path = "/game_record/card/wapi/getGameRecordCard"
     region = "os_usa" if prefix == "gs" else "prod_official_usa"
     if scenario is not None:
@@ -271,6 +272,8 @@ async def check(args, root, scenario=None):
         if "body" in enrollment_reply:
             assert path == card_path
             return enrollment_reply["body"]
+        if hasattr(scenario, "resource_body"):
+            return scenario.resource_body(path)
         return (
             scenario.payload
             if scenario is not None

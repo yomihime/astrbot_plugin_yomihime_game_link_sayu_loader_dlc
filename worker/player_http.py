@@ -11,7 +11,7 @@ import json
 import re
 import sys
 
-from player_sources import MAX_BODY, ROUTES, matches
+from player_sources import MAX_BODY, matches, resolve_route
 from port_errors import Unsupported
 
 
@@ -77,11 +77,11 @@ async def read_account(url, query, account_id, cookie):
         require_account_owner(lease.adapter, lease.actor)
     except Unsupported:
         raise MissingPlayerAuthority() from None
-    for (module, source), (host, path, _, kind) in ROUTES.items():
-        if module == lease.module and url == f"https://{host}{path}":
-            break
-    else:
+    module = lease.module
+    route = resolve_route(module, url)
+    if route is None:
         raise MissingPlayerAuthority()
+    source, (_, _, _, kind) = route
     if kind == "account":
         if query != {"uid": account_id}:
             raise MissingPlayerAuthority()
