@@ -1,0 +1,256 @@
+"""Compare the pinned StarRailUID push table in native and archived Loader SQLite sessions."""
+
+import argparse
+import asyncio
+from contextlib import nullcontext
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build_local import ROOT, worker_archive
+from native_contract import REFERENCE_COMMIT, copy_reference, offline
+
+PLUGIN = "StarRailUID"
+MODEL = "StarRailUID/StarRailUID/utils/database/model.py"
+UID = "100000081"
+
+
+async def check(mode, phase, archive):
+    sys.addaudithook(offline)
+    work = Path.cwd()
+    if mode == "native":
+        sys.path.insert(0, str(work))
+        from gsuid_core.utils.database import base_models as base
+
+        await base.init_database()
+
+        def scope(*args, **kwargs):
+            return nullcontext()
+
+        src = work / "gsuid_core/plugins"
+    else:
+        sys.path.insert(0, str(archive))
+        import sayu_compat as host
+        from plugin_bindings import binding_scope
+        from plugin_runtime import PluginRuntime
+        from service_settings import management_scope
+        from port_errors import Unsupported
+
+        src = work / "plugins"
+        data = work / "data"
+        data.mkdir(exist_ok=True)
+        host.install(PLUGIN, "sr", data, source_root=src)
+        runtime = PluginRuntime(data)
+        runtime.install(src, PLUGIN)
+
+        def scope(actor="current", adapter="adapter", *, write=False):
+            return binding_scope(
+                actor,
+                adapter,
+                True,
+                writable=write,
+                uid_write=True,
+                preferences=True,
+                account_records=True,
+            )
+
+    from gsuid_core.utils.database.base_models import Push, BaseBotIDModel
+    from gsuid_core.webconsole import site
+    from gsuid_core.webconsole.mount_app import site as admin_site
+
+    assert site is admin_site and Push.__bases__ == (BaseBotIDModel,)
+    name = "plugins." + MODEL[:-3].replace("/", ".")
+    spec = importlib.util.spec_from_file_location(name, src / MODEL)
+    model = importlib.util.module_from_spec(spec)
+    sys.modules[name] = model
+    spec.loader.exec_module(model)
+    table = model.SrPush
+    assert model.SrPushAdmin.model is table
+    assert model.SrPushAdmin in site.plugins_page[PLUGIN]
+    if mode == "loader":
+        assert not site.is_start
+        with management_scope(writable=True):
+            async with runtime.orm.startup():
+                await runtime.orm.migrate()
+                if phase == "seed":
+                    await table.full_insert_data(bot_id="startup", sr_uid="startup-uid")
+                assert await table.select_data_by_uid("startup-uid", "sr")
+    else:
+        from sqlmodel import SQLModel
+
+        async with base.engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync: SQLModel.metadata.create_all(
+                    sync, tables=[table.__table__]
+                )
+            )
+
+    result = {"columns": list(table.__table__.columns.keys())}
+    if phase == "seed":
+        with scope(write=True):
+            assert await table.select_data_by_uid(UID, "sr") is None
+            for threshold in (180, 225):
+                assert (
+                    await table.full_insert_data(
+                        bot_id="adapter", sr_uid=UID, stamina_value=threshold
+                    )
+                    == 0
+                )
+    with scope():
+        row = await table.select_data_by_uid(UID, "sr")
+        assert row.stamina_value == 180 and row.stamina_push == "off"
+        result["first"] = row.model_dump()
+        result["list"] = [x.stamina_value for x in await table.select_rows(sr_uid=UID)]
+        assert result["list"] == [180, 225]
+        try:
+            await table.select_data_by_uid(UID, "gs")
+        except ValueError as exc:
+            result["missing_field"] = str(exc)
+        else:
+            raise AssertionError("undefined game column accepted")
+    if mode == "loader":
+        for actor, adapter in (("peer", "adapter"), ("current", "second-adapter")):
+            with scope(actor, adapter):
+                assert await table.select_data_by_uid(UID, "sr") is None
+                assert not await table.select_rows()
+
+        async def denied(coro):
+            try:
+                await coro
+            except Unsupported:
+                return
+            raise AssertionError("push mutation or read escaped its grant")
+
+        with scope():
+            assert await table.select_data_by_uid("startup-uid", "sr") is None
+            await denied(
+                table.update_data_by_uid(UID, "adapter", "sr", stamina_push="on")
+            )
+            await denied(table.full_insert_data(bot_id="adapter", sr_uid="100000082"))
+            await denied(table.delete_row(sr_uid=UID))
+            await denied(table.select_rows(bot_id="second-adapter"))
+            await denied(asyncio.create_task(table.select_data_by_uid(UID, "sr")))
+        with binding_scope("current", "adapter", False):
+            await denied(table.select_rows())
+        await denied(table.select_rows())
+    if phase == "reopen":
+        with scope(write=True):
+            result["update"] = await table.update_data_by_uid(
+                UID, "adapter", "sr", stamina_value=150
+            )
+            result["updated"] = (
+                await table.select_data_by_uid(UID, "sr")
+            ).stamina_value
+            result["removed"] = await table.delete_row(sr_uid=UID)
+            assert (
+                result["updated"] == 150
+                and await table.select_data_by_uid(UID, "sr") is None
+            )
+    if mode == "loader":
+        await runtime.stop()
+    else:
+        await base.engine.dispose()
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", type=Path)
+    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.add_argument(
+        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+    )
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--child", choices=("native", "loader"))
+    parser.add_argument("--phase", choices=("seed", "reopen"))
+    parser.add_argument("--libraries", type=Path)
+    args = parser.parse_args()
+    if args.child:
+        if args.child == "native":
+            # This plugin imports fastapi-amis-admin, which needs the plugin's
+            # pinned FastAPI version on both sides of the offline comparison.
+            sys.path.insert(0, str(args.libraries))
+        report = asyncio.run(check(args.child, args.phase, args.worker))
+    else:
+        lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
+        snapshot = (
+            ROOT / ".sayu-local/runtime" / f"{PLUGIN}-{lock['snapshot_sha256']}.zip"
+        )
+        assert (
+            hashlib.sha256(snapshot.read_bytes()).hexdigest() == lock["snapshot_sha256"]
+        )
+        with ZipFile(snapshot) as z:
+            source = z.read(MODEL)
+        report = {
+            "reference": REFERENCE_COMMIT,
+            "snapshot": lock["snapshot_sha256"],
+            "model_sha256": hashlib.sha256(source).hexdigest(),
+        }
+        with tempfile.TemporaryDirectory() as dir_name:
+            root = Path(dir_name)
+            libraries = subprocess.check_output(
+                [
+                    str(args.loader_python.resolve()),
+                    "-IB",
+                    "-c",
+                    "import sysconfig; print(sysconfig.get_path('purelib'))",
+                ],
+                text=True,
+            ).strip()
+            archive = args.worker.resolve() if args.worker else root / "worker.pyz"
+            if not args.worker:
+                archive.write_bytes(worker_archive(lock, offline=True))
+            report["worker_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+            for mode, exe in (
+                ("native", sys.executable),
+                ("loader", args.loader_python.resolve()),
+            ):
+                work = root / mode
+                work.mkdir()
+                if mode == "native":
+                    copy_reference(args.reference.resolve(), work)
+                target = (
+                    work
+                    / ("gsuid_core/plugins" if mode == "native" else "plugins")
+                    / MODEL
+                )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source)
+                report[mode] = []
+                for phase in ("seed", "reopen"):
+                    out = work / "observation.json"
+                    subprocess.run(
+                        [
+                            str(exe),
+                            "-IB",
+                            "-X",
+                            "utf8",
+                            __file__,
+                            "--child",
+                            mode,
+                            "--libraries",
+                            libraries,
+                            "--phase",
+                            phase,
+                            "--output",
+                            str(out),
+                            "--worker",
+                            str(archive),
+                        ],
+                        cwd=work,
+                        timeout=60,
+                        check=True,
+                    )
+                    report[mode].append(json.loads(out.read_bytes()))
+        assert report["native"] == report["loader"]
+    args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), "utf8")
+
+
+if __name__ == "__main__":
+    main()

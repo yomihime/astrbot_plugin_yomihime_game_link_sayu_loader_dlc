@@ -364,6 +364,61 @@ async def binding_edges_probe(mode, phase, model):
     return result
 
 
+def binding_type_probe(row):
+    from gsuid_core.utils.database import base_models, models
+    from sqlalchemy import inspect
+
+    model = models.GsBind
+    names = ("Bind", "BaseModel", "BaseBotIDModel", "BaseIDModel")
+    bases = tuple(getattr(base_models, name) for name in names)
+    assert tuple(getattr(models, name) for name in names) == bases
+    assert tuple(cls for cls in model.__mro__ if cls in bases) == bases
+    assert all(issubclass(model, base) and isinstance(row, base) for base in bases)
+    assert type(row) is model and inspect(row).mapper is inspect(model)
+    return [model.__module__, model.__qualname__, inspect(model).local_table.name, *names]
+
+
+async def binding_storage_probe(runtime, model):
+    from gsuid_core.utils.database import base_models
+    from port_errors import Unsupported
+    from sqlalchemy import delete, insert, select, update
+    from sqlalchemy.exc import OperationalError
+
+    assert model.__table__ not in runtime.orm.tables()
+    assert model not in runtime.orm.bindings
+    snapshot = (await model.select_data(ACTOR, BOT)).model_dump()
+    for method in (
+        model.batch_insert_data([model(user_id=ACTOR, bot_id=BOT)]),
+        model.get_distinct_list(model.uid),
+        model.update_data_by_uid_without_bot_id(snapshot["uid"], group_id="overwritten"),
+        model.delete_row(user_id=ACTOR, bot_id=BOT),
+        model.get_all_data(),
+    ):
+        try:
+            await method
+        except NotImplementedError:
+            pass
+        else:
+            raise AssertionError("a global binding method acquired private storage")
+    statements = (
+        select(model),
+        insert(model).values(user_id=ACTOR, bot_id=BOT),
+        update(model).values(group_id="overwritten"),
+        delete(model),
+    )
+    for statement in statements:
+        try:
+            async with base_models.engine.begin() as connection:
+                await connection.execute(statement)
+        except OperationalError as exc:
+            assert "no such table: gsbind" in str(exc.orig)
+        except Unsupported as exc:
+            assert "outside the plugin database grant" in str(exc)
+        else:
+            raise AssertionError("a direct ORM session acquired private storage")
+    assert (await model.select_data(ACTOR, BOT)).model_dump() == snapshot
+
+
 async def probe(mode, phase, worker):
     from native_contract import offline
 
@@ -377,7 +432,13 @@ async def probe(mode, phase, worker):
         data = Path.cwd() / "data"
         data.mkdir(exist_ok=True)
         sayu_compat.install("Example", "ex", data, source_root=Path.cwd())
-        PluginRuntime(data).install(Path.cwd(), "Example")
+        runtime = PluginRuntime(data)
+        runtime.install(Path.cwd(), "Example")
+        from service_settings import management_scope
+
+        with management_scope(writable=True):
+            async with runtime.orm.startup():
+                await runtime.orm.migrate()
         scope = binding_scope(ACTOR, BOT, True, writable=True, account_records=True)
     else:
         sys.path.insert(0, str(Path.cwd()))
@@ -435,6 +496,9 @@ async def probe(mode, phase, worker):
         result["implicit_adapter"] = (await GsBind.select_data(ACTOR)).group_id
         row = await GsBind.select_data(ACTOR, BOT)
         assert isinstance(row, GsBind)
+        result["public_model"] = binding_type_probe(row)
+        if mode == "loader":
+            await binding_storage_probe(runtime, GsBind)
         result["materialized_row"] = row.model_dump()
         result["explicit_fields"] = sorted(row.model_fields_set)
         assert json.loads(row.model_dump_json()) == result["materialized_row"]

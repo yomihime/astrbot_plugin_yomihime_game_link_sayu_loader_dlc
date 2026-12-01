@@ -429,11 +429,12 @@ class GsBind:
 
 def install(package, data_root):
     from plugin_account_models import GsBindFields
+    from plugin_orm_models import BaseIDModel, BaseBotIDModel, BaseModel, Bind
     from sqlalchemy.orm import make_transient_to_detached, registry
 
     # The legacy bindings file has a composite primary key. Keep its row model
     # outside the ORM's schema migrations while retaining SQLModel semantics.
-    class BindingSchema(GsBindFields, registry=registry()):
+    class BindingSchema(GsBindFields, Bind, registry=registry()):
         pass
 
     class ProfileBindings(GsBind, BindingSchema, table=True):
@@ -449,7 +450,23 @@ def install(package, data_root):
             make_transient_to_detached(row)
             return row
 
-    ProfileBindings.__name__ = "GsBind"
+    # These upstream class methods use the plugin ORM, whose owner-specific
+    # databases do not contain the legacy binding table. Only the adapters
+    # above (and the separately installed inventory port) may access its rows.
+    async def unavailable(cls, *args, **kwargs):
+        raise NotImplementedError("binding operation needs a scoped storage adapter")
+
+    bases = (Bind, BaseModel, BaseBotIDModel, BaseIDModel)
+    for base in bases:
+        for name, method in vars(base).items():
+            if isinstance(method, classmethod) and not hasattr(GsBind, name):
+                setattr(ProfileBindings, name, classmethod(unavailable))
+
+    ProfileBindings.__name__ = ProfileBindings.__qualname__ = "GsBind"
+    ProfileBindings.__module__ = "gsuid_core.utils.database.models"
     package("gsuid_core.utils.database")
-    package("gsuid_core.utils.database.models").GsBind = ProfileBindings
+    models = package("gsuid_core.utils.database.models")
+    for base in bases:
+        setattr(models, base.__name__, base)
+    models.GsBind = ProfileBindings
     package("gsuid_core.utils.database.api").get_uid = get_uid

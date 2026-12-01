@@ -139,9 +139,40 @@ def probe():
     }
 
 
+def builtin_probe():
+    from gsuid_core.data_store import CONFIGS_PATH, RES
+    from gsuid_core.utils.plugins_config import gs_config
+
+    # Compare every stored field (including UI metadata) under a shared
+    # relative spelling for the two explicitly isolated data directories.
+    def schema_digest(document):
+        serialized = json.dumps(document, ensure_ascii=False, sort_keys=True)
+        root = json.dumps(str(RES), ensure_ascii=False)[1:-1]
+        return hashlib.sha256(serialized.replace(root, "<RES>").encode()).hexdigest()
+
+    result = {}
+    for name in (
+        "core_plugins_config", "pic_upload_config", "send_pic_config", "log_config",
+        "pic_gen_config", "sp_config", "database_config", "message_cache_config",
+        "status_config", "pass_config", "bm_config",
+    ):
+        obj = getattr(gs_config, name)
+        assert gs_config.all_config_list[obj.config_name] is obj
+        assert obj.CONFIG_PATH.parent == CONFIGS_PATH
+        values = obj.get_raw_config()
+        on_disk = json.loads(obj.CONFIG_PATH.read_bytes())
+        assert schema_digest(values) == schema_digest(on_disk), name
+        result[name] = [obj.config_name, obj.plugin_name, list(values), schema_digest(values)]
+    assert gs_config.sp_config["HelpMode"].data == "light"
+    assert "HelpMode" not in gs_config.core_plugins_config.get_raw_config()
+    assert not (RES / "core_config.json").exists()
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--worker", type=Path, help="Compare the exact packaged Loader worker")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--archive", type=Path, help=argparse.SUPPRESS)
@@ -151,6 +182,8 @@ def main():
         help="Compare the resulting JSON to another backend receipt",
     )
     args = parser.parse_args()
+    if args.worker and args.reference:
+        parser.error("--worker and --reference select different backends")
     if args.child is not None:
 
         def offline(event, _args):
@@ -163,6 +196,10 @@ def main():
                 raise PermissionError("offline settings fixture")
 
         sys.addaudithook(offline)
+        resource_root = args.child / "data" if args.reference else args.child / "data/resources"
+        resource_root.mkdir(exist_ok=True, parents=True)
+        legacy = {"HelpMode": {"type": "GsStrConfig", "title": "legacy", "desc": "", "data": "light"}}
+        (resource_root / "core_config.json").write_text(json.dumps(legacy), encoding="utf8")
         if args.reference:
             sys.path.insert(0, str(args.child))
             grant = nullcontext()
@@ -174,7 +211,7 @@ def main():
             install("probe", "cp", args.child / "data", source_root=args.child)
             grant = management_scope(writable=True)
         with grant:
-            report = {**probe(), "schema_cases": schema_cases()}
+            report = {**probe(), "schema_cases": schema_cases(), "builtins": builtin_probe()}
         if not args.reference:
             from port_errors import Unsupported
             from gsuid_core.utils.plugins_config.gs_config import all_config_list
@@ -214,9 +251,10 @@ def main():
         else:
             from build_local import worker_archive
 
-            archive = root / "worker.pyz"
-            lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
-            archive.write_bytes(worker_archive(lock))
+            archive = args.worker.resolve() if args.worker else root / "worker.pyz"
+            if not args.worker:
+                lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
+                archive.write_bytes(worker_archive(lock))
             command += ["--archive", str(archive)]
         subprocess.run(command, cwd=root, check=True)
     if args.compare and json.loads(args.compare.read_bytes()) != json.loads(

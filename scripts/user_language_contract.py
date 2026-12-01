@@ -128,6 +128,38 @@ async def check(mode, phase, worker):
         return Bot(None, Event(user_id=name, bot_id=adapter, user_type="direct"))
 
     report = {}
+    member = "group-name-reader"
+    if phase == 1:
+        with actor(member, writable=True):
+            for group, name in ((None, "1"), ("", "   "), (" g ", " 1 "), ("g", " First "),
+                                ("g", "Second"), ("1", "Last")):
+                await CoreUser.full_insert_data(
+                    user_id=member, bot_id="astrbot", group_id=group, user_name=name
+                )
+            await CoreUser.update_data_by_xx({"user_id": member, "group_id": ""}, user_name=None)
+        with actor(member, adapter="second", writable=True):
+            await CoreUser.insert_user("second", member, "other-group", "Other adapter", None)
+        with actor("another-reader", writable=True):
+            await CoreUser.insert_user("astrbot", "another-reader", "other-room", "Other user", None)
+    with actor(member):
+        groups = [
+            await CoreUser.get_group_ids_for_user(member, "astrbot", cap)
+            for cap in (-1, 0, 1, 2, 3, 4, 5, 50)
+        ]
+        assert groups == [[], [], [], [], ["g"], ["g", "1"], ["g", "1", "g"], ["g", "1", "g"]], groups
+        assert await CoreUser.get_group_ids_for_user("") == []
+        assert await CoreUser.get_names_by_ids([]) == {}
+        names = await CoreUser.get_names_by_ids([member, member], "astrbot")
+        assert names == {member: "First"}, names
+        report["owner_group_name_queries"] = [groups, names]
+        if not native:
+            assert await CoreUser.get_group_ids_for_user(member) == groups[-1]
+            assert await CoreUser.get_names_by_ids([member], "") == names
+        else:
+            assert "other-group" in await CoreUser.get_group_ids_for_user(member)
+            assert await CoreUser.get_names_by_ids([member, "another-reader"], "astrbot") == {
+                member: "First", "another-reader": "Other user"
+            }
     with admin():
         core_config.set_config("LANGUAGE", "en")
     if phase == 1:
@@ -202,6 +234,15 @@ async def check(mode, phase, worker):
         with actor(private=False):
             await reject("public_pref", CoreUser.get_user_lang("actor"))
             assert await fresh.get_lang() == "en"
+        with actor(member):
+            await reject("mixed_name_batch", CoreUser.get_names_by_ids([member, "another-reader"]))
+            await reject("mixed_name_batch_reversed", CoreUser.get_names_by_ids(["another-reader", member]))
+            await reject("foreign_groups", CoreUser.get_group_ids_for_user("another-reader"))
+            await reject("wrong_groups_adapter", CoreUser.get_group_ids_for_user(member, "second"))
+            await reject("wrong_names_adapter", CoreUser.get_names_by_ids([member], "second"))
+            await reject("detached_names", asyncio.create_task(CoreUser.get_names_by_ids([member])))
+        with actor(member, private=False):
+            await reject("public_groups", CoreUser.get_group_ids_for_user(member))
         with actor("actor", adapter="other"):
             assert await make_bot("actor", "other").get_lang() == "en"
         assert await fresh.get_lang() == "en"
@@ -227,12 +268,13 @@ def main():
             work = Path(tmp)
             sources = copy_reference(args.reference.resolve(), work / "native")
             (work / "loader").mkdir()
-            worker = work / "worker.pyz"
-            worker.write_bytes(
-                worker_archive(
-                    json.loads((ROOT / "profiles/lock.json").read_bytes())["waves"]
+            worker = args.worker.resolve() if args.worker else work / "worker.pyz"
+            if not args.worker:
+                worker.write_bytes(
+                    worker_archive(
+                        json.loads((ROOT / "profiles/lock.json").read_bytes())["waves"]
+                    )
                 )
-            )
             report = {
                 "reference": REFERENCE_COMMIT,
                 "sources": sources,

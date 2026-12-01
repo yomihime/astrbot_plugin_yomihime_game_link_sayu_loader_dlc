@@ -621,7 +621,7 @@ def install_orm(package, data_root, plugin):
 
     _runtime = PluginORM(data_root, plugin)
     base = package("gsuid_core.utils.database.base_models")
-    for name in ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache"):
+    for name in ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push"):
         setattr(base, name, getattr(native, name))
     base.with_session = with_session
     base.with_read_session = with_read_session

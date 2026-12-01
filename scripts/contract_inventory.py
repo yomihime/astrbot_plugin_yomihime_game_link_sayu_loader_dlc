@@ -262,6 +262,8 @@ def proof_index():
             "bot.Bot.t",
             "utils.database.models.CoreUser.get_user_lang",
             "utils.database.models.CoreUser.set_user_lang",
+            "utils.database.models.CoreUser.get_group_ids_for_user",
+            "utils.database.models.CoreUser.get_names_by_ids",
         ],
         "minigg_contract": ["utils.api.minigg.request.minigg_request"],
         "core_config_log_contract": ["config.core_config", "logger.logger"],
@@ -326,9 +328,20 @@ def proof_index():
                 )
             ),
         ],
+        "push_model_contract": [
+            "utils.database.base_models.Push",
+            "utils.database.base_models.Push.select_data_by_uid",
+        ],
         "config_contract": [
             "utils.plugins_config.gs_config.StringConfig." + method
             for method in ("__init__", "get_config", "set_config", "get_raw_config")
+        ] + [
+            "utils.plugins_config.gs_config." + name
+            for name in (
+                "core_plugins_config", "pic_upload_config", "send_pic_config",
+                "log_config", "pic_gen_config", "sp_config", "database_config",
+                "message_cache_config", "status_config", "pass_config", "bm_config",
+            )
         ],
         "config_manager_contract": [
             "utils.plugins_config.gs_config.ConfigSetManager." + method
@@ -379,7 +392,8 @@ PROBE_LIMITS = {
     "mys_bbs": "Compared controlled public post responses. Production service acceptance remains open.",
     "pool": "Generation-owned thread executor. Isolated subprocess execution remains open.",
     "inbound_adapter": "Compared controlled adapter frames. Production YGL lacks trusted raw frames and role grants.",
-    "user_language": "Compared bound-user language and translation lookup. Other users require another grant.",
+    "user_language": "Compared bound-user language, group limits, nickname selection and translation lookup. Other users require another grant.",
+    "push_model": "Compared the original SrPush subclass, UID lookup, mutations and reopening in isolated databases. Sending or scheduling notifications is separate.",
     "sqlite_transaction": "Compared reads during a write, nested transactions, rollback, concurrent updates and reopening. First-savepoint rollback and cross-owner visibility differ.",
     "minigg": "Compared controlled external responses and errors. Live availability depends on the publisher.",
     "core_config_log": "Compared local configuration and logging. Host-wide configuration changes require host authorization.",
@@ -428,7 +442,13 @@ def main():
         "--contracts", action="store_true",
         help="Emit a JSON line for each native declaration with its behavior and limits",
     )
+    parser.add_argument(
+        "--observe-loader", type=Path, metavar="PYTHON",
+        help="With --contracts, inspect the same names from inside an isolated packaged worker",
+    )
     args = parser.parse_args()
+    if args.observe_loader and not args.contracts:
+        parser.error("--observe-loader requires --contracts")
     sources = files(args.reference)
     uses = consumers()
     proofs = proof_index()
@@ -437,6 +457,8 @@ def main():
     referenced.update(name.rpartition(".")[0] for name in tuple(referenced))
     if not args.contracts:
         print("symbol\tkind\tsource\tline\texplicit_plugin_imports\tbehavior_probe")
+    declarations = defaultdict(list)
+    records = []
     for path in sources:
         rel = path.relative_to(args.reference)
         module = ".".join(rel.with_suffix("").parts).removesuffix(".__init__")
@@ -450,7 +472,14 @@ def main():
                 record = contract_record(symbol, kind, node, proofs.get(symbol))
                 record.update(native_source=rel.as_posix(), line=line,
                               fixed_plugin_imports=sorted(uses[symbol]))
-                print(json.dumps(record, ensure_ascii=False))
+                if args.observe_loader:
+                    if name:
+                        declarations[module].append(name)
+                    else:
+                        declarations[module] = []
+                    records.append((module, name, record))
+                else:
+                    print(json.dumps(record, ensure_ascii=False))
                 continue
             print(
                 symbol,
@@ -461,6 +490,19 @@ def main():
                 proofs.get(symbol, "unverified"),
                 sep="\t",
             )
+    if args.observe_loader:
+        from surface_observation import observe
+
+        digest, observations = observe(declarations, args.observe_loader)
+        for module, name, record in records:
+            observation = observations[module]
+            state = observation["module"]
+            if state == "imported" and name:
+                state = observation["members"][name]
+            record.update(worker_lookup=state, probe_worker_sha256=digest)
+            if "error_type" in observation:
+                record["import_error_type"] = observation["error_type"]
+            print(json.dumps(record, ensure_ascii=False))
 
 
 if __name__ == "__main__":

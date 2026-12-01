@@ -13,7 +13,7 @@ PATH = "gsuid_core/utils/database/base_models.py"
 DIGEST = "b8f734e4c17f67a58f7ca02ac6ff9d3a8eba6b886701905303e74be0211daba2"
 ACCOUNT_PATH = "gsuid_core/utils/database/models.py"
 ACCOUNT_DIGEST = "83a2f078e6373106b62519c48b958e937d13dc956a42f08405b088dbcecbcb4a"
-CLASSES = ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache")
+CLASSES = ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push")
 PRELUDE = '''"""Native SQLModel classes from Genshin-bots/gsuid_core, commit
 96cd7353be3100ff982bccc33e554961837c778e. Source gsuid_core/utils/database/base_models.py.
 GPL-3.0, see licenses/gsuid_core-COPYING.txt. Session and driver supplied by Loader.
@@ -34,6 +34,7 @@ T_BaseIDModel = TypeVar("T_BaseIDModel", bound="BaseIDModel")
 T_User = TypeVar("T_User", bound="User")
 T_Bind = TypeVar("T_Bind", bound="Bind")
 T_Cache = TypeVar("T_Cache", bound="Cache")
+T_Push = TypeVar("T_Push", bound="Push")
 _UPSERT_CHUNK = 400
 _db_type = "sqlite"
 '''

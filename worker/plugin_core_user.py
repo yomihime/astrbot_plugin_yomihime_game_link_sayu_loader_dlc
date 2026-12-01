@@ -5,9 +5,9 @@ SQLModel fields follow gsuid_core/utils/database/models.py at
 """
 
 from sqlalchemy import Index, UniqueConstraint
-from sqlmodel import Field
+from sqlmodel import Field, col, select
 
-from plugin_orm import with_session
+from plugin_orm import with_read_session, with_session
 from plugin_orm_models import BaseBotIDModel
 from plugin_user_language import require_owner
 
@@ -25,6 +25,45 @@ class CoreUser(BaseBotIDModel, table=True):
     user_name: str | None = Field(default="1", title="用户名")
     user_icon: str | None = Field(default="1", title="用户头像")
     language: str | None = Field(default=None, title="用户语言")
+
+    @classmethod
+    async def get_group_ids_for_user(cls, user_id, bot_id="", cap=50):
+        if not user_id:
+            return []
+        owner = require_owner(user_id, bot_id or None)
+        if cap <= 0:
+            return []
+        return await cls._read_groups(user_id, owner.adapter, cap)
+
+    @classmethod
+    @with_read_session
+    async def _read_groups(cls, session, user_id, bot_id, cap):
+        require_owner(user_id, bot_id)
+        query = select(col(cls.group_id)).where(cls.user_id == user_id, cls.bot_id == bot_id)
+        rows = (await session.execute(query.distinct().limit(cap))).all()
+        return [gid.strip() for (gid,) in rows if isinstance(gid, str) and gid.strip()]
+
+    @classmethod
+    async def get_names_by_ids(cls, user_ids, bot_id=None):
+        user_ids = tuple(user_ids or ())
+        if not user_ids:
+            return {}
+        # The native batch may query multiple users. This delivery only owns one.
+        owner = require_owner(user_ids[0], bot_id or None)
+        for user_id in user_ids[1:]:
+            require_owner(user_id, bot_id or None)
+        return await cls._read_name(owner.actor, owner.adapter)
+
+    @classmethod
+    @with_read_session
+    async def _read_name(cls, session, user_id, bot_id):
+        require_owner(user_id, bot_id)
+        query = select(col(cls.user_name)).where(cls.user_id == user_id, cls.bot_id == bot_id)
+        for (name,) in (await session.execute(query)).all():
+            text = str(name or "").strip()
+            if text and text != "1":
+                return {str(user_id): text}
+        return {}
 
     @classmethod
     async def get_user_lang(cls, user_id, bot_id=None):

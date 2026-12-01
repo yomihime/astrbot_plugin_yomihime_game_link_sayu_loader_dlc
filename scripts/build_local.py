@@ -66,6 +66,16 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
     if digest(endpoint_source) != MYS_API_SHA256:
         raise ValueError("pinned native endpoint declarations differ")
     files[MYS_API_PATH] = endpoint_source
+    # Only pinned declarative defaults are executed when publishing the built-in
+    # config objects. Normalize checkout line endings as for the endpoint table.
+    templates = sorted(name for name in files if name.startswith("plugin_setting_templates/"))
+    for name in templates:
+        files[name] = files[name].replace(b"\r\n", b"\n")
+    template_identity = b"".join(
+        name.split("/")[-1].encode() + b"\0" + files[name] for name in templates
+    )
+    if digest(template_identity) != "55f5f72fbf96d975f484614e99162ce2019cca232bc0385389cfc24b90acd218":
+        raise ValueError("pinned plugin setting declarations differ")
     files["anonymous_sources.py"] = (
         ROOT / "packages/sayu_loader/sayu/anonymous_sources.py"
     ).read_bytes()

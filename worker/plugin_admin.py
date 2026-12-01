@@ -35,9 +35,9 @@ def install_admin(package, source, plugin):
                 self._registered.update((cls, None) for cls in admin_cls if cls)
             return admin_cls[0]
 
-    package("gsuid_core.webconsole")
+    webconsole = package("gsuid_core.webconsole")
     module = package("gsuid_core.webconsole.mount_app")
     module.PageSchema = PageSchema
     module.GsAdminModel = GsAdminModel
     module.Site = Site
-    module.site = Site()
+    webconsole.site = module.site = Site()

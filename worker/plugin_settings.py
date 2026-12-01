@@ -7,11 +7,13 @@ licenses/gsuid_core-COPYING.txt. Only plugin-owned configuration is registered.
 
 from copy import deepcopy
 from datetime import date
+from importlib import import_module
 import hashlib
 import os
 from pathlib import Path, PureWindowsPath
 import pkgutil
 import shutil
+import sys
 import tempfile
 from threading import RLock
 from types import MappingProxyType
@@ -20,7 +22,7 @@ from typing import get_args
 import msgspec
 import plugin_config_models as schema
 from port_errors import Unsupported
-from service_settings import _grant
+from service_settings import _grant, management_scope
 from worker_storage import publish_new_config as _publish_new
 
 SCHEMA_SHA256 = "861bf9f73e650482f968a3e5343140a3dcd199c84572cd0b6883326ef676e833"
@@ -517,7 +519,7 @@ def install_settings(package, data_root, plugin):
         or hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest() != SCHEMA_SHA256
     ):
         raise RuntimeError("fixed GsCore configuration schema checksum mismatch")
-    package("gsuid_core.utils.plugins_config")
+    namespace = package("gsuid_core.utils.plugins_config", Path(__file__).parent / "plugin_setting_templates")
     models = package("gsuid_core.utils.plugins_config.models")
     vars(models).update(MODELS)
     module = package("gsuid_core.utils.plugins_config.gs_config")
@@ -526,3 +528,40 @@ def install_settings(package, data_root, plugin):
     module.ConfigSetManager = configuration_manager_type(data_root, module.StringConfig)
     module.all_config_list = MappingProxyType(registry)
     module.reconcile_config = reconcile_config
+    install_builtin_configs(namespace, module)
+
+
+def install_builtin_configs(namespace, module):
+    # Declarative schemas from GsCore 96cd7353, distributed under GPL-3.0.
+    # File operations stay in this profile's translated RES and CONFIGS_PATH.
+    from gsuid_core.data_store import CONFIGS_PATH, RES
+
+    definitions = (
+        ("core_plugins_config", "GsCore", "config_default", "CONIFG_DEFAULT", "core_config"),
+        ("pic_upload_config", "GsCore图片上传", "pic_server_config", "PIC_UPLOAD_CONIFG", "pic_upload_config"),
+        ("send_pic_config", "GsCore发送图片", "send_pic_config", "SEND_PIC_CONIFG", "send_pic_config"),
+        ("log_config", "GsCore日志配置", "log_config", "LOG_CONFIG", "log_config"),
+        ("pic_gen_config", "GsCore图片生成", "pic_gen_config", "PIC_GEN_CONIFG", "pic_gen_config"),
+        ("sp_config", "GsCore杂项配置", "sp_config", "SP_CONIFG", "sp_config"),
+        ("database_config", "GsCore数据库配置", "database_config", "DATABASE_CONIFG", "database_config"),
+        ("message_cache_config", "GsCore消息缓存", "message_cache_config", "MESSAGE_CACHE_CONIFG", "message_cache_config"),
+        ("status_config", "GsCore状态配置", "status_config", "STATUS_CONIFG", "status_config"),
+        ("pass_config", "GsCore验证配置", "pass_config", "PASS_CONIFG_DEFAULT", "pass_config"),
+        ("bm_config", "GsCore按钮和MD配置", "buttons_and_markdown_config", "BM_CONIFG_DEFAULT", "bm_config"),
+    )
+    with management_scope(writable=True):
+        for attr, title, source, export, filename in definitions:
+            name = f"{namespace.__name__}.{source}"
+            # Status defaults are evaluated against this generation's data root.
+            sys.modules.pop(name, None)
+            template = getattr(import_module(name), export)
+            setattr(module, export, template)
+            final = CONFIGS_PATH / (filename + ".json")
+            paths = final if attr in {"pass_config", "bm_config"} else [RES / final.name, final]
+            config = module.StringConfig(title, paths, template)
+            config.plugin_name = None
+            setattr(module, attr, config)
+        module.pass_config.migrate_from(module.core_plugins_config)
+        module.pic_upload_config.migrate_from(module.core_plugins_config)
+        module.bm_config.migrate_from([module.core_plugins_config, module.sp_config])
+        module.sp_config.migrate_from(module.core_plugins_config)
