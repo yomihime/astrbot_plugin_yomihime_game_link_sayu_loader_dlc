@@ -320,6 +320,8 @@ def proof_index():
             "utils.database.base_models.BaseIDModel.select_rows",
             "utils.database.base_models.BaseIDModel.data_exist",
             "utils.database.base_models.BaseIDModel.full_insert_data",
+            "utils.database.base_models.BaseIDModel.update_data_by_data",
+            "utils.database.base_models.BaseIDModel.delete_row",
             "utils.database.base_models.BaseModel.insert_data",
             "utils.database.base_models.BaseModel.delete_data",
             "utils.database.base_models.BaseModel.select_data_list",

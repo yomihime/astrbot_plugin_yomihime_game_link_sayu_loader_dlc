@@ -2,6 +2,7 @@
 
 import ipaddress
 import json
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 # Each key selects one complete request. No input from a chat or from the
@@ -37,6 +38,51 @@ SOURCES = {
     }
 }
 MAX_BODY = 4096
+
+
+class Dataset(NamedTuple):
+    route: str
+    source: str
+    host: str
+    path: str
+    query: tuple = ()
+    headers: tuple = ()
+
+    @property
+    def url(self):
+        suffix = "?" + urlencode(self.query) if self.query else ""
+        return f"https://{self.host}{self.path}{suffix}"
+
+
+# Paths, authentication-free queries and header values are constants from
+# the pinned readers. No chat input, cookie or user ID is interpolated.
+_WAVES = ("sayuww", "sayu_waves_stats", "wh.loping151.site")
+_TEYVAT = ("sayugs", "sayu_teyvat", "api.lelaer.com")
+_JSON = (("content-type", "application/json"),)
+_TEYVAT_AGENT = (("user-agent", "GenshinUID & GsCore"),)
+DATASETS = {
+    "tower": Dataset(*_WAVES, "/api/waves/abyss/appear_rate", headers=_JSON),
+    "slash": Dataset(*_WAVES, "/api/waves/slash/appear_rate", headers=_JSON),
+    "pool": Dataset(*_WAVES, "/api/waves/pool/list", headers=_JSON),
+    "hold": Dataset(*_WAVES, "/api/waves/hold/rates"),
+    "matrix": Dataset(*_WAVES, "/api/waves/matrix/appear_rate", (("char_id", "0"),), _JSON),
+    "abyss": Dataset(
+        *_TEYVAT, "/ys/getAbyssRank.php", (("star", "all"), ("role", "all")), _TEYVAT_AGENT
+    ),
+    "rerun": Dataset(*_TEYVAT, "/ys/getRerunList.php", headers=_TEYVAT_AGENT),
+}
+DATASET_SOURCES = frozenset(item.source for item in DATASETS.values())
+DATASET_BODY_LIMIT = 1024 * 1024
+
+
+def dataset_command(route, context):
+    return (
+        context is not None
+        and context.module_id == f"sayu_loader/{route}"
+        and context.capability_id in ("query", "direct")
+        and context.origin == "command"
+        and context.parent_id is None
+    )
 
 
 def target(spec):

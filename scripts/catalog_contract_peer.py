@@ -21,9 +21,8 @@ LOCAL_COMMAND = "gs北斗用什么"
 
 
 @asynccontextmanager
-async def peer(folder):
+async def peer(folder, *, host=HOST, dataset_reply=None):
     observed = []
-    host = HOST
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
     now = datetime.now(UTC)
@@ -75,6 +74,10 @@ async def peer(folder):
             "status": 400,
         }
         observed.append(request)
+        if dataset_reply is not None:
+            if r.method != "GET" or r.host != host or body or credentials:
+                raise web.HTTPBadRequest()
+            return dataset_reply(r, request)
         if (
             r.method != "GET"
             or r.host != host

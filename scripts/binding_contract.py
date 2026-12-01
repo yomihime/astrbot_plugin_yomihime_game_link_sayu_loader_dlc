@@ -275,6 +275,17 @@ async def binding_fields_probe(mode, phase, model):
         assert (await model.base_select_data(**query)).id == rows[0].id
         assert await model.data_exist(**query, id=rows[1].id)
         assert not await model.data_exist(**query, id=rows[2].id)
+        owner = {"user_id": duplicate, "bot_id": adapter}
+        if phase == "write":
+            assert await model.update_data_by_data(query, {"sr_uid": "0088"}) == 0
+            second = {**owner, "id": rows[1].id}
+            absent = {**owner, "uid": "absent"}
+            assert await model.update_data_by_data(second, {"sr_uid": None}) == 0
+            assert await model.update_data_by_data(absent, {"sr_uid": "0089"}) == 0
+            assert await model.update_data_by_data(query, {}) == -1
+            assert await model.update_data_by_data({**owner, "sr_uid": None}, {"wd_uid": "0090"}) == 0
+        projected = [(r.sr_uid, r.wd_uid) for r in await model.select_rows(**owner)]
+        assert projected == [("0088", None), (None, "0090"), (None, "0090")]
         if phase == "reopen":
             # A matching account ID on the last row takes precedence over uid.
             assert await model.insert_data(duplicate, adapter, mys_id="0013", uid="0099") == 0
@@ -291,7 +302,15 @@ async def binding_fields_probe(mode, phase, model):
             assert [(r.id, r.uid, r.mys_id) for r in post] == [
                 (r.id, "0099_0098", "0013") for r in rows
             ]
-    return saved, inventory
+            assert await model.delete_row(**owner, id=post[0].id) == 1
+            assert await model.delete_row(**owner, id=post[0].id) == 0
+            survivors = await model.select_data_list(duplicate, adapter)
+            assert [r.model_dump() for r in survivors] == [r.model_dump() for r in post[1:]]
+            assert (await model.select_data(duplicate, adapter)).id == post[1].id
+            assert await model.delete_row(**owner, mys_id="0013") == 1
+            assert await model.delete_row(**owner) == 0
+            assert not await model.select_data_list(duplicate, adapter)
+    return saved, inventory, projected
 
 
 async def binding_edges_probe(mode, phase, model):
@@ -391,7 +410,9 @@ async def binding_storage_probe(runtime, model):
         model.batch_insert_data([model(user_id=ACTOR, bot_id=BOT)]),
         model.get_distinct_list(model.uid),
         model.update_data_by_uid_without_bot_id(snapshot["uid"], group_id="overwritten"),
-        model.delete_row(user_id=ACTOR, bot_id=BOT),
+        model.delete_row(user_id=ACTOR),
+        model.delete_row(bot_id=BOT),
+        model.update_data_by_data({"user_id": ACTOR}, {"uid": "0001"}),
         model.get_all_data(),
     ):
         try:
@@ -548,9 +569,11 @@ async def probe(mode, phase, worker):
     result["binding_list_rows"], result["list_without_adapter"] = await binding_list_probe(
         mode, phase, GsBind
     )
-    result["binding_fields"], result["binding_cardinality"] = await binding_fields_probe(
-        mode, phase, GsBind
-    )
+    (
+        result["binding_fields"],
+        result["binding_cardinality"],
+        result["conditional_update"],
+    ) = await binding_fields_probe(mode, phase, GsBind)
     result["binding_edges"] = await binding_edges_probe(mode, phase, GsBind)
     return result
 

@@ -238,6 +238,14 @@
           "max_redirects": 0
         },
         {
+          "source_id": "sayu_teyvat",
+          "host": "api.lelaer.com",
+          "timeout_seconds": 4,
+          "requests_per_minute": 12,
+          "requests_per_hour": 120,
+          "max_redirects": 0
+        },
+        {
           "source_id": "sayu_minigg",
           "host": "info.minigg.cn",
           "timeout_seconds": 2,
@@ -257,6 +265,14 @@
         "default_name": "XutheringWavesUID"
       },
       "sources": [
+        {
+          "source_id": "sayu_waves_stats",
+          "host": "wh.loping151.site",
+          "timeout_seconds": 4,
+          "requests_per_minute": 12,
+          "requests_per_hour": 120,
+          "max_redirects": 0
+        },
         {
           "source_id": "sayu_kuro_ip",
           "host": "event.kurobbs.com",

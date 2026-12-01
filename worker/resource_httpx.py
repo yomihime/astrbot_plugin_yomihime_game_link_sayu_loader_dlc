@@ -44,10 +44,15 @@ def static_httpx(profile, reader):
     )
 
     reads = {}
+    datasets = {}
     if getattr(profile, "MODULE_ROUTE", None):
-        from anonymous_sources import SOURCES, target
+        from anonymous_sources import DATASETS, SOURCES, target
 
         reads = {target(spec): source for source, spec in SOURCES.get(profile.MODULE_ROUTE, {}).items()}
+        datasets = {
+            spec.url: (selector, spec)
+            for selector, spec in DATASETS.items() if spec.route == profile.MODULE_ROUTE
+        }
     original = httpx.AsyncClient
     # Use the pinned client's own default headers, including its installed codecs.
     # An explicitly supplied transport keeps this unconnected client pool-free.
@@ -128,11 +133,13 @@ def static_httpx(profile, reader):
 
         async def handle_async_request(self, request):
             url = str(request.url)
+            dataset = datasets.get(url)
             if (
                 self.blocked
                 or request.method != "GET"
                 or (
                     url not in reads
+                    and dataset is None
                     and url not in objects
                     and url not in profile.STATIC_RESOURCE_URLS
                     and url not in getattr(profile, "PUBLISHED_IMAGE_DIGESTS", {})
@@ -143,6 +150,8 @@ def static_httpx(profile, reader):
                 raise Unsupported("HTTP request is outside the static resource profile")
             expected = httpx.Headers(defaults)
             expected["host"] = request.url.host
+            if dataset:
+                expected.update(dataset[1].headers)
             if request.headers != expected:
                 raise Unsupported("only anonymous default HTTP headers are supported")
             try:
@@ -151,6 +160,11 @@ def static_httpx(profile, reader):
                 raise Unsupported("streamed resource requests are unavailable") from exc
             if body:
                 raise Unsupported("resource GET must not contain a body")
+            if dataset:
+                from anonymous_http import get_dataset
+
+                status, content = await get_dataset(*dataset, request.extensions.get("timeout", {}))
+                return httpx.Response(status, content=content)
             if url in reads:
                 # This marked request never enters the static asset broker.
                 from anonymous_http import get

@@ -150,13 +150,26 @@ def _checked_fields(data):
     return {field: data[field] for field in _FIELDS if field in data}
 
 
-def _update_rows(db, owner_key, fields):
+def _where(owner_key, filters=None, *, mys_id="mys_id"):
+    conditions = ["user_id=?", "bot_id=?"]
+    params = list(owner_key)
+    for field, value in (filters or {}).items():
+        if field not in (*_FIELDS, "id"):
+            raise NotImplementedError("unsupported binding query fields")
+        column = {"id": "rowid", "mys_id": mys_id}.get(field, field)
+        conditions.append(f"{column} IS ?")
+        params.append(value)
+    return " AND ".join(conditions), params
+
+
+def _update_rows(db, owner_key, fields, filters=None):
     from sqlalchemy.exc import OperationalError
 
     assignments = ", ".join(f"{field}=?" for field in fields)
-    params = (*fields.values(), *owner_key)
+    predicate, matches = _where(owner_key, filters)
+    params = (*fields.values(), *matches)
     for table in _tables(db):
-        statement = f"UPDATE {table} SET {assignments} WHERE user_id=? AND bot_id=?"
+        statement = f"UPDATE {table} SET {assignments} WHERE {predicate}"
         try:
             db.execute(statement, params)
         except sqlite3.OperationalError as exc:
@@ -269,28 +282,19 @@ class GsBind:
             bot_id = owner.adapter
         account = filters is not None or bool(owner and owner.account_records)
         with _transaction(cls, user_id, bot_id, account=account) as db:
-            if filters and filters.keys() - {*_FIELDS, "id"}:
-                raise NotImplementedError("unsupported binding query fields")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(bindings)")}
-            if not columns:
-                return []
             # Legacy rows predate the nullable account column. A lookup has the
             # same result before the first account write migrates this database.
             mys_id = "mys_id" if account and "mys_id" in columns else "NULL"
-            where = ["user_id=?", "bot_id=?"]
-            params = [user_id, bot_id]
-            if filters:
-                for field in (*_FIELDS, "id"):
-                    if field in filters:
-                        column = {"id": "rowid", "mys_id": mys_id}.get(field, field)
-                        where.append(f"{column} IS ?")
-                        params.append(filters[field])
+            predicate, params = _where((user_id, bot_id), filters, mys_id=mys_id)
+            if not columns:
+                return []
             rows = []
             for table in _tables(db):
                 cursor = db.execute(
                     "SELECT rowid AS id, user_id, bot_id, group_id, uid, sr_uid, bb_uid, "
                     f"bbb_uid, zzz_uid, wd_uid, {mys_id} AS mys_id FROM {table} "
-                    f"WHERE {' AND '.join(where)} ORDER BY rowid", params
+                    f"WHERE {predicate} ORDER BY rowid", params
                 )
                 for row in cursor:
                     rows.append(cls._from_storage(dict(row)))
@@ -311,6 +315,60 @@ class GsBind:
     @classmethod
     async def data_exist(cls, **filters):
         return (await cls.base_select_data(**filters)) is not None
+
+    @classmethod
+    async def update_data_by_data(cls, select_data, update_data):
+        filters = dict(select_data)
+        owner_key = (filters.pop("user_id", None), filters.pop("bot_id", None))
+        fields = _checked_fields(update_data)
+        with _transaction(cls, *owner_key, write=bool(fields), account=True) as db:
+            if not fields:
+                _where(owner_key, filters)
+                return -1
+            if "group_id" in fields and not _current.get().writable:
+                raise NotImplementedError("account fields do not grant group association writes")
+            _update_rows(db, owner_key, fields, filters)
+            return 0
+
+    @classmethod
+    async def delete_row(cls, *, user_id=None, bot_id=None, **filters):
+        owner_key = (user_id, bot_id)
+        with _transaction(cls, *owner_key, write=True, account=True) as db:
+            predicate, params = _where(owner_key, filters)
+            tables = _tables(db)
+            if not _current.get().writable:
+                for table in tables:
+                    if db.execute(
+                        f"SELECT 1 FROM {table} WHERE {predicate} AND group_id <> '' LIMIT 1",
+                        params,
+                    ).fetchone():
+                        raise NotImplementedError("account fields do not grant group association writes")
+            primary = db.execute(
+                f"SELECT rowid FROM bindings WHERE {predicate}", params
+            ).fetchone()
+            deleted = 0
+            successor = None
+            if "binding_extra" in tables:
+                deleted = db.execute(f"DELETE FROM binding_extra WHERE {predicate}", params).rowcount
+                if primary:
+                    successor = db.execute(
+                        "SELECT * FROM binding_extra WHERE user_id=? AND bot_id=? ORDER BY id LIMIT 1",
+                        owner_key,
+                    ).fetchone()
+            if primary:
+                if successor is None:
+                    db.execute("DELETE FROM bindings WHERE rowid=?", (primary[0],))
+                else:
+                    # Older workers only see the primary table. Move the next surviving row
+                    # there atomically, preserving both its public ID and the old reader's view.
+                    columns = ",".join(f"{field}=?" for field in _FIELDS)
+                    values = tuple(successor[field] for field in _FIELDS)
+                    db.execute(
+                        f"UPDATE bindings SET rowid=?,{columns} WHERE rowid=?",
+                        (successor["id"], *values, primary[0]),
+                    )
+                    db.execute("DELETE FROM binding_extra WHERE id=?", (successor["id"],))
+            return int(bool(primary or deleted))
 
     @classmethod
     async def insert_data(cls, user_id, bot_id, **data):

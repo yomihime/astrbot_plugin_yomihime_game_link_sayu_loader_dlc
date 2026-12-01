@@ -1,9 +1,12 @@
-"""Compare real GenshinUID catalog callbacks on pinned gsuid_core and a packaged DLC.
+"""Compare original public-data callbacks on pinned gsuid_core and a packaged DLC.
 
 Use the locked reference interpreter for `native` and the supplied Core checkout's
 environment for `core`. Optional --scripts identifies this DLC's scripts directory
-when running this file from a separate verification checkout. The peer uses only
-a fresh certificate, synthetic weapon stats and a server bound to loopback.
+when running this file from a separate verification checkout. Both modes accept
+`--dataset matrix|rerun` and `--source-status 200|503`. Start each comparison
+in a fresh profile to avoid the original response cache. With no dataset selected,
+the original MiniGG weapon and local fallback checks run. All peers use ephemeral
+certificates, synthetic public data and a server bound to loopback.
 """
 
 import argparse
@@ -28,7 +31,7 @@ sys.path.insert(0, str(HERE))
 from catalog_contract_peer import CASES, HOST, LOCAL_COMMAND, peer  # noqa: E402
 
 
-async def check_core(args, work):
+async def check_core(args, work, dataset=None):
     sys.path.insert(0, str(args.core))
     import tests
     import yomihime_game_link_sdk as sdk
@@ -69,14 +72,18 @@ async def check_core(args, work):
     sys.modules["sayu_loader._api_v2"] = sdk
     from sayu_loader.sayu import module as loader
 
-    binding = loader.WORKERS["genshin"]
+    key = dataset.profile if dataset else "genshin"
+    route_name = {"genshin": "sayugs", "waves": "sayuww"}[key]
+    binding = loader.WORKERS[key]
     for filename, digest in (binding[1:3], binding[3:5]):
         assert sha256(Path(filename).read_bytes()).hexdigest() == digest
-    loader.WORKERS["genshin"] = (*binding[:-1], str(work / "profile"))
-    owner = "sayu_loader/sayugs"
+    loader.WORKERS[key] = (*binding[:-1], str(work / "profile"))
+    if dataset:
+        dataset.prepare(work / "profile/resources")
+    owner = "sayu_loader/" + route_name
     extension = work / "extensions/sayu_loader"
     extension.mkdir(parents=True)
-    (spec,) = (m for m in manifest["modules"] if m["route"] == "sayugs")
+    (spec,) = (m for m in manifest["modules"] if m["route"] == route_name)
     manifest["modules"] = [spec]
     manifest["module_order"] = [spec["module_id"]]
     spec["factory_entry"] = "catalog_module:Factory"
@@ -84,7 +91,7 @@ async def check_core(args, work):
     parse_manifest(manifest_raw)
     (extension / "yomihime.manifest.json").write_bytes(manifest_raw)
     (extension / "catalog_module.py").write_text(
-        "from sayu_loader.sayu.module import GenshinFactory as Factory\n",
+        f"from sayu_loader.sayu.module import {key.title()}Factory as Factory\n",
         encoding="utf8",
     )
     spawn = asyncio.create_subprocess_exec
@@ -109,7 +116,9 @@ async def check_core(args, work):
     ingress = _AstrBotMessageIngress(object(), _MessageReceipts(), lambda *_: False)
     async with AsyncExitStack() as stack:
         stack.enter_context(patch.object(asyncio, "create_subprocess_exec", guarded))
-        journal, _, _ = await stack.enter_async_context(peer(work))
+        journal, _, _ = await stack.enter_async_context(
+            dataset.peer(work) if dataset else peer(work)
+        )
         transport = AioHttpTransport()
         stack.push_async_callback(transport.close)
         key = secrets.token_bytes(32)
@@ -159,16 +168,28 @@ async def check_core(args, work):
         finally:
             admin.end(proof)
         rows = []
+        if dataset:
+            dataset.observe_cache(stack)
         for text in (
-            *CASES,
-            "gs查武器未收录测试甲1",
-            "gs查武器天空之刃3",
-            LOCAL_COMMAND,
+            dataset.commands
+            if dataset
+            else (
+                *CASES,
+                "gs查武器未收录测试甲1",
+                "gs查武器天空之刃3",
+                LOCAL_COMMAND,
+            )
         ):
-            route = "query" if text == CASES[1] else "direct"
+            route = (
+                dataset.capability
+                if dataset
+                else ("query" if text == CASES[1] else "direct")
+            )
             event = _Event(
-                "GroupMessage" if route == "query" else "FriendMessage",
-                message="/ygl sayugs " + route + " " + text,
+                "GroupMessage"
+                if (not dataset and route == "query")
+                else "FriendMessage",
+                message="/ygl " + route_name + " " + route + " " + text,
             )
             event.sender = "catalog-public-fixture"
             event.conversation = (
@@ -187,6 +208,8 @@ async def check_core(args, work):
                     for b in result.document.ordered_blocks
                 ]
             )
+            if dataset and result.document:
+                blocks = dataset.document_parts(result.document)
             rows.append(
                 dict(
                     input=text,
@@ -206,11 +229,11 @@ async def check_core(args, work):
     )
 
 
-async def run_native(args, work):
+async def run_native(args, work, dataset=None):
     from upstream_account_contract import LOCK, copy_reference, native
     from native_contract import REFERENCE_COMMIT
 
-    spec = LOCK["genshin"]
+    spec = LOCK[dataset.profile if dataset else "genshin"]
     evidence = copy_reference(args.reference, work)
     archive = args.snapshot
     assert sha256(archive.read_bytes()).hexdigest() == spec["snapshot_sha256"]
@@ -218,17 +241,22 @@ async def run_native(args, work):
         z.extractall(work / "gsuid_core/plugins")
     libraries = args.libraries
     state = dict(phase="start", logged_errors=[], finished=[])
-    async with peer(work) as (journal, port, cert):
+    if dataset:
+        dataset.prepare(work / "data")
+    async with dataset.peer(work) if dataset else peer(work) as (journal, port, cert):
         # Production httpx/anyio still constructs the request, Host, SNI and TLS handshake.
         # Only the test resolver and the final TCP address are local. All other connections are refused.
         from httpcore2._backends.auto import AutoBackend
+        from httpcore._backends.auto import AutoBackend as HttpcoreBackend
 
-        tcp = AutoBackend.connect_tcp
+        tcp = {b: b.connect_tcp for b in (AutoBackend, HttpcoreBackend)}
 
         async def dial(backend, host, port=None, **kwargs):
-            if (host, port) != (HOST, 443):
+            if (host, port) != (dataset.host if dataset else HOST, 443):
                 raise OSError("isolated test origin")
-            return await tcp(backend, host="127.0.0.1", port=test_port, **kwargs)
+            return await tcp[type(backend)](
+                backend, host="127.0.0.1", port=test_port, **kwargs
+            )
 
         test_port = port
 
@@ -251,20 +279,34 @@ async def run_native(args, work):
         sys.addaudithook(guard)
         with (
             patch.object(AutoBackend, "connect_tcp", dial),
+            patch.object(HttpcoreBackend, "connect_tcp", dial),
             patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)}),
         ):
+            if dataset:
+                import upstream_account_contract as capture
+
+                capture.compact = dataset.native_capture(capture.compact)
             async with native(work, spec["package"], libraries, state) as (
                 dispatch,
                 handlers,
             ):
                 assert any(
-                    h.endswith("genshinuid_wikitext.send_weapon") for h in handlers
+                    h.endswith(
+                        dataset.handler
+                        if dataset
+                        else "genshinuid_wikitext.send_weapon"
+                    )
+                    for h in handlers
                 )
                 rows = []
-                for i, text in enumerate((*CASES, LOCAL_COMMAND), 1):
+                commands = dataset.commands if dataset else (*CASES, LOCAL_COMMAND)
+                for i, text in enumerate(commands, 1):
                     start = len(journal)
                     parts = await dispatch("catalog-fixture", text, i, "local")
                     rows.append(dict(input=text, parts=parts, wire=journal[start:]))
+                    if dataset:
+                        dataset.check_wire(journal[start:])
+                        continue
                     assert parts and bool(journal[start:]) == (text != LOCAL_COMMAND), (
                         "incomplete native callback"
                     )
@@ -330,7 +372,7 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     native = modes.add_parser(
-        "native", help="Run both original weapon queries and local equipment control"
+        "native", help="Run the upstream callbacks against the loopback source"
     )
     native.add_argument(
         "--reference",
@@ -370,6 +412,13 @@ def arguments():
     )
     for mode in (native, core):
         mode.add_argument("--scripts", type=Path, default=HERE)
+        mode.add_argument("--dataset", choices=("matrix", "rerun"))
+        mode.add_argument(
+            "--evidence-dir",
+            type=Path,
+            help="Optional crops from the synthetic resource documents",
+        )
+        mode.add_argument("--source-status", choices=(200, 503), type=int, default=200)
         mode.add_argument(
             "--work-root", type=Path, help="Optional parent for disposable directories"
         )
@@ -384,6 +433,13 @@ def arguments():
 def main():
     args = arguments()
     sys.path.insert(0, str(args.scripts))
+    from catalog_dataset_cases import DatasetCase
+
+    dataset = (
+        DatasetCase(args.dataset, args.source_status, args.evidence_dir)
+        if args.dataset
+        else None
+    )
     if args.mode == "native" and args.child_dir:
         if sys.platform == "win32":
             asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -417,7 +473,7 @@ def main():
         os.environ.clear()
         os.environ.update(env, NO_PROXY="*")
         os.chdir(work)
-        result = asyncio.run(run_native(args, work))
+        result = asyncio.run(run_native(args, work, dataset))
     else:
         with tempfile.TemporaryDirectory(
             dir=args.work_root, prefix="catalog-contract-"
@@ -439,8 +495,12 @@ def main():
                     check=True,
                 )
                 return
-            result = asyncio.run(check_core(args, Path(tmp)))
-            compare(result, json.loads(args.native.read_bytes()), args)
+            result = asyncio.run(check_core(args, Path(tmp), dataset))
+            original = json.loads(args.native.read_bytes())
+            if dataset:
+                dataset.compare(result, original)
+            else:
+                compare(result, original, args)
     args.output.write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8"
     )

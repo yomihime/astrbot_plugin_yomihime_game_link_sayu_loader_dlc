@@ -4,6 +4,8 @@
 
 ## 如何核查范围
 
+`GsBind.update_data_by_data` 与 `GsBind.delete_row` 接受当前私聊调用人的 `user_id`、`bot_id` 和绑定字段条件，包括主键及空值。更新空字段集返回 -1，有字段时即使没有匹配行也返回 0。删除按是否命中返回 1 或 0。删除首行时，下一条绑定保留其原有 ID，回退旧版的读取器也能看到它。涉及群关联的写入另需相应权限。双端对照使用 `scripts/binding_contract.py` 的独立数据库写入和进程重开阶段。
+
 候选 33 把绑定查询改为 SQLite 只读事务。另一连接正在写绑定时，原版原神的 UID 查询与星铁使用的公共查询在两端都读到上一次提交的值。回滚后仍是旧值，提交后读到新值。旧库缺少的 `mys_id` 列按空值读取，首次获准写入才迁移。对照脚本为 `scripts/binding_snapshot_contract.py`。
 
 插件可以从 `gsuid_core.utils.api.mys_api` 取得原生风格的 `_MysApi` 子类、单例和当前 profile 的配置对象。账号级角色卡经过可覆写的 `simple_mys_req_by_region`，明确指定 `game_name="account"` 时可以传 Cookie 参数或 Cookie 头。两者均提供时以参数为准。受信宿主仍须核对目的地、账号、凭据摘要和授权。底层返回完整响应，高层 `get_mihoyo_bbs_info` 提取角色列表。省略游戏类型会选择另一种设备身份，当前账号级授权拒绝这类请求。

@@ -269,7 +269,7 @@ class Module:
                     if scope.invocation is not context:
                         raise ygl.AccessDenied()
                     nonce = os.urandom(16).hex()
-                    reads = AnonymousReads(route, nonce, scope.http)
+                    reads = AnonymousReads(route, nonce, scope.http, context)
                     request["anonymous_invocation"] = nonce
                 encoded = (
                     json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n"

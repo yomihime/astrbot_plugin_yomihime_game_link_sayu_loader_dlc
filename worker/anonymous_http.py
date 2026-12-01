@@ -12,13 +12,17 @@ import sys
 from port_errors import Unsupported
 
 
-class CatalogSourceError(RuntimeError):
+class PublicSourceError(RuntimeError):
     """The SDK withheld the response body. Keep its sanitized status and cause."""
 
     def __init__(self, code, status):
         self.code = code
         self.status_code = status
-        super().__init__(f"catalog source failed ({code}, HTTP {status})")
+        super().__init__(f"public source failed ({code}, HTTP {status})")
+
+
+class CatalogSourceError(PublicSourceError):
+    """Status-only MiniGG failure raised to catalog readers."""
 
 
 _active = ContextVar("anonymous_read_invocation", default=None)
@@ -49,7 +53,25 @@ async def get_catalog(selector):
     return await _exchange(SOURCE, {"total": 1.3}, {"selector": selector}, MAX_BODY)
 
 
-async def _exchange(source, timeout, fields, max_body):
+async def get_dataset(selector, spec, timeout):
+    from anonymous_sources import DATASET_BODY_LIMIT
+    from httpx import RequestError, TimeoutException
+
+    try:
+        return await _exchange(
+            spec.source, timeout, {"selector": selector}, DATASET_BODY_LIMIT, PublicSourceError
+        )
+    except PublicSourceError as exc:
+        # Core keeps the upstream's error body private. HTTP-aware readers
+        # still see its actual status. No JSON success/error is manufactured.
+        if exc.code == "upstream_error" and exc.status_code is not None and 400 <= exc.status_code <= 599:
+            return exc.status_code, b""
+        if exc.code == "timeout":
+            raise TimeoutException("public dataset timeout") from None
+        raise RequestError("public dataset unavailable") from None
+
+
+async def _exchange(source, timeout, fields, max_body, error_type=CatalogSourceError):
 
     lease = _active.get()
     if lease is None or lease[0] is not asyncio.current_task():
@@ -103,7 +125,7 @@ async def _exchange(source, timeout, fields, max_body):
                     type(status) is not int or not 100 <= status <= 599
                 )):
                     raise Unsupported("invalid catalog error")
-                raise CatalogSourceError(code, status)
+                raise error_type(code, status)
             if code == "timeout":
                 raise TimeoutException("anonymous source timeout")
             # Source errors are finite, sanitized SDK codes. Do not relay server messages.

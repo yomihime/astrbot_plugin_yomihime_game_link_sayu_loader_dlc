@@ -53,10 +53,14 @@ class OfflineReads:
             m.sources for m in manifest.modules if m.module_id == "sayuww"
         )
         self.module_id = manifest.global_module_id("sayuww")
-        rules = import_module("sayu_loader.sayu.anonymous_sources").SOURCES["sayuww"]
-        assert {src.source_id: src.host for src in declarations} == {
-            key: rule[0] for key, rule in rules.items()
-        }
+        rules = import_module("sayu_loader.sayu.anonymous_sources")
+        expected = {key: rule[0] for key, rule in rules.SOURCES["sayuww"].items()}
+        # Older sealed packages contain only the three IP sources.
+        expected.update(
+            (row.source, row.host) for row in getattr(rules, "DATASETS", {}).values()
+            if row.route == "sayuww"
+        )
+        assert {src.source_id: src.host for src in declarations} == expected
         assert all(
             src.max_redirects == 0
             and src.credential_ref is None

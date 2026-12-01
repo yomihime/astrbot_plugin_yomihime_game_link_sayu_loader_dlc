@@ -71,3 +71,46 @@ class BindingSnapshotTests(unittest.IsolatedAsyncioTestCase):
         with binding_scope("owner", "adapter", False, account_records=True):
             with self.assertRaises(NotImplementedError):
                 await model.select_data("owner", "adapter")
+
+    async def test_conditional_account_edits_use_only_the_current_private_owner(self):
+        model = self.model
+        owner = {"user_id": "owner", "bot_id": "adapter"}
+        change = {"uid": "0002"}
+        with binding_scope("owner", "adapter", True, account_records=True):
+            await model.full_insert_data(**owner, uid="0001")
+            for selector in (
+                {}, {"user_id": "owner"}, {**owner, "bot_id": "other"},
+                {**owner, "user_id": "other"}, {**owner, "missing": "x"},
+            ):
+                with self.assertRaises(NotImplementedError):
+                    await model.update_data_by_data(selector, change)
+            for fields in ({"group_id": "other"}, {"id": 5}, {"user_id": "other"}):
+                with self.assertRaises(NotImplementedError):
+                    await model.update_data_by_data(owner, fields)
+            with self.assertRaises(NotImplementedError):
+                await asyncio.create_task(model.update_data_by_data(owner, change))
+            self.assertEqual((await model.select_data(**owner)).uid, "0001")
+        for private, accounts in ((True, False), (False, True)):
+            with binding_scope("owner", "adapter", private, account_records=accounts):
+                with self.assertRaises(NotImplementedError):
+                    await model.update_data_by_data(owner, change)
+
+    async def test_conditional_delete_preserves_group_authority_and_legacy_reader(self):
+        model = self.model
+        owner = dict(user_id="owner", bot_id="adapter")
+        with binding_scope("owner", "adapter", True, account_records=True, writable=True):
+            await model.full_insert_data(**owner, uid="0001")
+            await model.full_insert_data(**owner, uid="0002", group_id="group")
+            first, second = await model.select_data_list(**owner)
+        with binding_scope("owner", "adapter", True, account_records=True):
+            for selector in (owner, {}, {**owner, "bot_id": "other"}):
+                with self.assertRaises(NotImplementedError):
+                    await model.delete_row(**selector)
+            self.assertEqual(len(await model.select_data_list(**owner)), 2)
+            self.assertEqual(await model.delete_row(**owner, id=first.id), 1)
+            self.assertEqual(await model.delete_row(**owner, id=first.id), 0)
+        with closing(sqlite3.connect(model.path)) as old_reader:
+            self.assertEqual(old_reader.execute(
+                "SELECT rowid, uid, group_id FROM bindings WHERE user_id=? AND bot_id=?",
+                ("owner", "adapter"),
+            ).fetchall(), [(second.id, "0002", "group")])
