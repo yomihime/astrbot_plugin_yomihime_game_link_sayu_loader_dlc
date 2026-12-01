@@ -180,13 +180,20 @@ def fetch(url, limit, profile, deadline=None):
     # only complete, small text/JSON error bodies from its source-literal assets.
     source_literal = url in profile.STATIC_RESOURCE_URLS
     error_policy = {"error_body_limit": 8192} if source_literal else {}
-    if getattr(profile, "SHA256_MANIFEST_DIRECTORY", None) and any(
+    hash_route = getattr(profile, "SHA256_MANIFEST_DIRECTORY", None)
+    if hash_route and any(
         url.startswith(base + "/" + profile.PACKAGE + "/")
         for base in profile.PUBLIC_BULK_MIRRORS
     ):
         # A digest set spans multiple anonymous GETs to the same public mirror.
         # DNS and the established socket peer are checked on every reuse.
         timing["reuse_connection"] = True
+        if (
+            kind == "json"
+            and 4096 <= limit <= 4 * 1024 * 1024
+            and urlsplit(url).path.rpartition("/")[0] == f"/{profile.PACKAGE}/{hash_route}"
+        ):
+            timing["gzip_metadata"] = True
     status, raw_headers, data = read_public_https(
         url,
         min(limit, ceiling),

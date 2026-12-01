@@ -493,7 +493,10 @@ class ResourceReads:
         digests = {}
         entries = 0
         with ThreadPoolExecutor(max_workers=3) as pool:
-            results = [pool.submit(load, item) for item in files.items()]
+            # The index supplies the decoded sizes. Start large shards first so
+            # smaller entries can use the other two checksum transfer lanes.
+            pending = sorted(files.items(), key=lambda item: item[1], reverse=True)
+            results = [pool.submit(load, item) for item in pending]
             try:
                 for result in results:
                     # Preserve duplicate members for conflict detection; arrays

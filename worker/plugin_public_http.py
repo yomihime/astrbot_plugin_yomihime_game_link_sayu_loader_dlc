@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import zlib
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -241,6 +242,7 @@ def read_public_https(
     error_body_limit=0,
     deadline=None,
     reuse_connection=False,
+    gzip_metadata=False,
 ):
     from resource_broker import CLIENT
 
@@ -281,7 +283,10 @@ def read_public_https(
                 connection.request(
                     "GET",
                     target.path or "/",
-                    headers={"Accept": accept, "Accept-Encoding": "identity"},
+                    headers={
+                        "Accept": accept,
+                        "Accept-Encoding": "gzip, identity" if gzip_metadata else "identity",
+                    },
                 )
                 response = connection.getresponse()
                 break
@@ -309,22 +314,39 @@ def read_public_https(
                 return response.status, [], b""
         # Do not automatically forward a request to a new URL. sget's
         # httpx transport rechecks the exact target on every redirect.
-        if response.getheader("Content-Encoding", "identity").lower() != "identity":
+        encoding = response.getheader("Content-Encoding", "identity").lower()
+        decoder = None
+        if gzip_metadata and not error_body and encoding == "gzip":
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif encoding != "identity":
             raise Unsupported("published image needs identity encoding")
         body = bytearray()
+        received = 0
         while True:
             if connection.sock is not None:
                 connection.sock.settimeout(remaining(8))
             else:
                 remaining(8)
-            chunk = response.read1(min(65536, limit + 1 - len(body)))
+            chunk = response.read1(min(65536, limit + 1 - received))
             if not chunk:
                 break
+            received += len(chunk)
+            if received > limit:
+                if error_body:
+                    return response.status, [], b""
+                raise Unsupported("published resource exceeds the transfer limit")
+            if decoder is not None:
+                try:
+                    chunk = decoder.decompress(chunk, limit + 1 - len(body))
+                except zlib.error:
+                    raise Unsupported("invalid compressed checksum manifest") from None
             body.extend(chunk)
             if len(body) > limit:
                 if error_body:
                     return response.status, [], b""
                 raise Unsupported("published image exceeds the worker limit")
+        if decoder is not None and (not decoder.eof or decoder.unused_data):
+            raise Unsupported("incomplete or trailing compressed checksum data")
         if response.length not in (None, 0):
             raise http.client.IncompleteRead(body, response.length)
         if (
