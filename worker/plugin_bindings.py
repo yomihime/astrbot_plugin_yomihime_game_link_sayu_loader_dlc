@@ -218,10 +218,6 @@ def _uid_list(model, user_id, bot_id, game_name, *, new_group=None):
             "WHERE user_id=? AND bot_id=?",
             (user_id, bot_id),
         ).fetchone()
-        if not _current.get().writable and new_group:
-            raise NotImplementedError(
-                "UID authority does not include a group association"
-            )
         # Native validates the game only when a row exists or an insert proceeds.
         column = model.get_gameid_name(game_name) if row else None
         raw = row[column] if row and column in _COLUMNS else None
@@ -235,6 +231,13 @@ def _uid_list(model, user_id, bot_id, game_name, *, new_group=None):
             if row:
                 _update_rows(db, (user_id, bot_id), {field: value})
             else:
+                # insert_uid uses the supplied group only when creating the first row.
+                if not _current.get().writable and not (
+                    new_group is None or (type(new_group) is str and new_group == "")
+                ):
+                    raise NotImplementedError(
+                        "UID authority does not include a group association"
+                    )
                 db.execute(
                     f"INSERT INTO bindings (user_id,bot_id,group_id,{field}) VALUES (?,?,?,?)",
                     (user_id, bot_id, new_group, value),

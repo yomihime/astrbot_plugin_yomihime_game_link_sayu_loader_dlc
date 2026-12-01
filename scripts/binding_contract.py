@@ -313,6 +313,50 @@ async def binding_fields_probe(mode, phase, model):
     return saved, inventory, projected
 
 
+async def uid_insert_group_probe(mode, phase, model):
+    actor, adapter = "uid-group-owner", "uid-group-adapter"
+
+    def scope(*, actor_id=actor, adapter_id=adapter, group_write=False, uid_write=True):
+        if mode == "native":
+            return nullcontext()
+        from plugin_bindings import binding_scope
+
+        return binding_scope(actor_id, adapter_id, True, writable=group_write, uid_write=uid_write)
+
+    if phase == "write":
+        with scope():
+            assert await model.insert_uid(actor, adapter, "1", "unused", lenth_limit=2) == -1
+            assert await model.insert_uid(actor, adapter, "xx", "unused") == -3
+            assert await model.select_data(actor, adapter) is None
+            if mode == "loader":
+                try:
+                    await model.insert_uid(actor, adapter, "11", "new-group")
+                except NotImplementedError:
+                    pass
+                else:
+                    raise AssertionError("a UID grant created a group association")
+                assert await model.select_data(actor, adapter) is None
+        with scope(group_write=True):
+            assert await model.insert_uid(actor, adapter, "11", "original-group") == 0
+        with scope():
+            assert await model.insert_uid(actor, adapter, "22", "unused") == 0
+            assert await model.insert_uid(actor, adapter, "22", "unused") == -2
+            assert await model.insert_uid(actor, adapter, "33", "unused", game_name="sr") == 0
+    if mode == "loader":
+        for options in ({"actor_id": "other"}, {"adapter_id": "elsewhere"}, {"uid_write": False}):
+            with scope(**options):
+                try:
+                    await model.insert_uid(actor, adapter, "44", "unused")
+                except NotImplementedError:
+                    pass
+                else:
+                    raise AssertionError("a mismatched or read-only grant changed the binding")
+    with scope():
+        row = await model.select_data(actor, adapter)
+        assert (row.uid, row.sr_uid, row.group_id) == ("11_22", "33", "original-group")
+        return [row.id, row.uid, row.sr_uid, row.group_id]
+
+
 async def binding_edges_probe(mode, phase, model):
     import sqlite3
     from sqlalchemy.exc import OperationalError
@@ -574,6 +618,7 @@ async def probe(mode, phase, worker):
         result["binding_cardinality"],
         result["conditional_update"],
     ) = await binding_fields_probe(mode, phase, GsBind)
+    result["uid_insert_group"] = await uid_insert_group_probe(mode, phase, GsBind)
     result["binding_edges"] = await binding_edges_probe(mode, phase, GsBind)
     return result
 
