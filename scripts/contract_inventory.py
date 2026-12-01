@@ -102,6 +102,19 @@ def symbols(body, prefix="", referenced=frozenset()):
                 yield from symbols(node.finalbody, prefix, referenced)
 
 
+def explicit_exports(tree):
+    """Read top-level literal __all__ declarations from the locked reference."""
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+                names = ast.literal_eval(node.value)
+                if not isinstance(names, (list, tuple)) or not all(isinstance(n, str) for n in names):
+                    raise ValueError("unexpected __all__ in pinned plugin API inventory")
+                return frozenset(names)
+    return None
+
+
 def proof_index():
     # An entry names the probe that exercises part of a symbol's surface.
     # It never promotes untested arguments or inherited APIs to verified status.
@@ -136,6 +149,14 @@ def proof_index():
         "sqlite_transaction_contract": [
             "utils.database.base_models.with_read_session",
             "utils.database.base_models.with_session",
+            "utils.database.base_models.with_session_budget",
+            "utils.database.base_models.DatabaseWriteTimeout",
+            "utils.database.base_models.sqlite_gated_write",
+            "utils.database.base_models.get_all_table_ddl",
+            "utils.database.base_models.get_simple_schema_info",
+            "utils.database.base_models.is_sqlite_backend",
+            "utils.database.write_gate.SqliteWriteGate.hold",
+            "utils.database.write_gate.WriteGateTimeout",
         ],
         "orm_contract": [
             "utils.database.base_models.Bind",
@@ -262,6 +283,11 @@ def proof_index():
         ],
         "shutdown_event_contract": ["shutdown.shutdown_event", "app_life.lifespan"],
         "sign_contract": ["utils.sign.sign.sign_in"],
+        "genshin_role_records_contract": [
+            "utils.api.mys.request.MysApi.get_info",
+            "utils.api.mys.request.MysApi.get_gcg_info",
+            "utils.api.mys.request.MysApi.get_gcg_deck",
+        ],
         "mys_bbs_contract": ["utils.api.mys.request.MysApi.get_bbs_post_detail"],
         "pool_contract": [
             "pool.to_thread",
@@ -358,6 +384,7 @@ def proof_index():
         "push_model_contract": [
             "utils.database.base_models.Push",
             "utils.database.base_models.Push.select_data_by_uid",
+            "utils.database.config_switch.set_database_value",
         ],
         "config_contract": [
             "utils.plugins_config.gs_config.StringConfig." + method
@@ -438,10 +465,11 @@ PROBE_LIMITS = {
     "shutdown_event": "Same plugin completed background work at shutdown across two native lifespans and two worker generations.",
     "sign": "Controlled external HTTP and synthetic account data. Real account actions remain untested.",
     "mys_bbs": "Compared controlled public post responses. Production service acceptance remains open.",
+    "genshin_role_records": "Original overseas Genshin handlers with synthetic enrollment, fixed role authorization and a loopback TLS publisher. A repeated index query revalidates across calls; domestic and custom devices remain open.",
     "pool": "Generation-owned thread executor. Isolated subprocess execution remains open.",
     "inbound_adapter": "Compared controlled adapter frames. Production YGL lacks trusted raw frames and role grants.",
     "user_language": "Compared bound-user language, group limits, nickname selection and translation lookup. Other users require another grant.",
-    "push_model": "Compared the original SrPush subclass, UID lookup, mutations and reopening in isolated databases. Sending or scheduling notifications is separate.",
+    "push_model": "Compared SrPush, UID lookup, mutations and reopening. With --config-switch, maps field hints to actual model writes and checks ordinary/denied owners. No notification delivery.",
     "sqlite_transaction": "Compared reads during a write, nested transactions, rollback, concurrent updates and reopening. First-savepoint rollback and cross-owner visibility differ.",
     "minigg": "Compared controlled external responses and errors. Live availability depends on the publisher.",
     "minigg_catalog": "Compared finite public catalog queries and success bodies. Core can withhold provider error bodies.",
@@ -481,6 +509,9 @@ def contract_record(symbol, kind, node, probe):
         documentation = ast.get_docstring(node)
         if documentation:
             record["native_doc_summary"] = documentation.split("\n\n", 1)[0]
+            record["docstring_has_usage_example"] = any(
+                marker in documentation for marker in ("使用范例", "使用示例", "Example:", "Examples:", ">>> ")
+            )
     if probe is None:
         record["loader_status"] = "unverified"
         record["gap"] = "No symbol-level native comparison indexed."
@@ -501,9 +532,13 @@ def main():
         "--observe-loader", type=Path, metavar="PYTHON",
         help="With --contracts, inspect the same names from inside an isolated packaged worker",
     )
+    parser.add_argument("--worker", type=Path, help="Derive the offline fixture from this sealed worker")
+    parser.add_argument("--worker-sha256", help="Expected digest of the sealed worker")
     args = parser.parse_args()
     if args.observe_loader and not args.contracts:
         parser.error("--observe-loader requires --contracts")
+    if bool(args.worker) != bool(args.worker_sha256) or (args.worker and not args.observe_loader):
+        parser.error("--worker and --worker-sha256 must be used together with --observe-loader")
     sources = files(args.reference)
     uses = consumers()
     proofs = proof_index()
@@ -518,8 +553,10 @@ def main():
         rel = path.relative_to(args.reference)
         module = ".".join(rel.with_suffix("").parts).removesuffix(".__init__")
         tree = parse(path)
+        exports = explicit_exports(tree)
         prefix = module + "."
         local_names = {name[len(prefix):] for name in referenced if name.startswith(prefix)}
+        local_names.update(exports or ())
         for name, node, kind in [("", tree, "module"), *symbols(tree.body, referenced=local_names)]:
             line = getattr(node, "lineno", 1)
             symbol = module + ("." + name if name else "")
@@ -527,6 +564,9 @@ def main():
                 record = contract_record(symbol, kind, node, proofs.get(symbol))
                 record.update(native_source=rel.as_posix(), line=line,
                               fixed_plugin_imports=sorted(uses[symbol]))
+                record["listed_in_module_all"] = None if exports is None or not name else name in exports
+                if exports is not None and not name:
+                    record["module_all"] = sorted(exports)
                 if args.observe_loader:
                     if name:
                         declarations[module].append(name)
@@ -548,13 +588,17 @@ def main():
     if args.observe_loader:
         from surface_observation import observe
 
-        digest, observations = observe(declarations, args.observe_loader)
+        digest, observations = observe(
+            declarations, args.observe_loader, worker=args.worker, expected_digest=args.worker_sha256
+        )
         for module, name, record in records:
             observation = observations[module]
             state = observation["module"]
             if state == "imported" and name:
                 state = observation["members"][name]
             record.update(worker_lookup=state, probe_worker_sha256=digest)
+            if args.worker:
+                record["source_worker_sha256"] = args.worker_sha256
             if "error_type" in observation:
                 record["import_error_type"] = observation["error_type"]
             print(json.dumps(record, ensure_ascii=False))
