@@ -296,6 +296,12 @@
           "requests_per_minute": 12,
           "requests_per_hour": 120,
           "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_waves_roles",
+          "host": "api.kurobbs.com",
+          "authorization_only": true,
+          "max_redirects": 0
         }
       ],
       "capabilities": [
@@ -338,6 +344,29 @@
           "invocation_policy": "command_only",
           "effect": "write",
           "privacy_floor": "owner"
+        },
+        {
+          "capability_id": "account_remote",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              }
+            },
+            "required": [
+              "text"
+            ],
+            "additionalProperties": false
+          },
+          "invocation_policy": "command_only",
+          "effect": "write",
+          "privacy_floor": "owner",
+          "required_sources": [
+            "sayu_waves_roles"
+          ]
         }
       ],
       "commands": [
@@ -356,6 +385,14 @@
           "parameter_mode": "raw_tail",
           "raw_tail_parameter": "text",
           "help_text": "在私聊管理当前用户的插件账户记录"
+        },
+        {
+          "operation_path": "account_remote",
+          "capability_id": "account_remote",
+          "parameter_mapping": {},
+          "parameter_mode": "raw_tail",
+          "raw_tail_parameter": "text",
+          "help_text": "使用本人已授权的游戏账号服务。"
         }
       ]
     }

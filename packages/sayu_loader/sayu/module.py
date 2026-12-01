@@ -16,7 +16,7 @@ from .runtime import WORKERS
 from .anonymous_http import AnonymousReads
 from .anonymous_sources import PROFILE_MODULES, route_for_read
 from .player_http import PlayerReads
-from .player_sources import MODULES as PLAYER_MODULES
+from .player_sources import FORM_BINDINGS, FORM_CAPABILITY, PLAYER_BINDINGS
 
 
 MAX_REPLY = 6 * 1024 * 1024
@@ -106,6 +106,9 @@ class Module:
             "query": Command(self, "query", not public),
             "account": Command(self, "account", True),
         }
+        for profile, operation in FORM_BINDINGS:
+            if self.key == profile:
+                handlers[operation] = Command(self, operation, True)
         if public:
             handlers["direct"] = Command(self, "direct", True)
         return ygl.ModuleHandlers(handlers, {}, {})
@@ -238,12 +241,8 @@ class Module:
                 reads = None
                 player = None
                 context = owner_context if owner_context is not None else invocation_context
-                if (
-                    self.key in PLAYER_MODULES
-                    and owner_context is not None
-                    and request["capability_id"] == "account"
-                ):
-                    route = PLAYER_MODULES[self.key]
+                route = PLAYER_BINDINGS.get((self.key, request.get("capability_id")))
+                if owner_context is not None and route is not None:
                     event = request["event"]
                     if (
                         context.module_id != f"sayu_loader/{route}"
@@ -291,7 +290,7 @@ class Module:
                         await process.stdin.drain()
                         while True:
                             reply = await read_frame(process)
-                            if "player_get" in reply:
+                            if "player_get" in reply or "player_form" in reply:
                                 if player is None:
                                     raise ValueError("player read outside authorized account invocation")
                                 answer = await player.reply(reply)
@@ -482,7 +481,7 @@ class Command:
         self.private = private
 
     async def document(self, context, text, parts, privacy):
-        if self.capability_id == "account":
+        if self.capability_id in ("account", FORM_CAPABILITY):
             # Raw account arguments can contain credentials. Asset descriptions
             # and fallbacks only need a stable label for the private response.
             text = "账户操作结果"
@@ -637,7 +636,7 @@ class Command:
                 and context.adapter_id
                 and context.conversation_id
             )
-            if self.capability_id == "account" and (
+            if self.capability_id in ("account", FORM_CAPABILITY) and (
                 not owner_command
                 or request["event"]["conversation_kind"] != "direct"
             ):

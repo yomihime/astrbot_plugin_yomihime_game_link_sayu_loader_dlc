@@ -71,3 +71,23 @@ def matches(module, source, account_id, role_id, region):
     return (
         digits(role_id) and type(region) is str and region in REGIONS[module, spec[2]]
     )
+# Publisher-approved account role discovery, available only through the host's
+# separate, credential-aware fixed-form capability.
+FORM_SOURCE = "sayu_waves_roles"
+FORM_MODULE = "sayuww"
+FORM_CAPABILITY = "account_remote"
+FORM_HOST = "api.kurobbs.com"
+FORM_PATH = "/gamer/role/list"
+FORM_PARAMETER = "gameId"
+FORM_CHOICES = ("3", "2")
+FORM_AGENT = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko)  KuroGameBox/3.5.0")
+FORM_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
+
+
+# Keys are the declared profile and private capability. Dispatchers consume the
+# registered port, leaving protocol/host details in this source declaration.
+FORM_BINDINGS = {("waves", FORM_CAPABILITY): FORM_MODULE}
+REMOTE_FORM_PORTS = {(module, cap) for (_, cap), module in FORM_BINDINGS.items()}
+PLAYER_BINDINGS = {(profile, "account"): module for profile, module in MODULES.items()}
+PLAYER_BINDINGS.update(FORM_BINDINGS)

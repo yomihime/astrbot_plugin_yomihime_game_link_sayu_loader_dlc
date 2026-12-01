@@ -19,7 +19,8 @@ class Factory:
         class Module(loader.Module):
             def handlers(self):
                 handlers = super().handlers()
-                actual = handlers.capabilities["account"]
+                capability = getattr(state,"capability","account")
+                actual = handlers.capabilities[capability]
 
                 class Account:
                     async def invoke(self, context, parameters):
@@ -52,7 +53,7 @@ class Factory:
 
                 return replace(
                     handlers,
-                    capabilities={**handlers.capabilities, "account": Account()},
+                    capabilities={**handlers.capabilities, capability: Account()},
                 )
 
         return Module(state.key, services)

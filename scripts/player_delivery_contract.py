@@ -161,8 +161,8 @@ async def check(args, root, scenario=None):
     package = args.package.resolve()
     digest = sha256(package.read_bytes()).hexdigest()
     assert digest == args.sha256
-    route = {"genshin": "sayugs", "starrail": "sayusr"}[args.profile]
-    prefix = {"genshin": "gs", "starrail": "sr"}[args.profile]
+    route = {"genshin": "sayugs", "starrail": "sayusr", "waves":"sayuww"}[args.profile]
+    prefix = {"genshin": "gs", "starrail": "sr", "waves":"ww"}[args.profile]
     owner = "sayu_loader/" + route
     with ZipFile(package) as z:
         for item in parse_release(z.read("release.json"))["files"]:
@@ -181,6 +181,7 @@ async def check(args, root, scenario=None):
     from sayu_loader.sayu import module as loader
 
     state = ModuleType("sayu_player_fixture_state")
+    state.capability = getattr(scenario,"capability","account")
     state.key = args.profile
     state.identities = {}
     sys.modules[state.__name__] = state
@@ -202,7 +203,7 @@ async def check(args, root, scenario=None):
     shutil.copyfile(
         ROOT / "tests/player_fixture/account_module.py", extension / "account_module.py"
     )
-    overseas = scenario is None or scenario.overseas
+    overseas = getattr(scenario,"overseas",True)
     host = "bbs-api-os.hoyolab.com" if overseas else "api-takumi-record.mihoyo.com"
     role_path = ("/game_record/" if overseas else "/game_record/app/") + (
         "genshin/api/dailyNote" if prefix == "gs" else "hkrpg/api/note"
@@ -210,22 +211,25 @@ async def check(args, root, scenario=None):
     role_path = getattr(scenario, "role_path", role_path)
     card_path = "/game_record/card/wapi/getGameRecordCard"
     region = "os_usa" if prefix == "gs" else "prod_official_usa"
-    if scenario is not None:
+    if scenario is not None and not hasattr(scenario, "player_policy"):
         ACCOUNT, COOKIE = scenario.account, scenario.token
         if not overseas:
             region = "cn_gf01" if prefix == "gs" else "prod_gf_cn"
-    policy = PlayerReadPolicy(
-        owner,
-        args.source,
-        host,
-        role_path,
-        "account",
-        PlayerRoleQuery("role_id", "server", (region,)),
-        PlayerDelivery(
-            card_path, cookie_names=("account_id", "cookie_token"), proof_header="DS",
-            **(scenario.delivery_options() if hasattr(scenario, "delivery_options") else {}),
-        ),
-    )
+    if hasattr(scenario, "player_policy"):
+        policy = scenario.player_policy(owner)
+    else:
+        policy = PlayerReadPolicy(
+            owner,
+            args.source,
+            host,
+            role_path,
+            "account",
+            PlayerRoleQuery("role_id", "server", (region,)),
+            PlayerDelivery(
+                card_path, cookie_names=("account_id", "cookie_token"), proof_header="DS",
+                **(scenario.delivery_options() if hasattr(scenario, "delivery_options") else {}),
+            ),
+        )
     cookie = f"account_id={ACCOUNT};cookie_token={COOKIE}"
     native = json.loads(args.native.read_bytes())
     assert native["reference"] == "96cd7353be3100ff982bccc33e554961837c778e"
@@ -296,14 +300,14 @@ async def check(args, root, scenario=None):
     async def guarded(exe, flag1, flag2, archive, source, data, **kwargs):
         assert (flag1, flag2) == ("-I", "-B")
         assert sha256(Path(archive).read_bytes()).hexdigest() == binding[2]
-        if scenario is not None:
+        if hasattr(scenario, "test_plugin"):
             source = scenario.test_plugin(Path(source).parent)
         return await spawn(
             exe,
             "-IB",
             "-X",
             "utf8",
-            __file__,
+            getattr(scenario, "worker_script", __file__),
             "--worker-child",
             str(archive),
             str(source),
@@ -315,7 +319,8 @@ async def check(args, root, scenario=None):
     async with AsyncExitStack() as stack:
         stack.enter_context(patch.object(asyncio, "create_subprocess_exec", guarded))
         peer = await stack.enter_async_context(
-            player_peer(policy, reply=game_response, material=material)
+            scenario.external_peer(policy) if hasattr(scenario,"external_peer")
+            else player_peer(policy, reply=game_response, material=material)
         )
         transport = AioHttpTransport()
         stack.push_async_callback(transport.close)
@@ -372,19 +377,22 @@ async def check(args, root, scenario=None):
 
         await enable(True)
 
-        async def command(text, who="alice"):
-            event = _Event("FriendMessage", message="/ygl " + route + " account")
+        async def command(text, who="alice", *, capability=state.capability):
+            event = _Event("FriendMessage", message="/ygl " + route + " " + capability)
             event.sender = event.conversation = who
             outcome = await core.invoke_command(
-                owner, "account", {"text": text}, ingress=ingress.make(event)
+                owner, capability, {"text": text}, ingress=ingress.make(event)
             )
             return outcome.result
 
         async def login():
             assert (await command("fixture-begin")).status.value == "success"
-            state.code = peer.confirm(
-                state.session, ACCOUNT, cookie.encode(), role=UID, region=region
-            )
+            if hasattr(scenario, "confirm"):
+                state.code = scenario.confirm(peer,state.session)
+            else:
+                state.code = peer.confirm(
+                    state.session, ACCOUNT, cookie.encode(), role=UID, region=region
+                )
             assert (await command("fixture-confirm")).status.value == "success"
 
         await login()

@@ -82,9 +82,16 @@ class Worker:
         )
         from player_http import player_scope
 
-        account = owner_action and request["capability_id"] == "account"
+        from player_sources import FORM_CAPABILITY, REMOTE_FORM_PORTS
+        remote = owner_action and (game_profile.MODULE_ROUTE, request["capability_id"]) in REMOTE_FORM_PORTS
+        account = owner_action and (request["capability_id"] == "account" or remote)
+        if remote:
+            if not (OFFLINE or getattr(game_profile, "PUBLIC_RESOURCES_ONLY", False)):
+                raise Unsupported("protected account requests require an isolated worker")
+            from player_form_client import form_client
         nonce = request.get("player_invocation")
         with (
+            form_client() if remote else nullcontext(),
             management_scope(),
             stream_scope(),
             self.reads.scope() if self.reads is not None else nullcontext(),
@@ -103,7 +110,7 @@ class Worker:
             if account and nonce is not None and player_write is not None else nullcontext(),
         ):
             parts = await sayu_compat.dispatch(request["text"], **event)
-        parts = display_parts(parts, account=request.get("capability_id") == "account")
+        parts = display_parts(parts, account=request.get("capability_id") in ("account", FORM_CAPABILITY))
         if request["private_image"]:
             parts = prepare_owner_parts(parts, self.source, PACKAGE)
         else:

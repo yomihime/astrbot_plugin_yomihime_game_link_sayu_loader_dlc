@@ -49,9 +49,8 @@ class OfflineReads:
         manifest = load("extensions.disk_manifest").parse_manifest(
             protocol.b05_manifest_bytes(envelope)
         )
-        declarations = next(
-            m.sources for m in manifest.modules if m.module_id == "sayuww"
-        )
+        module = next(m for m in manifest.modules if m.module_id == "sayuww")
+        declarations = module.sources
         self.module_id = manifest.global_module_id("sayuww")
         rules = import_module("sayu_loader.sayu.anonymous_sources")
         expected = {key: rule[0] for key, rule in rules.SOURCES["sayuww"].items()}
@@ -60,13 +59,15 @@ class OfflineReads:
             (row.source, row.host) for row in getattr(rules, "DATASETS", {}).values()
             if row.route == "sayuww"
         )
-        assert {src.source_id: src.host for src in declarations} == expected
-        assert all(
-            src.max_redirects == 0
-            and src.credential_ref is None
-            and not src.authorization_only
-            for src in declarations
+        public = {src.source_id: src.host for src in declarations if not src.authorization_only}
+        protected = {src.source_id: src.host for src in declarations if src.authorization_only}
+        assert public == expected
+        roles = {c.capability_id for c in module.capabilities if "sayu_waves_roles" in c.required_sources}
+        assert (roles, protected) in (
+            (set(), {}),  # historical package with local account operations only
+            ({"account_remote"}, {"sayu_waves_roles": "api.kurobbs.com"}),
         )
+        assert all(src.max_redirects == 0 and src.credential_ref is None for src in declarations)
         self.count = 0
         self.calls = []
         self.origin = {"sayu_kuro_ip": (200, b"192.0.2.1")}
@@ -76,6 +77,7 @@ class OfflineReads:
                 request.method == "GET" and not request.headers and request.body is None
             )
             assert request.credential_ref is None
+            assert request.source_id in public
             hits.append([request.method, request.host, request.path])
             self.count += 1
             self.calls.append((request.source_id, request.path, request.query))

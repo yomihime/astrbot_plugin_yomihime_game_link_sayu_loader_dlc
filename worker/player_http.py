@@ -44,7 +44,9 @@ def has_player_lease():
         return False
     try:
         return lease.task is asyncio.current_task()
-    except RuntimeError:  # A thread may inherit context variables but has no event loop.
+    except (
+        RuntimeError
+    ):  # A thread may inherit context variables but has no event loop.
         return False
 
 
@@ -92,18 +94,49 @@ async def read_account(url, query, account_id, cookie):
         role, region = query["role_id"], query["server"]
     if not matches(module, source, account_id, role, region):
         raise MissingPlayerAuthority()
-    lease.sequence += 1
-    lease.write(
+    return await _exchange(
+        lease,
+        source,
         {
             "player_get": source,
-            "invocation": lease.nonce,
-            "seq": lease.sequence,
             "account_id": account_id,
             "role_id": role,
             "region": region,
             "credential_sha256": hashlib.sha256(cookie.encode("utf8")).hexdigest(),
-        }
+        },
     )
+
+
+async def read_form(module, source, choice, digest, deadline_ns):
+    from plugin_account_intake import require_account_owner
+    from player_sources import FORM_CHOICES, FORM_SOURCE, FORM_MODULE
+
+    lease = _current.get()
+    if (
+        not has_player_lease()
+        or lease.module != module
+        or module != FORM_MODULE
+        or source != FORM_SOURCE
+        or choice not in FORM_CHOICES
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise MissingPlayerAuthority()
+    require_account_owner(lease.adapter, lease.actor)
+    return await _exchange(
+        lease,
+        source,
+        {
+            "deadline_ns": deadline_ns,
+            "player_form": source,
+            "choice": choice,
+            "credential_sha256": digest,
+        },
+    )
+
+
+async def _exchange(lease, source, frame):
+    lease.sequence += 1
+    lease.write({**frame, "invocation": lease.nonce, "seq": lease.sequence})
     # On host cancellation the exchange closes this process. If only the local
     # callback is cancelled, consume its pending frame before stdin is reused.
     limit = ((MAX_BODY + 2) // 3) * 4 + 512
@@ -126,10 +159,18 @@ async def read_account(url, query, account_id, cookie):
         ):
             raise PlayerReadFailed()
         if set(reply) == {"source", "invocation", "seq", "error"}:
+            if "player_form" in frame and reply["error"] == "timeout":
+                raise asyncio.TimeoutError
             if reply["error"] == "player_read_unavailable":
                 raise MissingPlayerAuthority()
             raise PlayerReadFailed()
-        if set(reply) != {"source", "invocation", "seq", "body"}:
+        keys = {"source", "invocation", "seq", "body"}
+        if "player_form" in frame:
+            mime = reply.get("mime")
+            if type(mime) is not str or not mime.isascii() or not 0 < len(mime) <= 128:
+                raise PlayerReadFailed()
+            keys.add("mime")
+        if set(reply) != keys:
             raise PlayerReadFailed()
         body = base64.b64decode(reply["body"], validate=True)
     except MissingPlayerAuthority:
@@ -138,4 +179,4 @@ async def read_account(url, query, account_id, cookie):
         raise PlayerReadFailed() from None
     if len(body) > MAX_BODY:
         raise PlayerReadFailed()
-    return body
+    return (body, mime) if "player_form" in frame else body
