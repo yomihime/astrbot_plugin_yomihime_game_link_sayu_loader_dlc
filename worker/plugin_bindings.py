@@ -25,6 +25,7 @@ class Owner:
 
 _current = ContextVar("binding_owner", default=None)
 _COLUMNS = ("uid", "sr_uid", "bb_uid", "bbb_uid", "zzz_uid", "wd_uid")
+_ACCOUNT_COLUMNS = (*_COLUMNS, "mys_id")
 
 
 @contextmanager
@@ -75,7 +76,7 @@ async def get_uid(
 
 
 @contextmanager
-def _transaction(model, user_id, bot_id, *, write=False, uid_write=False):
+def _transaction(model, user_id, bot_id, *, write=False, uid_write=False, account=False):
     owner = _current.get()
     if (
         not owner
@@ -87,7 +88,9 @@ def _transaction(model, user_id, bot_id, *, write=False, uid_write=False):
         or bot_id != owner.adapter
     ):
         raise NotImplementedError("bindings require the current owner delivery")
-    if write and not (owner.writable or (uid_write and owner.uid_write)):
+    if account and not owner.account_records:
+        raise NotImplementedError("account fields require the current private account delivery")
+    if write and not (owner.writable or (uid_write and owner.uid_write) or account):
         raise NotImplementedError(
             "binding mutation requires a write-capable invocation"
         )
@@ -99,6 +102,12 @@ def _transaction(model, user_id, bot_id, *, write=False, uid_write=False):
             "uid TEXT, sr_uid TEXT, bb_uid TEXT, bbb_uid TEXT, zzz_uid TEXT, wd_uid TEXT, "
             "PRIMARY KEY (user_id, bot_id))"
         )
+        if account:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(bindings)")}
+            if "mys_id" not in columns:
+                # The former reader and writer name their columns explicitly.
+                # Preserve the composite key, rowids and every existing record.
+                db.execute("ALTER TABLE bindings ADD COLUMN mys_id TEXT")
         yield db
 
 
@@ -144,10 +153,12 @@ class GsBind:
         owner = _current.get()
         if bot_id is None and owner is not None:
             bot_id = owner.adapter
-        with _transaction(cls, user_id, bot_id) as db:
+        account = bool(owner and owner.account_records)
+        with _transaction(cls, user_id, bot_id, account=account) as db:
+            mys_id = "mys_id" if account else "NULL AS mys_id"
             row = db.execute(
                 "SELECT rowid AS id, user_id, bot_id, group_id, uid, sr_uid, bb_uid, "
-                "bbb_uid, zzz_uid, wd_uid FROM bindings WHERE user_id=? AND bot_id=?",
+                f"bbb_uid, zzz_uid, wd_uid, {mys_id} FROM bindings WHERE user_id=? AND bot_id=?",
                 (user_id, bot_id),
             ).fetchone()
             return cls._from_storage(dict(row)) if row else None
@@ -176,9 +187,21 @@ class GsBind:
     @classmethod
     async def update_data(cls, user_id, bot_id, **data):
         if data.keys() != {"group_id"}:
-            raise NotImplementedError(
-                "only the group association can be updated directly"
-            )
+            if not data or data.keys() - {*_ACCOUNT_COLUMNS, "group_id"}:
+                raise NotImplementedError("unsupported binding update fields")
+            if any(v is not None and type(v) is not str for v in data.values()):
+                raise ValueError("binding fields require strings or null")
+            with _transaction(cls, user_id, bot_id, write=True, account=True) as db:
+                if "group_id" in data and not _current.get().writable:
+                    raise NotImplementedError("account fields do not grant group association writes")
+                fields = [field for field in (*_ACCOUNT_COLUMNS, "group_id") if field in data]
+                assignments = ", ".join(f"{field}=?" for field in fields)
+                db.execute(
+                    f"UPDATE bindings SET {assignments} WHERE user_id=? AND bot_id=?",
+                    (*(data[field] for field in fields), user_id, bot_id),
+                )
+                # Native BaseModel.update_data does not inspect rowcount.
+                return 0
         owner = _current.get()
         if (
             owner

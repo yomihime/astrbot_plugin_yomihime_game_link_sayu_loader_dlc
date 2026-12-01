@@ -218,6 +218,63 @@ async def binding_list_probe(mode, phase, model):
     return observations, observed_adapters
 
 
+async def binding_fields_probe(mode, phase, model):
+    actor = "account-field-owner"
+    adapter = "account-field-adapter"
+    other = "account-field-other"
+    columns = ("uid", "sr_uid", "bb_uid", "bbb_uid", "zzz_uid", "wd_uid", "mys_id")
+    fields = dict(zip(columns, ("0001_0002", "0003", None, "", "0004", "0005", "0006"), strict=True))
+
+    def scope(owner, bot):
+        if mode == "native":
+            return nullcontext()
+        from plugin_bindings import binding_scope
+
+        return binding_scope(owner, bot, True, uid_write=True, account_records=True)
+
+    if phase == "write":
+        with scope(actor, adapter):
+            assert await model.update_data(actor, adapter, **fields) == 0
+            assert await model.select_data(actor, adapter) is None
+            assert await model.insert_uid(actor, adapter, "0000") == 0
+            assert await model.update_data(actor, adapter, **fields) == 0
+        for owner, bot in ((other, adapter), (actor, "second-adapter")):
+            with scope(owner, bot):
+                assert await model.insert_uid(owner, bot, "0007") == 0
+                assert await model.update_data(owner, bot, mys_id="0008") == 0
+
+    with scope(actor, adapter):
+        row = await model.select_data(actor, adapter)
+        saved = row.model_dump()
+        assert {k: saved[k] for k in columns} == fields
+        assert await model.get_uid_list_by_game(actor, adapter) == ["0001", "0002"]
+        if phase == "reopen":
+            assert await model.update_data(actor, adapter, mys_id=None, uid="0002_0001") == 0
+            changed = (await model.select_data(actor, adapter)).model_dump()
+            assert changed == {**saved, "mys_id": None, "uid": "0002_0001"}
+    for owner, bot in ((other, adapter), (actor, "second-adapter")):
+        with scope(owner, bot):
+            row = await model.select_data(owner, bot)
+            assert (row.uid, row.mys_id) == ("0007", "0008")
+
+    duplicate = "multiple-binding-rows"
+    with scope(duplicate, adapter):
+        if phase == "write":
+            if mode == "native":
+                for value in ("0009", "0010"):
+                    await model.insert_data(duplicate, adapter, group_id=None, uid=value)
+            else:
+                for value in ("0009", "0010"):
+                    assert await model.insert_uid(duplicate, adapter, value) == 0
+            assert await model.update_data(duplicate, adapter, mys_id="0011") == 0
+        rows = await model.select_data_list(duplicate, adapter)
+        inventory = sorted((r.uid, r.mys_id) for r in rows)
+        expected = ([("0009", "0011"), ("0010", "0011")] if mode == "native"
+                    else [("0009_0010", "0011")])
+        assert inventory == expected
+    return saved, inventory
+
+
 async def probe(mode, phase, worker):
     from native_contract import offline
 
@@ -338,6 +395,9 @@ async def probe(mode, phase, worker):
     result["binding_list_rows"], result["list_without_adapter"] = await binding_list_probe(
         mode, phase, GsBind
     )
+    result["binding_fields"], result["binding_cardinality"] = await binding_fields_probe(
+        mode, phase, GsBind
+    )
     return result
 
 
@@ -402,6 +462,10 @@ def main():
         # results for both engines while comparing explicit-adapter rows directly.
         result["list_without_adapter"] = {
             mode: [phase.pop("list_without_adapter") for phase in result[mode]]
+            for mode in ("native", "loader")
+        }
+        result["binding_cardinality"] = {
+            mode: [phase.pop("binding_cardinality") for phase in result[mode]]
             for mode in ("native", "loader")
         }
         if result["native"] != result["loader"]:
