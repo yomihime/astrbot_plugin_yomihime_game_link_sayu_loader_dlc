@@ -649,6 +649,17 @@ class Command:
                 owner_context=context if owner_command else None,
                 invocation_context=context if module.key in PROFILE_MODULES else None,
             )
+            if "handled_no_output" in reply:
+                status = getattr(ygl.ResultStatus, "HANDLED_NO_OUTPUT", None)
+                if (
+                    status is None
+                    or reply.keys() != {"handled_no_output"}
+                    or reply["handled_no_output"] is not True
+                    or context.origin != "command"
+                    or context.parent_id is not None
+                ):
+                    raise UnsupportedProjection()
+                return ygl.CapabilityResult("sayu-command", status, privacy=privacy)
             if "error" not in reply:
                 document = await self.document(
                     context, text, reply["parts"], privacy

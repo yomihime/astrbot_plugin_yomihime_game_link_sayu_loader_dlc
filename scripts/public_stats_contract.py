@@ -1,4 +1,4 @@
-"""Compare seven pinned public readers through native HTTPX and the packaged SDK bridge.
+"""Compare pinned public readers through native HTTPX and the packaged SDK bridge.
 
 Run once per profile, with its package SHA and a Core checkout. Extract the
 readers from the pinned source and run them with fixture logging and type
@@ -10,6 +10,8 @@ The separate catalog_delivery_contract exercises original callbacks over TLS.
 import __future__
 import argparse
 import ast
+import datetime
+import functools
 import asyncio
 from dataclasses import replace
 from functools import wraps
@@ -77,7 +79,10 @@ def definitions(snapshot, suffix, names, namespace):
     )
 
 
-async def run_readers(snapshot, profile):
+ANN_BODY = b'{"retcode":0,"data":{"list":[{"type_id":1,"list":[{"ann_id":44},{"ann_id":422}]}]}}'
+
+
+async def run_readers(snapshot, profile, *, with_ann=False):
     # Extract the exact method, native URL declaration and cache decorator;
     # refreshing this namespace isolates each status from the previous cache.
     logger = logging.getLogger("fixture.public-stats")
@@ -104,7 +109,26 @@ async def run_readers(snapshot, profile):
         )
         definitions(snapshot, "utils/api/teyvat/request.py", {"_TeyvatAPI"}, ns)
         api = ns["_TeyvatAPI"]()
-        return {method: await getattr(api, method)() for method in GENSHIN}
+        rows = {method: await getattr(api, method)() for method in GENSHIN}
+        if with_ann:
+            ns.update(datetime=datetime, functools=functools)
+            definitions(
+                snapshot,
+                "genshinuid_ann/util.py",
+                {"_Dict", "_CacheData", "cache", "cache_request_json", "black_ids"},
+                ns,
+            )
+            definitions(
+                snapshot,
+                "genshinuid_ann/main.py",
+                {"api_url", "api_params", "ann_list_url", "ann"},
+                ns,
+            )
+            try:
+                rows["ann_list"] = await ns["ann"]().get_ann_list()
+            except json.JSONDecodeError as exc:
+                rows["ann_list"] = type(exc).__name__
+        return rows
     definitions(snapshot, "utils/util.py", {"timed_async_cache"}, ns)
     rows = {}
     for method, (file, constant) in WAVES.items():
@@ -169,16 +193,18 @@ async def check(args, temp):
     route = lock["module_id"]
     assert game_profile.MODULE_ROUTE == route and game_profile.PUBLIC_RESOURCES_ONLY
     targets = {key: spec for key, spec in DATASETS.items() if spec.route == route}
-    (source_id,) = {spec.source for spec in targets.values()}
     module = next(m for m in manifest.modules if m.module_id == route)
-    decl = next(s for s in module.sources if s.source_id == source_id)
-    assert decl.host == next(iter(targets.values())).host
-    assert (
-        not decl.authorization_only
-        and not decl.credential_ref
-        and decl.max_redirects == 0
-    )
-    assert all(source_id not in c.required_sources for c in module.capabilities)
+    for spec in targets.values():
+        decl = next(s for s in module.sources if s.source_id == spec.source)
+        assert (
+            decl.host == spec.host
+            and not decl.authorization_only
+            and not decl.credential_ref
+        )
+        assert decl.max_redirects == 0 and all(
+            spec.source not in c.required_sources for c in module.capabilities
+        )
+    with_ann = "announcement_list" in targets
     owner = manifest.global_module_id(route)
     ctx = sdk.InvocationView(
         "fixture",
@@ -214,7 +240,12 @@ async def check(args, temp):
             )
         )
         assert not request.content
-        return httpx.Response(status, content=BODY)
+        return httpx.Response(
+            status,
+            content=ANN_BODY
+            if with_ann and request.url.host == targets["announcement_list"].host
+            else BODY,
+        )
 
     async def sdk_origin(request):
         sdk_wire.append(
@@ -231,7 +262,12 @@ async def check(args, temp):
             and request.credential_ref is None
             and request.module_id == owner
         )
-        return sdk.HttpResponse(status, response_headers, payload)
+        body = (
+            ANN_BODY
+            if with_ann and request.host == targets["announcement_list"].host
+            else payload
+        )
+        return sdk.HttpResponse(status, response_headers, body)
 
     def bound(declarations):
         service = core("infrastructure.http").SourceHttpService(
@@ -252,7 +288,7 @@ async def check(args, temp):
                     transport=httpx.MockTransport(native_origin), **kw
                 ),
             ):
-                native = await run_readers(source, args.profile)
+                native = await run_readers(source, args.profile, with_ann=with_ann)
             current = ctx if status == 200 else replace(ctx, capability_id="direct")
             host = AnonymousReads(route, NONCE, bound(module.sources), current)
             pipe = ResponsePipe(host)
@@ -261,12 +297,20 @@ async def check(args, temp):
                 read_scope(NONCE, pipe.write),
                 static_httpx(game_profile, SimpleNamespace()),
             ):
-                actual = await run_readers(source, args.profile)
+                actual = await run_readers(source, args.profile, with_ann=with_ann)
             assert len(native_wire) == len(sdk_wire) == len(targets) == len(pipe.frames)
             assert native_wire == sdk_wire
+            stats_native, stats_actual = native.copy(), actual.copy()
+            if with_ann:
+                ann_native = stats_native.pop("ann_list")
+                ann_actual = stats_actual.pop("ann_list")
+                assert ann_native == [{"type_id": 1, "list": [{"ann_id": 44}]}]
+                assert ann_actual == (
+                    ann_native if status == 200 else "JSONDecodeError"
+                )
             if status == 503 and args.profile == "genshin":
-                assert all(r == -500 for r in actual.values()) and all(
-                    r == json.loads(BODY) for r in native.values()
+                assert all(r == -500 for r in stats_actual.values()) and all(
+                    r == json.loads(BODY) for r in stats_native.values()
                 )
             else:
                 assert actual == native
@@ -275,7 +319,7 @@ async def check(args, temp):
                     assert all(
                         r
                         == (expected if args.profile == "genshin" else expected["data"])
-                        for r in actual.values()
+                        for r in stats_actual.values()
                     )
             comparisons.append(
                 dict(status=status, native=native, packaged=actual, wire=list(sdk_wire))
@@ -283,10 +327,16 @@ async def check(args, temp):
 
     first = next(iter(targets))
     frame = dict(
-        get=source_id, selector=first, invocation=NONCE, seq=1, timeout_ms=4000
+        get=targets[first].source,
+        selector=first,
+        invocation=NONCE,
+        seq=1,
+        timeout_ms=4000,
     )
     before = len(sdk_wire)
-    foreign_selector = next(key for key, spec in DATASETS.items() if spec.route != route)
+    foreign_selector = next(
+        key for key, spec in DATASETS.items() if spec.route != route
+    )
     try:
         await AnonymousReads(route, NONCE, bound(module.sources), ctx).reply(
             {**frame, "selector": foreign_selector}
@@ -313,6 +363,19 @@ async def check(args, temp):
     )
     assert expired["error"] == "request_rejected"
     assert len(sdk_wire) == before
+    if with_ann:
+        key = "announcement_list"
+        ann_frame = dict(frame, get=targets[key].source, selector=key)
+        expired_ann = await AnonymousReads(
+            route, NONCE, bound(module.sources), ctx
+        ).reply(ann_frame)
+        assert expired_ann["error"] == "request_rejected"
+        active = True
+        missing_ann = await AnonymousReads(route, NONCE, bound(()), ctx).reply(
+            ann_frame
+        )
+        assert missing_ann["error"] == "source_not_declared"
+        assert len(sdk_wire) == before
     active = True
     host = AnonymousReads(route, NONCE, bound(module.sources), ctx)
     pipe = ResponsePipe(host)
@@ -336,6 +399,19 @@ async def check(args, temp):
                     pass
                 else:
                     raise AssertionError("unknown dataset call accepted")
+            if with_ann:
+                url = targets["announcement_list"].url
+                for changed in (
+                    url.replace("uid=114514", "uid=42"),
+                    url.replace("getAnnList", "getAnnContent"),
+                    url.replace("cn_gf01", "cn_qd01"),
+                ):
+                    try:
+                        await client.get(changed)
+                    except Unsupported:
+                        pass
+                    else:
+                        raise AssertionError("unlisted announcement variant accepted")
             assert not pipe.frames and len(sdk_wire) == before
             status = 200
             response = await client.get(spec.url, headers=dict(spec.headers))

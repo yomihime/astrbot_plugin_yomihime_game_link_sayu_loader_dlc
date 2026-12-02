@@ -69,6 +69,15 @@ DATASETS = {
     "abyss": Dataset(
         *_TEYVAT, "/ys/getAbyssRank.php", (("star", "all"), ("role", "all")), _TEYVAT_AGENT
     ),
+    # Fixed defaults of GenshinUID.genshinuid_ann.main.ann(), including the
+    # publisher query's constant placeholder. No player identity enters this read.
+    "announcement_list": Dataset(
+        "sayugs", "sayu_ann_list", "hk4e-api-static.mihoyo.com",
+        "/common/hk4e_cn/announcement/api/getAnnList",
+        (("game", "hk4e"), ("game_biz", "hk4e_cn"), ("lang", "zh-cn"),
+         ("bundle_id", "hk4e_cn"), ("level", "57"), ("platform", "pc"),
+         ("region", "cn_gf01"), ("uid", "114514")),
+    ),
     "rerun": Dataset(*_TEYVAT, "/ys/getRerunList.php", headers=_TEYVAT_AGENT),
 }
 DATASET_SOURCES = frozenset(item.source for item in DATASETS.values())

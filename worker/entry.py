@@ -110,6 +110,8 @@ class Worker:
             if account and nonce is not None and player_write is not None else nullcontext(),
         ):
             parts = await sayu_compat.dispatch(request["text"], **event)
+        if parts is sayu_compat.HANDLED_NO_OUTPUT:
+            return {"handled_no_output": True}
         parts = display_parts(parts, account=request.get("capability_id") in ("account", FORM_CAPABILITY))
         if request["private_image"]:
             parts = prepare_owner_parts(parts, self.source, PACKAGE)

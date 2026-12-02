@@ -24,6 +24,12 @@ from player_delivery_contract import check, offline_worker
 
 PATH = "/gamer/role/list"
 NEXT = "/aki/roleBox/requestToken"
+# Public HTTP profile from the locked plugin, verified against the original
+# handler's observed headers. The generic Core fixture has its own test defaults.
+PUBLISHER_AGENT = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko)  KuroGameBox/3.5.0"
+)
 
 
 def native():
@@ -124,12 +130,11 @@ class Scenario:
         assert self.native_roles == [3, 2]
 
     def player_policy(self, owner):
-        from tests.fixtures.player_form import UA
         from ygl_test_subject.services.player_form import PlayerAccountForm
         from ygl_test_subject.services.player_source import PlayerReadPolicy
 
         public = {
-            "user-agent": UA,
+            "user-agent": PUBLISHER_AGENT,
             "content-type": "application/x-www-form-urlencoded; charset=utf-8",
             "source": "ios",
         }
@@ -144,7 +149,7 @@ class Scenario:
             "api.kurobbs.com",
             PATH,
             self.capability,
-            delivery=PlayerAccountForm(PATH, "gameId", ("3", "2"), UA, "ios"),
+            delivery=PlayerAccountForm(PATH, "gameId", ("3", "2"), PUBLISHER_AGENT, "ios"),
         )
 
     def external_peer(self, policy):
@@ -152,6 +157,9 @@ class Scenario:
         from tests.fixtures.player_form import FormPeer
 
         class Publisher(FormPeer):
+            expected_user_agent = PUBLISHER_AGENT
+            expected_host = "api.kurobbs.com"
+
             def __init__(self, *args):
                 super().__init__(*args)
                 self.known["91"] = (original.SYNTHETIC, original.DEVICE, ("3", "2"))

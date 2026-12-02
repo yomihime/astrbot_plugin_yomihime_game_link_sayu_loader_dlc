@@ -51,6 +51,9 @@ from port_errors import Unsupported
 from target_transport import UnsupportedMessage, file_payload
 
 
+HANDLED_NO_OUTPUT = object()
+
+
 class NoMatch(LookupError):
     """No available service accepts this command and conversation."""
 
@@ -693,6 +696,7 @@ class Bot:
         self._target_transport = target_transport
         self._interaction = interaction
         self.messages = []
+        self.delivery_attempted = False
         self.part_count = 0
         self._local_logger = GsLogger(self.bot_id, _adapter_log) if bot is None else None
         self.image_size = 0
@@ -712,6 +716,7 @@ class Bot:
         send_source_group=None,
         wait_recall=False,
     ):
+        self.delivery_attempted = True
         if self._target_transport is None:
             raise UnsupportedMessage("host target delivery unavailable")
         if at_sender or sender_id or send_source_group or wait_recall:
@@ -731,6 +736,7 @@ class Bot:
         command_start_text="",
         at_sender=False,
     ):
+        self.delivery_attempted = True
         if not is_mutiply and not is_recive:
             if option_list and reply is None:
                 reply = f"请在{timeout}秒内做出选择..."
@@ -821,6 +827,7 @@ class Bot:
             raise UnsupportedMessage("unsupported message segment")
 
     async def send(self, message, at_sender=False, extra_metadata=None, wait_recall=False):
+        self.delivery_attempted = True
         if wait_recall or extra_metadata:
             raise UnsupportedMessage("host reply metadata or recall unavailable")
         if at_sender and self.ev.user_id and self.ev.user_type != "direct":
@@ -855,6 +862,7 @@ class Bot:
         command_start_text="",
         at_sender=False,
     ):
+        self.delivery_attempted = True
         if not option_list:
             if reply:
                 await self.send(reply, at_sender)
@@ -1155,6 +1163,7 @@ async def dispatch_event(incoming, *, mapped):
     parts = []
     bytes_used = text_used = part_count = 0
     first_error = None
+    clean_return = True
     for route in (*listeners, *commands):
         event = deepcopy(incoming)
         if route.type == "meta":
@@ -1167,7 +1176,9 @@ async def dispatch_event(incoming, *, mapped):
         bot.part_count = part_count
         bot.text_size, bot.image_size = text_used, bytes_used
         try:
-            await route.func(bot, event)
+            result = await route.func(bot, event)
+            if result is not None or bot.delivery_attempted:
+                clean_return = False
         except (UnsupportedMessage, Unsupported, ImportError, NotImplementedError):
             raise
         except Exception as exc:
@@ -1183,5 +1194,7 @@ async def dispatch_event(incoming, *, mapped):
             raise first_error
         if not commands:
             raise NoMatch
+        if clean_return:
+            return HANDLED_NO_OUTPUT
         raise UnsupportedMessage("handler produced no deliverable content")
     return parts
