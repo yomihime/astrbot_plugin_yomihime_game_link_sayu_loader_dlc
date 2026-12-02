@@ -344,6 +344,7 @@ def proof_index():
             "trigger.registry_version",
         ],
         "waves_account_lookup_contract": ["utils.database.startup.trans_adapter"],
+        "waves_binding_cleanup_contract": ["utils.database.base_models.Bind.delete_uid"],
         "binding_contract": [
             "utils.database.models.GsBind",
             "utils.database.base_models.BaseIDModel.batch_insert_data",
@@ -482,6 +483,7 @@ PROBE_LIMITS = {
     "minigg_catalog": "Compared finite public catalog queries and success bodies. Core can withhold provider error bodies.",
     "waves_owner_preference": "Compared text-only option replies, including hiding the button action for owned UID lists; rich adapters remain open.",
     "waves_account_lookup": "Compared two upstream account lookup methods on isolated synthetic owner rows before and after reopening, including duplicate and pre-migration rows.",
+    "waves_binding_cleanup": "Compared the fixed plugin's call to Bind.delete_uid and its subsequent owner-scoped cleanup, including a repeated removal and a process restart. Record creation is reported separately.",
     "core_config_log": "Compared local configuration and logging. Host-wide configuration changes require host authorization.",
     "native": "Two generations of the same self-owned test plugin. Unexercised event shapes remain open.",
     "service": "Compared local service gates and priority. Cross-profile management requires host authorization.",

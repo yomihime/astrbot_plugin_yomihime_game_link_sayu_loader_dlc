@@ -99,18 +99,26 @@ class ChecksumWaitTest(IsolatedAsyncioTestCase):
 
     async def test_warmed_job_never_gets_a_new_deadline(self):
         await self.configure()
-        with patch.object(fixture.resource_demand, "_checksum_seconds", 0.15):
+        now = [100.0]
+        with patch.object(
+            fixture.resource_demand, "monotonic", side_effect=lambda: now[0]
+        ):
             await self.startup()
+            original_deadline = self.reads.warmed[self.checks][1]
+            self.assertEqual(original_deadline, 124.0)
+            # A timed wait returning on Windows does not establish that the
+            # worker's monotonic clock has passed its original deadline.
+            now[0] = original_deadline + 1
             with (
                 self.reads.scope(),
                 self.assertRaisesRegex(TimeoutError, "still loading"),
             ):
                 self.target.read_bytes()
-        self.release.set()
-        with self.assertRaises(TimeoutError):
-            await asyncio.to_thread(self.reads.metadata_jobs[self.checks].result, 2)
-        self.assertFalse(Path(self.target).exists())
-        self.assertFalse(self.reads.checksums)
+            self.release.set()
+            with self.assertRaisesRegex(TimeoutError, "did not complete in time"):
+                await asyncio.to_thread(self.reads.metadata_jobs[self.checks].result, 2)
+            self.assertFalse(Path(self.target).exists())
+            self.assertFalse(self.reads.checksums)
 
     async def test_partial_wait_cannot_publish_unverified_data(self):
         await self.configure(valid=False)

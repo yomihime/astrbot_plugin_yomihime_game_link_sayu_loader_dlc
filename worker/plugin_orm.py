@@ -29,6 +29,7 @@ from port_errors import Unsupported
 import plugin_bindings
 from plugin_orm_bind import BIND_ERROR, guard_bind, permits_bind, uid_columns
 from plugin_orm_cache import call_cache, check_cache_call
+from plugin_orm_cleanup import Cleanup, DeleteSession, declarations
 from plugin_orm_accounts import (
     ACCOUNT_ERROR,
     account_columns,
@@ -99,6 +100,7 @@ class Access:
     role: str | None = None
     write_caller: asyncio.Task | None = None
     revoked: bool = False
+    cleanup: Cleanup | None = None
 
     def live(self):
         if self.revoked or self.root is not _runtime:
@@ -202,7 +204,7 @@ def session_decorator(function, read_only, budget_s=None):
         if (
             plugin_bindings._current.get() is not None
             and isinstance(self, type)
-            and self in _runtime.role_models
+            and (self in _runtime.role_models or self in _runtime.cleanups)
         ):
             values = signature.bind(self, None, *args, **kwargs).arguments
         access = _runtime.access(read_only, self, function, values)
@@ -221,6 +223,11 @@ def session_decorator(function, read_only, budget_s=None):
                 raise Unsupported("credential cache requires its own owner transaction")
             if access.role is not None or previous.role is not None:
                 raise Unsupported("role records require their own owner transaction")
+            if previous.cleanup is not None:
+                if previous.cleanup.executing or previous.cleanup.used:
+                    previous.cleanup.failed = True
+                    raise Unsupported("record cleanup requires its own owner transaction")
+                previous.cleanup.ordinary = True
             if read_only:
                 return await function(self, session, *args, **kwargs)
             async with session.begin_nested():
@@ -246,6 +253,12 @@ def session_decorator(function, read_only, budget_s=None):
                         result = await call_cache(
                             access, function, self, session, values, args, kwargs
                         )
+                    elif access.cleanup is not None:
+                        result = await function(
+                            self, DeleteSession(session, access), *args, **kwargs
+                        )
+                        if access.cleanup.failed:
+                            raise Unsupported("record cleanup rejected an operation")
                     else:
                         result = await function(self, session, *args, **kwargs)
                     access.check()
@@ -325,6 +338,7 @@ class PluginORM:
         self.accounts = {}
         self.account_tables = set()
         self.role_models = set()
+        self.cleanups = {}
         self.cache_tables = set()
 
     def path(self, name):
@@ -393,6 +407,20 @@ class PluginORM:
         if not owner.active or getattr(owner, "task", None) is not task:
             raise Unsupported("database requires the active private owner task")
         role = None
+        cleanup = None
+        if (owner.account_records and not owner.writable and not read_only
+                and _bound.get() is None and isinstance(model, type)):
+            declaration = self.cleanups.get(model, {}).get(function)
+            if (
+                declaration and values
+                and values.get("user_id") == owner.actor
+                and values.get("bot_id") == owner.adapter
+            ):
+                physical, keys, statements = declaration
+                if all(type(values.get(key)) is str and values[key] for key in keys):
+                    cleanup = Cleanup(
+                        physical, keys, statements, {key: values[key] for key in keys}
+                    )
         if isinstance(model, type) and model in self.role_models:
             role = (values or {}).get("uid")
             if (
@@ -432,6 +460,7 @@ class PluginORM:
             owner.writable
             or preference is not None
             or account is not None
+            or cleanup is not None
             or (binding is not None and owner.uid_write)
         )
         if not path.exists():
@@ -442,7 +471,7 @@ class PluginORM:
                 path = template
         return Access(
             self, path, write, False, owner, task, preference, binding, account, cache,
-            role=role,
+            role=role, cleanup=cleanup,
         )
 
     def owner_files(self):
@@ -548,7 +577,8 @@ class PluginORM:
         # the pinned driver. A preceding read or savepoint need not start one.
         guarded = bool(access.preference or access.binding or access.account or access.cache)
         explicit_begin = guarded or (
-            access.writable and (access.startup or access.origin.account_records)
+            access.cleanup is None and access.writable
+            and (access.startup or access.origin.account_records)
         )
         uri = access.path.as_uri() + ("?mode=rwc" if access.writable else "?mode=ro")
         db = create_async_engine(
@@ -586,7 +616,11 @@ class PluginORM:
                     access.preference, action, first, second, database, trigger
                 )
             if action in _DML or action == sqlite3.SQLITE_READ:
-                if access.checking_cache_owner:
+                if access.cleanup is not None and (access.cleanup.executing or access.cleanup.used):
+                    allowed = access.cleanup.permits(action, first, second, database, trigger)
+                elif access.cleanup is not None and action in _DML:
+                    allowed = False
+                elif access.checking_cache_owner:
                     allowed = (
                         action == sqlite3.SQLITE_READ
                         and database == "main"
@@ -635,7 +669,9 @@ class PluginORM:
 
         @event.listens_for(db.sync_engine, "connect")
         def configure(connection, record):
-            if explicit_begin or not access.writable:
+            if access.cleanup is not None:
+                access.cleanup.authorizer = authorize
+            if explicit_begin or not access.writable or access.cleanup is not None:
                 connection.isolation_level = None
             if access.preference:
                 connection.run_async(lambda driver: guard_preferences(driver, access))
@@ -676,6 +712,8 @@ class PluginORM:
         @event.listens_for(db.sync_engine, "before_cursor_execute")
         def current(conn, cursor, statement, parameters, context, executemany):
             access.check()
+            if access.cleanup is not None and access.cleanup.executing:
+                access.cleanup.validate(statement, parameters, context, executemany)
 
         @event.listens_for(db.sync_engine, "commit")
         def before_commit(conn):
@@ -722,6 +760,9 @@ class PluginORM:
         tables = {models.Subscribe.__table__, models.CoreUser.__table__}
         todo = list(SQLModel.__subclasses__())
         seen = set()
+        mapped_names = set()
+        ambiguous = set()
+        cleanups = {}
         while todo:
             cls = todo.pop()
             if cls in seen:
@@ -729,6 +770,11 @@ class PluginORM:
             seen.add(cls)
             todo.extend(cls.__subclasses__())
             table = getattr(cls, "__table__", None)
+            if "__table__" in vars(cls) and table is not None:
+                physical_name = table.name.casefold()
+                if physical_name in mapped_names:
+                    ambiguous.add(physical_name)
+                mapped_names.add(physical_name)
             if table is not None and (
                 cls in (models.GsUser, models.GsUID, models.GsCache)
                 or cls.__module__.startswith(prefix)
@@ -739,6 +785,8 @@ class PluginORM:
                     self.cache_tables.add(table.name.casefold())
                 if is_role_record(cls, table, base_model):
                     self.role_models.add(cls)
+                elif methods := declarations(cls, base_model):
+                    cleanups[cls] = methods
                 if issubclass(cls, (user, cache)) or cls is models.GsUID or cls in self.role_models:
                     self.accounts[cls] = account_columns(table)
                     self.account_tables.add(table.name.casefold())
@@ -748,6 +796,13 @@ class PluginORM:
                 columns = preference_columns(cls, table, base_id)
                 if columns:
                     self.preferences[cls] = (table.name, columns)
+        reserved = self.account_tables | self.bind_tables | ambiguous | {
+            models.Subscribe.__table__.name.casefold(), models.CoreUser.__table__.name.casefold()
+        }
+        self.cleanups = {
+            model: ops for model, ops in cleanups.items()
+            if model.__table__.name.casefold() not in reserved
+        }
         return sorted(tables, key=lambda t: t.name)
 
     async def migrate(self):
