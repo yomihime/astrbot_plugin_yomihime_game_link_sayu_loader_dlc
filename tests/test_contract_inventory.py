@@ -8,10 +8,19 @@ from pathlib import Path
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from contract_inventory import contract_record, explicit_exports, symbols
+from contract_inventory import contract_record, explicit_exports, proof_index, symbols
 
 
 class ContractInventoryTests(unittest.TestCase):
+    def test_each_behavior_probe_has_a_runnable_path_and_scope(self):
+        root = Path(__file__).resolve().parents[1]
+        node = ast.parse("def sample(): pass").body[0]
+        for probe in set(proof_index().values()):
+            with self.subTest(probe=probe):
+                self.assertTrue((root / probe).is_file())
+                row = contract_record("sample", "function", node, probe)
+                self.assertTrue(row["scope_and_gap"].strip())
+
     def test_frozen_probe_keeps_packaged_code(self):
         from surface_observation import probe_archive
 

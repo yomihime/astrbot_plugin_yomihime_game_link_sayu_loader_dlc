@@ -512,6 +512,7 @@ PROBE_LIMITS = {
     "service": "Compared local service gates and priority. Cross-profile management requires host authorization.",
     "sv_routing": "Compared prefix resolution, registration snapshots, registry versions and authorized route settings across two generations. Shared cross-plugin dispatch is native-only.",
     "binding": "Compared isolated UID lists, mutations, Cookie field selection, region precedence and local account-derived IDs. Credential exchange and external authentication remain open.",
+    "binding_upsert": "Compared GsBind conflict targets, selected columns, chunk commits, cancellation and restart. Explicit IDs require an existing binding owned by the current user and adapter.",
     "config": "Compared profile-local configuration loading, types and persistence. Other managers require separate probes.",
     "config_manager": "Compared profile-local config sets, file operations and cache identity. Shared host ACL is separate.",
     "profile_store": "Compared local service switches, priority, deferred writes and migration. Input aliasing and live routing updates differ.",
