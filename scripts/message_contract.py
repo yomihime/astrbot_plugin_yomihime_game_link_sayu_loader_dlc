@@ -1,6 +1,7 @@
 """Compare plugin event identity, message wire schemas and button construction."""
 
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -53,6 +54,32 @@ def observe(types, button):
             changed.get_meta("reason", "unavailable"),
             len(changed.content),
         ],
+    }
+
+
+def node_helpers(types):
+    import msgspec
+
+    msg = types.Message
+    text = msg("text", "  quoted  ")
+    mixed = [text, {}, {"type": 7, "data": False}, 42, None,
+             msg("text", 0), msg("text", "  "), msg("text"), msg("at", "peer")]
+    media = [msg(kind, "unused") for kind in ("image", "record", "video", "file")]
+    nested = [*mixed, *media]
+    for _ in range(types.NODE_MAX_DEPTH + 1):
+        nested = [msg("node", nested), text]
+    cases = {}
+    for name, data, depth in (("mixed", mixed, 0), ("nested", nested, 0),
+                              ("start_at_limit", nested, types.NODE_MAX_DEPTH - 1),
+                              ("tuple", tuple(mixed), 0), ("null", None, 0)):
+        flattened = types.normalize_node_items(data, depth)
+        cases[name] = [msgspec.to_builtins(flattened), types.format_node_preview(flattened, depth)]
+    assert types.normalize_node_items([text])[0] is text
+    return {
+        "mark": types.NODE_MARK, "max_depth": types.NODE_MAX_DEPTH,
+        "cases": cases, "before_normalization": types.format_node_preview(nested),
+        "unknown_type": types.format_node_preview([msg([], "unused")]),
+        "media": types.format_node_preview(media),
     }
 
 
@@ -125,58 +152,52 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker", type=Path, help="Run the Loader half from this worker archive")
+    parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
 
-    if args.child:
+    if args.side:
         sys.addaudithook(offline)
-        sys.path.insert(0, str(Path.cwd()))
+        work = Path.cwd()
+        if args.side == "native":
+            sys.path.insert(0, str(work))
+        else:
+            sys.path.insert(0, str(args.worker or ROOT / "worker"))
+            from sayu_compat import install
+
+            install("message_fixture", "", work, source_root=work)
         from gsuid_core import models, segment
         from gsuid_core.message_models import Button
-
-        sys.path.insert(0, str(ROOT / "worker"))
-        import plugin_messages
-        import sayu_compat
-
-        native = observe(models, Button)
-        loader = observe(plugin_messages, plugin_messages.Button)
-        path = Path.cwd() / "media.bin"
+        result = observe(models, Button)
+        path = work / "media.bin"
         path.write_bytes(b"media")
-        sayu_compat._data_root = path.parent
-        native["segments"] = segments(segment, Button, path)
-        loader["segments"] = segments(sayu_compat, plugin_messages.Button, path)
-        assert native == loader
-        args.output.write_text(
-            json.dumps(
-                {"reference": REFERENCE_COMMIT, "native": native, "loader": loader},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf8",
-        )
+        result["segments"] = segments(segment, Button, path)
+        result["node_helpers"] = node_helpers(models)
+        args.output.write_text(json.dumps(result, ensure_ascii=False), encoding="utf8")
         return
+    report = {"reference": REFERENCE_COMMIT}
+    worker = args.worker.resolve() if args.worker else None
+    if worker:
+        report["worker_sha256"] = sha256(worker.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory(prefix="sayu-event-") as directory:
-        work = Path(directory)
-        copy_reference(args.reference.resolve(), work)
-        subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                "-X",
-                "utf8",
-                str(Path(__file__).resolve()),
-                "--child",
-                "--reference",
-                str(work),
-                "--output",
-                str(args.output.resolve()),
-            ],
-            cwd=work,
-            check=True,
-        )
+        for side in ("native", "loader"):
+            work = Path(directory) / side
+            work.mkdir()
+            if side == "native":
+                copy_reference(args.reference.resolve(), work)
+            result = work / "result.json"
+            command = [
+                sys.executable, "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()),
+                "--side", side, "--reference", str(work), "--output", str(result),
+            ]
+            if worker and side == "loader":
+                command.extend(["--worker", str(worker)])
+            subprocess.run(command, cwd=work, check=True)
+            report[side] = json.loads(result.read_bytes())
+    assert report["native"] == report["loader"]
+    args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
 
 
 if __name__ == "__main__":

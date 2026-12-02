@@ -505,6 +505,127 @@ def binding_type_probe(row):
     return [model.__module__, model.__qualname__, inspect(model).local_table.name, *names]
 
 
+async def batch_probe(mode, phase, model, expect_unavailable):
+    from sqlalchemy import inspect
+    from sqlalchemy.exc import InvalidRequestError
+    from sqlalchemy.orm.exc import StaleDataError, UnmappedInstanceError
+
+    user, bot = "fixture-batch-owner", "fixture-batch-adapter"
+    if mode == "loader":
+        from plugin_bindings import binding_scope
+
+    def scope(**kw):
+        return binding_scope(user, bot, True, **kw) if mode == "loader" else nullcontext()
+
+    def new(uid):
+        return model(user_id=user, bot_id=bot, uid=uid)
+
+    async def snapshot():
+        return [(r.id, r.uid, r.group_id) for r in (await model.select_data_list(user, bot) or [])]
+
+    with scope(account_records=True):
+        if mode == "loader" and expect_unavailable:
+            try:
+                await model.batch_insert_data([new("legacy")])
+            except NotImplementedError:
+                assert not await snapshot()
+                return {"status": "unavailable", "count": 0}
+            raise AssertionError("the selected worker provides batch inserts")
+        if phase == "write":
+            assert await model.batch_insert_data([]) is None
+            rows = [new(str(i)) for i in range(401)]
+            assert await model.batch_insert_data(iter([rows[0], *rows])) is None
+            assert all(inspect(row).detached and not inspect(row).modified for row in rows)
+            assert rows[0].group_id is None and not inspect(rows[0]).expired_attributes
+            assert inspect(rows[0]).unloaded == {"group_id"}
+            assert len(set(row.id for row in rows)) == 401
+            assert [row.id for row in rows] == [i for i, _, _ in await snapshot()]
+            assert all(row.model_fields_set == {"user_id", "bot_id", "uid"} for row in rows)
+            rows[0].uid = "updated"
+            assert await model.batch_insert_data([rows[0], rows[-1], rows[0]]) is None
+            assert not inspect(rows[0]).modified
+            # Different Python objects representing the same database row conflict.
+            other = await model.select_data(user, bot)
+            try:
+                await model.batch_insert_data([rows[0], other])
+            except InvalidRequestError:
+                assert not inspect(rows[0]).expired_attributes and not inspect(other).expired_attributes
+            else:
+                raise AssertionError("expected ORM identity collision")
+            more = [new("retained") for _ in range(400)]
+            rolled_back = new("rolled back")
+            try:
+                await model.batch_insert_data([*more, rolled_back, object()])
+            except UnmappedInstanceError:
+                pass
+            else:
+                raise AssertionError("expected unmapped object rejection")
+            assert all(inspect(row).detached for row in more)
+            assert inspect(rolled_back).transient and rolled_back.id is None
+            disappeared = rows[-1]
+            assert await model.delete_row(user_id=user, bot_id=bot, id=disappeared.id) == 1
+            disappeared.uid = "missing"
+            try:
+                await model.batch_insert_data([disappeared])
+            except StaleDataError:
+                state = inspect(disappeared)
+                assert state.detached and not state.modified
+                assert state.expired_attributes == set(model.__table__.columns.keys())
+            else:
+                raise AssertionError("expected deleted binding to remain absent")
+        before = await snapshot()
+        assert len(before) == 800 and before[0][1] == "updated" and before[-1][1] == "retained"
+        if mode == "loader":
+            bad_actor = model(user_id="other-owner", bot_id=bot)
+            bad_adapter = model(user_id=user, bot_id="other-adapter")
+            for item in (bad_actor, bad_adapter, model(user_id=user, bot_id=bot, group_id="foreign"),
+                         model(user_id=user, bot_id=bot, id=1)):
+                first = new("rolled back")
+                try:
+                    await model.batch_insert_data([first, item])
+                except NotImplementedError:
+                    pass
+                else:
+                    raise AssertionError("batch exceeded invocation authority")
+                assert inspect(first).transient and first.id is None
+            for limited in ({}, {"uid_write": True}, {"writable": True}):
+                with scope(**limited):
+                    try:
+                        await model.batch_insert_data([new("no account grant")])
+                    except NotImplementedError:
+                        pass
+                    else:
+                        raise AssertionError("batch accepted without private account authority")
+            from gsuid_core.utils.database import base_models
+
+            with scope(writable=True, account_records=True):
+                async with base_models.engine.begin():
+                    try:
+                        await model.batch_insert_data([new("cannot join the outer transaction")])
+                    except NotImplementedError as exc:
+                        assert "cannot join" in str(exc)
+                    else:
+                        raise AssertionError("binding batch committed outside the outer transaction")
+            # Changing a public model attribute cannot redirect its private DB.
+            real_path = model.path
+            unused_path = Path.cwd() / "unrelated-profile.sqlite3"
+            try:
+                model.path = unused_path
+                row = await model.select_data(user, bot)
+                await model.batch_insert_data([row])
+                assert not unused_path.exists()
+            finally:
+                model.path = real_path
+            try:
+                await asyncio.create_task(model.batch_insert_data([new("other task")]))
+            except NotImplementedError:
+                pass
+            else:
+                raise AssertionError("batch accepted a copied invocation")
+            assert before == await snapshot()
+        return {"count": len(before), "rows_sha256": hashlib.sha256(json.dumps(before).encode()).hexdigest()}
+
+
 async def binding_storage_probe(runtime, model):
     from gsuid_core.utils.database import base_models
     from port_errors import Unsupported
@@ -515,7 +636,7 @@ async def binding_storage_probe(runtime, model):
     assert model not in runtime.orm.bindings
     snapshot = (await model.select_data(ACTOR, BOT)).model_dump()
     for method in (
-        model.batch_insert_data([model(user_id=ACTOR, bot_id=BOT)]),
+        model.batch_insert_data_with_update([model(user_id=ACTOR, bot_id=BOT)], ["uid"], ["id"]),
         model.get_distinct_list(model.uid),
         model.update_data_by_uid_without_bot_id(snapshot["uid"], group_id="overwritten"),
         model.delete_row(user_id=ACTOR),
@@ -548,7 +669,7 @@ async def binding_storage_probe(runtime, model):
     assert (await model.select_data(ACTOR, BOT)).model_dump() == snapshot
 
 
-async def probe(mode, phase, worker):
+async def probe(mode, phase, worker, expect_batch_unavailable=False):
     from native_contract import offline
 
     sys.addaudithook(offline)
@@ -685,6 +806,7 @@ async def probe(mode, phase, worker):
     result["uid_insert_group"] = await uid_insert_group_probe(mode, phase, GsBind)
     result["binding_edges"] = await binding_edges_probe(mode, phase, GsBind)
     result["filtered_update"] = await filtered_update_probe(mode, phase, GsBind)
+    result["batch"] = await batch_probe(mode, phase, GsBind, expect_batch_unavailable)
     return result
 
 
@@ -694,11 +816,15 @@ def main():
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--expect-batch-unavailable", action="store_true",
+                        help="verify the historical worker rejects owner-scoped batch inserts")
     parser.add_argument("--mode", choices=["native", "loader"], help=argparse.SUPPRESS)
     parser.add_argument("--phase", choices=["write", "reopen"], help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.expect_batch_unavailable and not args.worker:
+        parser.error("historical comparison requires an explicit --worker")
     if args.mode:
-        result = asyncio.run(probe(args.mode, args.phase, args.worker))
+        result = asyncio.run(probe(args.mode, args.phase, args.worker, args.expect_batch_unavailable))
     else:
         from native_contract import REFERENCE_COMMIT, copy_reference
 
@@ -735,6 +861,7 @@ def main():
                         phase,
                         "--output",
                         str(log),
+                        *(["--expect-batch-unavailable"] if args.expect_batch_unavailable else []),
                     ]
                     env = {
                         k: v
@@ -751,6 +878,10 @@ def main():
             mode: [phase.pop("list_without_adapter") for phase in result[mode]]
             for mode in ("native", "loader")
         }
+        if args.expect_batch_unavailable:
+            result["historical_batch"] = {
+                mode: [phase.pop("batch") for phase in result[mode]] for mode in ("native", "loader")
+            }
         if result["native"] != result["loader"]:
             raise AssertionError(result)
         result["owner_denials_verified"] = True

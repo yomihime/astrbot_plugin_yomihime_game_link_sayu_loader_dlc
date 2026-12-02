@@ -25,17 +25,74 @@ async def targeted_cases(bot, segment):
     )
 
 
+def interaction_event(event_type, user="origin-user", text="initial"):
+    return event_type(
+        user_type="group",
+        user_id=user,
+        group_id="inbound-room",
+        bot_id="astrbot",
+        real_bot_id="astrbot",
+        bot_self_id="fixture",
+        text=text,
+    )
+
+
 async def interaction_cases(bot, deliver):
-    responses = []
-    for multi in (False, True):
+    def state():
+        mode = getattr(bot, "receive_mode", None)
+        return dict(
+            mode=getattr(mode, "value", None),
+            single=getattr(bot, "receive_tag", None),
+            multi=getattr(bot, "mutiply_tag", None),
+            current=bot.ev.text,
+        )
+
+    rows = []
+    for multi, action in (
+        (False, "success"),
+        (False, "timeout"),
+        (False, "cancel"),
+        (True, "success"),
+        (True, "success"),
+        (True, "timeout"),
+        (True, "cancel"),
+        (False, "success"),
+    ):
+        row = dict(action=action, multi=multi, before=state())
         method = bot.receive_mutiply_resp if multi else bot.receive_resp
-        waiting = asyncio.create_task(method(timeout=2))
+        waiting = asyncio.create_task(
+            method(timeout=0.02 if action == "timeout" else 2)
+        )
         await asyncio.sleep(0)
-        user = "second-user" if multi else "origin-user"
-        deliver(multi, user)
+        row["waiting"] = state()
+        if action == "success":
+            deliver(multi, "origin-user", "answer-" + str(len(rows)))
+        if action == "cancel":
+            waiting.cancel()
+        try:
+            answer = await waiting
+        except (asyncio.CancelledError, TimeoutError) as exc:
+            row["result"] = type(exc).__name__
+        else:
+            row["result"] = None if answer is None else [answer.user_id, answer.text]
+            if answer is not None:
+                row["current_is_reply"] = bot.ev is answer
+        row["after"] = state()
+        rows.append(row)
+    return rows
+
+
+async def other_participant_case(bot, deliver):
+    waiting = asyncio.create_task(bot.receive_mutiply_resp(timeout=2))
+    await asyncio.sleep(0)
+    deliver(True, "second-user", "group-answer")
+    try:
         event = await waiting
-        responses.append([event.user_id, event.text])
-    return responses
+    except ValueError as exc:
+        return type(exc).__name__
+    return (
+        "other_participant_returned" if event.user_id == "second-user" else "unexpected"
+    )
 
 
 async def direct_cases(bot, segment, observe):
@@ -94,22 +151,15 @@ async def native():
             )
 
     transport = _Bot("offline-contract", Adapter())
-    ev = Event(
-        bot_id="astrbot",
-        real_bot_id="astrbot",
-        bot_self_id="fixture",
-        user_type="group",
-        group_id="inbound-room",
-        user_id="origin-user",
-    )
+    ev = interaction_event(Event)
     bot = Bot(transport, ev)
     transport.start_send_worker()
     try:
         await targeted_cases(bot, MessageSegment)
         await asyncio.wait_for(transport._send_queue.join(), 5)
 
-        def deliver(multi, user):
-            response = Event(user_id=user, group_id=ev.group_id, text="answer")
+        def deliver(multi, user, text):
+            response = interaction_event(Event, user, text)
             if multi:
                 assert bot.get_mutiply_instances()[bot.session_id] is bot
                 bot.mutiply_resp.append(response)
@@ -120,6 +170,7 @@ async def native():
                 bot.set_event()
 
         responses = await interaction_cases(bot, deliver)
+        participant = await other_participant_case(bot, deliver)
         saved_frames = frames.copy()
         frames.clear()
         direct = Bot(
@@ -150,6 +201,7 @@ async def native():
     return {
         "frames": saved_frames,
         "interactive": responses,
+        "group_other_participant": participant,
         "direct": direct_messages,
         "summaries": summaries(message_list_to_str, Message),
     }
@@ -178,18 +230,21 @@ async def loader(worker):
         def __init__(self):
             self.events = {False: asyncio.Queue(), True: asyncio.Queue()}
 
-        def deliver(self, multi, user):
-            self.events[multi].put_nowait(Event(user_id=user, text="answer"))
+        def deliver(self, multi, user, text):
+            self.events[multi].put_nowait(interaction_event(Event, user, text))
 
         async def receive(self, multi):
             return await self.events[multi].get()
 
     conversation = Interaction()
     bound = Bot(
-        target_transport=BoundTarget("group", RECIPIENT, emit), interaction=conversation
+        ev=interaction_event(Event),
+        target_transport=BoundTarget("group", RECIPIENT, emit),
+        interaction=conversation,
     )
     await targeted_cases(bound, MessageSegment)
     responses = await interaction_cases(bound, conversation.deliver)
+    participant = await other_participant_case(bound, conversation.deliver)
     production = Bot()
     refused = []
     for name, operation in (
@@ -229,6 +284,7 @@ async def loader(worker):
     return {
         "frames": frames,
         "interactive": responses,
+        "group_other_participant": participant,
         "direct": direct_messages,
         "summaries": summaries(message_list_to_str, Message),
         "explicitly_unsupported": refused,
@@ -270,25 +326,33 @@ def main():
             )
             observed = json.loads(output.read_bytes())
         projected = asyncio.run(loader(args.worker))
+        differences = [
+            key
+            for key in ("frames", "interactive", "direct", "summaries")
+            if observed[key] != projected[key]
+        ]
         if (
-            observed["frames"] != projected["frames"]
-            or observed["interactive"] != projected["interactive"]
-            or observed["direct"] != projected["direct"]
-            or observed["summaries"] != projected["summaries"]
+            observed["group_other_participant"] != "other_participant_returned"
+            or projected["group_other_participant"] != "UnsupportedMessage"
         ):
-            raise AssertionError("native and Loader transport observations differ")
+            differences.append("participant_authority")
         receipt = {
             "reference": REFERENCE_COMMIT,
             "sources": sources,
             "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest()
             if args.worker
             else None,
+            "differences": differences,
             "native": observed,
             "loader": projected,
         }
     args.output.write_text(
         json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    if receipt.get("differences"):
+        raise AssertionError(
+            "native and Loader differ: " + ", ".join(receipt["differences"])
+        )
 
 
 if __name__ == "__main__":

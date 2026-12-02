@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 from typing import ClassVar
+from weakref import WeakKeyDictionary
 
 
 @dataclass
@@ -23,6 +24,7 @@ class Owner:
     account_records: bool = False
 
 
+_registered_paths = WeakKeyDictionary()
 _current = ContextVar("binding_owner", default=None)
 _COLUMNS = ("uid", "sr_uid", "bb_uid", "bbb_uid", "zzz_uid", "wd_uid")
 _ACCOUNT_COLUMNS = (*_COLUMNS, "mys_id")
@@ -95,7 +97,7 @@ def _transaction(model, user_id, bot_id, *, write=False, uid_write=False, accoun
         raise NotImplementedError(
             "binding mutation requires a write-capable invocation"
         )
-    with closing(sqlite3.connect(model.path)) as db, db:
+    with closing(sqlite3.connect(_registered_paths.get(model, model.path))) as db, db:
         db.row_factory = sqlite3.Row
         if not write:
             db.execute("PRAGMA query_only=ON")
@@ -168,12 +170,115 @@ def _update_rows(db, owner_key, fields, filters=None):
     assignments = ", ".join(f"{field}=?" for field in fields)
     predicate, matches = _where(owner_key, filters)
     params = (*fields.values(), *matches)
+    affected = 0
     for table in _tables(db):
         statement = f"UPDATE {table} SET {assignments} WHERE {predicate}"
         try:
-            db.execute(statement, params)
+            affected += db.execute(statement, params).rowcount
         except sqlite3.OperationalError as exc:
             raise OperationalError(statement, params, exc) from exc
+    return affected
+
+
+def _insert_row(db, owner_key, fields, *, extra):
+    values = {"user_id": owner_key[0], "bot_id": owner_key[1], **fields}
+    table = "bindings"
+    if extra:
+        if "binding_extra" not in _tables(db):
+            _enable_extra_rows(db)
+        table = "binding_extra"
+        values["id"] = db.execute(
+            "SELECT MAX(n)+1 FROM (SELECT MAX(rowid) n FROM bindings "
+            "UNION ALL SELECT MAX(id) FROM binding_extra)"
+        ).fetchone()[0]
+    placeholders = ",".join("?" for _ in values)
+    db.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES ({placeholders})",
+               tuple(values.values()))
+    if extra:
+        return values["id"]
+    # An existing compatibility trigger can advance a newly inserted primary ID.
+    return db.execute("SELECT rowid FROM bindings WHERE user_id=? AND bot_id=?", owner_key).fetchone()[0]
+
+
+def _add_binding_chunk(model, rows):
+    from sqlalchemy import inspect
+    import plugin_orm
+    from sqlalchemy.orm import Session, make_transient, make_transient_to_detached
+    from sqlalchemy.orm.attributes import set_committed_value
+    from sqlalchemy.orm.exc import StaleDataError, UnmappedInstanceError
+
+    if model not in _registered_paths:
+        raise NotImplementedError("batch requires the registered binding model")
+    if plugin_orm._bound.get() is not None or (
+        plugin_orm._runtime is not None and plugin_orm._runtime.writer_task is asyncio.current_task()
+    ):
+        raise NotImplementedError("binding writes cannot join another database transaction")
+    owner = _current.get()
+    key = (owner.actor, owner.adapter) if owner else (None, None)
+    changed = []
+    pending = []
+    updates = []
+    # An unbound Session owns mapper state only. Every SQL operation goes through
+    # the legacy binding transaction, never the plugin ORM's connection.
+    with Session(autoflush=False, expire_on_commit=False) as unit:
+        flushing = False
+        try:
+            with _transaction(model, *key, write=True, account=True) as db:
+                for row in rows:
+                    if type(row) is not model:
+                        if inspect(row, raiseerr=False) is None:
+                            raise UnmappedInstanceError(row)
+                        raise NotImplementedError("batch requires the registered binding model")
+                    if row in unit:
+                        continue
+                    state = inspect(row)
+                    if not (state.transient or state.detached) or state.expired_attributes:
+                        raise NotImplementedError("batch requires complete unbound binding instances")
+                    if (row.user_id, row.bot_id) != key:
+                        raise NotImplementedError("batch requires the current owner and adapter")
+                    if state.transient:
+                        if row.id is not None:
+                            raise NotImplementedError("batch cannot allocate a caller-selected global binding ID")
+                        fields = _checked_fields({k: getattr(row, k) for k in _FIELDS})
+                        if fields["group_id"] and not owner.writable:
+                            raise NotImplementedError("account fields do not grant group association writes")
+                        pending.append((row, fields))
+                    else:
+                        if (state.identity != (row.id,) or type(row.id) is not int or
+                            any(state.attrs[k].history.has_changes() for k in ("id", "user_id", "bot_id"))):
+                            raise NotImplementedError("batch cannot change a binding identity")
+                        dirty = {k for k in _FIELDS if state.attrs[k].history.has_changes()}
+                        if not dirty <= vars(row).keys():
+                            raise NotImplementedError("batch cannot flush deleted binding attributes")
+                        fields = _checked_fields({k: getattr(row, k) for k in dirty})
+                        if "group_id" in fields and not owner.writable:
+                            raise NotImplementedError("account fields do not grant group association writes")
+                        updates.append((row, fields))
+                    unit.add(row)
+                flushing = True
+                for row, fields in updates:
+                    if fields and not _update_rows(db, key, fields, {"id": row.id}):
+                        raise StaleDataError("binding row no longer exists for this owner")
+                    changed.append((row, row.id))
+                if pending:
+                    primary = db.execute("SELECT 1 FROM bindings WHERE user_id=? AND bot_id=?", key).fetchone()
+                    for row, fields in pending:
+                        assigned = _insert_row(db, key, fields, extra=bool(primary))
+                        changed.append((row, assigned))
+                        primary = True
+        except Exception:
+            if flushing:
+                unit.rollback()  # Native failed flush expires the previously persistent objects.
+            raise
+    # Publish assigned IDs and clear SQLAlchemy history only after commit.
+    for row, assigned in changed:
+        if inspect(row).detached:
+            make_transient(row)
+        set_committed_value(row, "id", assigned)
+        make_transient_to_detached(row)
+        # An omitted nullable field stays unloaded on a flushed native instance,
+        # but is not marked expired by a Session with expire_on_commit=False.
+        inspect(row).expired_attributes.clear()
 
 
 def _insert_binding(model, user_id, bot_id, data, *, unconditional):
@@ -195,18 +300,7 @@ def _insert_binding(model, user_id, bot_id, data, *, unconditional):
         if update:
             _update_rows(db, owner_key, fields)
         else:
-            values = {"user_id": user_id, "bot_id": bot_id, **fields}
-            table = "bindings"
-            if rows:
-                _enable_extra_rows(db)
-                table = "binding_extra"
-                values["id"] = db.execute(
-                    "SELECT MAX(n)+1 FROM (SELECT MAX(rowid) n FROM bindings "
-                    "UNION ALL SELECT MAX(id) FROM binding_extra)"
-                ).fetchone()[0]
-            placeholders = ",".join("?" for _ in values)
-            db.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES ({placeholders})",
-                       tuple(values.values()))
+            _insert_row(db, owner_key, fields, extra=bool(rows))
     return 0
 
 
@@ -523,6 +617,11 @@ def install(package, data_root):
         path: ClassVar[Path] = Path(data_root) / "bindings.sqlite3"
 
         @classmethod
+        async def _add_chunk(cls, datas):
+            await asyncio.sleep(0)  # Yield before the next independently committed chunk.
+            _add_binding_chunk(cls, datas)
+
+        @classmethod
         def _from_storage(cls, values):
             # SQLAlchemy materializes loaded rows without marking fields as
             # explicitly supplied by a caller.
@@ -530,6 +629,8 @@ def install(package, data_root):
             row.model_fields_set.clear()
             make_transient_to_detached(row)
             return row
+
+    _registered_paths[ProfileBindings] = ProfileBindings.path
 
     # These upstream class methods use the plugin ORM, whose owner-specific
     # databases do not contain the legacy binding table. Only the adapters
@@ -540,7 +641,8 @@ def install(package, data_root):
     bases = (Bind, BaseModel, BaseBotIDModel, BaseIDModel)
     for base in bases:
         for name, method in vars(base).items():
-            if isinstance(method, classmethod) and not hasattr(GsBind, name):
+            if (isinstance(method, classmethod) and name != "batch_insert_data"
+                    and name not in vars(ProfileBindings) and not hasattr(GsBind, name)):
                 setattr(ProfileBindings, name, classmethod(unavailable))
 
     ProfileBindings.__name__ = ProfileBindings.__qualname__ = "GsBind"

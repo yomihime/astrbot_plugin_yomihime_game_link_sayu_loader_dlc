@@ -136,6 +136,8 @@ def proof_index():
             "meta_plugins.list_meta_plugins",
         ],
         "message_contract": [
+            "models.normalize_node_items",
+            "models.format_node_preview",
             "models.Event",
             "models.Message",
             "models.MessageSend",
@@ -343,6 +345,7 @@ def proof_index():
         ],
         "binding_contract": [
             "utils.database.models.GsBind",
+            "utils.database.base_models.BaseIDModel.batch_insert_data",
             "utils.database.base_models.BaseIDModel.select_rows",
             "utils.database.base_models.BaseIDModel.data_exist",
             "utils.database.base_models.BaseIDModel.full_insert_data",
@@ -410,6 +413,8 @@ def proof_index():
             for method in ("get", "get_all", "set", "mark_dirty", "save", "save_dirty", "save_all")
         ],
         "target_contract": [
+            "bot.BotReceiveMode",
+            "bot.Bot.receive_mode",
             "bot.message_list_to_str",
             "bot.Bot.send",
             "bot.Bot.target_send",

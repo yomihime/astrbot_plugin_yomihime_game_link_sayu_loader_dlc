@@ -9,6 +9,7 @@ import sys
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
+from enum import StrEnum
 from io import BytesIO
 from os import PathLike
 from pathlib import Path
@@ -35,6 +36,10 @@ from plugin_messages import (
     Message,
     MessageReceive,
     MessageSend,
+    NODE_MARK,
+    NODE_MAX_DEPTH,
+    format_node_preview,
+    normalize_node_items,
 )
 from service_settings import select_service_profile
 from plugin_service_store import ROUTING_FIELDS
@@ -677,6 +682,12 @@ def call_bot():
     raise ValueError(t("[GsCore] 当前Session中未找到可用Bot实例..."))
 
 
+class BotReceiveMode(StrEnum):
+    IDLE = "idle"
+    SINGLE = "single"
+    MULTI = "multi"
+
+
 class Bot:
     get_lang = bot_get_lang
     t = bot_t
@@ -695,6 +706,13 @@ class Bot:
         self.session_id = f"{self.bid}%%%{self.temp_gid}%%%{self.uid}"
         self._target_transport = target_transport
         self._interaction = interaction
+        self.receive_tag = False
+        self.mutiply_tag = False
+        self._waiting = False
+        self._reply_identity = (
+            self._interaction_identity(self.ev) if interaction is not None else None
+        )
+        self._reply_task_id = self.ev.task_id if interaction is not None else None
         self.messages = []
         self.delivery_attempted = False
         self.part_count = 0
@@ -705,6 +723,16 @@ class Bot:
     @property
     def logger(self):
         return self.bot.logger if self.bot is not None else self._local_logger
+
+    @property
+    def receive_mode(self):
+        if self.mutiply_tag:
+            return BotReceiveMode.MULTI
+        return BotReceiveMode.SINGLE if self.receive_tag else BotReceiveMode.IDLE
+
+    @staticmethod
+    def _interaction_identity(event):
+        return event._identity(), event.real_bot_id, event.user_pm, event.sender.get("role")
 
     async def target_send(
         self,
@@ -752,17 +780,42 @@ class Bot:
             or (reply is not None and not isinstance(reply, str))
         ):
             raise UnsupportedMessage("interactive port accepts plain prompts only")
-        if reply:
-            await self._interaction.prompt(reply)
-        if is_mutiply or is_recive:
+        if self._waiting:
+            raise UnsupportedMessage("another interactive wait is active")
+        self._waiting = True
+        try:
+            if reply:
+                await self._interaction.prompt(reply)
+            if is_mutiply:
+                # Native keeps this mode for subsequent rounds on the same Bot.
+                self.mutiply_tag = True
+            else:
+                self.receive_tag = True
             try:
-                return await asyncio.wait_for(
-                    self._interaction.receive(is_mutiply), timeout
-                )
+                event = await asyncio.wait_for(self._interaction.receive(is_mutiply), timeout)
             except TimeoutError:
                 if is_mutiply:
                     raise
                 return None
+            if (
+                not isinstance(event, Event)
+                or not event.user_id
+                or not event.bot_id
+                or not (event.bot_self_id or event.WS_BOT_ID)
+                or type(event.user_pm) is not int
+                or not isinstance(event.sender, dict)
+                or (event.user_type != "direct" and not event.group_id)
+                or self._interaction_identity(event) != self._reply_identity
+                or event.task_event is not None
+                or (event.task_id and event.task_id != self._reply_task_id)
+            ):
+                raise UnsupportedMessage("interactive reply outside the bound conversation")
+            if not is_mutiply:
+                self.ev = event
+            return event
+        finally:
+            self.receive_tag = False
+            self._waiting = False
 
     async def receive_mutiply_resp(
         self,
@@ -993,6 +1046,7 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     bot = package("gsuid_core.bot")
     package("gsuid_core.gs_logger").GsLogger = bot.GsLogger = GsLogger
     bot.Bot = Bot
+    bot.BotReceiveMode = BotReceiveMode
     bot.message_list_to_str = message_list_to_str
     bot._without_direct_at = without_direct_at
     bot.call_bot = call_bot
@@ -1002,6 +1056,10 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     models.Message = Message
     models.MessageReceive = MessageReceive
     models.MessageSend = MessageSend
+    models.NODE_MARK = NODE_MARK
+    models.NODE_MAX_DEPTH = NODE_MAX_DEPTH
+    models.normalize_node_items = normalize_node_items
+    models.format_node_preview = format_node_preview
     segments = package("gsuid_core.segment")
     segments.MessageSegment = MessageSegment
     segments.process_buttons = process_buttons

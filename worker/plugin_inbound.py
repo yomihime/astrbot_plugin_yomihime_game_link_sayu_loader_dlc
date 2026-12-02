@@ -8,16 +8,7 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from msgspec import DecodeError, json
-from plugin_messages import Event, Message, MessageReceive
-
-
-NODE_MARK = "[合并转发]"
-_MEDIA_LABELS = {
-    "image": "[图片]",
-    "record": "[语音]",
-    "video": "[视频]",
-    "file": "[文件]",
-}
+from plugin_messages import Event, MessageReceive, NODE_MARK, format_node_preview, normalize_node_items
 
 
 @dataclass(frozen=True)
@@ -55,44 +46,6 @@ def decode_inbound_frame(data, bot_id):
         return json.decode(data, type=MessageReceive)
     except DecodeError:
         return None
-
-
-def normalize_node_items(data, depth=0):
-    items = []
-    if not isinstance(data, list):
-        return items
-    for entry in data:
-        if isinstance(entry, dict):
-            kind = entry.get("type")
-            entry = Message(str(kind) if kind is not None else None, entry.get("data"))
-        if not isinstance(entry, Message):
-            continue
-        if entry.type == "node":
-            items.append(Message("text", NODE_MARK))
-            if depth < 2:
-                items.extend(normalize_node_items(entry.data, depth + 1))
-        else:
-            items.append(entry)
-    return items
-
-
-def format_node_preview(items, depth=0):
-    lines = [NODE_MARK]
-    for item in items:
-        if item.type == "text" and item.data is not None:
-            value = str(item.data).strip()
-            if value:
-                lines.append(value)
-        elif item.type in _MEDIA_LABELS:
-            lines.append(_MEDIA_LABELS[item.type])
-        elif item.type == "node":
-            if depth < 2:
-                lines.append(
-                    format_node_preview(normalize_node_items(item.data), depth + 1)
-                )
-            else:
-                lines.append(NODE_MARK)
-    return "\n".join(lines)
 
 
 def msg_process(message, resources):
