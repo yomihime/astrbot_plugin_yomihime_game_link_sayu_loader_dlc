@@ -636,7 +636,7 @@ async def binding_storage_probe(runtime, model):
     assert model not in runtime.orm.bindings
     snapshot = (await model.select_data(ACTOR, BOT)).model_dump()
     for method in (
-        model.batch_insert_data_with_update([model(user_id=ACTOR, bot_id=BOT)], ["uid"], ["id"]),
+        model.batch_insert_data_with_update([model(user_id="another-fixture-actor", bot_id=BOT)], ["uid"], ["id"]),
         model.get_distinct_list(model.uid),
         model.update_data_by_uid_without_bot_id(snapshot["uid"], group_id="overwritten"),
         model.delete_row(user_id=ACTOR),

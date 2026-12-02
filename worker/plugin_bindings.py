@@ -205,12 +205,8 @@ def _insert_row(db, owner_key, fields, *, extra):
     return db.execute("SELECT rowid FROM bindings WHERE user_id=? AND bot_id=?", owner_key).fetchone()[0]
 
 
-def _add_binding_chunk(model, rows):
-    from sqlalchemy import inspect
+def _binding_batch_owner(model):
     import plugin_orm
-    from sqlalchemy.orm import Session, make_transient, make_transient_to_detached
-    from sqlalchemy.orm.attributes import set_committed_value
-    from sqlalchemy.orm.exc import StaleDataError, UnmappedInstanceError
 
     if model not in _registered_paths:
         raise NotImplementedError("batch requires the registered binding model")
@@ -218,7 +214,16 @@ def _add_binding_chunk(model, rows):
         plugin_orm._runtime is not None and plugin_orm._runtime.writer_task is asyncio.current_task()
     ):
         raise NotImplementedError("binding writes cannot join another database transaction")
-    owner = _current.get()
+    return _current.get()
+
+
+def _add_binding_chunk(model, rows):
+    from sqlalchemy import inspect
+    from sqlalchemy.orm import Session, make_transient, make_transient_to_detached
+    from sqlalchemy.orm.attributes import set_committed_value
+    from sqlalchemy.orm.exc import StaleDataError, UnmappedInstanceError
+
+    owner = _binding_batch_owner(model)
     key = (owner.actor, owner.adapter) if owner else (None, None)
     changed = []
     pending = []
@@ -284,6 +289,85 @@ def _add_binding_chunk(model, rows):
         # An omitted nullable field stays unloaded on a flushed native instance,
         # but is not marked expired by a Session with expire_on_commit=False.
         inspect(row).expired_attributes.clear()
+
+
+def _binding_conflict_sql(model, update_key, index_elements):
+    from sqlalchemy import bindparam, column, table
+    from sqlalchemy.dialects import sqlite
+
+    names = ("id", "user_id", "bot_id", *_FIELDS)
+    if any(type(k) is not str for k in update_key):
+        raise NotImplementedError("binding upserts require named update columns")
+    target = None
+    if index_elements is not None:
+        target = []
+        for element in index_elements:
+            if type(element) is str:
+                target.append(element)
+            else:
+                name = next((n for n in names if element is model.__table__.c[n]
+                             or element is getattr(model, n)), None)
+                if name is None:
+                    raise NotImplementedError("binding upserts require a binding column")
+                target.append(name)
+    stage = table("binding_upsert", *(column(n) for n in names), schema="temp")
+    stmt = sqlite.insert(stage).values({n: bindparam(n) for n in names})
+    stmt = stmt.on_conflict_do_update(
+        index_elements=target, set_={k: stmt.excluded[k] for k in update_key}
+    ).returning(*stage.c)
+    return stmt.compile(dialect=sqlite.dialect())
+
+
+def _upsert_binding_chunk(model, rows, update_key, index_elements):
+    from sqlalchemy.exc import DBAPIError
+
+    owner = _binding_batch_owner(model)
+    key = (owner.actor, owner.adapter) if owner else (None, None)
+    with _transaction(model, *key, write=True, account=True) as db:
+        # The legacy primary table has an extra UNIQUE(user_id, bot_id) and
+        # stores the native id as rowid. Evaluate ON CONFLICT with the pinned
+        # model's single primary key before mapping the result to either table.
+        update_key = tuple(update_key)
+        compiled = _binding_conflict_sql(model, update_key, index_elements)
+        sql = str(compiled)
+        db.execute("CREATE TEMP TABLE binding_upsert (id INTEGER PRIMARY KEY, "
+                   "user_id TEXT NOT NULL, bot_id TEXT NOT NULL, "
+                   + ",".join(f"{n} TEXT" for n in _FIELDS) + ")")
+        for row in rows:
+            if type(row) is not model:
+                raise NotImplementedError("upsert requires the registered binding model")
+            values = row.model_dump()
+            if (values.get("user_id"), values.get("bot_id")) != key:
+                raise NotImplementedError("upsert requires the current owner and adapter")
+            _checked_fields({n: values[n] for n in _FIELDS if n in values})
+            db.execute("DELETE FROM temp.binding_upsert")
+            existing = None
+            if values.get("id") is not None:
+                for physical in _tables(db):
+                    db.execute(
+                        f"INSERT INTO temp.binding_upsert SELECT rowid,user_id,bot_id,{','.join(_FIELDS)} "
+                        f"FROM {physical} WHERE user_id=? AND bot_id=? AND rowid=?",
+                        (*key, values["id"]),
+                    )
+                existing = db.execute("SELECT group_id FROM temp.binding_upsert").fetchone()
+            try:
+                result = db.execute(sql, tuple(values.get(n) for n in compiled.positiontup)).fetchone()
+            except sqlite3.DatabaseError as exc:
+                raise DBAPIError.instance(sql, None, exc, sqlite3.Error, hide_parameters=True) from exc
+            if existing is not None:
+                changes = {n: result[n] for n in _FIELDS if n in update_key}
+                if "group_id" in changes and not owner.writable:
+                    if changes.pop("group_id") != existing["group_id"]:
+                        raise NotImplementedError("account fields do not grant group association writes")
+                if changes:
+                    _update_rows(db, key, changes, {"id": result["id"]})
+            else:
+                if values.get("id") is not None:
+                    raise NotImplementedError("upsert requires an existing owner binding for an explicit ID")
+                if result["group_id"] and not owner.writable:
+                    raise NotImplementedError("account fields do not grant group association writes")
+                primary = db.execute("SELECT 1 FROM bindings WHERE user_id=? AND bot_id=?", key).fetchone()
+                _insert_row(db, key, {n: result[n] for n in _FIELDS}, extra=bool(primary))
 
 
 def _insert_binding(model, user_id, bot_id, data, *, unconditional):
@@ -627,6 +711,12 @@ def install(package, data_root):
             _add_binding_chunk(cls, datas)
 
         @classmethod
+        async def _upsert_chunk(cls, datas, update_key, index_elements):
+            if datas:
+                await asyncio.sleep(0)
+                _upsert_binding_chunk(cls, datas, update_key, index_elements)
+
+        @classmethod
         def _from_storage(cls, values):
             # SQLAlchemy materializes loaded rows without marking fields as
             # explicitly supplied by a caller.
@@ -646,7 +736,7 @@ def install(package, data_root):
     bases = (Bind, BaseModel, BaseBotIDModel, BaseIDModel)
     for base in bases:
         for name, method in vars(base).items():
-            if (isinstance(method, classmethod) and name != "batch_insert_data"
+            if (isinstance(method, classmethod) and name not in {"batch_insert_data", "batch_insert_data_with_update"}
                     and name not in vars(ProfileBindings) and not hasattr(GsBind, name)):
                 setattr(ProfileBindings, name, classmethod(unavailable))
 

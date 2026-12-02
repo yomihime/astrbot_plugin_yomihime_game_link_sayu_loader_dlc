@@ -365,6 +365,7 @@ def proof_index():
         ],
         "waves_account_lookup_contract": ["utils.database.startup.trans_adapter"],
         "waves_binding_cleanup_contract": ["utils.database.base_models.Bind.delete_uid"],
+        "binding_upsert_contract": ["utils.database.base_models.BaseIDModel.batch_insert_data_with_update"],
         "binding_contract": [
             "utils.database.models.GsBind",
             "utils.database.base_models.BaseIDModel.batch_insert_data",
