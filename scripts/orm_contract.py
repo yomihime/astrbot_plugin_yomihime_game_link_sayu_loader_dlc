@@ -653,7 +653,8 @@ async def child(kind, source, worker):
             assert (
                 uid == "1205"
                 and first["files"] == 3
-                and first["already_applied"] == 24 * first["files"]
+                and first["already_applied"] + first["reapplied"] == 24 * first["files"]
+                and first["reapplied"] >= 5 * first["files"]
                 and first["applied"] == 0
             )
         with actor("uid-owner", adapter="uid-adapter"):
@@ -869,7 +870,7 @@ async def child(kind, source, worker):
         async with orm.startup():
             repeated = await orm.migrate()
             orm.migrations.extend(
-                ["CREATE TABLE should_rollback (id INTEGER)", "INVALID SQL"]
+                ["CREATE TABLE should_rollback (id INTEGER PRIMARY KEY)", "INVALID SQL"]
             )
             try:
                 await orm.migrate()
@@ -886,7 +887,29 @@ async def child(kind, source, worker):
                 ).first()
             orm.migrations.pop()
             recovered = await orm.migrate()
+            # A ledger entry alone cannot prove a table still exists. Recheck a
+            # plain CREATE, and exercise repeating data SQL that starts with WITH.
+            orm.migrations.extend([
+                "INSERT OR IGNORE INTO should_rollback VALUES (1)",
+                "WITH last AS (SELECT MAX(id) AS n FROM should_rollback) "
+                "INSERT INTO should_rollback SELECT n+1 FROM last",
+            ])
+            async def migration_rows():
+                async with orm.connect() as conn:
+                    return list((await conn.exec_driver_sql(
+                        "SELECT id FROM should_rollback ORDER BY id"
+                    )).scalars())
+
+            await orm.migrate()
+            assert await migration_rows() == [1, 2]
+            await orm.migrate()
+            assert await migration_rows() == [1, 2, 3]
+            async with orm.begin() as conn:
+                await conn.exec_driver_sql("DROP TABLE should_rollback")
+            await orm.migrate()
+            assert await migration_rows() == [1, 2]
     assert repeated["applied"] == 0 and repeated["files"] == 3
+    assert repeated["already_applied"] + repeated["reapplied"] == 24 * repeated["files"]
     with actor():
         assert await models.WavesBind.get_uid_by_game("actor", "adapter") == "1205"
     return {

@@ -343,6 +343,7 @@ def proof_index():
             "sv.get_plugin_prefixs",
             "trigger.registry_version",
         ],
+        "waves_account_lookup_contract": ["utils.database.startup.trans_adapter"],
         "binding_contract": [
             "utils.database.models.GsBind",
             "utils.database.base_models.BaseIDModel.batch_insert_data",
@@ -480,6 +481,7 @@ PROBE_LIMITS = {
     "minigg": "Compared controlled external responses and errors. Live availability depends on the publisher.",
     "minigg_catalog": "Compared finite public catalog queries and success bodies. Core can withhold provider error bodies.",
     "waves_owner_preference": "Compared text-only option replies, including hiding the button action for owned UID lists; rich adapters remain open.",
+    "waves_account_lookup": "Compared two upstream account lookup methods on isolated synthetic owner rows before and after reopening, including duplicate and pre-migration rows.",
     "core_config_log": "Compared local configuration and logging. Host-wide configuration changes require host authorization.",
     "native": "Two generations of the same self-owned test plugin. Unexercised event shapes remain open.",
     "service": "Compared local service gates and priority. Cross-profile management requires host authorization.",

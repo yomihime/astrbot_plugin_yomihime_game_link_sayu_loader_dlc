@@ -174,16 +174,16 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
     )
 
 
-def generations():
+def generations(script=__file__, phase_env="WAVES_PREF_FIXTURE_PHASE", count=3):
     path = Path(sys.argv[sys.argv.index("--output") + 1])
     phases = []
-    for phase in range(1, 4):
-        intermediate = path.with_name(f"pref-{phase}.json")
+    for phase in range(1, count + 1):
+        intermediate = path.with_name(f"{path.stem}-{phase}.json")
         args = sys.argv[1:].copy()
         args[args.index("--output") + 1] = str(intermediate)
         ret = subprocess.run(
-            [sys.executable, "-IB", "-X", "utf8", __file__, *args],
-            env={**os.environ, "WAVES_PREF_FIXTURE_PHASE": str(phase)},
+            [sys.executable, "-IB", "-X", "utf8", script, *args],
+            env={**os.environ, phase_env: str(phase)},
         )
         phases.append(
             json.loads(intermediate.read_bytes())

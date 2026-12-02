@@ -759,12 +759,13 @@ class PluginORM:
             "applied": 0,
             "already_applied": 0,
             "schema_present": 0,
+            "reapplied": 0,
             "failed": 0,
         }
         paths = [access.path, *self.owner_files()]
         for path in paths:
             access.path = self.path(path.name)
-            counts = dict.fromkeys(("applied", "already_applied", "schema_present"), 0)
+            counts = dict.fromkeys(("applied", "already_applied", "schema_present", "reapplied"), 0)
             try:
                 async with self.connection_engine(access) as db, db.begin() as conn:
                     await conn.run_sync(
@@ -784,9 +785,7 @@ class PluginORM:
                     )
                     for statement in self.migrations:
                         digest = hashlib.sha256(statement.encode()).hexdigest()
-                        if digest in ledger:
-                            counts["already_applied"] += 1
-                            continue
+                        recorded = digest in ledger
                         match = _COLUMN_OP.match(statement.strip())
                         already = False
                         if match:
@@ -799,12 +798,29 @@ class PluginORM:
                                 (column.lower() in cols) == (operation.upper() == "ADD")
                             )
                         if not already:
-                            await conn.exec_driver_sql(statement)
-                        counts["schema_present" if already else "applied"] += 1
-                        await conn.exec_driver_sql(
-                            "INSERT INTO _sayu_migrations VALUES (?)", (digest,)
-                        )
-                        ledger.add(digest)
+                            # exec_list runs in order on every start. One declaration
+                            # can recreate a column needed only by the next declaration.
+                            try:
+                                await conn.exec_driver_sql(statement)
+                            except DBAPIError as exc:
+                                # SQLite reports repeated CREATE without IF NOT EXISTS
+                                # as a statement error. Never absorb a permission, IO,
+                                # constraint or syntax failure.
+                                if not (
+                                    recorded
+                                    and getattr(exc.orig, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
+                                    and re.fullmatch(r"(?:table|index|view|trigger) .+ already exists", str(exc.orig), re.S)
+                                ):
+                                    raise
+                                already = True
+                        if recorded:
+                            counts["already_applied" if already else "reapplied"] += 1
+                        else:
+                            counts["schema_present" if already else "applied"] += 1
+                            await conn.exec_driver_sql(
+                                "INSERT INTO _sayu_migrations VALUES (?)", (digest,)
+                            )
+                            ledger.add(digest)
             except BaseException:
                 self.report["failed"] += 1
                 raise
