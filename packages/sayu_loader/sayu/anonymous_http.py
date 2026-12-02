@@ -125,11 +125,9 @@ class AnonymousReads:
             if not 100 <= response.status_code <= 599 or len(response.body) > limit:
                 return result
             if refresh and response.status_code == 200:
-                # This publisher delivers JSON as text/html. Only a decoded, bounded
-                # JSON document from the exact registered GET can issue tickets.
                 types = [v.partition(";")[0].strip().lower() for k, v in response.headers.items() if k.lower() == "content-type"]
-                if types in (["application/json"], ["text/html"]):
-                    for port, revision in refresh:
+                for port, revision in refresh:
+                    if len(types) == 1 and types[0] in port.spec.parent_mimes:
                         try:
                             await port.bind_parent(response.body, revision)
                         except ValueError:

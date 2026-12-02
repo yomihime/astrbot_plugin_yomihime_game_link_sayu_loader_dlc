@@ -278,6 +278,14 @@
           "requests_per_hour": 240
         },
         {
+          "source_id": "sayu_ann_cn_media",
+          "host": "sdk-webstatic.mihoyo.com",
+          "timeout_seconds": 4,
+          "max_redirects": 0,
+          "requests_per_minute": 30,
+          "requests_per_hour": 240
+        },
+        {
           "source_id": "sayu_inews_avatar",
           "host": "inews.gtimg.com",
           "timeout_seconds": 4,

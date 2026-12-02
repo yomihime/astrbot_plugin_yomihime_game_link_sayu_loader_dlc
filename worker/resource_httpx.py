@@ -35,6 +35,7 @@ def stream_scope():
 @contextmanager
 def static_httpx(profile, reader):
     import httpx
+    from linked_media_reader import DatasetReader, read_image
     from resource_broker import (
         MAX_IMAGE,
         allowed,
@@ -54,6 +55,7 @@ def static_httpx(profile, reader):
             for selector, spec in DATASETS.items() if spec.route == profile.MODULE_ROUTE
         }
     original = httpx.AsyncClient
+    published = DatasetReader(datasets)
     # Use the pinned client's own default headers, including its installed codecs.
     # An explicitly supplied transport keeps this unconnected client pool-free.
     defaults = original(transport=httpx.AsyncBaseTransport(), trust_env=False).headers
@@ -134,19 +136,7 @@ def static_httpx(profile, reader):
         async def handle_async_request(self, request):
             url = str(request.url)
             dataset = datasets.get(url)
-            if (
-                self.blocked
-                or request.method != "GET"
-                or (
-                    url not in reads
-                    and dataset is None
-                    and url not in objects
-                    and url not in profile.STATIC_RESOURCE_URLS
-                    and url not in getattr(profile, "PUBLISHED_IMAGE_DIGESTS", {})
-                    and not ambr_asset(url)
-                )
-                or request.headers.get("host") != request.url.host
-            ):
+            if self.blocked or request.method != "GET" or request.headers.get("host") != request.url.host:
                 raise Unsupported("HTTP request is outside the static resource profile")
             expected = httpx.Headers(defaults)
             expected["host"] = request.url.host
@@ -160,15 +150,22 @@ def static_httpx(profile, reader):
                 raise Unsupported("streamed resource requests are unavailable") from exc
             if body:
                 raise Unsupported("resource GET must not contain a body")
+            timeout = request.extensions.get("timeout", {})
+            if (
+                url not in reads
+                and dataset is None
+                and url not in objects
+                and url not in profile.STATIC_RESOURCE_URLS
+                and url not in getattr(profile, "PUBLISHED_IMAGE_DIGESTS", {})
+                and not ambr_asset(url)
+            ):
+                bound = await published.attachment(url, timeout)
+                if bound is None:
+                    raise Unsupported("HTTP request is outside the static resource profile")
+                status, content, mime = await read_image(url, bound, timeout=timeout)
+                return httpx.Response(status, content=content, headers={"Content-Type": mime} if mime else {})
             if dataset:
-                from anonymous_http import get_dataset
-
-                from linked_media_reader import bind_dataset, unbind_dataset
-
-                unbind_dataset(dataset[0])
-                status, content = await get_dataset(*dataset, request.extensions.get("timeout", {}))
-
-                bind_dataset(dataset[0], status, content)
+                status, content = await published.fetch(*dataset, timeout)
                 return httpx.Response(status, content=content)
             if url in reads:
                 # This marked request never enters the static asset broker.

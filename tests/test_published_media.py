@@ -217,6 +217,72 @@ class DatasetAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.doc = {"result": [[], [], [], [row]]}
         self.raw = json.dumps(self.doc).encode()
 
+    def test_document_grants_only_named_json_fields_and_literal_image_sources(self):
+        spec = next(s for s in PUBLISHED_MEDIA if s.dataset == "announcement_content")
+        url = "https://" + spec.media_host + "/upload/ann/2026/08/23/" + "c" * 32
+        banner, artwork, other = [url + suffix for suffix in ("_12.jpg", "_13_transformed.png", "_14.jpg")]
+        row = {
+            "banner": banner,
+            "content": (
+                f'<p><img alt="drawing" src="{artwork}"></p>'
+                f'<!-- <img src="{other}"> --><script>var img=\'<img src="{other}">\';</script>'
+                f'<a href="{other}">link</a><img data-src="{other}"><img src="{other}" src="{banner}">'
+                f'<img src="{other}?unreviewed"><img src="{other.replace(spec.media_host, "example.org")}">'
+            ),
+            "description": f'<img src="{other}">',
+        }
+        doc = {"retcode": 0, "data": {"list": [row], "other": [{"banner": other}]}}
+        self.assertEqual([item for item, _ in spec.children(doc)], [banner, artwork])
+        for code in (None, False, 0.0, 1, "0"):
+            self.assertEqual(list(spec.children({**doc, "retcode": code})), [])
+        row["content"] = "x" * (64 * 1024) + f'<img src="{other}">'
+        self.assertEqual([item for item, _ in spec.children(doc)], [banner])
+
+    async def test_cached_document_names_require_a_new_parent_in_each_invocation(self):
+        from unittest.mock import AsyncMock, patch
+
+        root = Path(__file__).resolve().parents[1]
+        with patch.object(sys, "path", [str(root / "worker"), str(root / "packages/sayu_loader/sayu"), *sys.path]):
+            from anonymous_http import read_scope
+            from anonymous_sources import DATASETS
+            from linked_media_reader import DatasetReader
+            from port_errors import Unsupported
+
+            parent = DATASETS["announcement_content"]
+            key = "announcement_content"
+            reader = DatasetReader({parent.url: (key, parent)})
+            url = "https://sdk-webstatic.mihoyo.com/upload/ann/2026/03/21/" + "d" * 32 + "_25.jpg"
+            doc = json.dumps({"retcode": 0, "data": {"list": [{"banner": url}]}}).encode()
+            wire = AsyncMock(return_value=(200, doc))
+            with patch("anonymous_http.get_dataset", wire):
+                with read_scope("1" * 32, None):
+                    with self.assertRaises(Unsupported):
+                        await reader.attachment(url, {})
+                    wire.assert_not_awaited()
+                    await reader.fetch(key, parent, {})
+                    first = (await reader.attachment(url, {}))[1]
+                with read_scope("2" * 32, None):
+                    with self.assertRaises(Unsupported):
+                        await reader.attachment(url.replace("_25", "_26"), {})
+                    self.assertEqual(wire.await_count, 1)
+                    second = (await reader.attachment(url, {}))[1]
+                    self.assertNotEqual(first, second)
+                    wire.assert_awaited_with(key, parent, {})
+                    self.assertEqual((await reader.attachment(url, {}))[1], second)
+                    self.assertEqual(wire.await_count, 2)
+                for idx, changed in enumerate(((503, b""), (200, b'{"retcode":0,"data":{"list":[]}}'))):
+                    with read_scope(str(3 + idx) * 32, None):
+                        wire.return_value = (200, doc)
+                        await reader.fetch(key, parent, {})
+                    with read_scope(str(6 + idx) * 32, None):
+                        wire.return_value = changed
+                        with self.assertRaises(Unsupported):
+                            await reader.attachment(url, {})
+                        calls = wire.await_count
+                        with self.assertRaises(Unsupported):
+                            await reader.attachment(url, {})
+                        self.assertEqual(wire.await_count, calls)
+
     def test_only_declared_rows_and_safe_object_paths(self):
         spec = self.spec
         invalid = (

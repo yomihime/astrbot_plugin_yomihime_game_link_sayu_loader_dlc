@@ -60,6 +60,15 @@ _WAVES = ("sayuww", "sayu_waves_stats", "wh.loping151.site")
 _TEYVAT = ("sayugs", "sayu_teyvat", "api.lelaer.com")
 _JSON = (("content-type", "application/json"),)
 _TEYVAT_AGENT = (("user-agent", "GenshinUID & GsCore"),)
+_ANN_HOST = "hk4e-api-static.mihoyo.com"
+_ANN_PATH = "/common/hk4e_cn/announcement/api/"
+# These are ann()'s fixed anonymous defaults. The request selector does not
+# accept parameters from the caller, including a different UID or region.
+_ANN_QUERY = (
+    ("game", "hk4e"), ("game_biz", "hk4e_cn"), ("lang", "zh-cn"),
+    ("bundle_id", "hk4e_cn"), ("level", "57"), ("platform", "pc"),
+    ("region", "cn_gf01"), ("uid", "114514"),
+)
 DATASETS = {
     "tower": Dataset(*_WAVES, "/api/waves/abyss/appear_rate", headers=_JSON),
     "slash": Dataset(*_WAVES, "/api/waves/slash/appear_rate", headers=_JSON),
@@ -69,15 +78,13 @@ DATASETS = {
     "abyss": Dataset(
         *_TEYVAT, "/ys/getAbyssRank.php", (("star", "all"), ("role", "all")), _TEYVAT_AGENT
     ),
-    # Fixed defaults of GenshinUID.genshinuid_ann.main.ann(), including the
-    # publisher query's constant placeholder. No player identity enters this read.
-    "announcement_list": Dataset(
-        "sayugs", "sayu_ann_list", "hk4e-api-static.mihoyo.com",
-        "/common/hk4e_cn/announcement/api/getAnnList",
-        (("game", "hk4e"), ("game_biz", "hk4e_cn"), ("lang", "zh-cn"),
-         ("bundle_id", "hk4e_cn"), ("level", "57"), ("platform", "pc"),
-         ("region", "cn_gf01"), ("uid", "114514")),
-    ),
+    **{
+        selector: Dataset("sayugs", "sayu_ann_list", _ANN_HOST, _ANN_PATH + endpoint, _ANN_QUERY)
+        for selector, endpoint in (
+            ("announcement_list", "getAnnList"),
+            ("announcement_content", "getAnnContent"),
+        )
+    },
     "rerun": Dataset(*_TEYVAT, "/ys/getRerunList.php", headers=_TEYVAT_AGENT),
 }
 DATASET_SOURCES = frozenset(item.source for item in DATASETS.values())

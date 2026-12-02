@@ -82,7 +82,7 @@ def definitions(snapshot, suffix, names, namespace):
 ANN_BODY = b'{"retcode":0,"data":{"list":[{"type_id":1,"list":[{"ann_id":44},{"ann_id":422}]}]}}'
 
 
-async def run_readers(snapshot, profile, *, with_ann=False):
+async def run_readers(snapshot, profile, *, announcement_methods=()):
     # Extract the exact method, native URL declaration and cache decorator;
     # refreshing this namespace isolates each status from the previous cache.
     logger = logging.getLogger("fixture.public-stats")
@@ -110,7 +110,7 @@ async def run_readers(snapshot, profile, *, with_ann=False):
         definitions(snapshot, "utils/api/teyvat/request.py", {"_TeyvatAPI"}, ns)
         api = ns["_TeyvatAPI"]()
         rows = {method: await getattr(api, method)() for method in GENSHIN}
-        if with_ann:
+        if announcement_methods:
             ns.update(datetime=datetime, functools=functools)
             definitions(
                 snapshot,
@@ -121,13 +121,14 @@ async def run_readers(snapshot, profile, *, with_ann=False):
             definitions(
                 snapshot,
                 "genshinuid_ann/main.py",
-                {"api_url", "api_params", "ann_list_url", "ann"},
+                {"api_url", "api_params", "ann_list_url", "ann_content_url", "ann"},
                 ns,
             )
-            try:
-                rows["ann_list"] = await ns["ann"]().get_ann_list()
-            except json.JSONDecodeError as exc:
-                rows["ann_list"] = type(exc).__name__
+            for method in announcement_methods:
+                try:
+                    rows[method] = await getattr(ns["ann"](), "get_" + method)()
+                except json.JSONDecodeError as exc:
+                    rows[method] = type(exc).__name__
         return rows
     definitions(snapshot, "utils/util.py", {"timed_async_cache"}, ns)
     rows = {}
@@ -205,6 +206,12 @@ async def check(args, temp):
             spec.source not in c.required_sources for c in module.capabilities
         )
     with_ann = "announcement_list" in targets
+    announcement_methods = [
+        method for key, method in (
+            ("announcement_list", "ann_list"),
+            ("announcement_content", "ann_content"),
+        ) if key in targets
+    ]
     owner = manifest.global_module_id(route)
     ctx = sdk.InvocationView(
         "fixture",
@@ -288,7 +295,7 @@ async def check(args, temp):
                     transport=httpx.MockTransport(native_origin), **kw
                 ),
             ):
-                native = await run_readers(source, args.profile, with_ann=with_ann)
+                native = await run_readers(source, args.profile, announcement_methods=announcement_methods)
             current = ctx if status == 200 else replace(ctx, capability_id="direct")
             host = AnonymousReads(route, NONCE, bound(module.sources), current)
             pipe = ResponsePipe(host)
@@ -297,7 +304,7 @@ async def check(args, temp):
                 read_scope(NONCE, pipe.write),
                 static_httpx(game_profile, SimpleNamespace()),
             ):
-                actual = await run_readers(source, args.profile, with_ann=with_ann)
+                actual = await run_readers(source, args.profile, announcement_methods=announcement_methods)
             assert len(native_wire) == len(sdk_wire) == len(targets) == len(pipe.frames)
             assert native_wire == sdk_wire
             stats_native, stats_actual = native.copy(), actual.copy()
@@ -308,6 +315,10 @@ async def check(args, temp):
                 assert ann_actual == (
                     ann_native if status == 200 else "JSONDecodeError"
                 )
+                if "ann_content" in announcement_methods:
+                    content = stats_native.pop("ann_content")
+                    assert content == json.loads(ANN_BODY)["data"]["list"]
+                    assert stats_actual.pop("ann_content") == (content if status == 200 else "JSONDecodeError")
             if status == 503 and args.profile == "genshin":
                 assert all(r == -500 for r in stats_actual.values()) and all(
                     r == json.loads(BODY) for r in stats_native.values()
@@ -403,7 +414,8 @@ async def check(args, temp):
                 url = targets["announcement_list"].url
                 for changed in (
                     url.replace("uid=114514", "uid=42"),
-                    url.replace("getAnnList", "getAnnContent"),
+                    url.replace("getAnnList", "consumeRemind"),
+                    *([] if "announcement_content" in targets else [url.replace("getAnnList", "getAnnContent")]),
                     url.replace("cn_gf01", "cn_qd01"),
                 ):
                     try:

@@ -52,7 +52,9 @@ def unbind_dataset(selector):
         for spec in PUBLISHED_MEDIA:
             if spec.dataset == selector:
                 _media_cache.get().clear()
-                _media_parents.get().pop(spec, None)
+                # A fetch was attempted in this invocation. A failed or empty
+                # refresh cannot be retried through a subsequent child read.
+                _media_parents.get()[spec] = {}
 
 
 def bind_dataset(selector, status, body):
@@ -69,6 +71,49 @@ def bind_dataset(selector, status, body):
                 except (ValueError, RecursionError):
                     # Ordinary dataset consumers still receive the original response.
                     pass
+
+
+class DatasetReader:
+    """Remember only bounded public names for upstreams which cache their JSON.
+
+    On a later call a name can trigger one fresh, fixed parent GET. Only the
+    current host response can authorize a child. No tickets or bytes persist.
+    """
+
+    def __init__(self, datasets):
+        from media_sources import PUBLISHED_MEDIA
+
+        self.datasets = {key: spec for key, spec in datasets.values()}
+        self.hints = {
+            spec: frozenset()
+            for spec in PUBLISHED_MEDIA
+            if spec.upstream_caches_document and spec.dataset in self.datasets
+        }
+
+    async def fetch(self, selector, spec, timeout):
+        from anonymous_http import get_dataset
+
+        unbind_dataset(selector)
+        for media in self.hints:
+            if media.dataset == selector:
+                self.hints[media] = frozenset()
+        status, body = await get_dataset(selector, spec, timeout)
+        bind_dataset(selector, status, body)
+        if current() is not None:
+            for media in self.hints:
+                if media.dataset == selector:
+                    names = _media_parents.get().get(media, {})
+                    if len(names) <= 256:
+                        self.hints[media] = frozenset(names)
+        return status, body
+
+    async def attachment(self, url, timeout):
+        if current() is not None:
+            for media, names in self.hints.items():
+                if url in names and media not in _media_parents.get():
+                    await self.fetch(media.dataset, self.datasets[media.dataset], timeout)
+                    break
+        return attachment(url)
 
 
 def attachment(url):
@@ -100,7 +145,7 @@ def decoded(spec, url, body):
     return 200, body, mime
 
 
-async def read_image(url, bound, *, use_cache=False):
+async def read_image(url, bound, *, use_cache=False, timeout=None):
     spec, fields = bound
     cache = _media_cache.get()
     ticket = fields["selector"]
@@ -108,7 +153,7 @@ async def read_image(url, bound, *, use_cache=False):
         return cache[ticket]
     try:
         status, body = await _exchange(
-            spec.media_source, {"total": 4}, fields, 2 * 1024 * 1024, PublicSourceError
+            spec.media_source, timeout or {"total": 4}, fields, 2 * 1024 * 1024, PublicSourceError
         )
     except PublicSourceError as error:
         if (

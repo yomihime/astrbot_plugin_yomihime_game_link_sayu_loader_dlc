@@ -15,6 +15,7 @@ import sys
 from threading import Event, Lock
 from time import monotonic
 from urllib.parse import quote, unquote
+from weakref import ref
 
 from plugin_resource_mirror import DEFAULT_MIRRORS, _Index, segment
 from port_errors import Unsupported
@@ -27,6 +28,8 @@ _digest = re.compile(r"[0-9a-f]{64}")
 _manifest_file_cap = 64
 _manifest_bytes_cap = 8 * 1024 * 1024
 _manifest_entry_cap = 65_536
+_foreground_seconds = 12
+_checksum_seconds = 24
 
 
 class ResourcePath(type(Path())):
@@ -98,6 +101,12 @@ class _Lease:
     collection_members: int = 0
     collection_bytes: int = 0
     ended: Future = field(default_factory=Future)
+    checksum_wait_remaining: float = 0
+
+    def begin_reads(self):
+        if not self.end:
+            self.end = monotonic() + _foreground_seconds
+            self.checksum_wait_remaining = _checksum_seconds
 
 
 class ResourceReads:
@@ -125,7 +134,7 @@ class ResourceReads:
         self.metadata_pool = None
         self.metadata_jobs = {}
         self.reported_failures = set()
-        self.warmed = set()
+        self.warmed = {}
         self.ready = False
 
     def declare(self, endpoints, base):
@@ -161,8 +170,13 @@ class ResourceReads:
             with self.metadata_lock:
                 if self.closed or directory in self.warmed or len(self.warmed) >= 2:
                     continue
-                self.warmed.add(directory)
-                self._metadata_job(directory)
+                # Only a job actually scheduled by the generation at startup can
+                # share its wait budget with a foreground caller.
+                self.warmed[directory] = None
+                if directory not in self.metadata_jobs:
+                    end = monotonic() + _checksum_seconds
+                    future = self._metadata_job(directory, end=end)
+                    self.warmed[directory] = (ref(future), end)
 
     @contextmanager
     def scope(self):
@@ -236,8 +250,7 @@ class ResourceReads:
             raise Unsupported("invalid static read path")
         if target in lease.missed:
             return False
-        if not lease.end:
-            lease.end = monotonic() + 12
+        lease.begin_reads()
         if not self.serial.acquire(timeout=max(0.0, lease.end - monotonic())):
             self.counts["read_budget"] += 1
             raise TimeoutError("static read queue deadline exceeded")
@@ -288,8 +301,7 @@ class ResourceReads:
             return False
         if folder in lease.missed:
             return False
-        if not lease.end:
-            lease.end = monotonic() + 12
+        lease.begin_reads()
         if not self.serial.acquire(timeout=max(0, lease.end - monotonic())):
             raise TimeoutError("static collection queue deadline exceeded")
         token = _scope.set(None)
@@ -610,6 +622,8 @@ class ResourceReads:
             if self.closed or not lease.active:
                 self.counts["retired"] += 1
                 return False
+            if monotonic() >= lease.end:
+                raise TimeoutError("static file publication deadline exceeded")
             self.port._file(target.parent, target.name, allow_json=True)
             target.parent.mkdir(parents=True, exist_ok=True)
             created = self.port._write(target, data, replace=False)
@@ -647,24 +661,51 @@ class ResourceReads:
     def _wait_for_digests(self, directory, future, lease):
         # A published asset never becomes 'absent' because the full checksum
         # collection is still in flight. A caller may retry within a new lease.
+        started = monotonic()
+        if self.closed or not lease.active or started >= lease.end:
+            raise TimeoutError("static checksum read retired or expired")
+        with self.metadata_lock:
+            warm = self.warmed.get(directory)
+        deadline = lease.end
+        credit = 0
+        # Time spent joining this generation's prefetch can pause ordinary
+        # reads until the prefetch's original deadline. All origins share
+        # one allowance per invocation. Demand-started jobs get no credit.
+        if warm and warm[0]() is future and not future.done():
+            credit = min(lease.checksum_wait_remaining, max(0, warm[1] - started))
+            deadline = min(warm[1], lease.end + credit)
+        done, _ = wait(
+            (future, lease.ended, self.retired),
+            timeout=max(0, deadline - started),
+            return_when=FIRST_COMPLETED,
+        )
+        finished = monotonic()
+        if (
+            self.closed
+            or not lease.active
+            or self.retired in done
+            or lease.ended in done
+        ):
+            raise Unsupported("static checksum read retired")
+        if future not in done or finished >= deadline:
+            self.counts["checksum_wait_timeout"] += 1
+            raise TimeoutError("complete public checksum collection is still loading")
+        spent = min(credit, max(0, finished - started))
+        lease.end += spent
+        lease.checksum_wait_remaining -= spent
         try:
-            digests, size = future.result(timeout=max(0, lease.end - monotonic()))
-        except Exception as exc:
+            digests, size = future.result()
+        except Exception:
             with self.metadata_lock:
-                if self.metadata_jobs.get(directory) is future and future.done():
+                if self.metadata_jobs.get(directory) is future:
                     self.reported_failures.add(directory)
-                elif isinstance(exc, TimeoutError):
-                    self.counts["checksum_wait_timeout"] += 1
-                    raise TimeoutError(
-                        "complete public checksum collection is still loading"
-                    ) from exc
             raise
         if lease.bytes + size > 24 * 1024 * 1024:
             raise Unsupported("published checksum collection exceeds read budget")
         lease.bytes += size
         return digests
 
-    def _metadata_job(self, directory, limit=_manifest_bytes_cap):
+    def _metadata_job(self, directory, limit=_manifest_bytes_cap, *, end=None):
         # Caller holds metadata_lock. The source identity is the full declared
         # directory including the selected origin. Files from mirrors never mix.
         if self.closed:
@@ -689,21 +730,28 @@ class ResourceReads:
         if self.metadata_pool is None:
             self.metadata_pool = ThreadPoolExecutor(max_workers=1)
         future = self.metadata_pool.submit(
-            self._prepare_set, directory, min(limit, _manifest_bytes_cap)
+            self._prepare_set,
+            directory,
+            min(limit, _manifest_bytes_cap),
+            end if end is not None else monotonic() + _checksum_seconds,
         )
         self.metadata_jobs[directory] = future
         return future
 
-    def _prepare_set(self, directory, limit):
+    def _prepare_set(self, directory, limit, end):
         # This is part of the original requested bulk metadata, with an
         # independent bounded deadline. A single slow chat must not cancel it.
         initial = 24 * 1024 * 1024 - limit
-        lease = _Lease(self, end=monotonic() + 24, bytes=initial)
+        lease = _Lease(self, end=end, bytes=initial)
         try:
             digests = self._load_checksums(directory, lease)
             with self.metadata_lock:
                 if self.closed:
                     raise Unsupported("public resource generation retired")
+                if monotonic() >= end:
+                    raise TimeoutError(
+                        "checksum set validation did not complete in time"
+                    )
                 self.checksums[directory] = (monotonic() + 60, digests)
                 if len(self.checksums) > 2:
                     self.checksums.popitem(last=False)
