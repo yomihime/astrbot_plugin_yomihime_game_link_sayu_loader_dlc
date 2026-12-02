@@ -700,6 +700,12 @@ SQLite 实际执行的指令解释了首个保存点的差异。原生默认连�
 
 从原生 3.12.10 环境运行 `scripts/sqlite_transaction_contract.py --freeze .sayu-local/freeze-8.json --profile starrail --output .sayu-local/receipts/freeze8-sqlite-transactions-trace.json`。脚本校验冻结 Worker 与依赖哈希，只使用新建的临时数据库。回执同时保存真实 SQLite 执行轨迹、可见行和重开结果；早先未加跟踪器的同候选回执单独保留。
 
+## 候选 40 的保存点与绑定更新对照
+
+候选 40 使用 SQLite 驱动的默认策略处理普通用户写入。相同测试函数先在内层写入，再由外层抛错。原生与 Loader 的实际轨迹均为 `SAVEPOINT → INSERT → RELEASE`，重新打开数据库后都能读到该行。另一个对照让外层先写入，再释放内层保存点并抛错，两端都回滚了两笔写入。带账号授权的 Loader 写入仍以显式 `BEGIN` 开始，外层抛错时回滚。跨用户和跨适配器的数据可见性仍遵循宿主隔离规则。
+
+`GsBind.update_data_by_xx` 可按当前用户、适配器和附加字段更新多条绑定。原生与 Loader 均支持 NULL 条件、只更新匹配的行、零匹配返回 0，空更新均产生 SQLite 的 `OperationalError`。两个独立进程先写入再重开，对照了主行、追加行和相邻身份的数据；Loader 另验证了越权条件以及账号授权修改群关联时的拒绝。
+
 ## 插件配置集、迁移与刷盘
 
 使用 Python 3.12.10，对固定 GsCore `96cd7353be3100ff982bccc33e554961837c778e` 的 1,592 个已校验文件和星铁 Worker `2afa19ef08d19d8a4e593ee2218385864b8a8508adce1b8965c2a8b94f91bd3e` 分别运行相同输入。14 组共有观察全部一致。

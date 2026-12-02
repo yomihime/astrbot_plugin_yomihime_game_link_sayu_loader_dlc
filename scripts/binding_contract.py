@@ -313,6 +313,70 @@ async def binding_fields_probe(mode, phase, model):
     return saved, inventory, projected
 
 
+async def filtered_update_probe(mode, phase, model):
+    from sqlalchemy.exc import OperationalError
+
+    actor, adapter = "update-owner", "update-adapter"
+    by = {"user_id": actor, "bot_id": adapter}
+    others = ((actor, "second-platform"), ("second-owner", adapter))
+
+    def scope(user, bot):
+        if mode == "native":
+            return nullcontext()
+        from plugin_bindings import binding_scope
+
+        return binding_scope(user, bot, True, account_records=True)
+
+    async def states():
+        return [(row.uid, row.sr_uid) for row in await model.select_data_list(actor, adapter)]
+
+    if phase == "write":
+        for user, bot in ((actor, adapter), *others):
+            with scope(user, bot):
+                await model.full_insert_data(user_id=user, bot_id=bot, uid="first")
+        with scope(actor, adapter):
+            await model.full_insert_data(**by, uid="second")
+            assert await model.update_data_by_xx({**by, "sr_uid": None}, sr_uid="both") == 0
+            assert await model.update_data_by_xx({**by, "uid": "second"}, sr_uid=None) == 0
+            assert await model.update_data_by_xx({**by, "uid": "missing"}, sr_uid="unused") == 0
+            try:
+                await model.update_data_by_xx(by)
+            except OperationalError:
+                pass
+            else:
+                raise AssertionError("native SQLite rejects an empty SET clause")
+
+    with scope(actor, adapter):
+        expected = [("first", "both"), ("second", None)]
+        assert await states() == expected
+        if mode == "loader":
+            for target in (
+                {},
+                {"bot_id": adapter},
+                {"user_id": actor},
+                {"user_id": others[1][0], "bot_id": adapter},
+                {"user_id": actor, "bot_id": others[0][1]},
+            ):
+                try:
+                    await model.update_data_by_xx(target, sr_uid="denied")
+                except NotImplementedError:
+                    pass
+                else:
+                    raise AssertionError("update escaped its owner scope")
+            try:
+                await model.update_data_by_xx(by, group_id="other-room")
+            except NotImplementedError:
+                pass
+            else:
+                raise AssertionError("account grant modified a group association")
+            assert await states() == expected
+    for user, bot in others:
+        with scope(user, bot):
+            row = await model.select_data(user, bot)
+            assert row.sr_uid is None and row.group_id is None
+    return {"owner_rows": len(expected), "unmodified_neighbors": len(others)}
+
+
 async def uid_insert_group_probe(mode, phase, model):
     actor, adapter = "uid-group-owner", "uid-group-adapter"
 
@@ -620,6 +684,7 @@ async def probe(mode, phase, worker):
     ) = await binding_fields_probe(mode, phase, GsBind)
     result["uid_insert_group"] = await uid_insert_group_probe(mode, phase, GsBind)
     result["binding_edges"] = await binding_edges_probe(mode, phase, GsBind)
+    result["filtered_update"] = await filtered_update_probe(mode, phase, GsBind)
     return result
 
 

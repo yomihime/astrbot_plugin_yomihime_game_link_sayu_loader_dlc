@@ -321,11 +321,20 @@ class GsBind:
 
     @classmethod
     async def update_data_by_data(cls, select_data, update_data):
+        return cls._update_matching(select_data, update_data, skip_empty=True)
+
+    @classmethod
+    async def update_data_by_xx(cls, by, **data):
+        return cls._update_matching(by, data, skip_empty=False)
+
+    @classmethod
+    def _update_matching(cls, select_data, update_data, *, skip_empty):
         filters = dict(select_data)
         owner_key = (filters.pop("user_id", None), filters.pop("bot_id", None))
         fields = _checked_fields(update_data)
-        with _transaction(cls, *owner_key, write=bool(fields), account=True) as db:
-            if not fields:
+        write = bool(fields) or not skip_empty
+        with _transaction(cls, *owner_key, write=write, account=True) as db:
+            if not write:
                 _where(owner_key, filters)
                 return -1
             if "group_id" in fields and not _current.get().writable:

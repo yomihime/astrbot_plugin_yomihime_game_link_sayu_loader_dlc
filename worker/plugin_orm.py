@@ -519,8 +519,13 @@ class PluginORM:
     @asynccontextmanager
     async def open_engine(self, access):
         access.check()
-        # New connection per checkout, explicit SQLite transactions including DDL.
-        # Read-only connections also use SQLite's URI-level open restriction.
+        # Schema changes and scoped row checks must share one transaction. For
+        # ordinary owner writes, let SQLite start it at the first DML, as in
+        # the pinned driver. A preceding read or savepoint need not start one.
+        guarded = bool(access.preference or access.binding or access.account or access.cache)
+        explicit_begin = guarded or (
+            access.writable and (access.startup or access.origin.account_records)
+        )
         uri = access.path.as_uri() + ("?mode=rwc" if access.writable else "?mode=ro")
         db = create_async_engine(
             "sqlite+aiosqlite:///" + uri + "&uri=true",
@@ -606,7 +611,8 @@ class PluginORM:
 
         @event.listens_for(db.sync_engine, "connect")
         def configure(connection, record):
-            connection.isolation_level = None
+            if explicit_begin or not access.writable:
+                connection.isolation_level = None
             if access.preference:
                 connection.run_async(lambda driver: guard_preferences(driver, access))
             if access.binding:
@@ -629,7 +635,7 @@ class PluginORM:
         def begin(conn):
             # Native SQLite SELECTs see an intervening commit after their cursor
             # closes. Owner/role validation and writes need a single snapshot.
-            if access.writable or access.account or access.binding or access.preference:
+            if explicit_begin:
                 conn.exec_driver_sql("BEGIN")
             if access.role is not None:
                 # Validate legacy schema and row ownership against the snapshot used by

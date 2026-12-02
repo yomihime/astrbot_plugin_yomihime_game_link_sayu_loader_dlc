@@ -213,7 +213,7 @@ async def write_budget_contract(base, owner, put, view):
     }
 
 
-async def workload(base, owner, phase, trace):
+async def workload(base, owner, phase, trace, *, protected_owner=None):
     from sqlalchemy import text
 
     @base.with_session
@@ -315,6 +315,21 @@ async def workload(base, owner, phase, trace):
     await operation("nested_recovery", nested_recover)
     await operation("outer_rollback", outer_abort)
     await operation("first_savepoint_outer_rollback", nested_first_abort)
+    if protected_owner is not None:
+        statements = []
+        with protected_owner("protected-owner", "adapter", True, writable=True, account_records=True):
+            trace["capture"] = statements
+            try:
+                await write(None, nested_first_abort)
+            except FixtureFailure:
+                pass
+            else:
+                raise AssertionError("protected write swallowed the outer exception")
+            finally:
+                trace.pop("capture")
+        assert await view("protected-owner") == {}
+        assert statements[0] == "BEGIN" and statements[-1] == "ROLLBACK", statements
+        trace["protected_savepoint_rolled_back"] = True
 
     async def session_identity(outer):
         return await read(None, lambda inner: compare_session(outer, inner))
@@ -516,9 +531,11 @@ async def child(kind, phase, worker):
             ),
             phase,
             trace,
+            protected_owner=binding_scope,
         )
     return {
         "results": result,
+        "protected_savepoint_rolled_back": trace.get("protected_savepoint_rolled_back"),
         "versions": {
             "python": sys.version.split()[0],
             "sqlite": sqlite3.sqlite_version,
@@ -661,7 +678,7 @@ def verify(report):
             "first_savepoint_result": (
                 "first-savepoint" in rows["first_savepoint_outer_rollback"]["after"]
             )
-            == (key == "native"),
+            == (key != "native_explicit_begin"),
             "concurrent_read": rows["read_while_uncommitted"]
             == {"completed_before_release": True, "saw_pending_value": False},
             "serialized_increment": rows["concurrent_writers"]
@@ -699,6 +716,13 @@ def verify(report):
             ),
         }
         visible = run["reopen"]["results"]
+        if key == "loader":
+            native = report["runs"]["native"]["transaction"]["results"]
+            checks[key]["first_savepoint_trace"] = (
+                rows["first_savepoint_outer_rollback"]["sqlite_trace"]
+                == native["first_savepoint_outer_rollback"]["sqlite_trace"]
+            )
+            checks[key]["protected_account_rollback"] = run["transaction"]["protected_savepoint_rolled_back"] is True
         checks[key]["owner_visibility"] = (
             visible["a"] == visible["b"] == visible["other_adapter"]
             if key != "loader"
