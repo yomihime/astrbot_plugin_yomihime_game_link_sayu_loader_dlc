@@ -148,6 +148,7 @@
 | 用原生测试解释器执行 `scripts/target_contract.py --reference <GsCore源码> --output <结果.json>` | 内存收件器收到两个顺序一致的目标帧、文本及非 UTF-8 附件。单用户与多人应答的用户和文本相符。生产端没有这项授权时，显式拒绝调用。 |
 | `scripts/audit_package_init.py --writable-source --lifecycle` | 使用完整固定源码、空私有数据目录及正式 worker 包。逐模块报告注册、导入异常、迁移及启动日志。上游捕获的下载失败在日志中单独记录。 |
 | `layout_contract.py`、`trigger_contract.py`、`message_contract.py` | 目录、嵌套、单文件等六种布局；触发器排序及匹配；比较事件字段、会话身份、按钮、文件和消息段构造。 |
+| `owner_schema_contract.py` | 固定鸣潮原包对照已有用户库、新用户库和已升级模板下的旧库，核对补列、行隔离和重复启动。默认要求与原生一致，`--expect-legacy-gap` 可复验候选 40 已记录的差异。 |
 | `orm_contract.py`、`gss_contract.py`、`subscribe_contract.py`、`backup_files_contract.py` | 隔离数据库的重开、事务与迁移，活动连接、订阅目标及顺序，私有备份恢复及越界拒绝。 |
 | `mys_account_contract.py`、`mys_models_contract.py`、`mys_cache_contract.py`、`minigg_contract.py`、`public_api_contract.py` | 测试身份、请求编码和返回值，类型模型、缓存以及公开游戏数据。替身只代表这些数据与请求条件。 |
 | `app_life_contract.py`、`ai_contract.py`、`core_config_log_contract.py`、`image_tools_contract.py`、`help_contract.py`、`resource_download_contract.py` | 进程内 ASGI、禁用 AI 配置、诊断、图像、帮助及授权资源。外部 HTTP 端点及启用 AI 的运行结果仍需独立验证。 |

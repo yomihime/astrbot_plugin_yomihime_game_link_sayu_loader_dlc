@@ -357,6 +357,7 @@ class PluginORM:
         with _startup_scope(grant) as boot:
             yield self
             boot.require()
+            await self.reconcile_owner_schemas()
             self.publish_empty_schema()
 
     @staticmethod
@@ -443,6 +444,29 @@ class PluginORM:
             self, path, write, False, owner, task, preference, binding, account, cache,
             role=role,
         )
+
+    def owner_files(self):
+        return sorted(self.root.glob("[0-9a-f]" * 64 + ".sqlite3"))
+
+    async def reconcile_owner_schemas(self):
+        from plugin_orm_schema import snapshot, reconcile
+
+        access = self.access()
+        if not access.startup:
+            raise Unsupported("owner schema reconciliation requires plugin startup")
+        owners = self.owner_files()
+        if not owners:
+            return
+        models = {
+            t.name.casefold(): {column.name.casefold() for column in t.columns}
+            for t in self.tables()
+        }
+        async with self.connection_engine(access) as db, db.begin() as conn:
+            schema = await conn.run_sync(lambda sync: snapshot(sync.exec_driver_sql, models))
+        for path in owners:
+            access.path = self.path(path.name)
+            async with self.connection_engine(access) as db, db.begin() as conn:
+                await conn.run_sync(lambda sync: reconcile(sync.exec_driver_sql, schema, models))
 
     def publish_empty_schema(self):
         # Plugin startup may seed records in its own store. A new actor inherits
@@ -737,7 +761,7 @@ class PluginORM:
             "schema_present": 0,
             "failed": 0,
         }
-        paths = [access.path, *sorted(self.root.glob("[0-9a-f]" * 64 + ".sqlite3"))]
+        paths = [access.path, *self.owner_files()]
         for path in paths:
             access.path = self.path(path.name)
             counts = dict.fromkeys(("applied", "already_applied", "schema_present"), 0)
