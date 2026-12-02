@@ -210,6 +210,7 @@ class Module:
             if self.generation is None or revision != self.revision:
                 raise ygl.ServiceUnavailable()
             self.active_exchange = asyncio.current_task()
+            reads = None
             try:
                 if self.process is None or self.process.returncode is not None:
                     try:
@@ -238,7 +239,6 @@ class Module:
                     ):
                         raise ygl.AccessDenied()
                     request = {**request, "owner_action": True}
-                reads = None
                 player = None
                 context = owner_context if owner_context is not None else invocation_context
                 route = PLAYER_BINDINGS.get((self.key, request.get("capability_id")))
@@ -316,6 +316,8 @@ class Module:
                     await asyncio.shield(self.retiring)
                     raise
             finally:
+                if reads is not None:
+                    reads.close()
                 self.active_exchange = None
 
     def event(self, context, private=False):

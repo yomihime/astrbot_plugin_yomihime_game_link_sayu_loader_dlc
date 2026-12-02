@@ -248,6 +248,182 @@ class DemandTest(IsolatedAsyncioTestCase):
                         self.assertIs((self.local / name).exists(), wanted)
                 self.assertEqual(Path(self.local / name).is_file(), state == "good")
 
+    async def test_declared_json_directory_retains_verified_members_and_retries_failures(
+        self,
+    ):
+        self.reads.hash_route = "hash"
+        self.reads.collections = {"wiki/art": ("models",)}
+        await self.declare({"wiki/art": self.local, "hash": self.local.parent / "hash"})
+        files = {f"{i}.json": json.dumps([i]).encode() for i in range(20)}
+        self.wire[self.index] = listing([("models/", "-"), ("private/", "-")])
+        self.wire[self.index + "models/"] = listing(
+            [(k, len(v)) for k, v in files.items()]
+        )
+        self.wire.update({self.index + "models/" + k: v for k, v in files.items()})
+        checks = self.base + "/Fixture/hash/"
+        manifest = {
+            "wiki/art/models/" + k: sha256(v).hexdigest() for k, v in files.items()
+        }
+
+        def hashes(values):
+            raw = json.dumps(values).encode()
+            self.wire[checks] = listing([("public.json", len(raw))])
+            self.wire[checks + "public.json"] = raw
+
+        target = self.local / "models"
+        with self.reads.scope():
+            self.assertFalse((self.local / "private").exists())
+            self.assertFalse(target.is_file())
+        self.assertFalse(self.calls)
+        hashes({})
+        with (
+            self.reads.scope(),
+            self.assertRaisesRegex(Unsupported, "lacks a published"),
+        ):
+            target.exists()
+        self.assertFalse(Path(target).exists())
+        self.assertNotIn(self.index + "models/0.json", self.calls)
+        hashes({k: v for k, v in manifest.items() if not k.endswith("/9.json")})
+        prefix = self.index + "models/"
+        self.wire[prefix + "5.json"] = b"[0]"
+        self.wire[prefix + "7.json"] = (403, [], b"denied")
+        with self.reads.scope():
+            names = {v.name for v in target.rglob("*.json")}
+            self.assertEqual(names, files.keys() - {"5.json", "7.json", "9.json"})
+        result = self.reads.diagnostics()["collections"][0]
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(
+            result["failures"],
+            {"5.json": "integrity", "7.json": "http_403", "9.json": "missing_checksum"},
+        )
+        hashes(manifest)
+        self.wire[prefix + "5.json"] = files["5.json"]
+        self.wire[prefix + "7.json"] = files["7.json"]
+        saved_calls = self.calls.copy()
+        with self.reads.scope():
+            self.assertEqual(
+                {v.name: v.read_bytes() for v in target.rglob("*.json")}, files
+            )
+        self.assertEqual(self.calls[prefix + "0.json"], saved_calls[prefix + "0.json"])
+        self.assertEqual(
+            self.reads.diagnostics()["collections"][0]["status"], "complete"
+        )
+        (target / "5.json").unlink()
+        arrived, release = Event(), Event()
+
+        def delayed():
+            arrived.set()
+            assert release.wait(3)
+            return files["5.json"]
+
+        self.wire[prefix + "5.json"] = delayed
+        with self.reads.scope():
+            waiting = asyncio.create_task(
+                asyncio.to_thread(lambda: list(target.rglob("*.json")))
+            )
+            self.assertTrue(await asyncio.to_thread(arrived.wait, 2))
+            self.reads.close()
+            release.set()
+            remaining = await waiting
+        self.assertNotIn("5.json", {v.name for v in remaining})
+        self.assertFalse(Path(target / "5.json").exists())
+        self.assertNotEqual(
+            self.reads.diagnostics()["collections"][0]["status"], "complete"
+        )
+
+    async def test_collections_share_a_cumulative_member_and_byte_budget(self):
+        self.reads.hash_route = "hash"
+        folders = {
+            "first": (2, 1),
+            "second": (2, 1),
+            "large": (125, 1),
+            "wide": (4, 2 * 1024 * 1024),
+        }
+        self.reads.collections = {"wiki/art": tuple(folders)}
+        await self.declare({"wiki/art": self.local, "hash": self.local.parent / "hash"})
+        self.wire[self.index] = listing([(name + "/", "-") for name in folders])
+        digests = {}
+        for name, (count, size) in folders.items():
+            names = [f"{i}.json" for i in range(count)]
+            self.wire[self.index + name + "/"] = listing([(n, size) for n in names])
+            for n in names:
+                self.wire[self.index + name + "/" + n] = b"1"
+                digests["wiki/art/" + name + "/" + n] = sha256(b"1").hexdigest()
+        raw = json.dumps(digests).encode()
+        self.wire[self.base + "/Fixture/hash/"] = listing([("manifest.json", len(raw))])
+        self.wire[self.base + "/Fixture/hash/manifest.json"] = raw
+        with self.reads.scope():
+            for name in ("first", "second", "first"):
+                self.assertEqual(
+                    {p.name for p in (self.local / name).rglob("*.json")},
+                    {"0.json", "1.json"},
+                )
+            for name in ("large", "wide"):
+                with self.assertRaisesRegex(Unsupported, "budget exceeded"):
+                    list((self.local / name).rglob("*.json"))
+                self.assertFalse(Path(self.local / name).exists())
+        self.assertEqual(self.calls[self.index + "first/0.json"], 1)
+
+    async def test_index_failure_preserves_existing_directory_without_claiming_refresh(
+        self,
+    ):
+        self.reads.hash_route = "hash"
+        self.reads.collections = {"wiki/art": ("models",)}
+        await self.declare({"wiki/art": self.local})
+        target = self.local / "models"
+        target.mkdir(parents=True)
+        (target / "existing.json").write_bytes(b"{}")
+        self.wire[self.index] = (403, [], b"")
+        with self.reads.scope():
+            self.assertEqual(
+                [i.name for i in target.rglob("*.json")], ["existing.json"]
+            )
+        (row,) = self.reads.diagnostics()["collections"]
+        self.assertEqual(
+            (row["status"], row["failure"]), ("unavailable", "PermissionError")
+        )
+
+    async def test_member_over_deadline_returns_without_waiting_and_never_publishes(
+        self,
+    ):
+        self.reads.hash_route = "hash"
+        self.reads.collections = {"wiki/art": ("models",)}
+        await self.declare({"wiki/art": self.local, "hash": self.local.parent / "hash"})
+        self.wire[self.index] = listing([("models/", "-")])
+        self.wire[self.index + "models/"] = listing([("late.json", 2)])
+        raw = json.dumps(
+            {"wiki/art/models/late.json": sha256(b"{}").hexdigest()}
+        ).encode()
+        self.wire[self.base + "/Fixture/hash/"] = listing([("manifest.json", len(raw))])
+        self.wire[self.base + "/Fixture/hash/manifest.json"] = raw
+        arrived, release, returned = Event(), Event(), Event()
+
+        def delayed():
+            arrived.set()
+            assert release.wait(3)
+            returned.set()
+            return b"{}"
+
+        self.wire[self.index + "models/late.json"] = delayed
+        target = self.local / "models"
+        try:
+            with self.reads.scope():
+                resource_demand._scope.get().end = monotonic() + 0.25
+                listing_task = asyncio.create_task(
+                    asyncio.to_thread(lambda: list(target.rglob("*.json")))
+                )
+                self.assertTrue(await asyncio.to_thread(arrived.wait, 1))
+                self.assertEqual(await asyncio.wait_for(listing_task, 1), [])
+                self.assertFalse(returned.is_set())
+        finally:
+            release.set()
+        self.assertTrue(await asyncio.to_thread(returned.wait, 1))
+        self.assertFalse(Path(target / "late.json").exists())
+        self.assertEqual(
+            self.reads.diagnostics()["collections"][0]["failures"],
+            {"late.json": "retired_or_deadline"},
+        )
+
     async def test_racing_read_does_not_overwrite_a_published_file_and_can_retire(self):
         await self.declare()
         for retire in (False, True):

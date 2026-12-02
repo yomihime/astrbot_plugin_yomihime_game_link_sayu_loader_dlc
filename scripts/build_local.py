@@ -77,6 +77,7 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
     )
     if digest(template_identity) != "55f5f72fbf96d975f484614e99162ce2019cca232bc0385389cfc24b90acd218":
         raise ValueError("pinned plugin setting declarations differ")
+    files["media_sources.py"] = (ROOT / "packages/sayu_loader/sayu/media_sources.py").read_bytes()
     files["anonymous_sources.py"] = (
         ROOT / "packages/sayu_loader/sayu/anonymous_sources.py"
     ).read_bytes()
@@ -146,6 +147,7 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
         f"STATIC_RESOURCE_DIRECTORIES = {tuple(directories)!r}\n"
         f"STATIC_PLATFORM_INDEXES = {frozen_indexes!r}\n"
         f"SHA256_MANIFEST_DIRECTORY = {policy.get('sha256_manifest_directory')!r}\n"
+        f"JSON_COLLECTIONS = {policy.get('json_collections', {})!r}\n"
         f"PUBLIC_IMAGE_ORIGINS = {tuple(policy.get('image_origins', ()))!r}\n"
         f"PUBLIC_BULK_MIRRORS = {tuple(policy.get('bulk_mirrors', ()))!r}\n"
     ).encode("utf-8")

@@ -9,6 +9,8 @@ from .anonymous_sources import (
     DATASETS, DATASET_BODY_LIMIT, DATASET_SOURCES, MAX_BODY, SOURCES,
     dataset_command, valid_body,
 )
+from .linked_media import InvocationMedia
+from .media_sources import PUBLISHED_MEDIA
 
 
 class AnonymousReads:
@@ -19,22 +21,33 @@ class AnonymousReads:
         self.http = http
         self.sequence = 0
         self.dataset_access = dataset_command(profile, context)
+        self.attachments = {}
+        if self.dataset_access:
+            for spec in PUBLISHED_MEDIA:
+                if spec.route == profile:
+                    port = InvocationMedia(spec, ygl, http, nonce)
+                    self.attachments[spec.parent_source] = self.attachments[spec.media_source] = port
+
+    def close(self):
+        for port in set(self.attachments.values()):
+            port.close()
 
     async def reply(self, frame):
         # A malformed or stale frame is a stream error. The outer exchange
         # retires that worker without replaying the request.
         source = frame.get("get")
+        media = self.attachments.get(source) if isinstance(source, str) else None
         is_catalog = source == catalog.SOURCE and self.profile in catalog.MODULES
         is_dataset = isinstance(source, str) and source in DATASET_SOURCES
         fields = {"get", "invocation", "seq", "timeout_ms"}
-        if is_catalog or is_dataset:
+        if is_catalog or is_dataset or media is not None:
             fields.add("selector")
         if (
             set(frame) != fields
             or frame["invocation"] != self.nonce
         ):
             raise ValueError("invalid anonymous read frame")
-        if not (is_catalog or is_dataset) and (
+        if not (is_catalog or is_dataset or media is not None) and (
             not isinstance(source, str) or source not in self.specs
         ):
             raise ValueError("undeclared anonymous read")
@@ -46,6 +59,24 @@ class AnonymousReads:
             raise ValueError("stale anonymous read")
         self.sequence = sequence
         headers = None
+        if media is not None:
+            reply = {"source": source, "invocation": self.nonce, "seq": sequence}
+            selector = frame["selector"]
+            try:
+                async with asyncio.timeout(budget / 1000):
+                    if source == media.spec.parent_source and selector == "index":
+                        data = await media.parent()
+                    elif source == media.spec.media_source and isinstance(selector, str):
+                        data = await media.media(selector)
+                    else:
+                        raise ValueError("invalid public attachment request")
+            except ygl.SourceHttpError as exc:
+                return {**reply, "error": exc.code, "status": exc.status_code}
+            except TimeoutError:
+                return {**reply, "error": "timeout"}
+            except (ValueError, ygl.AccessDenied, ygl.ServiceUnavailable):
+                return {**reply, "error": "unavailable"}
+            return {**reply, "status": 200, "body": base64.b64encode(data).decode("ascii")}
         if is_dataset:
             selector = frame["selector"]
             spec = DATASETS.get(selector) if isinstance(selector, str) else None

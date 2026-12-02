@@ -17,6 +17,10 @@ async def public_get(url, *, params=None):
     from resource_broker import CLIENT, ambr_asset
     from port_errors import Unsupported
 
+    from linked_media_reader import read_parent
+    published = await read_parent(url, params)
+    if published is not None:
+        return Response(200, headers={"Content-Type": "application/json"}, content=published)
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc not in {
         "akashadata.feixiaoqiu.com",

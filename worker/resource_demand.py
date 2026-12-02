@@ -1,7 +1,7 @@
 """Resolve actual reads beneath this generation's declared static mirror folders."""
 
 from collections import Counter, OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -35,10 +35,23 @@ class ResourcePath(type(Path())):
     __slots__ = ()
 
     def exists(self, *args, **kwargs):
-        return super().exists(*args, **kwargs) or _missing(self)
+        return super().exists(*args, **kwargs) or _missing(self) or _collection(self)
+
+    def is_dir(self, *args, **kwargs):
+        return super().is_dir(*args, **kwargs) or _collection(self)
 
     def is_file(self, *args, **kwargs):
         return super().is_file(*args, **kwargs) or _missing(self)
+
+    def rglob(self, pattern, *args, **kwargs):
+        if pattern == "*.json" and not args and not kwargs:
+            _collection(self)
+        return super().rglob(pattern, *args, **kwargs)
+
+
+def _collection(path):
+    lease = _scope.get()
+    return lease is not None and lease.owner.ensure_collection(lease, Path(path))
 
 
 def _missing(path):
@@ -81,6 +94,10 @@ class _Lease:
     requests: int = 0
     bytes: int = 0
     missed: set = field(default_factory=set)
+    collections_seen: set = field(default_factory=set)
+    collection_members: int = 0
+    collection_bytes: int = 0
+    ended: Future = field(default_factory=Future)
 
 
 class ResourceReads:
@@ -91,6 +108,8 @@ class ResourceReads:
         self.routes = frozenset(profile.STATIC_RESOURCE_DIRECTORIES)
         self.hash_prefixes = tuple(route + "/" for route in self.routes)
         self.hash_route = getattr(profile, "SHA256_MANIFEST_DIRECTORY", None)
+        self.collection_results = {}
+        self.collections = getattr(profile, "JSON_COLLECTIONS", {})
         self.reader = reader
         self.folders = {}
         self.indexes = OrderedDict()
@@ -100,6 +119,9 @@ class ResourceReads:
         self.serial = Lock()
         self.publication = Lock()
         self.metadata_lock = Lock()
+        self.member_pool = None
+        self.member_jobs = set()
+        self.retired = Future()
         self.metadata_pool = None
         self.metadata_jobs = {}
         self.reported_failures = set()
@@ -151,17 +173,24 @@ class ResourceReads:
         finally:
             with self.publication:
                 lease.active = False
+                lease.ended.set_result(None)
             _scope.reset(token)
 
     def close(self):
         with self.publication:
             self.closed = True
+            if not self.retired.done():
+                self.retired.set_result(None)
         with self.metadata_lock:
+            if self.member_pool is not None:
+                self.member_pool.shutdown(wait=False, cancel_futures=True)
             if self.metadata_pool is not None:
                 self.metadata_pool.shutdown(wait=False, cancel_futures=True)
 
     def join(self):
         # Called after the broker's input closes and releases any TLS waiters.
+        if self.member_pool is not None:
+            self.member_pool.shutdown(wait=True, cancel_futures=True)
         if self.metadata_pool is not None:
             self.metadata_pool.shutdown(wait=True, cancel_futures=True)
 
@@ -183,6 +212,7 @@ class ResourceReads:
                 "declared_folders": len(self.folders),
                 "counts": dict(self.counts),
                 "checksum_sets": loads,
+                "collections": list(self.collection_results.values()),
             }
 
     def ensure(self, lease, value):
@@ -239,6 +269,230 @@ class ResourceReads:
             return result
         finally:
             self.serial.release()
+
+    def ensure_collection(self, lease, folder):
+        parent = folder.parent
+        route, _ = self.folders.get(parent, ("", ""))
+        if (
+            not self.hash_route
+            or not route
+            or folder.name not in self.collections.get(unquote(route), ())
+            or not lease.active
+            or self.closed
+        ):
+            return False
+        self.port.directory(folder)
+        # Preserve plugin-owned files during incremental publication.
+        existed = folder.is_dir()
+        if folder.exists() and not existed:
+            return False
+        if folder in lease.missed:
+            return False
+        if not lease.end:
+            lease.end = monotonic() + 12
+        if not self.serial.acquire(timeout=max(0, lease.end - monotonic())):
+            raise TimeoutError("static collection queue deadline exceeded")
+        token = _scope.set(None)
+        try:
+            if folder in lease.collections_seen:
+                return folder.is_dir()
+            if self.closed or not lease.active:
+                return False
+            if lease.requests >= 16:
+                raise Unsupported("static read item limit reached")
+            lease.requests += 1
+            lease.collections_seen.add(folder)
+            root_url, entries = self._source(parent, lease)
+            directories = [
+                (h, s)
+                for h, s in entries or ()
+                if h.endswith("/") and unquote(h[:-1], errors="strict") == folder.name
+            ]
+            if not directories:
+                lease.missed.add(folder)
+                return False
+            if len(directories) != 1 or directories[0][1] != "-":
+                raise Unsupported("ambiguous static collection")
+            directory = root_url + quote(segment(folder.name)) + "/"
+            listing = self._index(directory, lease.end)
+            if listing is None:
+                raise Unsupported("listed static collection unavailable")
+            origin = root_url.removesuffix(self.namespace + route + "/")
+            self._publish_collection(origin, directory, listing, folder, lease)
+            return True
+        except Exception as exc:
+            kind = type(exc).__name__
+            with self.metadata_lock:
+                self.counts["collection_failure_" + kind] += 1
+                self.collection_results[folder] = dict(
+                    directory=unquote(route) + "/" + folder.name + "/",
+                    status="unavailable",
+                    failure=kind,
+                )
+            # A failed refresh does not revoke the plugin's existing local files.
+            # rglob below still enumerates only files present on disk.
+            if existed and isinstance(exc, (OSError, Unsupported)):
+                self.port.directory(folder)
+                return folder.is_dir()
+            raise
+        finally:
+            _scope.reset(token)
+            self.serial.release()
+
+    def _publish_collection(self, origin, directory, listing, folder, lease):
+        # Bound and validate the reviewed flat index before requesting members.
+        files = {}
+        total = 0
+        for href, size in listing:
+            name = segment(unquote(href, errors="strict"))
+            if not name.endswith(".json"):
+                raise Unsupported("not a flat JSON collection")
+            if not size.isascii() or not size.isdecimal() or len(size) > 8:
+                raise Unsupported("invalid static collection length")
+            length = int(size)
+            if not length or name.casefold() in files or length > 2 * 1024 * 1024:
+                raise Unsupported("invalid static collection entry")
+            total += length
+            files[name.casefold()] = (name, length)
+        if (
+            not files
+            or lease.collection_members + len(files) > 128
+            or lease.collection_bytes + total > 8 * 1024 * 1024
+            or lease.bytes + total > 24 * 1024 * 1024
+        ):
+            raise Unsupported("static collection budget exceeded")
+        lease.collection_members += len(files)
+        lease.collection_bytes += total
+        lease.bytes += total
+        prefix = unquote(directory.removeprefix(origin + self.namespace))
+        digests = self._collection_digests(origin, prefix, files.values(), lease)
+        # A failed member does not invalidate a peer's independently verified digest.
+        # Keep input and results bounded by the reviewed listing and three active reads.
+        failures = {}
+        kept = published = 0
+        pending = iter(files.values())
+        with self.publication:
+            if self.closed or not lease.active or monotonic() >= lease.end:
+                raise TimeoutError("collection publication retired")
+            self.port.directory(folder)
+            folder.mkdir(parents=True, exist_ok=True)
+
+        def load(name, size):
+            if self.closed or not lease.active or monotonic() >= lease.end:
+                raise TimeoutError("collection retired")
+            status, _, data = self.reader.read_before(
+                directory + quote(name), size, lease.end
+            )
+            if status != 200:
+                return None, f"http_{status}"
+            if len(data) != size or sha256(data).digest() != digests[prefix + name]:
+                return None, "integrity"
+            try:
+                json.loads(data)
+            except (ValueError, UnicodeError):
+                return None, "invalid_json"
+            return data, None
+
+        jobs = {}
+        while True:
+            while (
+                len(jobs) < 3
+                and lease.active
+                and not self.closed
+                and monotonic() < lease.end
+            ):
+                item = next(pending, None)
+                if item is None:
+                    break
+                name, size = item
+                if prefix + name not in digests:
+                    failures[name] = "missing_checksum"
+                    continue
+                target = self.port._file(folder, name, allow_json=True)
+                if target.exists():
+                    if not target.is_file() or target.stat().st_size != size:
+                        failures[name] = "local_conflict"
+                    else:
+                        with target.open("rb") as stream:
+                            known = stream.read(size + 1)
+                        if sha256(known).digest() == digests[prefix + name]:
+                            kept += 1
+                        else:
+                            failures[name] = "local_conflict"
+                    continue
+                # Jobs from an expired lease can only return bytes. Reserve a
+                # generation slot until they finish, even if the caller has left.
+                job = self._submit_member(load, name, size)
+                if job is None:
+                    failures[name] = "reader_busy_or_retired"
+                    continue
+                jobs[job] = name
+            if not jobs:
+                break
+            done, _ = wait(
+                (*jobs, lease.ended, self.retired),
+                timeout=max(0, lease.end - monotonic()),
+                return_when=FIRST_COMPLETED,
+            )
+            if not done or lease.ended in done or self.retired in done:
+                break
+            for future in done:
+                name = jobs.pop(future)
+                try:
+                    data, failure = future.result()
+                except (OSError, Unsupported, ValueError) as exc:
+                    failure = type(exc).__name__
+                if failure:
+                    failures[name] = failure
+                    continue
+                with self.publication:
+                    if self.closed or not lease.active or monotonic() >= lease.end:
+                        failures[name] = "retired_or_deadline"
+                        continue
+                    target = self.port._file(folder, name, allow_json=True)
+                    if self.port._write(target, data, replace=False):
+                        published += 1
+                    else:
+                        failures[name] = "destination_changed"
+            if self.closed or not lease.active:
+                break
+        for future, name in jobs.items():
+            future.cancel()
+            failures[name] = "retired_or_deadline"
+        failures.update((name, "not_started") for name, size in pending)
+        with self.metadata_lock:
+            self.counts["collection_files"] += published
+            self.collection_results[folder] = dict(
+                directory=prefix,
+                published=published,
+                existing=kept,
+                failures=failures,
+                status="partial" if failures else "complete",
+            )
+
+    def _submit_member(self, read, name, size):
+        with self.metadata_lock:
+            self.member_jobs = {job for job in self.member_jobs if not job.done()}
+            if self.closed or len(self.member_jobs) >= 3:
+                return None
+            if self.member_pool is None:
+                self.member_pool = ThreadPoolExecutor(max_workers=3)
+            job = self.member_pool.submit(read, name, size)
+            self.member_jobs.add(job)
+            return job
+
+    def _collection_digests(self, origin, prefix, files, lease):
+        directory = self._hash_directory(origin)
+        keys = [prefix + name for name, _ in files]
+        with self.metadata_lock:
+            stamp = self.checksums.get(directory)
+            if stamp and monotonic() < stamp[0] and all(k in stamp[1] for k in keys):
+                return stamp[1]
+            future = self._metadata_job(directory, 24 * 1024 * 1024 - lease.bytes)
+        digests = self._wait_for_digests(directory, future, lease)
+        if not any(k in digests for k in keys):
+            raise Unsupported("static collection member lacks a published checksum")
+        return digests
 
     def _read(self, url, limit, deadline):
         if monotonic() >= deadline:
@@ -362,7 +616,7 @@ class ResourceReads:
             self.counts["published" if created else "existing"] += 1
             return target.is_file()
 
-    def _verify_hash(self, origin, source_key, data, lease):
+    def _hash_directory(self, origin):
         # XutheringWavesUID's check_resource_hash compares SHA-256 values from
         # each published JSON object against repository-relative source paths.
         if not any(
@@ -372,7 +626,10 @@ class ResourceReads:
             raise Unsupported(
                 "upstream checksum directory was not declared for this mirror"
             )
-        directory = origin + self.namespace + self.hash_route + "/"
+        return origin + self.namespace + self.hash_route + "/"
+
+    def _verify_hash(self, origin, source_key, data, lease):
+        directory = self._hash_directory(origin)
         actual = sha256(data).digest()
         with self.metadata_lock:
             stamp = self.checksums.get(directory)
@@ -381,6 +638,13 @@ class ResourceReads:
                 self.counts["checksum_set_cache_hits"] += 1
                 return
             future = self._metadata_job(directory, 24 * 1024 * 1024 - lease.bytes)
+        digests = self._wait_for_digests(directory, future, lease)
+        expected = digests.get(source_key)
+        if expected is not None and expected != actual:
+            self.counts["unverified_checksum"] += 1
+            raise Unsupported("incorrect published checksum")
+
+    def _wait_for_digests(self, directory, future, lease):
         # A published asset never becomes 'absent' because the full checksum
         # collection is still in flight. A caller may retry within a new lease.
         try:
@@ -398,10 +662,7 @@ class ResourceReads:
         if lease.bytes + size > 24 * 1024 * 1024:
             raise Unsupported("published checksum collection exceeds read budget")
         lease.bytes += size
-        expected = digests.get(source_key)
-        if expected is not None and expected != actual:
-            self.counts["unverified_checksum"] += 1
-            raise Unsupported("incorrect published checksum")
+        return digests
 
     def _metadata_job(self, directory, limit=_manifest_bytes_cap):
         # Caller holds metadata_lock. The source identity is the full declared
@@ -493,8 +754,9 @@ class ResourceReads:
         digests = {}
         entries = 0
         with ThreadPoolExecutor(max_workers=3) as pool:
-            # The index supplies the decoded sizes. Start large shards first so
-            # smaller entries can use the other two checksum transfer lanes.
+            # Each listing supplies authoritative uncompressed lengths. Start
+            # long transfers first so small tail entries can fill the other
+            # lanes without leaving one large manifest at the end.
             pending = sorted(files.items(), key=lambda item: item[1], reverse=True)
             results = [pool.submit(load, item) for item in pending]
             try:

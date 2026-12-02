@@ -252,6 +252,22 @@
           "requests_per_minute": 30,
           "requests_per_hour": 240,
           "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_ambr_static",
+          "host": "gi.yatta.moe",
+          "timeout_seconds": 4,
+          "max_redirects": 0,
+          "requests_per_minute": 30,
+          "requests_per_hour": 240
+        },
+        {
+          "source_id": "sayu_ann_media",
+          "host": "sdk.hoyoverse.com",
+          "timeout_seconds": 4,
+          "max_redirects": 0,
+          "requests_per_minute": 30,
+          "requests_per_hour": 240
         }
       ]
     },

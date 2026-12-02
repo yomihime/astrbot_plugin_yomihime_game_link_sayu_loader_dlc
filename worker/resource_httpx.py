@@ -224,8 +224,12 @@ def static_httpx(profile, reader):
             )
             super().__init__(*args, **kwargs)
 
+    from linked_media_reader import sync_reader
+    old_get = httpx.get
+    httpx.get = sync_reader(old_get)
     httpx.AsyncClient = ResourceClient
     try:
         yield
     finally:
         httpx.AsyncClient = original
+        httpx.get = old_get

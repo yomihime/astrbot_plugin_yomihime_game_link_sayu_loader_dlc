@@ -53,6 +53,14 @@
         "win-amd64/cpython-312": "win-x86_64-py3.12",
         "win-amd64/cpython-313": "win-x86_64-py3.13"
       }
+    },
+    "json_collections": {
+      "resource/map/detail_json": [
+        "char",
+        "echo",
+        "sonata",
+        "weapon"
+      ]
     }
   }
 }

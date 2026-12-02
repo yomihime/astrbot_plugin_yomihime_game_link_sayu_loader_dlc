@@ -25,6 +25,7 @@ class CatalogSourceError(PublicSourceError):
     """Status-only MiniGG failure raised to catalog readers."""
 
 
+_media_parents = ContextVar("public_media_documents", default=None)
 _active = ContextVar("anonymous_read_invocation", default=None)
 
 
@@ -33,12 +34,15 @@ def read_scope(nonce, write):
     if not isinstance(nonce, str) or re.fullmatch("[0-9a-f]{32}", nonce) is None:
         raise ValueError("invalid anonymous read invocation")
     lease = [asyncio.current_task(), nonce, write, 0]
+    parents = _media_parents.set({})
     token = _active.set(lease)
     try:
         yield
     finally:
         lease[0] = None
         _active.reset(token)
+        _media_parents.get().clear()
+        _media_parents.reset(parents)
 
 
 async def get(source, timeout):
@@ -72,7 +76,22 @@ async def get_dataset(selector, spec, timeout):
 
 
 async def _exchange(source, timeout, fields, max_body, error_type=CatalogSourceError):
+    lease, nonce, sequence = begin_frame(source, timeout, fields)
+    reading = asyncio.create_task(
+        asyncio.to_thread(sys.stdin.buffer.readline, max_body * 2)
+    )
+    try:
+        line = await asyncio.shield(reading)
+    except asyncio.CancelledError:
+        # Retire this grant and consume its pending frame before a subsequent
+        # callback can read stdin. Host cancellation aborts the whole generation.
+        lease[0] = None
+        await asyncio.shield(reading)
+        raise
+    return parse_frame(line, source, fields, max_body, error_type, nonce, sequence)
 
+
+def begin_frame(source, timeout, fields):
     lease = _active.get()
     if lease is None or lease[0] is not asyncio.current_task():
         raise Unsupported("anonymous HTTP requires the live invocation")
@@ -94,17 +113,10 @@ async def _exchange(source, timeout, fields, max_body, error_type=CatalogSourceE
             "timeout_ms": budget,
         }
     )
-    reading = asyncio.create_task(
-        asyncio.to_thread(sys.stdin.buffer.readline, max_body * 2)
-    )
-    try:
-        line = await asyncio.shield(reading)
-    except asyncio.CancelledError:
-        # Retire this grant and consume its pending frame before a subsequent
-        # callback can read stdin. Host cancellation aborts the whole generation.
-        lease[0] = None
-        await asyncio.shield(reading)
-        raise
+    return lease, nonce, sequence
+
+
+def parse_frame(line, source, fields, max_body, error_type, nonce, sequence):
     if not line.endswith(b"\n"):
         raise Unsupported("invalid anonymous response")
     try:
