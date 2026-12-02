@@ -303,6 +303,26 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(event["conversation_kind"], expected)
                 self.assertEqual(bool(event["group_id"]), kind == "group")
 
+    async def test_only_root_commands_project_the_receiving_bot(self):
+        module = self.adapter.Module("waves", None)
+        ctx = SimpleNamespace(origin="command", actor_id="sender", adapter_id="test:adapter")
+        original = module.event(ctx)
+        self.assertNotIn("bot_self_id", original)
+        for receiver in ("first", "second"):
+            ctx.bot_self_id = receiver
+            self.assertEqual(module.event(ctx), {**original, "bot_self_id": receiver})
+        ctx.parent_id = "previous"
+        self.assertEqual(module.event(ctx), original)
+        ctx.parent_id = None
+        ctx.origin = "llm_tool"
+        self.assertEqual(module.event(ctx), original)
+        ctx.origin = "command"
+        ctx.bot_self_id = None
+        self.assertEqual(module.event(ctx), original)
+        ctx.bot_self_id = object()
+        with self.assertRaises(ValueError):
+            module.event(ctx)
+
     async def test_stop_during_recovery_hello_reaps_replacement(self):
         (self.data / "delay-start").touch()
         with self.assertRaises(EOFError):

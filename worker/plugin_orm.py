@@ -28,7 +28,9 @@ from sqlmodel import Field, SQLModel
 from port_errors import Unsupported
 import plugin_bindings
 from plugin_orm_bind import BIND_ERROR, guard_bind, permits_bind, uid_columns
-from plugin_orm_cache import call_cache, check_cache_call
+from plugin_orm_cache import (
+    call_cache, check_cache_call, guard_maintenance, maintenance_permits,
+)
 from plugin_orm_cleanup import Cleanup, DeleteSession, declarations
 from plugin_orm_records import RecordWrite, declarations as record_declarations
 from plugin_orm_touch import AccountTouch, declarations as touch_declarations
@@ -100,6 +102,8 @@ class Access:
     account: tuple[str, dict[str, str]] | None = None
     cache: bool = False
     checking_cache_owner: bool = False
+    cache_operation: str | None = None
+    maintaining_cache: bool = False
     role: str | None = None
     write_caller: asyncio.Task | None = None
     revoked: bool = False
@@ -478,8 +482,7 @@ class PluginORM:
                 or not role
             ):
                 raise Unsupported("role records require the current owner, adapter and role")
-        if cache:
-            check_cache_call(model, function)
+        cache_operation = check_cache_call(model, function) if cache else None
         identity = json.dumps([owner.adapter, owner.actor], ensure_ascii=True).encode()
         path = self.path(hashlib.sha256(identity).hexdigest() + ".sqlite3")
         preference = None
@@ -520,7 +523,7 @@ class PluginORM:
                 path = template
         return Access(
             self, path, write, False, owner, task, preference, binding, account, cache,
-            role=role, cleanup=cleanup, record=record, touch=touch,
+            role=role, cleanup=cleanup, record=record, touch=touch, cache_operation=cache_operation,
         )
 
     def owner_files(self):
@@ -665,7 +668,9 @@ class PluginORM:
                     access.preference, action, first, second, database, trigger
                 )
             if action in _DML or action == sqlite3.SQLITE_READ:
-                if access.touch is not None:
+                if access.cache_operation:
+                    allowed = maintenance_permits(access, action, first, second, database, trigger)
+                elif access.touch is not None:
                     allowed = access.touch.permits(action, first, second, database, trigger)
                 elif access.record is not None and (action in _DML or access.record.flushing or access.record.borrowed):
                     allowed = access.record.permits(action, first, second, database, trigger)
@@ -752,13 +757,15 @@ class PluginORM:
             # closes. Owner/role validation and writes need a single snapshot.
             if explicit_begin:
                 conn.exec_driver_sql("BEGIN")
-            if access.role is not None or access.touch is not None:
+            if access.role is not None or access.touch is not None or access.cache_operation:
                 # Validate legacy schema and row ownership against the snapshot used by
                 # the actual role method. The trusted setup itself installs TEMP triggers.
                 async def guard_transaction(driver):
                     await driver.set_authorizer(None)
                     try:
-                        if access.touch is not None:
+                        if access.cache_operation:
+                            await guard_maintenance(driver, access)
+                        elif access.touch is not None:
                             await access.touch.guard(driver)
                         else:
                             await guard_account(driver, access)

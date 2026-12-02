@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
 
@@ -274,13 +275,20 @@ async def compare():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--worker", type=Path, help="Use the decoder from this exact worker archive")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf8")
     sys.stderr.reconfigure(encoding="utf8")
+    worker = args.worker.resolve() if args.worker else ROOT / "worker"
+    if args.worker:
+        with ZipFile(worker) as archive:
+            decoder = archive.read("plugin_inbound.py")
+    else:
+        decoder = (worker / "plugin_inbound.py").read_bytes()
     with tempfile.TemporaryDirectory(prefix="sayu-inbound-") as tmp:
         work = Path(tmp)
         copy_reference(ROOT / ".sayu-local/reference", work)
-        sys.path[:0] = [str(work), str(ROOT / "worker")]
+        sys.path[:0] = [str(work), str(worker)]
         try:
             results = asyncio.run(compare())
         finally:
@@ -288,10 +296,10 @@ if __name__ == "__main__":
             sys.excepthook = sys.__excepthook__
     results.update(
         reference=REFERENCE_COMMIT,
-        decoder_sha256=hashlib.sha256(
-            (ROOT / "worker/plugin_inbound.py").read_bytes()
-        ).hexdigest(),
+        decoder_sha256=hashlib.sha256(decoder).hexdigest(),
     )
+    if args.worker:
+        results["worker_sha256"] = hashlib.sha256(worker.read_bytes()).hexdigest()
     args.output.write_text(
         json.dumps(results, indent=2, ensure_ascii=False), encoding="utf8"
     )

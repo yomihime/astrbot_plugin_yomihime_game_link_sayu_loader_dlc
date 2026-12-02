@@ -34,6 +34,9 @@ async def child(key, mode, work, libraries, stack, lifecycle, *options):
     response_shape = os.environ.get("WAVES_STAMINA_RESPONSE", "success")
     assert response_shape in {"success", "omitted-message"}
     observed["response_shape"] = response_shape
+    receiver = os.environ.get("WAVES_STAMINA_RECEIVER", "provided")
+    assert receiver in {"provided", "unavailable", "legacy"}
+    observed["receiver_fixture"] = receiver
 
     def trace(frame, event, arg):
         name = frame.f_code.co_name
@@ -101,6 +104,10 @@ async def child(key, mode, work, libraries, stack, lifecycle, *options):
 
             async def dispatch(actor, text, n, adapter, **opts):
                 nonlocal dispatching_daily
+                if receiver == "provided":
+                    opts["bot_self_id"] = "fixture"
+                elif receiver == "unavailable" and mode == "native":
+                    opts["bot_self_id"] = ""
                 if text != "ww体力":
                     parts = await send(actor, text, n, adapter, **opts)
                 else:
@@ -169,6 +176,8 @@ def compare(native, loader):
     assert native["persistence_outcome"] == "original_handler_persisted_stamina"
     left, right = native["request_fields"], loader["request_fields"]
     assert native.get("response_shape") == loader.get("response_shape")
+    receiver = native.get("receiver_fixture", "legacy")
+    assert receiver == loader.get("receiver_fixture", "legacy")
     assert len(left) == len(native["endpoint_paths"]) and len(right) == len(loader["endpoint_paths"])
     assert not native["caught_persistence"]
     if loader["persistence_outcome"] == "original_handler_persisted_stamina":
@@ -181,11 +190,11 @@ def compare(native, loader):
         a, b = native["row_fields"][0], loader["row_fields"][0]
         assert a.keys() == b.keys()
         projection = {k for k in a if a[k] != b[k]}
-        # The native harness supplies its synthetic adapter instance. The SDK
-        # invocation carries only the adapter ID, as in WebChat.
-        assert projection == {"bot_self_id"}
+        assert projection == ({"bot_self_id"} if receiver == "legacy" else set())
+        expected = {"provided": ("fixture", "fixture"), "unavailable": ("", ""),
+                    "legacy": ("fixture", "")}[receiver]
         assert (a["bot_self_id"], b["bot_self_id"]) == tuple(
-            sha256(json.dumps(value).encode()).hexdigest() for value in ("fixture", "")
+            sha256(json.dumps(value).encode()).hexdigest() for value in expected
         )
         assert not loader["caught_persistence"]
     elif any(any(site[1] == "refresh_bat_token" for site in stack) for stack in loader["denial_sites"]):
@@ -209,14 +218,20 @@ if __name__ == "__main__":
         native, loader = [json.loads(Path(name).read_bytes()) for name in sys.argv[2:]]
         print(json.dumps(compare(native, loader)))
     else:
-        omitted = "--omit-response-message" in sys.argv
-        if omitted:
-            sys.argv.remove("--omit-response-message")
-            os.environ["WAVES_STAMINA_RESPONSE"] = "omitted-message"
+        choices = {"--omit-response-message": ("WAVES_STAMINA_RESPONSE", "omitted-message"),
+                   "--without-receiver": ("WAVES_STAMINA_RECEIVER", "unavailable"),
+                   "--legacy-host": ("WAVES_STAMINA_RECEIVER", "legacy")}
+        flags = [flag for flag in choices if flag in sys.argv]
+        if "--without-receiver" in flags and "--legacy-host" in flags:
+            raise SystemExit("choose a single receiver fixture")
+        for flag in flags:
+            sys.argv.remove(flag)
+            key, value = choices[flag]
+            os.environ[key] = value
         launch = subprocess.run
         def keep_fixture_choice(args, *rest, **kwargs):
-            if omitted and isinstance(args, list) and "--child" in args:
-                args = [*args, "--omit-response-message"]
+            if isinstance(args, list) and "--child" in args:
+                args = [*args, *flags]
             return launch(args, *rest, **kwargs)
         contract.child = child
         contract.__file__ = __file__

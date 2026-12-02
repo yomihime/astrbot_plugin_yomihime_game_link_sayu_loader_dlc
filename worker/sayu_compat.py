@@ -1170,6 +1170,7 @@ async def dispatch(
     group_id="",
     message_id="",
     adapter_id="astrbot",
+    bot_self_id="",
     conversation_id="",
     conversation_kind="",
 ):
@@ -1183,11 +1184,12 @@ async def dispatch(
         user_type="group" if group_id else conversation_kind,
         msg_id=message_id,
         bot_id=adapter_id,
+        bot_self_id=bot_self_id,
         content=[Message("text", text)],
     )
     incoming = msg_process(message, EventResources())
     # An SDK adapter is an opaque owner-binding identity, including any colon.
-    # It supplies no native websocket or adapter-instance identity.
+    # A host command has no native websocket connection.
     incoming.bot_id = adapter_id
     incoming.WS_BOT_ID = ""
     return await dispatch_event(incoming, mapped=False)

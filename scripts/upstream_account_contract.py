@@ -247,12 +247,12 @@ async def native(work, package, libraries, lifecycle, include_core_login=False):
     bot.start_send_worker()
     process = asyncio.create_task(bot._process())
 
-    async def send(actor, text, n, adapter):
+    async def send(actor, text, n, adapter, *, bot_self_id="fixture"):
         conn.parts.clear()
         send.diagnostics = []
         frame = {
             "bot_id": adapter,
-            "bot_self_id": "fixture",
+            "bot_self_id": bot_self_id,
             "msg_id": str(n),
             "user_id": actor,
             "user_pm": 6,
@@ -313,7 +313,8 @@ async def loader(work, key, lifecycle, anonymous=None):
     handlers = sorted({r["handler"] for r in api.registered_triggers()})
 
     async def send(
-        actor, text, n, adapter, *, account=True, owner=True, private=True, group=False
+        actor, text, n, adapter, *, account=True, owner=True, private=True, group=False,
+        bot_self_id=None,
     ):
         request = {
             "text": text,
@@ -329,6 +330,8 @@ async def loader(work, key, lifecycle, anonymous=None):
                 "conversation_id": "fixture-group" if group else actor,
             },
         }
+        if bot_self_id is not None:
+            request["event"]["bot_self_id"] = bot_self_id
         adapter_port = getattr(api, "_adapter_log", None)
         send.diagnostics = [] if adapter_port is not None else None
         send.plugin_output = None

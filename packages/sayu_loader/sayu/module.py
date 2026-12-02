@@ -336,13 +336,23 @@ class Module:
         kind = getattr(context, "conversation_kind", None)
         if kind not in ("group", "direct"):
             kind = ""
-        return {
+        event = {
             "actor_id": opaque("actor_id"),
             "conversation_kind": kind,
             "adapter_id": getattr(context, "adapter_id", None) or "astrbot",
             "group_id": opaque("conversation_id") if kind == "group" else "",
             "message_id": opaque("invocation_id"),
         }
+        if (
+            getattr(context, "origin", None) == "command"
+            and getattr(context, "parent_id", None) is None
+        ):
+            bot_self_id = getattr(context, "bot_self_id", None)
+            if bot_self_id is not None:
+                if not isinstance(bot_self_id, str):
+                    raise ValueError("invalid command receiver identity")
+                event["bot_self_id"] = bot_self_id
+        return event
 
 
 async def spawn(exe, generation, data):

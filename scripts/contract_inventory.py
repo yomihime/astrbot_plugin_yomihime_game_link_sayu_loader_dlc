@@ -227,7 +227,6 @@ def proof_index():
                 "utils.database.base_models.Cache." + name
                 for name in (
                     "select_cache_cookie", "insert_cache_data", "refresh_cache",
-                    "delete_error_cache", "delete_all_cache",
                 )
             ),
         ],
@@ -309,6 +308,17 @@ def proof_index():
         "inbound_adapter_contract": [
             "handler.handle_event",
             "handler.decode_inbound_frame",
+        ],
+        "bot_identity_contract": [
+            "models.MessageReceive.bot_self_id",
+            "models.Event.WS_BOT_ID",
+            "models.Event.real_bot_id",
+            "models.Event.__hash__",
+            "models.Event.__eq__",
+        ],
+        "cache_maintenance_contract": [
+            "utils.database.base_models.Cache.delete_error_cache",
+            "utils.database.base_models.Cache.delete_all_cache",
         ],
         "user_language_contract": [
             "bot.call_bot",
@@ -465,7 +475,8 @@ PROBE_LIMITS = {
     "layout": "Pinned ordinary and meta-plugin layouts; cross-profile imports require a host grant.",
     "message": "Compared wire models and message segments; delivery acknowledgments depend on the adapter.",
     "orm": "Compared private SQLite models and sessions. Owner data stays partitioned by actor and adapter.",
-    "cache": "Compared owned credential cache reads, writes, role refresh and rollback. Cross-table cleanup is explicitly denied.",
+    "cache": "Compared owner-private GsUser/GsCache reads, writes, role refresh and cache maintenance. The same operation across owners requires separate authority.",
+    "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
     "image_tools": "Compared fixed drawing inputs, pixels and exceptions. Inputs and rendered surfaces are bounded.",
     "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
     "player_delivery": "Original handlers with a private CoreRuntime grant, SQLite and a cooperating loopback issuer. The live scheduler host has no such player issuer. Standalone overseas Star Rail signing remains unavailable.",
@@ -486,6 +497,7 @@ PROBE_LIMITS = {
     "genshin_role_records": "Original overseas Genshin handlers with synthetic enrollment, fixed role authorization and a loopback TLS publisher. A repeated index query revalidates across calls; domestic and custom devices remain open.",
     "pool": "Generation-owned thread executor. Isolated subprocess execution remains open.",
     "inbound_adapter": "Compared controlled adapter frames. Production YGL lacks trusted raw frames and role grants.",
+    "bot_identity": "Compared event equality, receiving bot identity, mentions and session keys for adapter frames and command text. Command events have no websocket connection.",
     "user_language": "Compared bound-user language, group limits, nickname selection and translation lookup. Other users require another grant.",
     "push_model": "Compared SrPush, UID lookup, mutations and reopening. With --config-switch, maps field hints to actual model writes and checks ordinary/denied owners. No notification delivery.",
     "sqlite_transaction": "Compared first-savepoint durability, rollback, concurrent updates and reopening. Guarded account writes keep an outer transaction. Cross-owner visibility differs.",
