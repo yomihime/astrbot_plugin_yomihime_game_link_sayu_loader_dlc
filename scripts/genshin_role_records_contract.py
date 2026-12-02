@@ -139,8 +139,18 @@ class Scenario:
             len(row["http_details"]) == 1
             and row["http_details"][0]["path"] == PREFIX + name
         )
-        assert row["http_details"][0]["query"] == ROLE and not row["external_http"]
-        self.native_request = row["http_details"][0]
+        request = row["http_details"][0]
+        assert request["query"] == ROLE and not row["external_http"]
+        assert request["method"] == "GET" and request["host"] == HOST
+        assert all(
+            request[field] is True
+            for field in (
+                "synthetic_cookie",
+                "account_matched",
+                "proof_present",
+                "static_headers_and_registered_device_match",
+            )
+        )
         self.native_text = "".join(b["text"] for b in row["parts"] if "text" in b)
         expected = {
             "gcg/basicInfo": f"UID{session.UID}还没有开启七圣召唤玩法 或 未去米游社激活数据！",
@@ -244,14 +254,13 @@ class Scenario:
             "resource": self.role_path,
             "region": ROLE["server"],
             "owner_matched_native_text": self.allowed,
-            "owner_business_text": self.native_text if self.allowed else None,
             "role_grant": "matching" if self.allowed else "note_only",
             "enrollment_reads": 1,
             "owner_role_reads": len(sent) // 2,
             "other_owner_reads": 0,
             "revoked_reads": 0,
             "verified_reader_application_profile": self.allowed,
-            "native_request": self.native_request,
+            "native_get_matched_role_and_application_headers": True,
             "repeat": repeat,
         }
 

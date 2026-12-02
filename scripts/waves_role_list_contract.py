@@ -205,6 +205,16 @@ class Scenario:
         assert [r["form"] for r in peer.requests] == [
             f"gameId={x}" for x in self.native_roles
         ]
+        assert all(
+            row["account"] == "91"
+            and row["path"] == PATH
+            and row["query"] is False
+            and all(
+                row[key] is True
+                for key in ("device_match", "token_match", "static_headers_match")
+            )
+            for row in peer.requests
+        )
         assert [r[2] for r in peer.receipts] == [
             "3",
             "2",
@@ -234,8 +244,8 @@ class Scenario:
             package=digest,
             worker=binding[2],
             snapshot=binding[4],
-            wire=peer.requests,
-            publisher_body_sha256=peer.body_hashes,
+            publisher_game_choices=self.native_roles,
+            publisher_owner_and_headers_matched=True,
             role_list_requests=2,
             token_request_attempts=len(retries),
             token_request_sends=0,
