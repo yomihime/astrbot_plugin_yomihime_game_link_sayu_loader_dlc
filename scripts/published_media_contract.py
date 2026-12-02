@@ -66,8 +66,12 @@ async def check(package, digest, core, temp):
         + "a" * 32
         + "_17_transformed.png"
     )
+    jpg_url = url.replace("_transformed.png", ".jpg")
     parent = json.dumps(
-        {"123": {"banner": {"CHS": url, "EN": "https://other.invalid/wrong.png"}}}
+        {
+            "123": {"banner": {"CHS": url, "EN": "https://other.invalid/wrong.png"}},
+            "456": {"banner": {"CHS": jpg_url}},
+        }
     ).encode()
     stream = BytesIO()
     Image.new("RGB", (20, 15), "orange").save(stream, format="PNG")
@@ -162,10 +166,28 @@ async def check(package, digest, core, temp):
     responses[path] = (200, "text/html", b"not an image")
     assert "error" in await ask(b, media.media_source, key)
     assert len(sent) == 6
+    stream = BytesIO()
+    Image.new("RGB", (37, 21), "navy").save(stream, format="JPEG", progressive=True)
+    jpeg = stream.getvalue()
+    image_path = jpg_url.removeprefix("https://" + media.media_host)
+    responses[image_path] = (200, "image/jpeg", jpeg)
+    port = session("c" * 32)
+    await ask(port, media.parent_source, "index")
+    jpg_ticket = attachment_key(port.nonce, psha, jpg_url)
+    valid = await ask(port, media.media_source, jpg_ticket)
+    assert base64.b64decode(valid["body"], validate=True) == jpeg
+    active = False
+    assert "error" in await ask(port, media.media_source, jpg_ticket)
+    assert len(sent) == 8
+    active = True
+    responses[image_path] = (200, "image/png", jpeg)
+    assert "error" in await ask(port, media.media_source, jpg_ticket)
+    assert len(sent) == 9
     return {
         "package": digest,
         "origin_requests": sent,
         "image_sha256": hashlib.sha256(png).hexdigest(),
+        "jpeg_sha256": hashlib.sha256(jpeg).hexdigest(),
     }
 
 

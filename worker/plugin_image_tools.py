@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from port_errors import Unsupported
 
+_STRIP_PIXELS = 1024 * 1024
 _roots = ()
 _fetch = None
 
@@ -105,14 +106,79 @@ def _crop_center_img(img, based_w, based_h, canvas_limit, resize_limit):
     width = math.ceil(based_h * float(source_ratio))
     height = math.ceil(based_w / float(source_ratio))
     size = (width, based_h) if source_ratio > target_ratio else (based_w, height)
-    if size[0] * size[1] > resize_limit:
-        raise Unsupported("intermediate resize exceeds the canvas limit")
     left = (size[0] - based_w) / 2
     top = (size[1] - based_h) / 2
+    box = (int(left), int(top), int(left + based_w), int(top + based_h))
+    if size[0] * size[1] > resize_limit:
+        return _crop_resampled_axes(img, size, box, resize_limit)
     with img.resize(size, Image.Resampling.LANCZOS) as resized:
-        return resized.crop(
-            (int(left), int(top), int(left + based_w), int(top + based_h))
-        )
+        return resized.crop(box)
+
+
+def _crop_resampled_axes(img, size, box, limit):
+    left, top, right, bottom = box
+    if (
+        img.mode not in {"L", "LA", "RGB", "RGBA"}
+        or max(*size, *img.size) > min(16384, limit)
+        or not 0 <= left < right <= size[0]
+        or not 0 <= top < bottom <= size[1]
+    ):
+        raise Unsupported("intermediate resize exceeds the canvas limit")
+    # Pillow 13.0.0's ImagingResampleInner changes pass order when the height
+    # shrinks by more than twice the change in width. The 8-bit intermediate
+    # makes that ordering observable. Transposition keeps each sampling axis
+    # whole without changing its original pixel coordinates.
+    dy = img.height - size[1]
+    vertical_first = dy > 0 and dy > 2 * (img.width - size[0])
+    sw, sh = img.size
+    dw, dh = size
+    kept = right - left
+    if vertical_first:
+        sw, sh, dw, dh, kept = sh, sw, dh, dw, bottom - top
+    # Lanczos uses up to 6 * max(1, input/output) + 1 taps per output
+    # sample. Bound the combined axis work (including downsampling support),
+    # even when both intermediate surfaces are processed one strip at a time.
+    work = sh * max(sw, dw) + kept * max(sh, dh)
+    if kept * sh > limit or work > 2 * limit:
+        raise Unsupported("intermediate resize exceeds the canvas or sampling budget")
+    if vertical_first:
+        with img.transpose(Image.Transpose.TRANSPOSE) as swapped:
+            swapped_box = (top, left, bottom, right)
+            with _crop_horizontal_first(
+                swapped, size[::-1], swapped_box, limit
+            ) as result:
+                return result.transpose(Image.Transpose.TRANSPOSE)
+    return _crop_horizontal_first(img, size, box, limit)
+
+
+def _crop_horizontal_first(img, size, box, limit):
+    left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    mode = {"RGBA": "RGBa", "LA": "La"}.get(img.mode, img.mode)
+    strip_limit = min(limit, _STRIP_PIXELS)
+    rows = max(1, strip_limit // max(img.width, size[0]))
+    cols = max(1, strip_limit // max(img.height, size[1]))
+    with Image.new(mode, (width, img.height)) as intermediate:
+        for y in range(0, img.height, rows):
+            end = min(y + rows, img.height)
+            with img.crop((0, y, img.width, end)) as band:
+                with band.convert(mode) as source:
+                    with source.resize(
+                        (size[0], end - y), Image.Resampling.LANCZOS
+                    ) as scaled:
+                        with scaled.crop((left, 0, right, end - y)) as visible:
+                            intermediate.paste(visible, (0, y))
+        output = Image.new(img.mode, (width, height))
+        for x in range(0, width, cols):
+            end = min(x + cols, width)
+            with intermediate.crop((x, 0, end, img.height)) as band:
+                with band.resize(
+                    (end - x, size[1]), Image.Resampling.LANCZOS
+                ) as scaled:
+                    with scaled.crop((0, top, end - x, bottom)) as visible:
+                        with visible.convert(img.mode) as pixels:
+                            output.paste(pixels, (x, 0))
+        return output
 
 
 def _background_color(image, is_light):

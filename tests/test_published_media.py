@@ -2,6 +2,7 @@
 
 import asyncio
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import struct
@@ -11,7 +12,12 @@ import unittest
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages"))
-from sayu_loader.sayu.linked_media import InvocationMedia, parse_parent, verify_png
+from sayu_loader.sayu.linked_media import (
+    InvocationMedia,
+    parse_parent,
+    verify_jpeg,
+    verify_png,
+)
 from sayu_loader.sayu.media_sources import PUBLISHED_MEDIA, attachment_key
 
 
@@ -39,6 +45,44 @@ URL = f"https://{SPEC.media_host}/upload/ann/2026/01/02/{'a' * 32}_1_transformed
 
 
 class MediaPolicyTests(unittest.TestCase):
+    def test_baseline_and_progressive_jpeg(self):
+        from PIL import Image
+
+        for progressive in (False, True):
+            with self.subTest(progressive=progressive):
+                dest = BytesIO()
+                Image.new("RGB", (63, 19), "orange").save(
+                    dest, "JPEG", progressive=progressive
+                )
+                image = dest.getvalue()
+                self.assertEqual(verify_jpeg(image), sha256(image).digest())
+                sof = image.index(bytes((255, 194 if progressive else 192)))
+                for bad in (
+                    png(),
+                    image[:-2],
+                    image + b"trailing",
+                    image[: sof + 5] + bytes.fromhex("ffff ffff") + image[sof + 9 :],
+                    image[: sof + 2] + b"\x00\x01" + image[sof + 4 :],
+                ):
+                    with self.assertRaises(ValueError):
+                        verify_jpeg(bad)
+
+    def test_worker_confirms_pixel_decode(self):
+        from PIL import Image
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
+        from linked_media_reader import validate_jpeg
+
+        stream = BytesIO()
+        Image.new("L", (33, 8), 17).save(stream, "JPEG")
+        image = stream.getvalue()
+        validate_jpeg(image)
+        # A broken quantization table is only detectable at codec decode time.
+        corrupt = image.replace(b"\xff\xdb", b"\xff\xe1", 1)
+        self.assertEqual(verify_jpeg(corrupt), sha256(corrupt).digest())
+        with self.assertRaises(OSError):
+            validate_jpeg(corrupt)
+
     def test_static_png_container(self):
         image = png()
         self.assertEqual(verify_png(image), sha256(image).digest())

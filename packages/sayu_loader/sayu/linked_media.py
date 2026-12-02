@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import asyncio
+import re
 import struct
 from zlib import crc32
 import json
@@ -56,6 +57,92 @@ def verify_png(data):
             return sha256(data).digest()
         offset = end + 4
     raise ValueError("incomplete public PNG")
+
+
+# Stop at the next marker, skipping entropy bytes, stuffed FFs and restart markers.
+_JPEG_SCAN_END = re.compile(rb"\xff[^\x00\xd0-\xd7\xff]")
+
+
+def verify_jpeg(data):
+    """Bound baseline/progressive, 8-bit static JPEGs before worker pixel decode."""
+    if not data.startswith(b"\xff\xd8"):
+        raise ValueError("invalid public JPEG signature")
+    offset, scans = 2, 0
+    frame = None
+    components = set()
+    for _ in range(1024):
+        if data[offset : offset + 1] != b"\xff":
+            break
+        while data[offset : offset + 1] == b"\xff":
+            offset += 1
+        if offset >= len(data):
+            break
+        marker = data[offset]
+        offset += 1
+        if marker == 0xD9:
+            if scans and offset == len(data):
+                return sha256(data).digest()
+            break
+        if offset + 2 > len(data):
+            break
+        size = struct.unpack_from(">H", data, offset)[0]
+        end = offset + size
+        if size < 2 or end > len(data):
+            break
+        start = offset + 2
+        if marker in (0xC0, 0xC2):
+            if frame is not None or size < 11:
+                break
+            precision, height, width, count = struct.unpack_from(">BHHB", data, start)
+            # Progressive decoding also allocates coefficient planes in the worker.
+            if (
+                precision != 8
+                or not width
+                or not height
+                or width * height > 4_000_000
+                or count not in (1, 3)
+                or size != 8 + 3 * count
+            ):
+                break
+            frame = marker
+            for i in range(start + 6, end, 3):
+                ident, sampling, table = data[i : i + 3]
+                if (
+                    ident in components
+                    or sampling >> 4 not in (1, 2)
+                    or sampling & 15 not in (1, 2)
+                    or table > 3
+                ):
+                    raise ValueError("unsupported JPEG components")
+                components.add(ident)
+        elif marker == 0xDA:
+            if frame is None or size < 8 or scans >= 64:
+                break
+            count = data[start]
+            if size != 6 + 2 * count or not 1 <= count <= len(components):
+                break
+            selectors = data[start + 1 : end - 3 : 2]
+            if len(set(selectors)) != count or not set(selectors) <= components:
+                break
+            lo, hi, approx = data[end - 3 : end]
+            if frame == 0xC0 and (lo, hi, approx) != (0, 63, 0):
+                break
+            if frame == 0xC2 and not (
+                lo <= hi <= 63
+                and (hi == 0 if lo == 0 else count == 1)
+                and max(approx >> 4, approx & 15) <= 13
+            ):
+                break
+            scan_end = _JPEG_SCAN_END.search(data, end)
+            if scan_end is None or scan_end.start() == end:
+                break
+            scans += 1
+            offset = scan_end.start()
+            continue
+        elif marker not in (0xC4, 0xDB, 0xDD, 0xFE) and not 0xE0 <= marker <= 0xEF:
+            break
+        offset = end
+    raise ValueError("invalid or unsupported public JPEG")
 
 
 def unique(pairs):
@@ -154,16 +241,19 @@ class InvocationMedia:
             raise ValueError("unbound public attachment")
         self.calls += 1
         s = self.spec
+        path = self.entries[ticket]
+        mime = s.media_type(path)
+        verify = {"image/png": verify_png, "image/jpeg": verify_jpeg}[mime]
         raw = await self.read(
             s.media_source,
             s.media_host,
-            self.entries[ticket],
-            "image/png",
+            path,
+            mime,
             min(2 * 1024 * 1024, 8 * 1024 * 1024 - self.bytes),
         )
         self.bytes += len(raw)
         try:
-            checksum = await asyncio.to_thread(verify_png, raw)
+            checksum = await asyncio.to_thread(verify, raw)
         except ValueError:
             self.close()
             raise

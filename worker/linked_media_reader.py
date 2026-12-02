@@ -1,4 +1,4 @@
-"""Read publisher-indexed PNGs inside the active anonymous callback, including sync HTTPX."""
+"""Read publisher-indexed images inside the active anonymous callback, including sync HTTPX."""
 
 import asyncio
 from functools import wraps
@@ -92,6 +92,24 @@ def sync_reader(original):
             ):
                 raise
             status, body = exc.status_code, b""
-        return httpx.Response(status, content=body, request=httpx.Request("GET", url))
+        headers = {}
+        if status == 200:
+            mime = spec.media_type(url.removeprefix("https://" + spec.media_host))
+            if mime == "image/jpeg":
+                validate_jpeg(body)
+            headers["Content-Type"] = mime
+        return httpx.Response(
+            status, content=body, headers=headers, request=httpx.Request("GET", url)
+        )
 
     return get
+
+
+def validate_jpeg(raw):
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(BytesIO(raw), formats=("JPEG",)) as image:
+        if image.width * image.height > 4_000_000:
+            raise ValueError("public JPEG exceeds worker decode budget")
+        image.load()

@@ -13,11 +13,16 @@ class LinkedMedia:
     parent_path: str
     media_source: str
     media_host: str
-    media_path: re.Pattern
+    formats: tuple[tuple[str, re.Pattern], ...]
     field_path: tuple[str, ...]
 
     def url(self):
         return f"https://{self.parent_host}{self.parent_path}"
+
+    def media_type(self, path):
+        return next(
+            (mime for mime, pattern in self.formats if pattern.fullmatch(path)), None
+        )
 
     def children(self, doc):
         prefix = f"https://{self.media_host}"
@@ -29,9 +34,11 @@ class LinkedMedia:
                 value = value.get(key) if isinstance(value, dict) else None
             if isinstance(value, str) and value.startswith(prefix):
                 path = value[len(prefix) :]
-                if self.media_path.fullmatch(path):
+                if self.media_type(path):
                     yield value, path
 
+
+_ANNOUNCEMENT = r"/upload/ann/20[0-9]{2}/(?:0[1-9]|1[0-2])/(?:0[1-9]|[12][0-9]|3[01])/[a-f0-9]{32}_[0-9]{1,24}"
 
 PUBLISHED_MEDIA = (
     LinkedMedia(
@@ -41,9 +48,12 @@ PUBLISHED_MEDIA = (
         "/assets/data/event.json",
         "sayu_ann_media",
         "sdk.hoyoverse.com",
-        re.compile(
-            r"/upload/ann/20[0-9]{2}/(?:0[1-9]|1[0-2])/(?:0[1-9]|[12][0-9]|3[01])/[a-f0-9]{32}_[0-9]{1,24}_transformed\.png",
-            re.ASCII,
+        (
+            ("image/png", re.compile(_ANNOUNCEMENT + r"_transformed\.png", re.ASCII)),
+            (
+                "image/jpeg",
+                re.compile(_ANNOUNCEMENT + r"(?:_transformed)?\.jpg", re.ASCII),
+            ),
         ),
         ("banner", "CHS"),
     ),
