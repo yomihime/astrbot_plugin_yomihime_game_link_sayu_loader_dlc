@@ -25,6 +25,7 @@ class CatalogSourceError(PublicSourceError):
     """Status-only MiniGG failure raised to catalog readers."""
 
 
+_media_cache = ContextVar("published_image_cache", default=None)
 _media_parents = ContextVar("public_media_documents", default=None)
 _active = ContextVar("anonymous_read_invocation", default=None)
 
@@ -35,6 +36,7 @@ def read_scope(nonce, write):
         raise ValueError("invalid anonymous read invocation")
     lease = [asyncio.current_task(), nonce, write, 0]
     parents = _media_parents.set({})
+    cache = _media_cache.set({})
     token = _active.set(lease)
     try:
         yield
@@ -43,6 +45,8 @@ def read_scope(nonce, write):
         _active.reset(token)
         _media_parents.get().clear()
         _media_parents.reset(parents)
+        _media_cache.get().clear()
+        _media_cache.reset(cache)
 
 
 async def get(source, timeout):

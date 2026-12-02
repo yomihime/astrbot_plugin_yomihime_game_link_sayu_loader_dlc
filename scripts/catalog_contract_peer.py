@@ -21,7 +21,8 @@ LOCAL_COMMAND = "gs北斗用什么"
 
 
 @asynccontextmanager
-async def peer(folder, *, host=HOST, dataset_reply=None):
+async def peer(folder, *, host=HOST, dataset_reply=None, extra_hosts=()):
+    hosts = (host, *extra_hosts)
     observed = []
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
@@ -34,7 +35,7 @@ async def peer(folder, *, host=HOST, dataset_reply=None):
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(minutes=1))
         .not_valid_after(now + timedelta(hours=1))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), False)
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(name) for name in hosts]), False)
         .sign(key, hashes.SHA256())
     )
     ca, signing = folder / "peer.pem", folder / "peer-key.pem"
@@ -75,7 +76,7 @@ async def peer(folder, *, host=HOST, dataset_reply=None):
         }
         observed.append(request)
         if dataset_reply is not None:
-            if r.method != "GET" or r.host != host or body or credentials:
+            if r.method != "GET" or r.host not in hosts or body or credentials:
                 raise web.HTTPBadRequest()
             return dataset_reply(r, request)
         if (
@@ -117,7 +118,7 @@ async def peer(folder, *, host=HOST, dataset_reply=None):
         port = runner.addresses[0][1]
 
         async def resolve(connector, hostname, access_port, traces=None):
-            if (hostname, access_port) != (host, 443):
+            if hostname not in hosts or access_port != 443:
                 raise OSError("outside isolated test origin")
             return [
                 dict(

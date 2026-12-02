@@ -75,6 +75,17 @@ def install_image_fetch(package, data_root, *, transport=None, published=None):
             pending.unlink(missing_ok=True)
 
     async def sget(url, use_cache=False):
+        from linked_media_reader import attachment, read_image
+
+        bound = attachment(url)
+        if bound is not None:
+            status, body, mime = await read_image(url, bound, use_cache=use_cache)
+            response = httpx2.Response(
+                status, content=body, headers={"Content-Type": mime} if mime else {},
+                request=httpx2.Request("GET", url),
+            )
+            response.raise_for_status()
+            return response
         if use_cache:
             hit = await asyncio.to_thread(read_cache, url)
             if hit is not None:

@@ -165,22 +165,34 @@ def parse_parent(raw, spec, nonce):
         raise ValueError("invalid publisher document depth") from exc
 
 
+class MediaBudget:
+    def __init__(self, max_calls):
+        self.max_calls = max_calls
+        self.calls = 0
+        self.bytes = 0
+
+
 class InvocationMedia:
-    def __init__(self, spec, sdk, http, nonce):
+    def __init__(self, spec, sdk, http, nonce, budget=None):
         self.spec, self.sdk, self.http = spec, sdk, http
         self.live = True
+        self.revision = 0
         self.parent_hash = None
         self.entries = {}
         self.nonce = nonce
         self.verified = {}
         self.parent_calls = 0
-        self.bytes = 0
-        self.calls = 0
+        self.budget = budget if budget is not None else MediaBudget(16)
 
     def close(self):
         self.live = False
-        self.entries.clear()
+        self.invalidate_parent()
         self.verified.clear()
+
+    def invalidate_parent(self):
+        self.revision += 1
+        self.parent_hash = None
+        self.entries.clear()
 
     def check(self):
         if not self.live:
@@ -188,8 +200,11 @@ class InvocationMedia:
 
     async def read(self, source, domain, path, mime, limit):
         self.check()
+        revision = self.revision
         response = await self.http.fetch(self.sdk.HttpRequest(source, path))
         self.check()
+        if self.revision != revision:
+            raise ValueError("publisher read superseded")
         types = [
             v.partition(";")[0].strip().lower()
             for k, v in response.headers.items()
@@ -218,28 +233,36 @@ class InvocationMedia:
             "application/json",
             512 * 1024,
         )
+        await self.bind_parent(raw)
+        return raw
+
+    async def bind_parent(self, raw, revision=None):
+        self.check()
         try:
-            digest, entries = await asyncio.to_thread(parse_parent, raw, s, self.nonce)
+            digest, entries = await asyncio.to_thread(parse_parent, raw, self.spec, self.nonce)
         except ValueError:
-            self.close()
+            if revision is None:
+                self.close()
             raise
         self.check()
+        if revision is not None and revision != self.revision:
+            raise ValueError("publisher refresh superseded")
         if self.parent_hash is not None and self.parent_hash != digest:
             self.close()
             raise ValueError("publisher index changed during invocation")
         self.entries = entries
         self.parent_hash = digest
-        return raw
 
     async def media(self, ticket):
         self.check()
         if (
             ticket not in self.entries
-            or self.calls >= 16
-            or self.bytes >= 8 * 1024 * 1024
+            or self.budget.calls >= self.budget.max_calls
+            or self.budget.bytes >= 8 * 1024 * 1024
         ):
             raise ValueError("unbound public attachment")
-        self.calls += 1
+        self.budget.calls += 1
+        revision = self.revision
         s = self.spec
         path = self.entries[ticket]
         mime = s.media_type(path)
@@ -249,15 +272,21 @@ class InvocationMedia:
             s.media_host,
             path,
             mime,
-            min(2 * 1024 * 1024, 8 * 1024 * 1024 - self.bytes),
+            min(2 * 1024 * 1024, 8 * 1024 * 1024 - self.budget.bytes),
         )
-        self.bytes += len(raw)
+        self.budget.bytes += len(raw)
+        if self.budget.bytes > 8 * 1024 * 1024:
+            self.close()
+            raise ValueError("public media byte budget exceeded")
         try:
             checksum = await asyncio.to_thread(verify, raw)
         except ValueError:
-            self.close()
+            if self.revision == revision:
+                self.close()
             raise
         self.check()
+        if self.revision != revision:
+            raise ValueError("publisher attachment superseded")
         if self.verified.setdefault(ticket, checksum) != checksum:
             self.close()
             raise ValueError("publisher attachment changed during invocation")

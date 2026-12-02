@@ -9,7 +9,7 @@ from .anonymous_sources import (
     DATASETS, DATASET_BODY_LIMIT, DATASET_SOURCES, MAX_BODY, SOURCES,
     dataset_command, valid_body,
 )
-from .linked_media import InvocationMedia
+from .linked_media import InvocationMedia, MediaBudget
 from .media_sources import PUBLISHED_MEDIA
 
 
@@ -22,11 +22,17 @@ class AnonymousReads:
         self.sequence = 0
         self.dataset_access = dataset_command(profile, context)
         self.attachments = {}
+        self.dataset_media = {}
         if self.dataset_access:
+            dataset_budget = MediaBudget(32)
             for spec in PUBLISHED_MEDIA:
                 if spec.route == profile:
-                    port = InvocationMedia(spec, ygl, http, nonce)
-                    self.attachments[spec.parent_source] = self.attachments[spec.media_source] = port
+                    port = InvocationMedia(spec, ygl, http, nonce, dataset_budget if spec.dataset else None)
+                    self.attachments[spec.media_source] = port
+                    if spec.dataset:
+                        self.dataset_media.setdefault(spec.dataset, []).append(port)
+                    else:
+                        self.attachments[spec.parent_source] = port
 
     def close(self):
         for port in set(self.attachments.values()):
@@ -96,6 +102,11 @@ class AnonymousReads:
         }
         if is_dataset and not self.dataset_access:
             return result
+        refresh = []
+        if is_dataset:
+            for port in self.dataset_media.get(selector, ()):
+                port.invalidate_parent()
+                refresh.append((port, port.revision))
         try:
             async with asyncio.timeout(budget / 1000):
                 response = await self.http.fetch(
@@ -113,6 +124,18 @@ class AnonymousReads:
             limit = DATASET_BODY_LIMIT if is_dataset else catalog.MAX_BODY
             if not 100 <= response.status_code <= 599 or len(response.body) > limit:
                 return result
+            if refresh and response.status_code == 200:
+                # This publisher delivers JSON as text/html. Only a decoded, bounded
+                # JSON document from the exact registered GET can issue tickets.
+                types = [v.partition(";")[0].strip().lower() for k, v in response.headers.items() if k.lower() == "content-type"]
+                if types in (["application/json"], ["text/html"]):
+                    for port, revision in refresh:
+                        try:
+                            await port.bind_parent(response.body, revision)
+                        except ValueError:
+                            # This document has no attachment authority. Its bytes
+                            # remain available to ordinary dataset consumers.
+                            pass
             return {
                 "source": source,
                 "invocation": self.nonce,

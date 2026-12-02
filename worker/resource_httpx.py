@@ -163,7 +163,12 @@ def static_httpx(profile, reader):
             if dataset:
                 from anonymous_http import get_dataset
 
+                from linked_media_reader import bind_dataset, unbind_dataset
+
+                unbind_dataset(dataset[0])
                 status, content = await get_dataset(*dataset, request.extensions.get("timeout", {}))
+
+                bind_dataset(dataset[0], status, content)
                 return httpx.Response(status, content=content)
             if url in reads:
                 # This marked request never enters the static asset broker.
@@ -224,12 +229,13 @@ def static_httpx(profile, reader):
             )
             super().__init__(*args, **kwargs)
 
-    from linked_media_reader import sync_reader
+    from linked_media_reader import aiohttp_reader, sync_reader
     old_get = httpx.get
     httpx.get = sync_reader(old_get)
     httpx.AsyncClient = ResourceClient
     try:
-        yield
+        with aiohttp_reader():
+            yield
     finally:
         httpx.AsyncClient = original
         httpx.get = old_get
