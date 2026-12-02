@@ -38,7 +38,7 @@ def _for_hit(value):
 
 def cache_decorator(expire_time=3600):
     def decorate(func):
-        def lookup(args, kwargs):
+        def lookup(args, kwargs, started):
             from plugin_mys import _current_account, _owns_task
 
             owner = plugin_bindings._current.get()
@@ -54,41 +54,43 @@ def cache_decorator(expire_time=3600):
             store = grant.cache if grant else vars(owner).setdefault("_plugin_cache", {})
             key = (func, _argument_key(args, kwargs))
             entry = store.get(key)
-            if entry is not None and entry[0] >= time.monotonic():
+            if entry is not None and entry[0] >= started:
                 return store, key, entry[1]
             store.pop(key, None)
             return store, key, None
 
-        def save(store, key, value):
+        def save(store, key, value, started):
             if store is not None and value is not None:
-                store[key] = (time.monotonic() + expire_time, _for_hit(value))
+                store[key] = (started + expire_time, _for_hit(value))
             return value
 
         if inspect.iscoroutinefunction(func):
 
             @wraps(func)
             async def async_call(*args, **kwargs):
-                store, key, value = lookup(args, kwargs)
+                started = time.monotonic()
+                store, key, value = lookup(args, kwargs, started)
                 if value is not None:
                     if isinstance(value, Path):
                         from gsuid_core.utils.image.convert import convert_img
 
                         return await convert_img(value)
                     return value
-                return save(store, key, await func(*args, **kwargs))
+                return save(store, key, await func(*args, **kwargs), started)
 
             return async_call
 
         @wraps(func)
         def sync_call(*args, **kwargs):
-            store, key, value = lookup(args, kwargs)
+            started = time.monotonic()
+            store, key, value = lookup(args, kwargs, started)
             if value is not None:
                 if isinstance(value, Path):
                     from gsuid_core.utils.image.convert import convert_img_sync
 
                     return convert_img_sync(value)
                 return value
-            return save(store, key, func(*args, **kwargs))
+            return save(store, key, func(*args, **kwargs), started)
 
         return sync_call
 

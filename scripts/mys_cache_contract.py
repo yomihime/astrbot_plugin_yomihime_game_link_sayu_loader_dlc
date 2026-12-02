@@ -10,6 +10,8 @@ import logging
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from build_local import worker_archive
 from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
@@ -81,6 +83,37 @@ async def exercise(decorator, root):
                     results.append([type(exc).__name__, str(exc)])
             out[f"{mode}/{label}"] = {"calls": calls[(mode, label)], "values": results}
     out["expired"] = [expired("dict"), expired("dict"), calls[("expired", "dict")]]
+    # Advance only the decorator's clock. The first operation outlives its TTL,
+    # and the second is read exactly at expiry and then one tick beyond it.
+    for mode in ("sync", "async"):
+        now = 64_000_000_000
+        calls_inside = 0
+
+        def run():
+            nonlocal calls_inside, now
+            calls_inside += 1
+            if calls_inside == 1:
+                now += 11
+            return calls_inside
+
+        @decorator(10)
+        def slow_sync(key):
+            return run()
+
+        @decorator(10)
+        async def slow_async(key):
+            return run()
+
+        clock = SimpleNamespace(time=lambda: now, monotonic=lambda: now)
+        observed = []
+        with patch.object(sys.modules[decorator.__module__], "time", clock):
+            for delay in (0, 0, 10, 1):
+                now += delay
+                key = f"duration-{mode}"
+                value = slow_sync(key) if mode == "sync" else await slow_async(key)
+                observed.append(value)
+        assert observed == [1, 2, 2, 3], (mode, observed)
+        out[f"{mode}/duration"] = observed
     return out
 
 
@@ -136,9 +169,18 @@ if __name__ == "__main__":
         "--reference", type=Path, default=ROOT / ".sayu-local/reference"
     )
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--worker", type=Path)
+    parser.add_argument("--worker-sha256")
     args = parser.parse_args()
-    spec = json.loads((ROOT / "profiles/lock.json").read_bytes())["genshin"]
-    blob = worker_archive(spec)
+    if (args.worker is None) != (args.worker_sha256 is None):
+        parser.error("--worker and --worker-sha256 must be provided together")
+    if args.worker is None:
+        spec = json.loads((ROOT / "profiles/lock.json").read_bytes())["genshin"]
+        blob = worker_archive(spec)
+    else:
+        blob = args.worker.read_bytes()
+        if hashlib.sha256(blob).hexdigest() != args.worker_sha256:
+            parser.error("worker SHA-256 differs from the requested candidate")
     with tempfile.TemporaryDirectory(prefix="sayu-cache-") as tmp:
         work = Path(tmp)
         copy_reference(args.reference, work)
