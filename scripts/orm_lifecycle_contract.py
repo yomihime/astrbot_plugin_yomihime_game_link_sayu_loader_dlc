@@ -83,54 +83,8 @@ async def verify(worker, *, baseline):
                 if not baseline:
                     assert detached_checks == [True, True]
 
-        with owner("first"):
-            assert await grace(None) == "grace completed"
-        with owner("other"):
-            assert await read(None) == []
-
-        entered = asyncio.Event()
-        handled = asyncio.Event()
-        revoked = asyncio.Event()
-
-        @base.with_session
-        async def cancelled(cls, session):
-            await save(None, "pending")
-            entered.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                handled.set()
-                if not baseline:
-                    try:
-                        await session.execute(text("SELECT label FROM probe"))
-                    except Unsupported:
-                        revoked.set()
-                return "handled"
-
-        async def dispatch():
-            with owner("first"):
-                await cancelled(None)
-
-        task = asyncio.create_task(dispatch())
-        await asyncio.wait_for(entered.wait(), timeout=5)
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        else:
-            raise AssertionError("caller cancellation was lost")
-        assert handled.is_set()
-        assert baseline or revoked.is_set()
-        with owner("first"):
-            after_cancel = await read(None)
-            expected = ["budget-grace", "pending"] if baseline else ["budget-grace"]
-            assert after_cancel == expected
-            await save(None, "after-cancel")
-        with owner("first"):
-            assert await read(None) == sorted(["after-cancel", *expected])
-        with owner("other"):
-            assert await read(None) == []
+        # Run before creating owner databases. Reconciling existing files on startup exit
+        # takes the same writer held by the deliberately suspended hook below.
         if not baseline:
             # Native hook dispatch may return on the first failing sibling.
             # The sibling's pending transaction must still obey the root lifespan.
@@ -167,6 +121,69 @@ async def verify(worker, *, baseline):
                 async with runtime.orm.startup():
                     assert await read(None) == ["budget-grace", "start-a", "start-b"]
 
+
+        with owner("first"):
+            assert await grace(None) == "grace completed"
+        with owner("other"):
+            assert await read(None) == []
+
+        entered = asyncio.Event()
+        handled = asyncio.Event()
+        revoked = asyncio.Event()
+
+        @base.with_session
+        async def cancelled(cls, session, outer_write):
+            if outer_write:
+                await session.execute(text("INSERT INTO probe VALUES ('outer-pending')"))
+            await save(None, "pending")
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                handled.set()
+                if not baseline:
+                    try:
+                        await session.execute(text("SELECT label FROM probe"))
+                    except Unsupported:
+                        revoked.set()
+                return "handled"
+
+        async def dispatch(actor, outer_write):
+            with owner(actor):
+                await cancelled(None, outer_write)
+
+        async def cancel_write(actor, outer_write):
+            for flag in (entered, handled, revoked):
+                flag.clear()
+            task = asyncio.create_task(dispatch(actor, outer_write))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError("caller cancellation was lost")
+            assert handled.is_set()
+            assert baseline or revoked.is_set()
+
+        await cancel_write("first", False)
+        with owner("first"):
+            after_cancel = await read(None)
+            # In the pinned SQLite driver the first SAVEPOINT starts the
+            # transaction. Its RELEASE commits the nested write before cancel.
+            expected = ["budget-grace", "pending"]
+            assert after_cancel == expected
+            await save(None, "after-cancel")
+        with owner("first"):
+            assert await read(None) == sorted(["after-cancel", *expected])
+        with owner("other"):
+            assert await read(None) == []
+        if not baseline:
+            # An earlier outer DML keeps both writes pending until cancellation.
+            await cancel_write("rollback", True)
+            with owner("rollback"):
+                assert await read(None) == []
         return {
             "registered_hooks": sorted(finished),
             "startup_budget_grace": True,
@@ -175,6 +192,7 @@ async def verify(worker, *, baseline):
             "isolated_hook_children_denied": None if baseline else len(detached_checks),
             "retired_startup_transaction_rolled_back": None if baseline else True,
             "external_cancel_pending_persisted": "pending" in after_cancel,
+            "external_cancel_outer_and_nested_rolled_back": None if baseline else True,
             "external_cancel_cleanup_read_rejected": None if baseline else revoked.is_set(),
             "reopen_after_cancel": True,
         }

@@ -47,7 +47,7 @@ def account_columns(table):
     }
 
 
-async def guard_role_shape(driver, table, columns):
+async def guard_role_shape(driver, table, columns, *, indexed=True):
     # A role method can read its owner's other roles. Writes must preserve every other
     # role, including when SQLite resolves a conflict using REPLACE.
     if {"rowid", "oid", "_rowid_"} & {name.casefold() for name in columns}:
@@ -69,28 +69,22 @@ async def guard_role_shape(driver, table, columns):
         (table,),
     ) as cursor:
         indexes = await cursor.fetchall()
-        if any(unique for unique, _, _ in indexes) or (0, 0, 1) not in indexes:
+        if any(unique for unique, _, _ in indexes) or (indexed and (0, 0, 1) not in indexes):
             raise Unsupported("role records require an independent indexed role key")
 
 
-async def guard_account(driver, access):
+async def guard_account(driver, access, *, indexed=True):
     table, columns = access.account
     await guard_physical_table(driver, table, columns.keys(), column_types=columns)
     if access.role is not None:
-        await guard_role_shape(driver, table, columns)
+        await guard_role_shape(driver, table, columns, indexed=indexed)
     keys = [("user_id", access.origin.actor), ("bot_id", access.origin.adapter)]
     keys = [(key, value) for key, value in keys if key in columns]
     if not keys:
         # Alias tables have no sender fields. Their file is allocated per actor
         # and adapter by PluginORM.access().
         return
-    mismatch = " OR ".join(f'"{key}" COLLATE BINARY IS NOT ?' for key, _ in keys)
-    async with driver.execute(
-        f'SELECT 1 FROM main."{table}" WHERE {mismatch} LIMIT 1',
-        tuple(value for _, value in keys),
-    ) as cursor:
-        if await cursor.fetchone():
-            raise Unsupported(ACCOUNT_ERROR)
+    await guard_owner_rows(driver, table, keys)
     if access.writable:
         for key, value in keys:
             await driver.create_function(f"_sayu_{key}", 0, lambda v=value: v)
@@ -124,6 +118,16 @@ async def guard_account(driver, access):
                     f"WHEN {invalid} BEGIN SELECT RAISE(ABORT, '{ACCOUNT_ERROR}'); END"
                 ):
                     pass
+
+
+async def guard_owner_rows(driver, table, keys):
+    mismatch = " OR ".join(f'"{key}" COLLATE BINARY IS NOT ?' for key, _ in keys)
+    async with driver.execute(
+        f'SELECT 1 FROM main."{table}" WHERE {mismatch} LIMIT 1',
+        tuple(value for _, value in keys),
+    ) as cursor:
+        if await cursor.fetchone():
+            raise Unsupported(ACCOUNT_ERROR)
 
 
 def permits_account(access, action, table, column, database, trigger):

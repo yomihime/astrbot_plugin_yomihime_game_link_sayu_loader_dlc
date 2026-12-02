@@ -33,11 +33,19 @@ from plugin_messages import (
     ButtonType,
     ButtonList,
     Event,
+    HttpTraceContext,
+    HttpTraceDetail,
+    HttpTraceJsonlRecord,
+    HttpTraceLife,
+    HttpTraceListItem,
+    HttpTraceLogLine,
     Message,
     MessageReceive,
     MessageSend,
     NODE_MARK,
     NODE_MAX_DEPTH,
+    TaskContext,
+    TraceContext,
     format_node_preview,
     normalize_node_items,
 )
@@ -1056,6 +1064,13 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     models.Message = Message
     models.MessageReceive = MessageReceive
     models.MessageSend = MessageSend
+    for model in (
+        TaskContext, TraceContext, HttpTraceContext, HttpTraceListItem,
+        HttpTraceLogLine, HttpTraceDetail, HttpTraceJsonlRecord,
+    ):
+        model.__module__ = models.__name__
+        setattr(models, model.__name__, model)
+    models.HttpTraceLife = HttpTraceLife
     models.NODE_MARK = NODE_MARK
     models.NODE_MAX_DEPTH = NODE_MAX_DEPTH
     models.normalize_node_items = normalize_node_items

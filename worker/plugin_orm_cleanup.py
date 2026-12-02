@@ -19,7 +19,7 @@ ERROR = "record cleanup requires a mapped DELETE for the current private owner"
 KEYS = ("user_id", "bot_id", "uid")
 
 
-def declarations(model, base):
+def owned_columns(model, base):
     table = model.__table__
     if model.__bases__ != (base,) or not all(
         key in table.c
@@ -27,8 +27,13 @@ def declarations(model, base):
         and isinstance(table.c[key].type, (String, AutoString))
         for key in KEYS
     ):
-        return {}
-    physical = account_columns(table)
+        return None
+    return account_columns(table)
+
+
+def declarations(model, base):
+    table = model.__table__
+    physical = owned_columns(model, base)
     if physical is None:
         return {}
     methods = {}
@@ -162,13 +167,7 @@ async def guard_cleanup(driver, cleanup):
         required = {row[1] for row in await cursor.fetchall() if row[3]}
         if not set(KEYS) <= required:
             raise Unsupported(ERROR)
-    async with driver.execute(
-        """SELECT 1 FROM pragma_table_list t, pragma_foreign_key_list(t.name, 'main') fk
-           WHERE t.schema='main' AND t.type='table' AND fk."table"=? COLLATE NOCASE LIMIT 1""",
-        (table,),
-    ) as cursor:
-        if await cursor.fetchone():
-            raise Unsupported("record cleanup cannot cascade to another table")
+    await guard_references(driver, table)
     async with driver.execute(
         f'SELECT 1 FROM main."{table}" WHERE user_id COLLATE BINARY IS NOT ? '
         "OR bot_id COLLATE BINARY IS NOT ? LIMIT 1",
@@ -176,11 +175,24 @@ async def guard_cleanup(driver, cleanup):
     ) as cursor:
         if await cursor.fetchone():
             raise Unsupported(ERROR)
+    if "uid" in cleanup.values:
+        await guard_role_comparison(driver, table, cleanup.values["uid"])
+
+
+async def guard_references(driver, table):
+    async with driver.execute(
+        """SELECT 1 FROM pragma_table_list t, pragma_foreign_key_list(t.name, 'main') fk
+           WHERE t.schema='main' AND t.type='table' AND fk."table"=? COLLATE NOCASE LIMIT 1""",
+        (table,),
+    ) as cursor:
+        if await cursor.fetchone():
+            raise Unsupported("record cleanup cannot cascade to another table")
+
+
+async def guard_role_comparison(driver, table, uid):
     # Native SQL uses the column's comparison rules. Refuse physical schemas
     # whose collation could include roles outside an exact identifier match.
     sql = f'SELECT 1 FROM main."{table}" WHERE uid = ? AND uid COLLATE BINARY IS NOT ? LIMIT 1'
-    if "uid" in cleanup.values:
-        uid = cleanup.values["uid"]
-        async with driver.execute(sql, (uid, uid)) as cursor:
-            if await cursor.fetchone():
-                raise Unsupported(ERROR)
+    async with driver.execute(sql, (uid, uid)) as cursor:
+        if await cursor.fetchone():
+            raise Unsupported(ERROR)

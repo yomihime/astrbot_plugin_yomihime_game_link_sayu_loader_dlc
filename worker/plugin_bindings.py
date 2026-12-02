@@ -22,6 +22,7 @@ class Owner:
     uid_read: bool = True
     uid_write: bool = False
     account_records: bool = False
+    record_generation: object = None
 
 
 _registered_paths = WeakKeyDictionary()
@@ -53,6 +54,10 @@ def binding_scope(
         uid_write=uid_write,
         account_records=account_records,
     )
+    if owner.active and account_records and not writable:
+        from plugin_record_tasks import current_generation
+
+        owner.record_generation = current_generation()
     try:
         owner.task = asyncio.current_task()
     except RuntimeError:

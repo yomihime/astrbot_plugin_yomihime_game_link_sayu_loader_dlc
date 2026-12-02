@@ -80,6 +80,7 @@ class PluginRuntime:
     def install(self, source, plugin):
         from gsuid_core.pool import shutdown_pools
         from plugin_orm import install_orm
+        from plugin_record_tasks import install as install_record_tasks
         from plugin_admin import install_admin
         from plugin_subscribe import install_subscribe
 
@@ -89,6 +90,7 @@ class PluginRuntime:
         install_cache(package)
         install_backup(package, self.data, plugin)
         self.orm = install_orm(package, self.data, plugin)
+        install_record_tasks(self.orm)
         self.enumeration = install_enumeration(sys.modules["gsuid_core.utils.database.models"])
         install_subscribe(package, self.orm)
         install_admin(package, source, plugin)
@@ -219,6 +221,9 @@ class PluginRuntime:
             raise
 
     async def stop(self):
+        from plugin_record_tasks import retire
+
+        retire(self.orm)
         self.shutdown_event.set()
         if self.scheduler.running:
             self.scheduler.shutdown(wait=False)

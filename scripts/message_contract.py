@@ -1,4 +1,4 @@
-"""Compare plugin event identity, message wire schemas and button construction."""
+"""Compare plugin message, task and trace models against the pinned runtime."""
 
 import argparse
 from hashlib import sha256
@@ -47,6 +47,9 @@ def observe(types, button):
             hash(first) == hash(changed),
             decoded == first,
             first == object(),
+            type(decoded) is types.Event,
+            type(decoded.content[0]) is types.Message,
+            issubclass(types.Event, types.MessageReceive),
         ],
         "sessions": [first.session_id, direct.session_id, types.Event().session_id],
         "metadata": [
@@ -54,6 +57,108 @@ def observe(types, button):
             changed.get_meta("reason", "unavailable"),
             len(changed.content),
         ],
+    }
+
+
+def tracking_models(models):
+    import importlib
+    import inspect
+    import pickle
+    import time
+    from dataclasses import asdict, is_dataclass
+    from heapq import heapify, heappop
+    from typing import get_args, get_type_hints, is_typeddict
+    from unittest.mock import patch
+
+    import msgspec
+
+    def hints(model):
+        return [[key, str(value)] for key, value in get_type_hints(model, include_extras=True).items()]
+
+    contexts = (models.TraceContext, models.HttpTraceContext, models.TaskContext)
+    declarations = (models.HttpTraceListItem, models.HttpTraceLogLine,
+                    models.HttpTraceDetail, models.HttpTraceJsonlRecord)
+    for model in (*contexts, *declarations):
+        assert model.__module__ == 'gsuid_core.models'
+        assert getattr(importlib.import_module(model.__module__), model.__name__) is model
+    assert all(is_dataclass(model) for model in contexts)
+    assert all(is_typeddict(model) for model in declarations)
+    assert get_args(get_type_hints(models.TaskContext)['trace_context'])[0] is models.TraceContext
+    assert get_args(get_type_hints(models.HttpTraceDetail)['logs'])[0] is models.HttpTraceLogLine
+    for model in (models.HttpTraceListItem, models.HttpTraceDetail, models.HttpTraceJsonlRecord):
+        assert get_type_hints(model)['status'] is models.HttpTraceLife
+    assert get_args(models.HttpTraceLife) == ('running', 'completed')
+
+    trace = models.TraceContext('task-id', 'task', 'query', 'actor', None, 'adapter', 'session', 1.5, 100.0)
+    http = models.HttpTraceContext('http-id', 'http', 'GET', '/api/fixture', '127.0.0.1',
+                                   None, None, 2.5, 101.0, None, 'q=redacted', None)
+    http_defaults = asdict(http)
+    http.response_content_type = 'application/json'
+    http.response_preview = '{"ok":true}'
+    assert http_defaults['response_content_type'] is http_defaults['response_preview'] is None
+    assert all(type(pickle.loads(pickle.dumps(ctx))) is type(ctx) for ctx in (trace, http))
+
+    async def plugin_handler():
+        return trace
+
+    coro = plugin_handler()
+    try:
+        with patch.object(time, 'perf_counter', side_effect=(10.0, 11.0, 12.0)) as clock:
+            default = models.TaskContext(coro, 'default')
+            first = models.TaskContext(coro, 'first', 999.0, 1, trace)
+            equal_priority = models.TaskContext(coro, 'tied', priority=1)
+        assert clock.call_count == 3
+        assert default.trace_context is None and default.priority == 2
+        assert first.trace_context is trace and first.coro is coro
+        assert [default.create_time, first.create_time, equal_priority.create_time] == [10.0, 11.0, 12.0]
+        assert first < default and not default < first
+        assert not first < equal_priority and not equal_priority < first
+        pending = [default, first]
+        heapify(pending)
+        assert heappop(pending) is first
+        try:
+            first.coro.send(None)
+        except StopIteration as completed:
+            assert completed.value is trace
+        else:
+            raise AssertionError('fixture coroutine must finish immediately')
+    finally:
+        coro.close()
+
+    log = models.HttpTraceLogLine(timestamp='now', level='INFO', event='fixture', plugin='demo')
+    minimal = models.HttpTraceJsonlRecord(
+        trace_id=http.trace_id, method=http.method, path=http.path, query_redacted=http.query_redacted,
+        client_ip=http.client_ip, user_id=http.user_id, user_name=http.user_name,
+        client_request_id=http.client_request_id, content_length=http.content_length,
+        start_time=http.start_ts, status='running', log_count=1,
+    )
+    detail = models.HttpTraceDetail(
+        **minimal, duration_ms=None, error_count=0, status_code=200,
+        response_content_type=http.response_content_type, response_preview=http.response_preview,
+        logs=[log],
+    )
+    assert type(minimal) is type(detail) is dict and detail['logs'][0] is log
+    assert msgspec.convert(minimal, type=models.HttpTraceJsonlRecord) == minimal
+    assert msgspec.convert(detail, type=models.HttpTraceDetail) == detail
+    invalid = [dict(minimal, status='invalid'), dict(minimal, duration_ms='invalid'),
+               {key: value for key, value in minimal.items() if key != 'trace_id'}]
+    for payload in invalid:
+        try:
+            msgspec.convert(payload, type=models.HttpTraceJsonlRecord)
+        except msgspec.ValidationError:
+            pass
+        else:
+            raise AssertionError('invalid HTTP trace record passed typed conversion')
+    return {
+        'contexts': {model.__name__: [str(inspect.signature(model)), hints(model)] for model in contexts},
+        'typed_dicts': {
+            model.__name__: [hints(model), model.__total__, sorted(model.__required_keys__), sorted(model.__optional_keys__)]
+            for model in declarations
+        },
+        'trace': asdict(trace), 'http_defaults': http_defaults, 'http': asdict(http),
+        'task_times': [default.create_time, first.create_time, equal_priority.create_time],
+        'task_order': sorted([default, first])[0].name,
+        'log': log, 'minimal_record': minimal, 'detail': detail,
     }
 
 
@@ -171,10 +276,12 @@ def main():
         from gsuid_core import models, segment
         from gsuid_core.message_models import Button
         result = observe(models, Button)
+        assert type(segment.MessageSegment.text('fixture')) is models.Message
         path = work / "media.bin"
         path.write_bytes(b"media")
         result["segments"] = segments(segment, Button, path)
         result["node_helpers"] = node_helpers(models)
+        result["tracking_models"] = tracking_models(models)
         args.output.write_text(json.dumps(result, ensure_ascii=False), encoding="utf8")
         return
     report = {"reference": REFERENCE_COMMIT}
