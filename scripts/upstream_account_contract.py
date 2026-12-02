@@ -33,11 +33,12 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_local import ROOT, LOCAL, worker_archive
 from environments import selected
+from fixture_role_ids import PRIMARY_ROLE, SECOND_BINDING_ROLE
 from native_contract import REFERENCE_COMMIT, copy_reference, offline
 import mys_package_session_fixture as mys_session
 
 LOCK = json.loads((ROOT / "profiles/lock.json").read_bytes())
-UID_A, UID_B = "100000071", "100000082"
+UID_A, UID_B = PRIMARY_ROLE, SECOND_BINDING_ROLE
 SYNTHETIC = "TEST-ONLY-ACCOUNT-FIXTURE"
 DEVICE = "0" * 32
 SAFE_ERROR_DETAILS = frozenset({

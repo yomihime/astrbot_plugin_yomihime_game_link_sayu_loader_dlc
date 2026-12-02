@@ -5,6 +5,12 @@ from gsuid_core.utils.api.mys.api import ApiEndpoint
 from gsuid_core.utils.api.mys_api import mys_api
 from gsuid_core.utils.database.models import GsUser
 
+if __package__:
+    from .fixture_role_ids import PRIMARY_ROLE
+else:
+    from fixture_role_ids import PRIMARY_ROLE
+
+
 service = SV("CN note fixture", area="DIRECT")
 
 
@@ -13,7 +19,7 @@ async def insert_through_public_model(bot, ev):
     await GsUser.insert_data(
         user_id=ev.user_id,
         bot_id=ev.bot_id,
-        sr_uid="100000071",
+        sr_uid=PRIMARY_ROLE,
         sr_region="prod_gf_cn",
         mys_id="700000077",
         cookie="account_id=700000077;cookie_token=TEST-ONLY-ACCOUNT-FIXTURE",
@@ -30,5 +36,5 @@ async def headerless_account_query(bot, ev):
         os="https://bbs-api-os.hoyolab.com/game_record/hkrpg/api/note",
         name="STAR_RAIL_NOTE",
     )
-    result = await mys_api.simple_mys_req(note, "100000071", game_name="sr")
+    result = await mys_api.simple_mys_req(note, PRIMARY_ROLE, game_name="sr")
     await bot.send("confirmed stamina " + str(result["data"]["current_stamina"]))

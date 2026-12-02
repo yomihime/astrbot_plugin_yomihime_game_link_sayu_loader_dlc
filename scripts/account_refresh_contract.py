@@ -14,10 +14,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_role_ids import OTHER_OWNER_ROLE, OTHER_ROLE, PRIMARY_ROLE, RAIL_ROLE
 from native_contract import copy_reference, offline
 
 ACTOR, OTHER, BOT = "fixture-owner", "other-owner", "adapter"
-UID, SECOND, RAIL, THEIR = "100000071", "100000072", "100000073", "100000074"
+UID, SECOND, RAIL, THEIR = PRIMARY_ROLE, OTHER_ROLE, RAIL_ROLE, OTHER_OWNER_ROLE
 INVALID, VALID = "stoken=v2_test", "stuid=7000077;stoken=test-only-session"
 
 
@@ -198,7 +199,7 @@ async def probe(mode, phase, worker):
         assert await snapshot() == before
         assert (
             result["multi_malformed"]
-            == "执行完成~成功刷新CK0个！跳过1个!\nUID100000072:可能是SK已过期~\n执行完成~成功刷新CK0个！跳过1个!"
+            == f"执行完成~成功刷新CK0个！跳过1个!\nUID{SECOND}:可能是SK已过期~\n执行完成~成功刷新CK0个！跳过1个!"
         )
         if mode == "loader":
             from port_errors import Unsupported

@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import upstream_account_contract as original
+from fixture_role_ids import OTHER_ROLE, PRIMARY_ROLE
 from player_delivery_contract import check, offline_worker
 
 PATH = "/gamer/role/list"
@@ -162,6 +163,7 @@ class Scenario:
 
             def __init__(self, *args):
                 super().__init__(*args)
+                self.roles.update({"91": PRIMARY_ROLE, "92": OTHER_ROLE})
                 self.known["91"] = (original.SYNTHETIC, original.DEVICE, ("3", "2"))
 
         return player_peer(policy, peer_class=Publisher)
@@ -186,7 +188,7 @@ class Scenario:
             t for k, _, t in original.scenarios("waves") if k == "credential_add"
         )
         assert (
-            await command("ww绑定 100000072", "bob", capability="account")
+            await command("ww绑定 " + OTHER_ROLE, "bob", capability="account")
         ).status.value == "success"
         assert not peer.receipts
 

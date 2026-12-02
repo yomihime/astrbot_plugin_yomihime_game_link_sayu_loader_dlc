@@ -16,10 +16,11 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mys_package_session_fixture as session
+from fixture_role_ids import PRIMARY_ROLE
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/player_fixture/cn_note_seed.py"
-UID = "100000071"
+UID = PRIMARY_ROLE
 REGION = "prod_gf_cn"
 HOST = "api-takumi-record.mihoyo.com"
 PATH = "/game_record/app/hkrpg/api/note"
@@ -68,6 +69,7 @@ class Scenario:
         package = source / "StarRailUID"
         package.mkdir(parents=True)
         shutil.copyfile(FIXTURE, package / "__init__.py")
+        shutil.copyfile(Path(__file__).with_name("fixture_role_ids.py"), package / "fixture_role_ids.py")
         return source
 
     def confirm_stored_row(self, state):
