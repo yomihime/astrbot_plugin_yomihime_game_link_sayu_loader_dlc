@@ -217,6 +217,30 @@ async def exercise(side, phase, worker, legacy):
                         raise AssertionError("foreign physical row was accepted")
             assert await rows() == stable
             cases["foreign_owner_and_adapter_denials"] = 4
+        if not legacy:
+            # Backup records can carry SQLModel's explicit null primary key.
+            # Read them back through the same game columns used by the callers.
+            owner = ("import-reader", "adapter")
+            uids = (("100000001", "800000002"), ("100000003", "800000004"))
+            with scope(owner, write=False):
+                for uid, sr_uid in uids:
+                    values = obj(owner, uid=uid, sr_uid=sr_uid).model_dump()
+                    assert values["id"] is None
+                    assert await GsBind.full_insert_data(**values) == 0
+                records = await GsBind.select_data_list(*owner)
+                assert records and len(records) == 2
+                assert 0 < records[0].id < records[1].id
+                assert [(row.uid, row.sr_uid) for row in records] == list(uids)
+                selected = [
+                    await GsBind.get_uid_by_game(*owner, game)
+                    for game in (None, "sr")
+                ]
+                assert selected == list(uids[0])
+                cases["full_insert_unassigned_id"] = {
+                    "allocated_ids": [row.id for row in records],
+                    "selected": selected,
+                }
+
     if phase == "boundaries" and not (legacy and side == "loader"):
         with scope(OWNERS[0]):
             # SQLite also accepts an omitted conflict target and the mapped

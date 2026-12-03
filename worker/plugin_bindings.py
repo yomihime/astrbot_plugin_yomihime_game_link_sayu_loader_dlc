@@ -571,6 +571,8 @@ class GsBind:
 
     @classmethod
     async def full_insert_data(cls, *, user_id, bot_id, **data):
+        if "id" in data and data["id"] is None:
+            del data["id"]
         return _insert_binding(cls, user_id, bot_id, data, unconditional=True)
 
     @classmethod

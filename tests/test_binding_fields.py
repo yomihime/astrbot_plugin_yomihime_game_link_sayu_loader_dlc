@@ -30,6 +30,26 @@ class BindingFieldsTests(unittest.IsolatedAsyncioTestCase):
                 "VALUES(9,'a','bot','room','0001'),(10,'b','bot',NULL,'0002')"
             )
 
+    async def test_full_insert_accepts_unassigned_id_only_for_owned_records(self):
+        model = self.model
+        data = {"user_id": "owner", "bot_id": "bot", "id": None, "group_id": None}
+        with binding_scope("owner", "bot", True, account_records=True):
+            for uid in ("0001", "0002"):
+                self.assertEqual(await model.full_insert_data(**data, uid=uid), 0)
+            for override in (
+                {"id": 40}, {"id": False}, {"user_id": "a"},
+                {"bot_id": "other"}, {"group_id": "unowned"},
+            ):
+                with self.subTest(override=override), self.assertRaises(NotImplementedError):
+                    await model.full_insert_data(**(data | override))
+            rows = await model.select_data_list("owner", "bot")
+            self.assertEqual([row.uid for row in rows], ["0001", "0002"])
+            self.assertGreater(rows[0].id, 10)
+            self.assertGreater(rows[1].id, rows[0].id)
+        with binding_scope("owner", "bot", True, uid_write=True):
+            with self.assertRaises(NotImplementedError):
+                await model.full_insert_data(**data)
+
     async def test_private_fields_and_identity(self):
         model = self.model
         with binding_scope("a", "bot", True, account_records=True):
