@@ -4,10 +4,17 @@ import asyncio
 import secrets
 import time
 import unittest
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from test_module_worker_recovery import adapter
+
+
+@dataclass(frozen=True)
+class ExchangeResult:
+    code: int
+    reference: str | None
 
 
 class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
@@ -91,6 +98,7 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.fetch.await_args.kwargs["expected"].role_id)
 
     async def test_reference_is_limited_to_issuer_purpose_and_module(self):
+        self.sdk.PlayerExchangeResult = ExchangeResult
         token = secrets.token_hex(32)
         frame = {
             "player_reference": "sayu_player_os",
@@ -103,26 +111,43 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.reader.reply(frame)
         self.reader.module = "sayugs"
+        legacy = self.reader.http.resolve_player_reference = AsyncMock()
         self.assertEqual(
             (await self.reader.reply(frame))["error"], "player_read_unavailable"
         )
-        self.reader.http.resolve_player_reference = resolve = AsyncMock(
-            return_value="ygls1_" + token
+        legacy.assert_not_called()
+        self.reader.http.exchange_player_reference = exchange = AsyncMock(
+            return_value=ExchangeResult(0, "ygls1_" + token)
         )
         self.assertEqual(
-            (await self.reader.reply({**frame, "seq": 2}))["error"], "upstream_error"
+            (await self.reader.reply({**frame, "seq": 2}))["error"], "player_exchange_unknown"
         )
-        resolve.return_value = "yglc1_" + token
+        exchange.return_value = ExchangeResult(0, "yglc1_" + token)
         self.assertEqual(
             (await self.reader.reply({**frame, "seq": 3}))["reference"],
-            resolve.return_value,
+            exchange.return_value.reference,
         )
-        resolve.assert_awaited_with(
+        exchange.assert_awaited_with(
             "sayu_player_os",
             kind="cookie",
             account_id="1",
             input_sha256=frame["credential_sha256"],
         )
+        exchange.return_value = ExchangeResult(-100, None)
+        reply = await self.reader.reply({**frame, "seq": 4})
+        self.assertEqual((reply["code"], reply["reference"]), (-100, None))
+        for seq, invalid in enumerate((ExchangeResult(True, None), ExchangeResult(-100, "extra")), 5):
+            exchange.return_value = invalid
+            reply = await self.reader.reply({**frame, "seq": seq})
+            self.assertEqual(reply["error"], "player_exchange_unknown")
+        unknown = self.sdk.SourceHttpError()
+        unknown.code = "outcome_unknown"
+        exchange.side_effect = unknown
+        calls = exchange.await_count
+        reply = await self.reader.reply({**frame, "seq": 7})
+        self.assertEqual(reply["error"], "player_exchange_unknown")
+        self.assertEqual(exchange.await_count, calls + 1)
+        legacy.assert_not_called()
 
     async def test_device_comparison_is_never_dropped_on_an_older_host(self):
         self.reader.module = "sayusr"

@@ -130,10 +130,12 @@ def send(output, message):
 
 def error_code(exc):
     from plugin_account_intake import IssuerUnavailable
-    from player_http import MissingPlayerAuthority
+    from player_http import MissingPlayerAuthority, PlayerExchangeUnknown
 
     if isinstance(exc, MissingPlayerAuthority):
         return "player_read_unavailable"
+    if isinstance(exc, PlayerExchangeUnknown):
+        return "player_exchange_unknown"
     if isinstance(exc, IssuerUnavailable):
         return "account_issuer_unavailable"
     if isinstance(exc, sayu_compat.NoMatch):

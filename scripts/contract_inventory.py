@@ -462,6 +462,12 @@ def proof_index():
             "utils.api.mys.base_request.BaseMysApi.simple_mys_req_by_region",
             "utils.api.mys.base_request.BaseMysApi.simple_mys_req",
         ],
+        "mys_live_exchange_contract": [
+            "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken",
+            "utils.api.mys.account_request.AccountMysApi.get_all_token_by_stoken_os",
+            "utils.api.mys.account_request.AccountMysApi.get_stoken_by_login_ticket",
+            "utils.api.mys.tools.generate_os_ds",
+        ],
     }
     return {
         "gsuid_core." + symbol: "scripts/" + script + ".py"
@@ -522,6 +528,12 @@ PROBE_LIMITS = {
     "startup_order": "Compared the scheduler state in startup and shutdown hooks. The worker withholds ready until startup completes.",
     "binding_snapshot": "Compared committed UID reads while a second SQLite connection holds a write transaction, and after commit or rollback.",
     "mys_role_card_loader": "Compared account-level region requests and plugin subclass dispatch with a test identity and controlled service. Game-device authentication is a separate transport contract.",
+    "mys_live_exchange": (
+        "Overseas single-reference exchange through the public API and original chat handlers. "
+        "Checks include issuer failures, rotation, saved-session reads and uncertain submissions. "
+        "The native standalone proof is a string. The Loader requires a complete authorized request. "
+        "Domestic exchanges and multi-token responses remain unverified."
+    ),
 }
 
 

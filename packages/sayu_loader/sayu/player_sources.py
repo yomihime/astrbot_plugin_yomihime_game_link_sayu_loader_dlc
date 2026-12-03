@@ -79,6 +79,14 @@ def issued_reference(kind, value):
     )
 
 
+def valid_exchange_result(kind, code, reference):
+    if type(code) is not int:
+        return False
+    if code == 0:
+        return issued_reference(kind, reference)
+    return -(2**31) <= code < 0 and reference is None
+
+
 def matches(module, source, account_id, role_id, region):
     spec = ROUTES.get((module, source))
     if spec is None or not digits(account_id):

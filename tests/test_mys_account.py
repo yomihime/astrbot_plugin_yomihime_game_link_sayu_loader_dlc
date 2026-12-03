@@ -22,6 +22,30 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
         self.endpoint = mys.ENDPOINTS["DAILY_NOTE"]
         self.api = mys.MysApi()
 
+    async def test_public_account_methods_dispatch_to_the_selected_region(self):
+        from plugin_account_intake import IssuerUnavailable, intake_issuer
+
+        self.assertIsInstance(self.api, mys.AccountMysApi)
+        self.assertIs(
+            self.api.get_stoken_by_login_ticket.__func__,
+            intake_issuer.get_stoken_by_login_ticket.__func__,
+        )
+        cn, overseas = AsyncMock(return_value=-100), AsyncMock(return_value=-999)
+        with (
+            patch.object(self.api, "get_all_token_by_stoken_os", overseas),
+            patch.object(self.api, "get_cookie_token_by_stoken_cn", cn),
+        ):
+            for is_os, expected in ((False, -100), (True, -999)):
+                self.assertEqual(await self.api.get_cookie_token_by_stoken(
+                    "fixture", self.uid, "", is_os=is_os,
+                ), expected)
+        for regional in (cn, overseas):
+            regional.assert_awaited_once_with("fixture", self.uid, "")
+        with self.assertRaises(IssuerUnavailable):
+            await self.api.get_all_token_by_stoken_os("fixture", self.uid, "ungranted=field")
+        with self.assertRaises(IssuerUnavailable):
+            await self.api.get_stoken_by_login_ticket("fixture", self.uid, True)
+
     async def test_private_owner_scope_required_for_provisioning(self):
         for actor, adapter, private, writable in (
             ("", "adapter", True, True),

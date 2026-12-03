@@ -30,6 +30,7 @@ class Scenario:
     def __init__(self, args, root):
         self.game = args.profile
         self.input_kind = args.kind
+        self.expect_exchange_denied = getattr(args, "expect_exchange_denied", False)
         self.profile = root / "profile"
         self.prefix, self.region, self.path = (
             ("gs", "os_usa", "/game_record/genshin/api/dailyNote") if self.game == "genshin"
@@ -143,6 +144,14 @@ class Scenario:
             assert denied.status.value == "error" and not self.rows(who) and not peer.receipts
         native_projection = await self.native_exchange.run(peer)
         result = await call(intake(ACCOUNT, value))
+        if self.expect_exchange_denied:
+            assert result.status.value == "error" and result.error.code.value == "unsupported"
+            assert not peer.receipts and not self.rows("alice") and not self.rows("bob")
+            return dict(
+                package=digest, worker=binding[2], snapshot=binding[4],
+                exchange_input=self.input_kind, old_grant_denied=True,
+                resource_reads=0, owner_rows=0, other_rows=0,
+            )
         assert result.status.value == "success", ("intake", result.status.value, getattr(result.error, "code", None))
         assert [b.kind for b in result.document.ordered_blocks] == ["image"]
         assert self.rows("alice") == [True] and not self.rows("bob")
@@ -222,6 +231,8 @@ def main():
     for arg in ("core", "package", "native", "output"):
         p.add_argument("--" + arg, type=Path, required=True)
     p.add_argument("--sha256", required=True)
+    p.add_argument("--expect-exchange-denied", action="store_true",
+                   help="Require the newer worker to reject a static-reference grant")
     p.add_argument("--core-commit", required=True, help="Full Git commit of the clean Core checkout")
     p.add_argument("--reference-source", type=Path, required=True, help="Pinned source used only for method comparison")
     p.add_argument("--profile", choices=("genshin", "starrail"), required=True)

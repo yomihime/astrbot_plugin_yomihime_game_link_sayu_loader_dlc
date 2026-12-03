@@ -18,6 +18,7 @@ import uuid
 
 import plugin_bindings
 import plugin_logger
+from plugin_account_intake import AccountExchangeMethods
 from plugin_mys_schema import api as endpoint_schema
 from plugin_mys_schema.api import ApiEndpoint
 
@@ -854,7 +855,11 @@ async def _role_card_response(url, params, cookie):
     return await read_account(url, params, params["uid"], cookie)
 
 
-class MysApi(BaseMysApi):
+class AccountMysApi(AccountExchangeMethods, BaseMysApi):
+    """Account operations provided to public MysApi subclasses."""
+
+
+class MysApi(AccountMysApi):
     _authorize_public_bbs = None
 
     async def _read_role_card(self, mys_id, cookie, is_os):
@@ -1002,6 +1007,9 @@ def install_mys(package):
     base.BaseMysApi = BaseMysApi
     base.RECOGNIZE_SERVER = SERVER
     base.SR_SERVER, base.ZZZ_SERVER = SR_SERVER, ZZZ_SERVER
+    account = package(prefix + ".account_request")
+    AccountMysApi.__module__ = account.__name__
+    account.AccountMysApi = AccountMysApi
     request = package(prefix + ".request")
     MysApi.__module__ = request.__name__
     request.MysApi = MysApi

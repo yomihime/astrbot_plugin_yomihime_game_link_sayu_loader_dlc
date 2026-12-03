@@ -37,23 +37,42 @@ def _confirmed_role_list(raw):
     raise Unsupported("the account service did not confirm any game roles")
 
 
-class _CookieIssuer:
-    """Use owner-authorized role reads for enrollment."""
+class AccountExchangeMethods:
+    """The public account API and built-in enrollment share one issuer boundary."""
 
     __slots__ = ()
 
     async def get_cookie_token_by_stoken(
         self, stoken, mys_id, full_sk=None, is_os=False
     ):
+        if type(is_os) is not bool:
+            raise IssuerUnavailable()
+        if is_os:
+            return await self.get_all_token_by_stoken_os(stoken, mys_id, full_sk)
+        return await self.get_cookie_token_by_stoken_cn(stoken, mys_id, full_sk)
+
+    async def get_cookie_token_by_stoken_cn(self, stoken, mys_id, full_sk=None):
+        value = await self._exchange_cookie(stoken, mys_id, full_sk, False)
+        if type(value) is int:
+            return value
+        return {"uid": mys_id, "cookie_token": value}
+
+    @staticmethod
+    async def _exchange_cookie(stoken, mys_id, full_sk, is_os):
         # Extra Cookie fields (including mid) change the native exchange request.
         # The issuer's single-token grant covers only this canonical credential.
-        if type(stoken) is not str or type(mys_id) is not str or (
-            full_sk is not None and full_sk != f"stuid={mys_id};stoken={stoken}"
+        if type(stoken) is not str or type(mys_id) is not str:
+            raise IssuerUnavailable()
+        if full_sk is not None and (
+            type(full_sk) is not str or full_sk not in ("", f"stuid={mys_id};stoken={stoken}")
         ):
             raise IssuerUnavailable()
-        value = await _private_reference("cookie", mys_id, stoken, is_os)
-        if not is_os:
-            return {"uid": mys_id, "cookie_token": value}
+        return await _private_reference("cookie", mys_id, stoken, is_os)
+
+    async def get_all_token_by_stoken_os(self, stoken, mys_id, full_sk=None):
+        value = await self._exchange_cookie(stoken, mys_id, full_sk, True)
+        if type(value) is int:
+            return value
         return {
             "uid": mys_id,
             "cookie_token": value,
@@ -65,7 +84,15 @@ class _CookieIssuer:
 
     async def get_stoken_by_login_ticket(self, lt, mys_id, is_os=None):
         value = await _private_reference("session", mys_id, lt, is_os)
+        if type(value) is int:
+            return value
         return {"list": [{"name": "stoken", "token": value}]}
+
+
+class _CookieIssuer(AccountExchangeMethods):
+    """Require an authorized, confirmed role list before recording enrollment."""
+
+    __slots__ = ()
 
     async def get_mihoyo_bbs_info(self, mys_id, cookie=None, is_os=False):
         from gsuid_core.utils.api.mys_api import mys_api
@@ -111,20 +138,16 @@ intake_issuer = _CookieIssuer()
 
 
 async def _private_reference(kind, account_id, value, is_os):
-    from player_http import MissingPlayerAuthority, resolve_player_reference
+    from player_http import MissingPlayerAuthority, exchange_player_reference
 
     if (type(is_os) is not bool or type(account_id) is not str
             or not re.fullmatch("[0-9]{1,32}", account_id)
             or type(value) is not str or not 0 < len(value) <= 4096):
         raise IssuerUnavailable()
     try:
-        result = await resolve_player_reference(kind, account_id, value, territory="os" if is_os else "cn")
+        return await exchange_player_reference(kind, account_id, value, territory="os" if is_os else "cn")
     except MissingPlayerAuthority:
         raise IssuerUnavailable() from None
-    prefix = "ygls1_" if kind == "session" else "yglc1_"
-    if type(result) is not str or not re.fullmatch(prefix + "[0-9a-f]{64}", result):
-        raise IssuerUnavailable()
-    return result
 
 
 def require_account_owner(bot_id, user_id):

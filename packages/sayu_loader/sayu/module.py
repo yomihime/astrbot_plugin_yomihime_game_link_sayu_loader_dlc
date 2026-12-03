@@ -471,6 +471,7 @@ def text_blocks(parts, subject):
 
 ERRORS = {
     "player_read_unavailable": (ygl.ErrorCode.UNSUPPORTED, "此玩家查询缺少当前账号与用途对应的宿主授权。"),
+    "player_exchange_unknown": (ygl.ErrorCode.UPSTREAM_ERROR, "发行方尚未确认这次凭据交换的结果。"),
     "no_match": (ygl.ErrorCode.NOT_FOUND, "未匹配到当前已加载的上游指令。"),
     "account_issuer_unavailable": (
         ygl.ErrorCode.UNSUPPORTED,

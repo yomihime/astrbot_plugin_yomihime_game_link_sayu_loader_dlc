@@ -24,7 +24,7 @@ from .player_sources import (
     MODULES,
     REFERENCE_KINDS,
     digits,
-    issued_reference,
+    valid_exchange_result,
 )
 
 
@@ -52,7 +52,7 @@ class PlayerReads:
         self.sequence = 0
         self.pending_sessions = set()
 
-    async def _resolve_reference(self, frame, source, digest, seq):
+    async def _exchange_reference(self, frame, source, digest, seq):
         kind, account = frame["kind"], frame["account_id"]
         if (
             self.module not in MODULES.values()
@@ -65,11 +65,12 @@ class PlayerReads:
         self.sequence = seq
         result = {"source": source, "invocation": self.nonce, "seq": seq}
         denied = {**result, "error": "player_read_unavailable"}
-        resolve = getattr(self.http, "resolve_player_reference", None)
-        if resolve is None:
+        exchange = getattr(self.http, "exchange_player_reference", None)
+        result_type = getattr(ygl, "PlayerExchangeResult", None)
+        if exchange is None or result_type is None:
             return denied
         try:
-            value = await resolve(
+            issued = await exchange(
                 source, account_id=account, kind=kind, input_sha256=digest
             )
         except (ygl.AccessDenied, ygl.ServiceUnavailable, ygl.InvalidInvocation):
@@ -81,10 +82,14 @@ class PlayerReads:
                 "request_rejected",
             }:
                 return denied
+            if exc.code == "outcome_unknown":
+                return {**result, "error": "player_exchange_unknown"}
             return {**result, "error": "upstream_error"}
-        if not issued_reference(kind, value):
-            return {**result, "error": "upstream_error"}
-        return {**result, "reference": value}
+        if type(issued) is not result_type or not valid_exchange_result(
+            kind, issued.code, issued.reference
+        ):
+            return {**result, "error": "player_exchange_unknown"}
+        return {**result, "code": issued.code, "reference": issued.reference}
 
     async def reply(self, frame):
         session = "role_session" in frame
@@ -122,7 +127,7 @@ class PlayerReads:
         ):
             raise ValueError("unapproved player read frame")
         if operation == "player_reference":
-            return await self._resolve_reference(frame, source, digest, seq)
+            return await self._exchange_reference(frame, source, digest, seq)
         if form:
             deadline = frame["deadline_ns"]
             if type(deadline) is not int or not 0 < deadline < 2**63:

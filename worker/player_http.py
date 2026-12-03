@@ -24,6 +24,10 @@ class PlayerReadFailed(RuntimeError):
     """The bound source failed to deliver a complete authorized response."""
 
 
+class PlayerExchangeUnknown(PlayerReadFailed):
+    """The issuer may have consumed this input without confirming the result."""
+
+
 @dataclass(repr=False)
 class Lease:
     module: str
@@ -146,7 +150,7 @@ async def read_form(module, source, choice, digest, deadline_ns):
     )
 
 
-async def resolve_player_reference(kind, account_id, value, *, territory="os"):
+async def exchange_player_reference(kind, account_id, value, *, territory="os"):
     from plugin_account_intake import require_account_owner
     from player_sources import MODULES, SOURCES, REFERENCE_KINDS, digits
 
@@ -287,18 +291,21 @@ async def _locked_exchange(lease, source, frame):
                 raise asyncio.TimeoutError
             if reply["error"] == "player_read_unavailable":
                 raise MissingPlayerAuthority()
+            if "player_reference" in frame and reply["error"] == "player_exchange_unknown":
+                raise PlayerExchangeUnknown()
             raise PlayerReadFailed()
         if "player_reference" in frame:
-            from player_sources import issued_reference
+            from player_sources import valid_exchange_result
 
             if set(reply) != {
                 "source",
                 "invocation",
                 "seq",
+                "code",
                 "reference",
-            } or not issued_reference(frame["kind"], reply["reference"]):
-                raise PlayerReadFailed()
-            return reply["reference"]
+            } or not valid_exchange_result(frame["kind"], reply["code"], reply["reference"]):
+                raise PlayerExchangeUnknown()
+            return reply["code"] if reply["code"] else reply["reference"]
         keys = {"source", "invocation", "seq", "body"}
         if form:
             mime = reply.get("mime")
