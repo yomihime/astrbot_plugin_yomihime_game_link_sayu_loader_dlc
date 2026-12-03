@@ -1,5 +1,9 @@
 # Sayu 插件契约基线
 
+## 国内设备服务拒绝后的账号写入
+
+用冻结 DLC 54、Core `3c0238a` 和相同的合成凭据重跑原神与星铁的 ticket、stoken 四组录入。受控设备服务明确拒绝请求，未返回设备资料；固定原生接口仍向录入 handler 返回四项值。直接重开其 SQLite 连接核对：新账号行的指纹与设备 ID 等于前两项，Cookie 与会话字符串逐字等于本次已确认的交换结果。收据仅记返回结构和相等性。Loader 在设备接口处拒绝，未创建账号行，两端均已写入一条角色索引。这四组仍不等价。[原生与 Loader 录入对照](../scripts/mys_domestic_enrollment_contract.py)
+
 ## 同一模块的两个账号来源
 
 本轮保留经过 WebChat 验收的 DLC 54，SHA-256 为 `40ee9cfdbeee440018b6af6330a40b99133c151f8b5d0458dc14d6f86a7281ac`。配套 Core 为 `3c0238a4d87a1615edf4aee313da50a7709e1a2f`，SDK 为 `0.1.0a25.dev55`，wheel SHA-256 为 `cda3ea947ffc36c17aa137f1ad65b4039a8d48c0d996d5358c00c43ffb68a999`。旧 Core `9733fc5` 能为一个模块配置多条读策略，但只允许登记一个账号发行方。同一模块需要单独获取境内和海外授权时，旧版本在构造 Core 时就拒绝第二个发行方。[宿主接口与选择依据](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/3c0238a4d87a1615edf4aee313da50a7709e1a2f/docs/player-issuer-selection.md)

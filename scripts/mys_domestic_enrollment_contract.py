@@ -56,9 +56,7 @@ def commands(game, kind, values):
     ]
 
 
-def counts(files):
-    result = EMPTY.copy()
-    found = set()
+def databases(files):
     for path in files:
         if path.suffix not in (".sqlite3", ".db"):
             continue
@@ -67,11 +65,16 @@ def counts(files):
                 r[0].lower()
                 for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
-            for table in tables.intersection(TABLES):
-                found.add(table)
-                result[table] += db.execute("SELECT COUNT(*) FROM " + table).fetchone()[
-                    0
-                ]
+            yield db, tables
+
+
+def counts(files):
+    result = EMPTY.copy()
+    found = set()
+    for db, tables in databases(files):
+        for table in tables.intersection(TABLES):
+            found.add(table)
+            result[table] += db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
     assert found == set(TABLES)
     return result
 
@@ -80,6 +83,7 @@ async def native_handler(libraries, game, kind, values):
     observations = []
     snapshots = []
     methods = []
+    device_results = []
     messages = commands(game, kind, values)
     selected = values["issued_session"] if kind == "ticket" else values["session"]
 
@@ -148,6 +152,12 @@ async def native_handler(libraries, game, kind, values):
 
             def observe(frame, event, value):
                 name = frame.f_code.co_name
+                if (
+                    event == "return"
+                    and name == "ck_in_new_device"
+                    and isinstance(value, tuple)
+                ):
+                    device_results.append(value)
                 if event == "call" and name in ("_deal_ck", "ck_in_new_device"):
                     if name not in methods:
                         methods.append(name)
@@ -189,9 +199,36 @@ async def native_handler(libraries, game, kind, values):
     assert len(intake["parts"]) == len(images) == 1 and images[0] > 0
     assert "intake_success_text" in methods
     assert snapshots[1] == dict(EMPTY, gsuid=1, gsuser=1)
+    assert len(device_results) == 1 and len(device_results[0]) == 4
+    # Compare in memory. Receipts contain neither credentials nor device values.
+    fp, device_id, _, _ = device_results[0]
+    writes = []
+    for db, tables in databases((Path.cwd() / "data").rglob("*")):
+        if "gsuser" in tables:
+            writes.extend(
+                db.execute(
+                    "SELECT fp IS ?, device_id IS ?, cookie = ?, stoken = ? "
+                    "FROM gsuser WHERE mys_id=?",
+                    (
+                        fp,
+                        device_id,
+                        f"account_id={ACCOUNT};cookie_token={values['cookie']}",
+                        f"stuid={ACCOUNT};stoken={selected}",
+                        ACCOUNT,
+                    ),
+                )
+            )
+    assert writes == [(1, 1, 1, 1)]
     return {
         "tables": snapshots,
         "methods": methods,
+        "device_result": {
+            "arity": len(device_results[0]),
+            "fingerprint_is_null": fp is None,
+            "device_id_present": isinstance(device_id, str) and bool(device_id),
+            "stored_fields_match_result": True,
+            "session_and_cookie_match_exchange": True,
+        },
         "http": observations,
         "images": images,
     }
