@@ -17,6 +17,20 @@ class ExchangeResult:
     reference: str | None
 
 
+@dataclass(frozen=True)
+class ReferenceField:
+    purpose: str
+    version: int
+    reference: str
+
+
+@dataclass(frozen=True)
+class FieldsResult:
+    code: int
+    fields: tuple = ()
+    account_alias: str | None = None
+
+
 class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         loader = adapter(None)
@@ -148,6 +162,53 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["error"], "player_exchange_unknown")
         self.assertEqual(exchange.await_count, calls + 1)
         legacy.assert_not_called()
+
+    async def test_complete_scoped_fields_or_a_single_explicit_error(self):
+        self.sdk.PlayerExchangeFieldsResult = FieldsResult
+        self.sdk.PlayerReferenceField = ReferenceField
+        self.reader.module = "sayugs"
+        scalar = self.reader.http.exchange_player_reference = AsyncMock()
+        frame = {
+            "player_reference": "sayu_player_os",
+            "projection": "account_tokens",
+            "kind": "cookie",
+            "account_id": "1",
+            "credential_sha256": self.frame["credential_sha256"],
+            "invocation": self.nonce,
+            "seq": 1,
+        }
+        self.assertEqual((await self.reader.reply(frame))["error"], "player_read_unavailable")
+        exchange = self.reader.http.exchange_player_fields = AsyncMock()
+        cookie = ReferenceField("cookie", 2, "v2_yglc1_" + secrets.token_hex(32))
+        session = ReferenceField("session", 1, "ygls1_" + secrets.token_hex(32))
+        login = ReferenceField("login", 2, "v2_ygll1_" + secrets.token_hex(32))
+        valid = FieldsResult(0, (cookie, session, login), "fixture-alias")
+        exchange.return_value = valid
+        reply = await self.reader.reply({**frame, "seq": 2})
+        self.assertEqual(reply["fields"], {
+            "cookie_token": cookie.reference, "session": session.reference,
+            "ltoken": login.reference, "mid": valid.account_alias,
+        })
+        exchange.return_value = FieldsResult(-100)
+        reply = await self.reader.reply({**frame, "seq": 3})
+        self.assertEqual((reply["code"], reply["fields"]), (-100, None))
+        for seq, invalid in enumerate((
+            FieldsResult(0, (session,)), FieldsResult(0, (cookie, cookie)),
+            FieldsResult(0, (ReferenceField("cookie", 1, cookie.reference),)),
+            FieldsResult(0, (ReferenceField("cookie", 1, session.reference),)),
+            FieldsResult(0, (cookie,), "extra=value"), FieldsResult(-100, (cookie,)),
+            ExchangeResult(0, cookie.reference),
+        ), 4):
+            exchange.return_value = invalid
+            self.assertEqual(
+                (await self.reader.reply({**frame, "seq": seq}))["error"], "player_exchange_unknown"
+            )
+        calls = exchange.await_count
+        for override in ({"player_reference": "sayu_player_cn"}, {"kind": "session"}):
+            with self.assertRaises(ValueError):
+                await self.reader.reply({**frame, "seq": self.reader.sequence + 1, **override})
+        self.assertEqual(exchange.await_count, calls)
+        scalar.assert_not_awaited()
 
     async def test_device_comparison_is_never_dropped_on_an_older_host(self):
         self.reader.module = "sayusr"

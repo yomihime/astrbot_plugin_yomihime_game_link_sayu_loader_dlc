@@ -24,6 +24,7 @@ from .player_sources import (
     MODULES,
     REFERENCE_KINDS,
     digits,
+    valid_account_tokens,
     valid_exchange_result,
 )
 
@@ -54,19 +55,28 @@ class PlayerReads:
 
     async def _exchange_reference(self, frame, source, digest, seq):
         kind, account = frame["kind"], frame["account_id"]
+        fields = "projection" in frame
         if (
             self.module not in MODULES.values()
             or source not in SOURCES.values()
             or type(kind) is not str
             or kind not in REFERENCE_KINDS
             or not digits(account)
+            or (fields and (
+                frame["projection"] != "account_tokens"
+                or kind != "cookie" or source != SOURCES["os"]
+            ))
         ):
             raise ValueError("unapproved issuer reference request")
         self.sequence = seq
         result = {"source": source, "invocation": self.nonce, "seq": seq}
         denied = {**result, "error": "player_read_unavailable"}
-        exchange = getattr(self.http, "exchange_player_reference", None)
-        result_type = getattr(ygl, "PlayerExchangeResult", None)
+        if fields:
+            exchange = getattr(self.http, "exchange_player_fields", None)
+            result_type = getattr(ygl, "PlayerExchangeFieldsResult", None)
+        else:
+            exchange = getattr(self.http, "exchange_player_reference", None)
+            result_type = getattr(ygl, "PlayerExchangeResult", None)
         if exchange is None or result_type is None:
             return denied
         try:
@@ -85,11 +95,42 @@ class PlayerReads:
             if exc.code == "outcome_unknown":
                 return {**result, "error": "player_exchange_unknown"}
             return {**result, "error": "upstream_error"}
-        if type(issued) is not result_type or not valid_exchange_result(
-            kind, issued.code, issued.reference
-        ):
+        if type(issued) is not result_type:
+            return {**result, "error": "player_exchange_unknown"}
+        if fields:
+            return self._issued_fields(issued, result)
+        if not valid_exchange_result(kind, issued.code, issued.reference):
             return {**result, "error": "player_exchange_unknown"}
         return {**result, "code": issued.code, "reference": issued.reference}
+
+    @staticmethod
+    def _issued_fields(issued, result):
+        unknown = {**result, "error": "player_exchange_unknown"}
+        if type(issued.code) is not int or type(issued.fields) is not tuple or len(issued.fields) > 3:
+            return unknown
+        if issued.code != 0:
+            if not valid_exchange_result("cookie", issued.code, None) or issued.fields or issued.account_alias is not None:
+                return unknown
+            return {**result, "code": issued.code, "fields": None}
+        names = {"cookie": "cookie_token", "session": "session", "login": "ltoken"}
+        tokens = {}
+        field_type = getattr(ygl, "PlayerReferenceField", None)
+        for field in issued.fields:
+            if type(field) is not field_type or type(field.purpose) is not str:
+                return unknown
+            name = names.get(field.purpose)
+            if (
+                name is None or name in tokens or type(field.reference) is not str
+                or type(field.version) is not int
+                or field.version != (2 if field.reference.startswith("v2_") else 1)
+            ):
+                return unknown
+            tokens[name] = field.reference
+        if issued.account_alias is not None:
+            tokens["mid"] = issued.account_alias
+        if not valid_account_tokens(tokens):
+            return unknown
+        return {**result, "code": 0, "fields": tokens}
 
     async def reply(self, frame):
         session = "role_session" in frame
@@ -99,6 +140,8 @@ class PlayerReads:
         if "player_reference" in frame:
             operation = "player_reference"
             keys.update((operation, "kind", "account_id"))
+            if "projection" in frame:
+                keys.add("projection")
         elif record:
             operation = "owner_form"
             keys.update((operation, "resource", "role_id", "region", "deadline_ns"))

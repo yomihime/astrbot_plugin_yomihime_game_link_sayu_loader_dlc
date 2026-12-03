@@ -150,7 +150,7 @@ async def read_form(module, source, choice, digest, deadline_ns):
     )
 
 
-async def exchange_player_reference(kind, account_id, value, *, territory="os"):
+async def exchange_player_reference(kind, account_id, value, *, territory="os", account_tokens=False):
     from plugin_account_intake import require_account_owner
     from player_sources import MODULES, SOURCES, REFERENCE_KINDS, digits
 
@@ -162,6 +162,7 @@ async def exchange_player_reference(kind, account_id, value, *, territory="os"):
         or kind not in REFERENCE_KINDS
         or type(territory) is not str
         or territory not in SOURCES
+        or (account_tokens and (territory, kind) != ("os", "cookie"))
         or not digits(account_id)
         or type(value) is not str
         or not 0 < len(value) <= 4096
@@ -177,6 +178,7 @@ async def exchange_player_reference(kind, account_id, value, *, territory="os"):
             "kind": kind,
             "account_id": account_id,
             "credential_sha256": hashlib.sha256(value.encode("utf8")).hexdigest(),
+            **({"projection": "account_tokens"} if account_tokens else {}),
         },
     )
     require_account_owner(lease.adapter, lease.actor)
@@ -261,10 +263,23 @@ async def _exchange(lease, source, frame):
         return await _locked_exchange(lease, source, frame)
 
 
+def _receipt_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("ambiguous exchange receipt")
+    return result
+
+
 async def _locked_exchange(lease, source, frame):
     form = bool(frame.keys() & {"player_form", "role_session", "owner_form"})
+    exchange = "player_reference" in frame
+    unconfirmed = PlayerExchangeUnknown if exchange else PlayerReadFailed
     lease.sequence += 1
-    lease.write({**frame, "invocation": lease.nonce, "seq": lease.sequence})
+    try:
+        lease.write({**frame, "invocation": lease.nonce, "seq": lease.sequence})
+    except OSError:
+        lease.task = None
+        raise unconfirmed() from None
     # On host cancellation the exchange closes this process. If only the local
     # callback is cancelled, consume its pending frame before stdin is reused.
     limit = ((MAX_BODY + 2) // 3) * 4 + 512
@@ -275,8 +290,10 @@ async def _locked_exchange(lease, source, frame):
         lease.task = None
         await asyncio.shield(receiving)
         raise
+    except OSError:
+        raise unconfirmed() from None
     try:
-        reply = json.loads(raw)
+        reply = json.loads(raw, object_pairs_hook=_receipt_object if exchange else None)
         if (
             not raw.endswith(b"\n")
             or type(reply) is not dict
@@ -285,18 +302,25 @@ async def _locked_exchange(lease, source, frame):
             or type(reply["seq"]) is not int
             or reply["seq"] != lease.sequence
         ):
-            raise PlayerReadFailed()
+            raise unconfirmed()
         if set(reply) == {"source", "invocation", "seq", "error"}:
             if form and reply["error"] == "timeout":
                 raise asyncio.TimeoutError
             if reply["error"] == "player_read_unavailable":
                 raise MissingPlayerAuthority()
-            if "player_reference" in frame and reply["error"] == "player_exchange_unknown":
-                raise PlayerExchangeUnknown()
-            raise PlayerReadFailed()
-        if "player_reference" in frame:
-            from player_sources import valid_exchange_result
+            raise unconfirmed()
+        if exchange:
+            from player_sources import valid_account_tokens, valid_exchange_result
 
+            if "projection" in frame:
+                if set(reply) != {"source", "invocation", "seq", "code", "fields"}:
+                    raise PlayerExchangeUnknown()
+                code, fields = reply["code"], reply["fields"]
+                if type(code) is int and code == 0 and valid_account_tokens(fields):
+                    return fields
+                if fields is None and valid_exchange_result(frame["kind"], code, None):
+                    return code
+                raise PlayerExchangeUnknown()
             if set(reply) != {
                 "source",
                 "invocation",
@@ -317,8 +341,8 @@ async def _locked_exchange(lease, source, frame):
         body = base64.b64decode(reply["body"], validate=True)
     except MissingPlayerAuthority:
         raise
-    except (ValueError, TypeError, KeyError, binascii.Error):
-        raise PlayerReadFailed() from None
+    except (ValueError, TypeError, KeyError, RecursionError, binascii.Error):
+        raise unconfirmed() from None
     if len(body) > MAX_BODY:
         raise PlayerReadFailed()
     return (body, mime) if form else body

@@ -464,12 +464,14 @@ def proof_index():
         ],
         "mys_live_exchange_contract": [
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken",
-            "utils.api.mys.account_request.AccountMysApi.get_all_token_by_stoken_os",
             "utils.api.mys.account_request.AccountMysApi.get_stoken_by_login_ticket",
             "utils.api.mys.tools.generate_os_ds",
         ],
         "mys_exchange_arguments_contract": [
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken_cn",
+        ],
+        "mys_multi_exchange_contract": [
+            "utils.api.mys.account_request.AccountMysApi.get_all_token_by_stoken_os",
         ],
         "image_io_contract": [
             "utils.image.image_io." + name for name in (
@@ -495,7 +497,13 @@ PROBE_LIMITS = {
     "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
     "image_tools": "Compared fixed drawing inputs, pixels and exceptions. Inputs and rendered surfaces are bounded.",
     "image_io": "Compared inline references, image types, encoder bytes, frames, cursor positions and errors. Remote and filesystem reads are outside this probe.",
-    "mys_exchange_arguments": "Canonical cookie embedded in full_sk, domestic and overseas single-reference results, domestic default ticket and authority errors. Additional cookie fields and multi-token responses need a wider issuer contract.",
+    "mys_exchange_arguments": "Canonical cookie embedded in full_sk, domestic and overseas single-reference results, domestic default ticket and authority errors. Additional fields in the submitted cookie require separate authority.",
+    "mys_multi_exchange": (
+        "Confirmed overseas sets with versioned cookie, login and session references. "
+        "Compared cookie field order, role cards, owner isolation and queries after both processes reopened. "
+        "After a lost receipt the Loader fences resubmission. Native may submit again. "
+        "Domestic enrollment after a device-service denial still differs."
+    ),
     "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
     "player_delivery": "Original handlers with a private CoreRuntime grant, SQLite and a cooperating loopback issuer. The live scheduler host has no such player issuer. Standalone overseas Star Rail signing remains unavailable.",
     "mys_read_error": "Owner's read-only GET, connection refusal, malformed response, ordered messages, and no-Bot failure. Uncertain requests are not replayed.",
@@ -543,7 +551,7 @@ PROBE_LIMITS = {
         "Overseas single-reference exchange through the public API and original chat handlers. "
         "Checks include issuer failures, rotation, saved-session reads and uncertain submissions. "
         "The native standalone proof is a string. The Loader requires a complete authorized request. "
-        "Domestic exchanges and multi-token responses remain unverified."
+        "The separate multi-field probe covers compound overseas results."
     ),
 }
 

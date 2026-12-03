@@ -87,6 +87,24 @@ def valid_exchange_result(kind, code, reference):
     return -(2**31) <= code < 0 and reference is None
 
 
+def valid_account_tokens(fields):
+    """The private worker only accepts issuer references in their declared roles."""
+    if type(fields) is not dict or "cookie_token" not in fields:
+        return False
+    prefixes = {"session": "ygls1_", "ltoken": "ygll1_", "cookie_token": "yglc1_"}
+    for name, value in fields.items():
+        if type(value) is not str:
+            return False
+        if name == "mid":
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+                return False
+        elif name not in prefixes or not re.fullmatch(
+            r"(?:v2_)?" + prefixes[name] + "[0-9a-f]{64}", value
+        ):
+            return False
+    return True
+
+
 def matches(module, source, account_id, role_id, region):
     spec = ROUTES.get((module, source))
     if spec is None or not digits(account_id):

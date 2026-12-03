@@ -278,6 +278,11 @@ def main():
 
                     with static_httpx(game_profile, CLIENT):
                         asyncio.run(serve(output))
+                elif OFFLINE:
+                    from offline_httpx import offline_httpx
+
+                    with offline_httpx():
+                        asyncio.run(serve(output))
                 else:
                     asyncio.run(serve(output))
 

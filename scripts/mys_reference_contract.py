@@ -24,6 +24,14 @@ def sha(value):
     return hashlib.sha256(value.encode("utf8")).hexdigest()
 
 
+def registered_fixture_device(account, rejected=False):
+    """Existing loopback issuer's sole pre-enrolled synthetic identity."""
+    assert account == ACCOUNT
+    device = str(uuid.uuid3(uuid.NAMESPACE_URL, account))
+    fp = hashlib.md5(device.encode("ascii"), usedforsecurity=False).hexdigest()[:13]
+    return {"id": device, "fp": "0" * 13 if rejected else fp}
+
+
 class Scenario:
     worker_script = __file__
 
@@ -85,13 +93,7 @@ class Scenario:
 
     def confirm(self, peer, session):
         self.peer = peer
-        def enrolled_device(account):
-            assert account == ACCOUNT
-            device = str(uuid.uuid3(uuid.NAMESPACE_URL, account))
-            fp = hashlib.md5(device.encode("ascii"), usedforsecurity=False).hexdigest()[:13]
-            return {"id": device, "fp": "0" * 13 if self.rejected_device else fp}
-
-        peer.device_for_account = enrolled_device
+        peer.device_for_account = lambda account: registered_fixture_device(account, self.rejected_device)
         code = peer.confirm(session, ACCOUNT, self.serialized.encode(), role=UID, region=self.region)
         peer.codes[code][1]["private_references"] = dict(
             ticket_sha256=sha(self.ticket), session_sha256=sha(self.session_input),

@@ -197,7 +197,7 @@ async def native_handler(libraries, game, kind, values):
     }
 
 
-def run_native(args, work, binding, values):
+def run_native(args, work, binding, values, *, child_script=__file__, reopen=False):
     copy_reference(args.reference_source, work)
     lock = json.loads(
         (Path(__file__).resolve().parents[1] / "profiles/lock.json").read_bytes()
@@ -237,27 +237,34 @@ def run_native(args, work, binding, values):
         if os.name == "nt"
         else next((venv / "lib").glob("python*/site-packages"))
     )
-    child = subprocess.run(
-        [
-            str(args.native_python.resolve()),
-            "-IB",
-            "-X",
-            "utf8",
-            str(Path(__file__).resolve()),
-            "--native-child",
-            str(libraries),
-            args.profile,
-            args.kind,
-        ],
-        input=json.dumps(values).encode("ascii") + b"\n",
-        cwd=work,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=180,
-        check=True,
-    )
-    report = json.loads(child.stdout)
+    argv = [
+        str(args.native_python.resolve()),
+        "-IB",
+        "-X",
+        "utf8",
+        str(Path(child_script).resolve()),
+        "--native-child",
+        str(libraries),
+        args.profile,
+        args.kind,
+    ]
+
+    def invoke(payload):
+        child = subprocess.run(
+            argv,
+            input=json.dumps(payload).encode("ascii") + b"\n",
+            cwd=work,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=180,
+            check=True,
+        )
+        return json.loads(child.stdout)
+
+    report = invoke(values)
+    if reopen and "error" not in report:
+        report["reopened"] = invoke(dict(values, reopen=True))
     report.update(snapshot_sha256=digest, upstream_commit=pinned["commit"])
     return report
 

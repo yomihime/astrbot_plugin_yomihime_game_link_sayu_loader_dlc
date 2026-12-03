@@ -1,0 +1,726 @@
+"""Compare a synthetic multi-value overseas session exchange at the original chat entry.
+
+The native process has no network access. Its request objects are inspected
+only for the fixed route, test credential and business arguments. The real SDK
+uses an independently authorized loopback issuer and destination.
+"""
+
+import argparse
+import asyncio
+from contextlib import ExitStack, asynccontextmanager, closing
+import hashlib
+from http.cookies import SimpleCookie
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mys_domestic_enrollment_contract import run_native, sha
+from mys_native_enrollment import (
+    enrolled_rows,
+    read_frame,
+    write_frame,
+    FixtureResponse,
+)
+from mys_package_session_fixture import ACCOUNT, UID, account_response
+from native_contract import REFERENCE_COMMIT
+import player_delivery_contract as delivery
+import upstream_account_contract as upstream
+
+GAMES = {
+    "genshin": ("gs", "genshin/api/dailyNote", "os_usa"),
+    "starrail": ("sr", "hkrpg/api/note", "prod_official_usa"),
+}
+CARD = "/game_record/card/wapi/getGameRecordCard"
+
+
+def fixtures(kind):
+    def opaque(prefix):
+        return prefix + secrets.token_hex(32)
+
+    return {
+        "ticket": secrets.token_hex(20),
+        "session": secrets.token_hex(20),
+        "initial": opaque("ygls1_"),
+        "next": opaque("ygls1_"),
+        "login": opaque("v2_ygll1_" if kind == "ticket" else "ygll1_"),
+        "cookie": opaque("v2_yglc1_" if kind == "session" else "yglc1_"),
+        "alias": secrets.token_hex(10),
+        "rejected_input": secrets.token_hex(20),
+        "lost_input": secrets.token_hex(20),
+    }
+
+
+def stored(values, kind):
+    # Literal contracts for two different upstream token-version mixtures.
+    if kind == "ticket":
+        return dict(
+            account_id=ACCOUNT,
+            stuid=ACCOUNT,
+            stoken=values["next"],
+            mid=values["alias"],
+            ltoken_v2=values["login"],
+            ltuid_v2=ACCOUNT,
+            ltmid_v2=values["alias"],
+            cookie_token=values["cookie"],
+        )
+    return dict(
+        account_id=ACCOUNT,
+        stoken=values["next"],
+        stuid=ACCOUNT,
+        mid=values["alias"],
+        ltoken=values["login"],
+        ltuid=ACCOUNT,
+        cookie_token_v2=values["cookie"],
+        account_id_v2=ACCOUNT,
+        account_mid_v2=values["alias"],
+    )
+
+
+def serialized(fields):
+    return ";".join(f"{key}={value}" for key, value in fields.items())
+
+
+def full_session(values):
+    return serialized(dict(stuid=ACCOUNT, stoken=values["next"], mid=values["alias"]))
+
+
+def intake(kind, values):
+    field = "login_ticket" if kind == "ticket" else "stoken"
+    return f"core添加 account_id={ACCOUNT};{field}={values[kind]}"
+
+
+def cookie_fields(header):
+    return {k: v.value for k, v in SimpleCookie(header).items()}
+
+
+def check_row(row, actor, adapter, values, kind):
+    assert row[:4] == (actor, adapter, UID, ACCOUNT)
+    assert row[4] == serialized(stored(values, kind))
+    assert row[5] == full_session(values)
+    return list(cookie_fields(row[4]))
+
+
+async def native_handler(libraries, game, kind, values):
+    import aiohttp
+
+    prefix, suffix, region = GAMES[game]
+    calls = []
+    owner_counts = []
+    previous = upstream.native
+    messages = [
+        ("bind", "A", prefix + "绑定UID " + UID),
+        (
+            "business_error",
+            "A",
+            intake("session", dict(values, session=values["rejected_input"])),
+        ),
+        (
+            "lost_response",
+            "A",
+            intake("session", dict(values, session=values["lost_input"])),
+        ),
+        ("cookie", "A", intake(kind, values)),
+        ("status", "A", prefix + "当前状态"),
+    ]
+    cookies = stored(values, kind)
+    if values.get("reopen"):
+        messages = [messages[-1]]
+
+    @asynccontextmanager
+    async def native(*args, **kwargs):
+        async with previous(*args, **kwargs) as backend:
+            from gsuid_core.utils.api.mys.api import (
+                GET_ALL_TOKEN_BY_STOKEN,
+                GET_STOKEN_BY_LOGIN_TICKET,
+                MIHOYO_BBS_PLAYER_INFO,
+            )
+
+            route = {
+                GET_ALL_TOKEN_BY_STOKEN.get(True): "exchange",
+                GET_STOKEN_BY_LOGIN_TICKET.get(True): "ticket",
+                MIHOYO_BBS_PLAYER_INFO.get(True): "card",
+                "https://bbs-api-os.hoyolab.com/game_record/" + suffix: "note",
+            }
+            fallback = aiohttp.ClientSession._request
+
+            async def boundary(session, method, url, **options):
+                u = urlsplit(str(url))
+                cat = route.get(u._replace(query="").geturl())
+                if cat is None:
+                    return await fallback(session, method, url, **options)
+                headers = options.get("headers", {})
+                # Discard signing and device fields without transmitting or copying them.
+                fields = cookie_fields(headers.get("Cookie", ""))
+                params = options.get("params") or {}
+                if cat == "ticket":
+                    assert (
+                        method == "GET"
+                        and not fields
+                        and params
+                        == dict(
+                            login_ticket=values["ticket"], token_types="3", uid=ACCOUNT
+                        )
+                    )
+                    payload = {
+                        "retcode": 0,
+                        "data": {
+                            "list": [{"name": "stoken", "token": values["initial"]}]
+                        },
+                    }
+                elif cat == "exchange":
+                    assert method == "POST" and not params
+                    assert options["json"] == {"dst_token_types": [1, 2, 4]}
+                    if fields == dict(stuid=ACCOUNT, stoken=values["rejected_input"]):
+                        calls.append("business_error")
+                        return FixtureResponse({"retcode": -100, "message": "rejected"})
+                    if fields == dict(stuid=ACCOUNT, stoken=values["lost_input"]):
+                        calls.append("lost_response")
+                        raise aiohttp.ClientConnectionError("response unavailable")
+                    assert (
+                        method == "POST"
+                        and not params
+                        and options["json"] == {"dst_token_types": [1, 2, 4]}
+                    )
+                    assert fields == dict(
+                        stuid=ACCOUNT,
+                        stoken=values["initial" if kind == "ticket" else "session"],
+                    )
+                    payload = {
+                        "retcode": 0,
+                        "data": {
+                            "tokens": [
+                                {"token_type": 1, "token": values["next"]},
+                                {"token_type": 2, "token": values["login"]},
+                                {"token_type": 4, "token": values["cookie"]},
+                            ],
+                            "user_info": {"mid": values["alias"]},
+                        },
+                    }
+                else:
+                    assert method == "GET" and fields == cookies
+                    assert params == (
+                        dict(uid=ACCOUNT)
+                        if cat == "card"
+                        else dict(role_id=UID, server=region)
+                    )
+                    payload = account_response(u.path, game)
+                calls.append(cat)
+                return FixtureResponse(payload)
+
+            with patch.object(aiohttp.ClientSession, "_request", boundary):
+                original_send, handlers = backend
+
+                async def observe_send(*args, **kw):
+                    parts = await original_send(*args, **kw)
+                    observe_send.diagnostics = original_send.diagnostics
+                    owner_counts.append(len(enrolled_rows(Path.cwd(), game)))
+                    return parts
+
+                observe_send.diagnostics = []
+                yield observe_send, handlers
+
+    work = Path.cwd()
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(upstream, "native", native))
+        stack.enter_context(
+            patch.object(upstream.mys_session, "scenarios", lambda *a, **kw: messages)
+        )
+        result = await upstream.child(
+            game,
+            "native",
+            work,
+            libraries,
+            stack,
+            {"phase": "initialize", "finished": [], "logged_errors": []},
+            True,
+        )
+    if values.get("reopen"):
+        (note,) = result["cases"]
+        assert calls == ["note"] and owner_counts == [1]
+        assert any(
+            name.endswith(".send_daily_info") for name in note["executed_handlers"]
+        )
+        (row,) = enrolled_rows(work, game)
+        check_row(row, "A", "onebot", values, kind)
+        text = (
+            "".join(p.get("text", "") for p in note["parts"]).replace("\n", "").strip()
+        )
+        assert text
+        return {"calls": calls, "rows": 1, "note_text_sha256": sha(text)}
+    bind, refused, lost, enroll, note = result["cases"]
+    assert all("error" not in r for r in (bind, refused, lost, enroll, note))
+    assert any(x.endswith(".send_add_ck_msg") for x in enroll["executed_handlers"])
+    assert calls.count("business_error") == 1 and calls.count("lost_response") >= 1
+    assert owner_counts == [0, 0, 0, 1, 1]
+    assert [c for c in calls if c not in ("business_error", "lost_response")] == (
+        (["ticket"] if kind == "ticket" else []) + ["exchange", "card", "note"]
+    )
+    (row,) = enrolled_rows(work, game)
+    keys = check_row(row, "A", "onebot", values, kind)
+    pieces = "".join(p.get("text", "") for p in note["parts"]).replace("\n", "").strip()
+    assert pieces and len([p for p in enroll["parts"] if "image_bytes" in p]) == 1
+    return {
+        "calls": calls,
+        "owner_rows_after_each_event": owner_counts,
+        "lost_response_attempts": calls.count("lost_response"),
+        "cookie_fields": keys,
+        "rows": 1,
+        "session_fields": ["stuid", "stoken", "mid"],
+        "note_text_sha256": sha(pieces),
+        "intake_images": 1,
+    }
+
+
+def native_main():
+    with os.fdopen(os.dup(1), "wb") as wire, open(os.devnull, "wb") as quiet:
+        os.dup2(quiet.fileno(), 1)
+        os.dup2(quiet.fileno(), 2)
+        try:
+            report = asyncio.run(
+                native_handler(
+                    Path(sys.argv[2]),
+                    sys.argv[3],
+                    sys.argv[4],
+                    read_frame(sys.stdin.buffer),
+                )
+            )
+        except Exception as exc:
+            import traceback
+
+            write_frame(
+                wire,
+                {
+                    "error": type(exc).__name__,
+                    "stage": [
+                        [s.name, s.lineno]
+                        for s in traceback.extract_tb(exc.__traceback__)[-4:]
+                    ],
+                },
+            )
+            return
+        write_frame(wire, report)
+
+
+class Multiple:
+    worker_script = str(Path(__file__).resolve())
+
+    def __init__(self, args, root, values):
+        self.args, self.root, self.values = args, root, values
+        self.profile = root / "profile"
+        self.fields = stored(values, args.kind)
+        self.note = "/game_record/" + GAMES[args.profile][1]
+        self.region = GAMES[args.profile][2]
+        self.failed = values["rejected_input"]
+        self.unknown = values["lost_input"]
+        self.accepted = []
+        self.initial_digest = sha(secrets.token_hex(20))
+
+    def player_policy(self, owner):
+        from ygl_test_subject.services.player_source import (
+            PlayerReadPolicy,
+            PlayerRoleQuery,
+        )
+        from ygl_test_subject.services.player_delivery import (
+            PlayerApplicationHeaders,
+            PlayerDelivery,
+            PlayerExchangeSchema,
+        )
+
+        role_headers = None
+        if self.args.profile == "starrail" and not self.args.without_device_profile:
+            from mys_role_card_contract import application_constants
+
+            static = application_constants(True)
+            static.update({"x-rpc-device_model": "Mi 10", "x-rpc-sys_version": "13"})
+            role_headers = PlayerApplicationHeaders(
+                tuple(static.items()), issuer_device=True
+            )
+        return PlayerReadPolicy(
+            owner,
+            "sayu_player_os",
+            "bbs-api-os.hoyolab.com",
+            self.note,
+            "account",
+            PlayerRoleQuery("role_id", "server", (self.region,)),
+            PlayerDelivery(
+                CARD,
+                cookie_names=tuple(self.fields),
+                proof_header="DS" if role_headers else "X-Test-Proof",
+                role_headers=role_headers,
+                exchange_path="/private-exchange",
+                exchange_fields=PlayerExchangeSchema(
+                    territory="os",
+                    kind="cookie",
+                    required=("cookie",),
+                    optional=("session", "login"),
+                    account_alias=True,
+                ),
+            ),
+        )
+
+    def issue(self, kind, selector, claims):
+        inputs = {k: list(v) for k, v in claims["exchange_inputs"].items()}
+        assert selector in inputs[kind]
+        self.accepted.append((kind, selector))
+        if kind == "session":
+            assert selector == sha(self.values["ticket"])
+            inputs["cookie"].append(sha(self.values["initial"]))
+            return 0, self.values["initial"], inputs, claims["credential_sha256"]
+        assert kind == "cookie"
+        if selector == sha(self.failed):
+            return (
+                -100,
+                {"fields": [], "account_alias": None},
+                inputs,
+                claims["credential_sha256"],
+            )
+        assert selector in {
+            sha(self.unknown),
+            sha(self.values["initial"]),
+            sha(self.values["session"]),
+        }
+        fields = [
+            {
+                "purpose": purpose,
+                "version": 2 if self.values[key].startswith("v2_") else 1,
+                "reference": self.values[key],
+            }
+            for purpose, key in (
+                ("session", "next"),
+                ("login", "login"),
+                ("cookie", "cookie"),
+            )
+        ]
+        return (
+            0,
+            {"fields": fields, "account_alias": self.values["alias"]},
+            inputs,
+            sha(serialized(self.fields)),
+        )
+
+    def external_peer(self, policy):
+        from tests.fixtures.player_delivery import player_peer
+        from tests.fixtures.player_exchange import LiveIssuer
+
+        self.issuer = LiveIssuer(self.root / "issuer.sqlite", self.issue)
+
+        def material(target):
+            assert target["account"] == ACCOUNT and target["credential_sha256"] == sha(
+                serialized(self.fields)
+            )
+            return self.fields.copy(), secrets.token_urlsafe(32)
+
+        def reply(path, query):
+            assert path in (self.note, CARD)
+            assert query == (
+                {"role_id": UID, "server": self.region}
+                if path == self.note
+                else {"uid": ACCOUNT}
+            )
+            return account_response(path, self.args.profile)
+
+        return player_peer(
+            policy, reply=reply, material=material, configure_app=self.issuer.configure
+        )
+
+    def confirm(self, peer, sid):
+        self.peer = peer
+        if self.args.profile == "starrail" and not self.args.without_device_profile:
+            from mys_reference_contract import registered_fixture_device
+
+            peer.device_for_account = registered_fixture_device
+        token = peer.confirm(
+            sid, ACCOUNT, secrets.token_bytes(20), role=UID, region=self.region
+        )
+        claims = peer.codes[token][1]
+        claims.update(
+            credential_sha256=self.initial_digest,
+            exchange_account_alias=self.values["alias"],
+            exchange_inputs={
+                "cookie": [
+                    sha(x) for x in (self.values["session"], self.failed, self.unknown)
+                ],
+                "session": [sha(self.values["ticket"])],
+            },
+        )
+        return token
+
+    def rows(self, actor):
+        state = sys.modules["sayu_player_fixture_state"]
+        (identity,) = [
+            v for k, v in state.identities.items() if k.endswith(":" + actor)
+        ]
+        who, adapter = identity["actor_id"], identity["adapter_id"]
+        db = (
+            self.profile
+            / "orm"
+            / (sha(json.dumps([adapter, who], ensure_ascii=True)) + ".sqlite3")
+        )
+        if not db.exists():
+            return []
+        field = "uid" if self.args.profile == "genshin" else "sr_uid"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            if not conn.execute(
+                "select 1 from sqlite_master where name='gsuser'"
+            ).fetchone():
+                return []
+            rows = conn.execute(
+                f"select user_id,bot_id,{field},mys_id,cookie,stoken from gsuser"
+            ).fetchall()
+        return [check_row(r, who, adapter, self.values, self.args.kind) for r in rows]
+
+    async def check_restart(self, command, enable, login, binding, digest):
+        kind, game = self.args.kind, self.args.profile
+        work = self.root / "native"
+        work.mkdir()
+        original = await asyncio.to_thread(
+            run_native,
+            self.args,
+            work,
+            binding,
+            self.values,
+            child_script=__file__,
+            reopen=True,
+        )
+        assert "error" not in original, original
+        assert original["reopened"]["note_text_sha256"] == original["note_text_sha256"]
+        prefix = GAMES[game][0]
+        for actor in ("alice", "bob"):
+            assert (
+                await command(prefix + "绑定UID " + UID, actor)
+            ).status.value == "success"
+
+        def calls():
+            return [r[1] for r in self.peer.receipts if r[0] == "resource"]
+
+        other = await command(intake(kind, self.values), "bob")
+        assert (
+            other.status.value == "error" and not self.rows("bob") and not self.accepted
+        )
+        if self.args.expect_legacy:
+            assert kind == "session", (
+                "Use a direct session to isolate the legacy exchange."
+            )
+            legacy = await command(intake(kind, self.values))
+            assert legacy.status.value == "error"
+            assert self.accepted == [] and calls() == [] and self.rows("alice") == []
+            return dict(
+                package=digest,
+                worker=binding[2],
+                source=binding[4],
+                profile=game,
+                kind=kind,
+                native=original,
+                equivalent=False,
+                legacy_scalar_denied=True,
+                exchanges=0,
+                role_reads=0,
+                rows=0,
+            )
+        denied = await command(
+            intake("session", dict(self.values, session=self.failed))
+        )
+        assert (
+            not calls()
+            and not self.rows("alice")
+            and self.accepted == [("cookie", sha(self.failed))]
+        )
+        result = await command(intake(kind, self.values))
+        with closing(
+            sqlite3.connect(self.issuer.database.as_uri() + "?mode=ro", uri=True)
+        ) as db:
+            receipt_lengths = [
+                n
+                for (n,) in db.execute(
+                    "SELECT length(receipt) FROM exchanges WHERE receipt IS NOT NULL"
+                )
+            ]
+        if result.status.value != "success":
+            self.args.output.write_text(
+                json.dumps(
+                    dict(
+                        phase="intake",
+                        status=result.status.value,
+                        issuer_operation_count=len(self.accepted),
+                        receipt_lengths=receipt_lengths,
+                        resource_calls=calls(),
+                        worker=binding[2],
+                        package=digest,
+                        native=original,
+                    ),
+                    indent=2,
+                ),
+                encoding="utf8",
+            )
+        assert result.status.value == "success", (
+            "intake",
+            result.status.value,
+            getattr(result.error, "code", None),
+            [k for k, _ in self.accepted],
+            calls(),
+            receipt_lengths,
+        )
+        assert [b.kind for b in result.document.ordered_blocks] == [
+            "image"
+        ] and calls() == [CARD]
+        assert self.rows("alice") == [original["cookie_fields"]] and not self.rows(
+            "bob"
+        )
+        await enable(False)
+        await enable(True)
+        assert self.rows("alice") == [original["cookie_fields"]]
+        note = await command(prefix + "当前状态")
+        text = []
+        for block in getattr(note.document, "ordered_blocks", ()):
+            if block.kind == "text":
+                text.append(block.text)
+            if block.kind == "table":
+                text.extend(
+                    [*block.columns, *(str(c) for row in block.rows for c in row)]
+                )
+        match = (
+            sha("".join(text).replace("\n", "").strip()) == original["note_text_sha256"]
+        )
+        # A deployment may separately require a trusted device-bearing application profile.
+        requested_note = self.note in calls()
+        if game == "starrail" and self.args.without_device_profile:
+            assert not requested_note and not match
+        else:
+            assert requested_note and note.status.value == "success" and match
+        self.issuer.unconfirmed = True
+        before = len(calls())
+        unknown = await command(
+            intake("session", dict(self.values, session=self.unknown))
+        )
+        self.issuer.unconfirmed = False
+        assert unknown.status.value == "error" and len(calls()) == before
+        assert self.accepted.count(("cookie", sha(self.unknown))) == 1
+        await enable(False)
+        await enable(True)
+        repeated = await command(
+            intake("session", dict(self.values, session=self.unknown))
+        )
+        assert (
+            repeated.status.value == "error"
+            and self.accepted.count(("cookie", sha(self.unknown))) == 1
+        )
+        assert self.rows("alice") == [original["cookie_fields"]] and not self.rows(
+            "bob"
+        )
+        return dict(
+            package=digest,
+            worker=binding[2],
+            source=binding[4],
+            core=self.args.core_commit,
+            reference=REFERENCE_COMMIT,
+            native=original,
+            profile=game,
+            kind=kind,
+            result_fields=["session", "login", "cookie"],
+            issuer_receipt_lengths=receipt_lengths,
+            alias_matches=True,
+            role_card_delivered=True,
+            reopened_owner_rows=1,
+            other_rows=0,
+            rejected_issuer_code=-100,
+            denied_chat_delivery=denied.status.value,
+            unknown_result=unknown.status.value,
+            unknown_submissions=1,
+            stored_note_requested=requested_note,
+            stored_note_matches=match,
+            stored_note_status=note.status.value,
+        )
+
+
+async def check_pair(args, root, values):
+    assert args.core and args.core_commit and args.native
+    head = subprocess.check_output(
+        ["git", "-C", str(args.core), "rev-parse", "HEAD"], text=True
+    ).strip()
+    assert head == args.core_commit
+    subprocess.run(["git", "-C", str(args.core), "diff", "--quiet", "HEAD"], check=True)
+    args.source = "sayu_player_os"
+    report = await delivery.check(args, root, Multiple(args, root, values))
+    report["core"] = head
+    report["core_clean_required"] = True
+    return report
+
+
+def binding_for(args):
+    import ast
+    from zipfile import ZipFile
+
+    with args.package.open("rb") as source:
+        assert hashlib.file_digest(source, "sha256").hexdigest() == args.sha256
+        source.seek(0)
+        with ZipFile(source) as archive:
+            definitions = ast.parse(
+                archive.read("packages/sayu_loader/sayu/runtime.py")
+            )
+            mapping = ast.literal_eval(definitions.body[0].value)
+    return mapping[args.profile]
+
+
+def main():
+    if sys.argv[1:2] == ["--native-child"]:
+        native_main()
+        return
+    if sys.argv[1:2] == ["--worker-child"]:
+        return delivery.offline_worker(*sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("package", "reference-source", "native-python", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--profile", choices=tuple(GAMES), required=True)
+    parser.add_argument("--kind", choices=("ticket", "session"), required=True)
+    parser.add_argument("--native-only", action="store_true")
+    parser.add_argument(
+        "--without-device-profile",
+        action="store_true",
+        help="Exercise the Star Rail stored-read denial without the independent fixture device grant.",
+    )
+    parser.add_argument(
+        "--expect-legacy",
+        action="store_true",
+        help="Assert legacy scalar rejection under the structured grant.",
+    )
+    parser.add_argument("--core", type=Path)
+    parser.add_argument("--core-commit")
+    parser.add_argument("--native", type=Path)
+    args = parser.parse_args()
+    values = fixtures(args.kind)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        if args.native_only:
+            native = run_native(
+                args,
+                root,
+                binding_for(args),
+                values,
+                child_script=__file__,
+                reopen=True,
+            )
+            assert "error" not in native, native
+            assert native["reopened"]["note_text_sha256"] == native["note_text_sha256"]
+            report = {
+                "native": native,
+                "reference": REFERENCE_COMMIT,
+                "native_only": True,
+            }
+        else:
+            report = asyncio.run(check_pair(args, root, values))
+    args.output.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8"
+    )
+
+
+if __name__ == "__main__":
+    main()

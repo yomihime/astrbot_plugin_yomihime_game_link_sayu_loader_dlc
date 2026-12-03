@@ -79,18 +79,13 @@ class AccountExchangeMethods:
         return {"uid": mys_id, "cookie_token": value}
 
     async def get_all_token_by_stoken_os(self, stoken, mys_id, full_sk=None):
+        from plugin_account_projection import project_os_account_tokens
+
         stoken = _session_credential(stoken, mys_id, full_sk)
-        value = await _private_reference("cookie", mys_id, stoken, True)
+        value = await _private_reference("cookie", mys_id, stoken, True, account_tokens=True)
         if type(value) is int:
             return value
-        return {
-            "uid": mys_id,
-            "cookie_token": value,
-            "cookie_token_name": "cookie_token",
-            "cookies": {
-                "stuid": mys_id, "stoken": stoken, "cookie_token": value, "account_id": mys_id,
-            },
-        }
+        return project_os_account_tokens(mys_id, stoken, **value)
 
     async def get_stoken_by_login_ticket(self, lt, mys_id, is_os=None):
         # Native tries domestic first when the caller does not specify a
@@ -151,7 +146,7 @@ class _CookieIssuer(AccountExchangeMethods):
 intake_issuer = _CookieIssuer()
 
 
-async def _private_reference(kind, account_id, value, is_os):
+async def _private_reference(kind, account_id, value, is_os, *, account_tokens=False):
     from player_http import MissingPlayerAuthority, exchange_player_reference
 
     if (type(is_os) is not bool or type(account_id) is not str
@@ -159,7 +154,9 @@ async def _private_reference(kind, account_id, value, is_os):
             or type(value) is not str or not 0 < len(value) <= 4096):
         raise IssuerUnavailable()
     try:
-        return await exchange_player_reference(kind, account_id, value, territory="os" if is_os else "cn")
+        return await exchange_player_reference(
+            kind, account_id, value, territory="os" if is_os else "cn", account_tokens=account_tokens
+        )
     except MissingPlayerAuthority:
         raise IssuerUnavailable() from None
 

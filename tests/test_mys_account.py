@@ -1,4 +1,6 @@
 import asyncio
+from io import BytesIO
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -65,6 +67,30 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([c.args for c in exchange.await_args_list], [
                 ("session", self.uid, "ticket", region) for region in (False, True)[:len(outcomes)]
             ])
+
+    async def test_uncertain_exchange_receipts_stay_uncertain_after_submission(self):
+        import player_http
+
+        source = player_sources.SOURCES["os"]
+        frame = {"player_reference": source, "kind": "cookie", "projection": "account_tokens"}
+        nonce = "0" * 32
+        envelope = {"source": source, "invocation": nonce, "seq": 1}
+        denied = json.dumps({**envelope, "error": "player_read_unavailable"}).encode() + b"\n"
+        packet = json.dumps({**envelope, "code": -100, "fields": None}).encode()
+        for data, expected in (
+            (b"", player_http.PlayerExchangeUnknown),
+            (b"{}\n", player_http.PlayerExchangeUnknown),
+            (packet, player_http.PlayerExchangeUnknown),
+            (packet[:-1] + b', "code": -200}\n', player_http.PlayerExchangeUnknown),
+            (denied.replace(nonce.encode(), b"other"), player_http.PlayerExchangeUnknown),
+            (denied, player_http.MissingPlayerAuthority),
+        ):
+            writes = []
+            lease = player_http.Lease("sayugs", nonce, writes.append, "actor", "adapter")
+            with patch.object(sys, "stdin", SimpleNamespace(buffer=BytesIO(data))):
+                with self.assertRaises(expected):
+                    await player_http._locked_exchange(lease, source, frame)
+            self.assertEqual(writes, [{**frame, "invocation": nonce, "seq": 1}])
 
     async def test_full_session_input_cannot_add_cookie_fields(self):
         from plugin_account_intake import IssuerUnavailable
