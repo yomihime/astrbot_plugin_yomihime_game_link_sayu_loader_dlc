@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from ipaddress import ip_address
 import json
 import re
 import time
@@ -15,8 +16,36 @@ from player_sources import (
     FORM_PATH,
     FORM_SOURCE,
     FORM_TYPE,
+    ROLE_SESSION_PATH,
+    role_session_target,
 )
 from port_errors import Unsupported
+
+
+def _issued_value(body):
+    def unambiguous(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("duplicate session response field")
+        return data
+
+    try:
+        envelope = json.loads(body.decode("utf8"), object_pairs_hook=unambiguous)
+        if (
+            type(envelope) is not dict
+            or type(envelope.get("code")) is not int
+            or envelope["code"] not in (0, 200)
+        ):
+            return None
+        payload = envelope.get("data")
+        if type(payload) is str:
+            payload = json.loads(payload, object_pairs_hook=unambiguous)
+        value = payload.get("accessToken") if type(payload) is dict else None
+        if type(value) is str and re.fullmatch(r"[a-zA-Z0-9._~+=/-]{1,4096}", value):
+            return value
+    except (ValueError, RecursionError):
+        pass
+    return None
 
 
 @contextmanager
@@ -24,7 +53,8 @@ def form_client():
     import aiohttp
     from multidict import CIMultiDict, CIMultiDictProxy
     from yarl import URL
-    from player_http import read_form
+    from player_http import read_form, request_role_session
+    from plugin_orm_receipts import issuance_scope
 
     previous = aiohttp.ClientSession._request
 
@@ -35,13 +65,14 @@ def form_client():
         if url.host != FORM_HOST:
             return await previous(session, method, str_or_url, **options)
         headers = CIMultiDict(options.get("headers") or {})
-        if str(url) != "https://" + FORM_HOST + FORM_PATH:
+        issuing = str(url) == "https://" + FORM_HOST + ROLE_SESSION_PATH
+        if not issuing and str(url) != "https://" + FORM_HOST + FORM_PATH:
             if any(headers.get(k) for k in ("token", "b-at", "did", "devCode")):
                 raise Unsupported(
-                    "publisher private request outside fixed role discovery"
+                    "publisher private request outside approved operations"
                 )
             return await previous(session, method, str_or_url, **options)
-        if not has_player_lease():
+        if not issuing and not has_player_lease():
             raise MissingPlayerAuthority()
 
         params = options.get("params")
@@ -60,17 +91,26 @@ def form_client():
             or session.cookie_jar.filter_cookies(url)
             or session.trust_env
             or type(form) is not dict
-            or set(form) != {FORM_PARAMETER}
-            or type(form[FORM_PARAMETER]) not in (int, str)
-            or str(form[FORM_PARAMETER]) not in FORM_CHOICES
             or sorted(k.lower() for k in headers)
-            != ["content-type", "devcode", "source", "token", "user-agent"]
+            != (
+                [
+                    "b-at",
+                    "content-type",
+                    "devcode",
+                    "did",
+                    "source",
+                    "token",
+                    "user-agent",
+                ]
+                if issuing
+                else ["content-type", "devcode", "source", "token", "user-agent"]
+            )
             or headers["Content-Type"] != FORM_TYPE
             or headers["User-Agent"] != FORM_AGENT
             or headers["source"] != "ios"
         ):
             raise MissingPlayerAuthority()
-        token, device = headers["token"], headers["devCode"]
+        token, device = headers["token"], headers["did" if issuing else "devCode"]
         if (
             type(token) is not str
             or not re.fullmatch(r"[a-zA-Z0-9._~+=/-]{16,1024}", token)
@@ -79,18 +119,58 @@ def form_client():
             or not re.fullmatch(r"[a-zA-Z0-9:_.-]+", device)
         ):
             raise MissingPlayerAuthority()
-        material = json.dumps(
-            ["player-form-v1", token, device], ensure_ascii=True, separators=(",", ":")
-        ).encode("ascii")
+        if issuing:
+            if (
+                set(form) != {"roleId", "serverId"}
+                or not role_session_target(form["roleId"], form["serverId"])
+                or headers["b-at"] != ""
+            ):
+                raise MissingPlayerAuthority()
+            client = headers["devCode"]
+            if type(client) is not str or not client.endswith(", " + FORM_AGENT):
+                raise MissingPlayerAuthority()
+            try:
+                address = client.removesuffix(", " + FORM_AGENT)
+                if "%" in address or str(ip_address(address)) != address:
+                    raise ValueError
+            except ValueError:
+                raise MissingPlayerAuthority() from None
+            material = ["player-role-session-v1", token, device, client]
+            role, region = form["roleId"], form["serverId"]
+        else:
+            if (
+                set(form) != {FORM_PARAMETER}
+                or type(form[FORM_PARAMETER]) not in (int, str)
+                or str(form[FORM_PARAMETER]) not in FORM_CHOICES
+            ):
+                raise MissingPlayerAuthority()
+            material = ["player-form-v1", token, device]
+        digest = hashlib.sha256(
+            json.dumps(material, separators=(",", ":")).encode("ascii")
+        ).hexdigest()
         deadline_ns = time.monotonic_ns() + 10_000_000_000
         async with asyncio.timeout(timeout.total):
-            body, mime = await read_form(
-                FORM_MODULE,
-                FORM_SOURCE,
-                str(form[FORM_PARAMETER]),
-                hashlib.sha256(material).hexdigest(),
-                deadline_ns,
-            )
+            if issuing:
+                body, mime = await request_role_session(
+                    role, region, digest, deadline_ns
+                )
+                value = _issued_value(body)
+                if value is not None:
+                    issue(
+                        role=role,
+                        region=region,
+                        token=token,
+                        device=device,
+                        bat=value,
+                    )
+            else:
+                body, mime = await read_form(
+                    FORM_MODULE,
+                    FORM_SOURCE,
+                    str(form[FORM_PARAMETER]),
+                    digest,
+                    deadline_ns,
+                )
         # Real aiohttp response decoding, release, and request-context semantics.
         req = aiohttp.ClientRequest(
             method, url, loop=asyncio.get_running_loop(), session=session
@@ -121,8 +201,9 @@ def form_client():
         response.content = stream
         return response
 
-    aiohttp.ClientSession._request = request
-    try:
-        yield
-    finally:
-        aiohttp.ClientSession._request = previous
+    with issuance_scope() as issue:
+        aiohttp.ClientSession._request = request
+        try:
+            yield
+        finally:
+            aiohttp.ClientSession._request = previous

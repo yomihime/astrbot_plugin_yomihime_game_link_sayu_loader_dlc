@@ -17,6 +17,8 @@ from .player_sources import (
     FORM_SOURCE,
     FORM_MODULE,
     FORM_CHOICES,
+    ROLE_SESSION_PATH,
+    role_session_target,
 )
 
 
@@ -42,18 +44,24 @@ class PlayerReads:
         self.nonce = nonce
         self.http = http
         self.sequence = 0
+        self.pending_sessions = set()
 
     async def reply(self, frame):
-        form = "player_form" in frame
+        session = "role_session" in frame
+        form = "player_form" in frame or session
         keys = {"invocation", "seq", "credential_sha256"}
-        keys.update(
-            ("player_form", "choice", "deadline_ns")
-            if form
-            else ("player_get", "account_id", "role_id", "region")
-        )
+        if session:
+            operation = "role_session"
+            keys.update((operation, "role_id", "region", "deadline_ns"))
+        elif form:
+            operation = "player_form"
+            keys.update((operation, "choice", "deadline_ns"))
+        else:
+            operation = "player_get"
+            keys.update((operation, "account_id", "role_id", "region"))
         if set(frame) != keys:
             raise ValueError("invalid player read frame")
-        source = frame["player_form" if form else "player_get"]
+        source = frame[operation]
         seq, digest = frame["seq"], frame["credential_sha256"]
         if (
             frame["invocation"] != self.nonce
@@ -68,17 +76,21 @@ class PlayerReads:
             deadline = frame["deadline_ns"]
             if type(deadline) is not int or not 0 < deadline < 2**63:
                 raise ValueError("invalid form deadline")
-            choice = frame["choice"]
-            if (
-                self.module != FORM_MODULE
-                or source != FORM_SOURCE
-                or type(choice) is not str
-                or choice not in FORM_CHOICES
-            ):
+            if self.module != FORM_MODULE or source != FORM_SOURCE:
                 raise ValueError("unapproved player form")
             host, path = FORM_HOST, FORM_PATH
             source_id = FORM_SOURCE
-            compare = {"account_id": None, "form_choice": choice}
+            if session:
+                role, region = frame["role_id"], frame["region"]
+                if not role_session_target(role, region):
+                    raise ValueError("invalid session target")
+                path = ROLE_SESSION_PATH
+                compare = {"account_id": None, "role_id": role, "region": region}
+            else:
+                choice = frame["choice"]
+                if type(choice) is not str or choice not in FORM_CHOICES:
+                    raise ValueError("unapproved player form choice")
+                compare = {"account_id": None, "form_choice": choice}
         else:
             account, role, region = (
                 frame["account_id"],
@@ -102,6 +114,13 @@ class PlayerReads:
             if remaining <= 0:
                 return {**result, "error": "timeout"}
         failed = {**result, "error": "upstream_error"}
+        if session:
+            # The original client retries transport errors. A lost response
+            # cannot establish whether the issuer already created the session.
+            target = role, region
+            if target in self.pending_sessions:
+                return failed
+            self.pending_sessions.add(target)
         try:
             pending = fetch(
                 ygl.HttpRequest(source_id, path, "POST" if form else "GET"),
@@ -151,4 +170,19 @@ class PlayerReads:
             ):
                 return failed
             result["mime"] = mime
+        if session:
+            # A later explicit call may renew again after a complete reply.
+            # Malformed bodies may cause the native client to retry decoding.
+            import json
+
+            try:
+                envelope = json.loads(response.body.decode("utf8"))
+            except (ValueError, RecursionError):
+                return failed
+            if (
+                type(envelope) is dict
+                and type(envelope.get("code")) is int
+                and type(envelope.get("msg", "")) is str
+            ):
+                self.pending_sessions.discard(target)
         return {**result, "body": base64.b64encode(response.body).decode("ascii")}

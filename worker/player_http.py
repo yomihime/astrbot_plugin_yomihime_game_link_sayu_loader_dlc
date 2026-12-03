@@ -33,6 +33,7 @@ class Lease:
     adapter: str
     task: object = field(default_factory=asyncio.current_task)
     sequence: int = 0
+    io_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _current = ContextVar("player_http_lease", default=None)
@@ -134,7 +135,68 @@ async def read_form(module, source, choice, digest, deadline_ns):
     )
 
 
+def session_owner(lease):
+    import plugin_bindings
+    from plugin_record_tasks import record_owner
+
+    owner = plugin_bindings._current.get()
+    task = asyncio.current_task()
+    if (
+        lease is None
+        or lease.task is None
+        or owner is None
+        or not owner.active
+        or not owner.account_records
+        or lease.task is not owner.task
+        or (lease.actor, lease.adapter) != (owner.actor, owner.adapter)
+        or task is None
+        or task.cancelling()
+    ):
+        raise MissingPlayerAuthority()
+    if task is not lease.task:
+        import plugin_orm
+
+        if record_owner(plugin_orm._runtime, owner, task) is None:
+            raise MissingPlayerAuthority()
+
+
+async def request_role_session(role, region, digest, deadline_ns):
+    from player_sources import FORM_MODULE, FORM_SOURCE, role_session_target
+
+    lease = _current.get()
+    session_owner(lease)
+    if (
+        lease.module != FORM_MODULE
+        or not role_session_target(role, region)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise MissingPlayerAuthority()
+    result = await _exchange(
+        lease,
+        FORM_SOURCE,
+        {
+            "role_session": FORM_SOURCE,
+            "role_id": role,
+            "region": region,
+            "credential_sha256": digest,
+            "deadline_ns": deadline_ns,
+        },
+    )
+    session_owner(lease)
+    return result
+
+
 async def _exchange(lease, source, frame):
+    async with lease.io_lock:
+        if "role_session" in frame:
+            session_owner(lease)
+        elif not has_player_lease():
+            raise MissingPlayerAuthority()
+        return await _locked_exchange(lease, source, frame)
+
+
+async def _locked_exchange(lease, source, frame):
+    form = "player_form" in frame or "role_session" in frame
     lease.sequence += 1
     lease.write({**frame, "invocation": lease.nonce, "seq": lease.sequence})
     # On host cancellation the exchange closes this process. If only the local
@@ -159,13 +221,13 @@ async def _exchange(lease, source, frame):
         ):
             raise PlayerReadFailed()
         if set(reply) == {"source", "invocation", "seq", "error"}:
-            if "player_form" in frame and reply["error"] == "timeout":
+            if form and reply["error"] == "timeout":
                 raise asyncio.TimeoutError
             if reply["error"] == "player_read_unavailable":
                 raise MissingPlayerAuthority()
             raise PlayerReadFailed()
         keys = {"source", "invocation", "seq", "body"}
-        if "player_form" in frame:
+        if form:
             mime = reply.get("mime")
             if type(mime) is not str or not mime.isascii() or not 0 < len(mime) <= 128:
                 raise PlayerReadFailed()
@@ -179,4 +241,4 @@ async def _exchange(lease, source, frame):
         raise PlayerReadFailed() from None
     if len(body) > MAX_BODY:
         raise PlayerReadFailed()
-    return (body, mime) if "player_form" in frame else body
+    return (body, mime) if form else body

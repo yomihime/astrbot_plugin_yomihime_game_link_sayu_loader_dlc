@@ -78,6 +78,27 @@ FORM_MODULE = "sayuww"
 FORM_CAPABILITY = "account_remote"
 FORM_HOST = "api.kurobbs.com"
 FORM_PATH = "/gamer/role/list"
+ROLE_SESSION_PATH = "/aki/roleBox/requestToken"
+ROLE_SESSION_WRITEBACK = {
+    "plugin": "XutheringWavesUID",
+    "model_module": "plugins.XutheringWavesUID.XutheringWavesUID.utils.database.models",
+    "model": "WavesUser",
+    "table": "wavesuser",
+    "role": "uid",
+    "partition": ("game_id", 3),
+    "user": "user_id",
+    "adapter": "bot_id",
+    "token": "cookie",
+    "device": "did",
+    "value": "bat",
+}
+
+
+def role_session_target(role, region):
+    return (digits(role) and type(region) is str
+            and re.fullmatch("[0-9a-f]{32}", region) is not None)
+
+
 FORM_PARAMETER = "gameId"
 FORM_CHOICES = ("3", "2")
 FORM_AGENT = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) "
