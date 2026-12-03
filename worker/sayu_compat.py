@@ -952,23 +952,28 @@ class Bot:
 
 def get_res_path(_path=None):
     name = _path
-    root = _data_root / "resources"
+    resources = _data_root / "resources"
+    root = resources
     if isinstance(name, Path):
-        root = name if name.is_absolute() else root / name
+        # Native Path arguments name a filesystem target directly. Anchor the
+        # result now so a later cwd change cannot redirect this resource.
+        root = Path(name).absolute()
     elif name is not None:
         parts = name if isinstance(name, (tuple, list)) else (name,)
         for part in parts:
             if (
                 not isinstance(part, str)
-                or not part
                 or Path(part).anchor
                 or ".." in Path(part).parts
             ):
                 raise ValueError("invalid resource directory")
             root /= part
-    if not root.resolve().is_relative_to(_data_root / "resources"):
+    if not root.resolve().is_relative_to(resources):
         raise ValueError("resource directory outside plugin resources")
-    root.mkdir(exist_ok=True, parents=True)
+    # A plugin may reopen an existing file through this same public accessor.
+    # Use the local filesystem here, without triggering a static resource fetch.
+    if not Path(root).is_file():
+        root.mkdir(exist_ok=True, parents=True)
     if getattr(sys.modules.get("game_profile"), "PUBLIC_RESOURCES_ONLY", False):
         from resource_demand import ResourcePath
 

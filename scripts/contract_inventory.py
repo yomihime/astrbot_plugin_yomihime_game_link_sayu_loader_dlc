@@ -342,6 +342,7 @@ def proof_index():
         ],
         "waves_owner_preference_contract": ["bot.Bot.send_option"],
         "core_config_log_contract": ["config.core_config", "logger.logger"],
+        "data_path_contract": ["data_store.get_res_path"],
         "native_contract": [
             "server.GsServer.load_plugin",
             "server.GsServer.cached_import",
@@ -352,7 +353,6 @@ def proof_index():
             "sv.SV.on_command",
             "handler.msg_process",
             "bot.Bot.send",
-            "data_store.get_res_path",
         ],
         "service_contract": [
             "sv.SV.set",
@@ -495,6 +495,7 @@ def proof_index():
 
 # These are the observed limits of each probe, not blanket claims about a module.
 PROBE_LIMITS = {
+    "data_path": "Existing local files, directory creation, cwd-relative targets and reopen across two processes. Loader anchors returned paths to the profile and denies targets outside it.",
     "trigger": "Registered callbacks, ordering and match samples; adapter-specific triggers need a trusted event.",
     "layout": "Pinned ordinary and meta-plugin layouts; cross-profile imports require a host grant.",
     "message": "Compared wire models and message segments; delivery acknowledgments depend on the adapter.",
