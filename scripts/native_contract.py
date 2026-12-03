@@ -152,7 +152,7 @@ def offline(event, args):
         raise PermissionError(f"offline fixture blocked {event}")
 
 
-async def run_phase(work, phase):
+async def run_phase(work, phase, *, configure_master=True):
     sys.addaudithook(offline)
     sys.path.insert(0, str(work))
     from gsuid_core.utils.database.base_models import init_database
@@ -160,7 +160,7 @@ async def run_phase(work, phase):
     await init_database()
     from gsuid_core.config import core_config
 
-    core_config.set_config("masters", ["owner"])
+    core_config.set_config("masters", ["owner"] if configure_master else [])
     from starlette.websockets import WebSocketState
     from gsuid_core.aps import shutdown_scheduler, start_scheduler
     from gsuid_core.bot import _Bot
@@ -272,6 +272,11 @@ def main():
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
+        "--without-master",
+        action="store_true",
+        help="run with the same ordinary member permissions as the Loader fixture",
+    )
+    parser.add_argument(
         "--compare-loader", type=Path, help="compare with a loader receipt"
     )
     parser.add_argument(
@@ -279,7 +284,9 @@ def main():
     )
     args = parser.parse_args()
     if args.phase is not None:
-        receipt = asyncio.run(run_phase(Path.cwd(), args.phase))
+        receipt = asyncio.run(
+            run_phase(Path.cwd(), args.phase, configure_master=not args.without_master)
+        )
     else:
         base = ROOT / ".sayu-local/reference-env"
         base.mkdir(parents=True, exist_ok=True)
@@ -304,6 +311,7 @@ def main():
                         str(i),
                         "--output",
                         str(output),
+                        *(["--without-master"] if args.without_master else []),
                     ],
                     cwd=work,
                     stdout=log,
@@ -324,28 +332,37 @@ def main():
         }
     args.output.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), "utf8")
     if args.phase is None:
-        validate(receipt, has_native_master=True)
+        validate(receipt, has_native_master=not args.without_master)
         if args.compare_loader:
             loader = json.loads(args.compare_loader.read_text("utf8"))
             validate(loader, has_native_master=False)
             if loader.get("fixture_sha256") != receipt["fixture_sha256"]:
                 raise ValueError("native and loader fixture hashes differ")
             native = normalized(receipt)
-            if native[0]["trace"][-2] != {"label": "admin", "actor": "owner", "pm": 0}:
-                raise ValueError("native master grant did not reach the expected actor")
             if loader["phases"][0]["commands"][-1].get("status") != "no_match":
                 raise ValueError(
                     "loader accepted a user without a trusted admin identity"
                 )
-            # Both outcomes were asserted above. Compare every remaining observation.
-            native[0]["commands"][-1]["messages"] = []
-            native[0]["trace"].pop(-2)
+            if not args.without_master:
+                # The native-only configured grant is the one intentional difference.
+                if native[0]["trace"][-2] != {
+                    "label": "admin",
+                    "actor": "owner",
+                    "pm": 0,
+                }:
+                    raise ValueError(
+                        "native master grant did not reach the expected actor"
+                    )
+                native[0]["commands"][-1]["messages"] = []
+                native[0]["trace"].pop(-2)
             if native != normalized(loader):
                 raise ValueError("native and loader receipts differ")
-            print(
-                "Shared event, routing, denial and lifecycle outcomes agree. "
-                "Native granted its configured master; Loader denied the unverified identity."
-            )
+            if args.without_master:
+                print("All ordinary-member inputs match in both generations.")
+            else:
+                print(
+                    "Only the native fixture grants its configured master. All other observations match."
+                )
 
 
 if __name__ == "__main__":

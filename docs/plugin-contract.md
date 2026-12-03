@@ -2,7 +2,7 @@
 
 ## 同一模块的两个账号来源
 
-本轮保留经过 WebChat 验收的 DLC 54，SHA-256 为 `40ee9cfdbeee440018b6af6330a40b99133c151f8b5d0458dc14d6f86a7281ac`。配套 Core 为 `827eea1a226d3b0782de72fa4d5e6ddb5cd1bcbd`，SDK 为 `0.1.0a25.dev55`。旧 Core `9733fc5` 能为一个模块配置多条读策略，但只允许登记一个账号发行方。同一模块需要单独获取境内和海外授权时，旧版本在构造 Core 时就拒绝第二个发行方。[宿主接口与选择依据](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/827eea1a226d3b0782de72fa4d5e6ddb5cd1bcbd/docs/player-issuer-selection.md)
+本轮保留经过 WebChat 验收的 DLC 54，SHA-256 为 `40ee9cfdbeee440018b6af6330a40b99133c151f8b5d0458dc14d6f86a7281ac`。配套 Core 为 `3c0238a4d87a1615edf4aee313da50a7709e1a2f`，SDK 为 `0.1.0a25.dev55`，wheel SHA-256 为 `cda3ea947ffc36c17aa137f1ad65b4039a8d48c0d996d5358c00c43ffb68a999`。旧 Core `9733fc5` 能为一个模块配置多条读策略，但只允许登记一个账号发行方。同一模块需要单独获取境内和海外授权时，旧版本在构造 Core 时就拒绝第二个发行方。[宿主接口与选择依据](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/3c0238a4d87a1615edf4aee313da50a7709e1a2f/docs/player-issuer-selection.md)
 
 | 原生输入或状态 | 冻结配套的观察 |
 | --- | --- |
@@ -16,6 +16,8 @@
 双区方法对照使用原生外部请求与真实 Core 授权、存储和交换接口。两个测试发行方各有独立的回环 TLS 服务、签名密钥和数据库。未进行真实厂商登录。国内设备明确拒绝时两端不同的落库行为仍见下文。[可复跑的区服对照](../scripts/mys_exchange_regions_contract.py)
 
 在此配套上复跑了 19 组既有账号场景，观测与上一配套一致。新增的原神、星铁双区方法各包含 5 组固定原生输入和 8 次正式 SDK 调用。鸣潮原版 `ww体力` 首次续期和重开分别发出 5 次、4 次请求，两张 1150×850 图片均与原生逐像素相等。四模块隔离回归在初装、停用三款游戏、重新启用、同库重开后分别收件 4、1、4、4 条。现场 WebChat、停用、重载和回退收据绑定同一个 DLC 54；双来源的宿主代码在独立数据库上验收。
+
+相同权限下，自有插件的两代对照共 13 条输入，回调顺序、状态与发送结果均一致。双方把测试用户配置为普通群成员时，管理员指令均未触发。只在原生端给同一用户配置 master 时，原生执行了管理员回调；宿主 SDK 的调用者身份不会自动赋予此权限。另有 26 组受信适配器输入与原生逐组对照。用 `--without-master --compare-loader <Loader 收据>` 可在同权限下逐条复验。[两代对照入口](../scripts/native_contract.py)
 
 ## 候选 54 的绑定导入与配套复验
 
