@@ -12,7 +12,6 @@ from typing import Any, Dict
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
-from plugin_account_projection import project_os_account_tokens
 
 
 def pinned_tree(path, blob):
@@ -53,6 +52,8 @@ def native_cookie_serializer(root):
 
 
 def compare(root):
+    from plugin_account_projection import project_os_account_tokens
+
     native = reference_projection(root)
     initial_fields, serialize = native_cookie_serializer(root)
     account = "00017"

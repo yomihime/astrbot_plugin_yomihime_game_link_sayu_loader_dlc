@@ -1,5 +1,32 @@
 # Sayu 插件契约基线
 
+## 候选 53 的账号交换与会话重开
+
+本轮 Loader 实现为 `1393e759c47176bd9a3d7bbf61c18bc173bc76f7`，冻结包 SHA-256 为 `fdc498e86e2ba2e2da6477b7fbf82e70fb5b4be2ba66d99520732ad971cbd8c2`。账号对照使用 Core `6c23a8275b56fceaaa538cec6804d321fa7fb6a1` 和 SDK `0.1.0a25.dev53`。原生端使用 GsCore 0.12.2 的 `96cd7353be3100ff982bccc33e554961837c778e`。游戏版本和原包摘要见[固定版本清单](../profiles/lock.json)，宿主接口见[配套 Core 草稿 #38](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/38)。
+
+| 账号行为 | 同输入、受控服务的实测结果 |
+| --- | --- |
+| 鸣潮 `ww体力` 的过期续期 | 原版 handler 首次发出 5 个请求，续期后写回并返回体力 47。两端使用独立新进程打开原资料，均发出 4 个请求，直接读回 47。首次和重开得到的 1150×850 图片解码后均逐像素相等。[体力对照](../scripts/waves_stamina_expiry_contract.py) |
+| 原神、星铁的海外录入 | 每款分别用 ticket 和 stoken 进入原版 handler。四组均核对了请求参数、交换所得 Cookie 字段及顺序、角色列表和当前状态。原生与 Loader 在同一测试身份下各写入一行，另一身份读到零行。两端分别重启后，原包查询均命中受控服务并返回相同的状态文本。[整包对照](../scripts/mys_multi_exchange_contract.py) |
+| 交换结果的字段与版本 | 同一张已验证回执可包含 Cookie、会话和登录引用。按原生字段名、版本和顺序生成持久化值。162 种受控组合中，108 种成功，54 种缺少 Cookie 时返回原生错误 `-999`。每个正式 worker 单独执行了同一组样本。[投影对照](../scripts/account_projection_contract.py) |
+| 旧授权与未知回执 | 四组单字段授权按原授权工作。旧 Loader 遇到多字段授权时，在签发前拒绝，角色卡调用和新增账号行均为零。提交后丢失回执时，原生尝试两次，Loader 只提交一次，重开后继续阻止重放。星铁缺少设备授权的两组没有发出后续状态读取。[账号方法对照](../scripts/mys_reference_contract.py) |
+
+国内设备服务明确拒绝的四组仍有差异。原生继续写一行账号并回报录入成功，Loader 的账号行数为零。两端各有一行角色索引。这条差异发生在原包设备处理分支，单字段与多字段交换的阳性不能覆盖它。真实厂商登录、任意额外输入 Cookie 字段和设备注册仍待验证。[国内录入对照](../scripts/mys_domestic_enrollment_contract.py)
+
+固定环境中的整包导入结果为星铁 23/23、原神 39/42、鸣潮 33/33。原神两项依赖缺少常量，一项需要 Git 可执行文件，原生隔离对照也在这三项失败。离线 worker 现在由 HTTPX 默认网络传输直接返回连接错误，保留显式传入的本地传输，完整执行原包启动钩子。三个 worker 的接口清单各有 384 个声明关联行为样本，另有 23,438 个声明尚无逐项对照。[生成契约清单](../scripts/contract_inventory.py)
+
+### WebChat 与生命周期
+
+现场 localhost 保留其运行中的 Core 和 SDK `0.1.0a24`，只更新 DLC。上述账号对照在配套 Core 的隔离实例完成。三个固定原包在现场同时启用，冻结后独立登记的三个新完整输入均有历史收件记录，均复用了以前见过的上游回调。
+
+| 原包 | WebChat 指令 | 收件核对 |
+| --- | --- | --- |
+| StarRailUID 0.2.0 | `/ygl sayusr direct sr热心市民李女士别名` | 正文列出素裳、李素裳、李大枕头、热心市民李女士、裳裳，顺序与原包一致。 |
+| GenshinUID 6.4.0 | `/ygl sayugs query gs深渊血量排行` | 历史附件显示原包排名图，前三项血量为 5615327、5407352、4765990，底部有 120W 入榜说明。 |
+| XutheringWavesUID 3.8.1 | `/ygl sayuww query ww如何导入抽卡` | 正文包含五节导入步骤，868 字与原包静态说明一致。 |
+
+固定回归使用 `sr小杰杰别名`、`gs原石预估4.8`、`ww综合评分细则` 和 `/ygl ff14 status`。原神原图分三条消息送达。停用 DLC 后三个原包路由均不可用，三个原 worker 均退出。隔离 Core 另外执行 FF14 物品查询和同库候选 53 → 52 → 53 切换，各次回滚或恢复后四路均有业务收件。FF14 物品查询保留其 `partial_success` 状态。
+
 ## 候选 52 的账号参数与旧绑定
 
 Loader 实现提交为 `420564172c4a0e127e37d1cd6f54e43f8219c72e`，冻结 DLC 的 SHA-256 为 `dc4291ea7df4b51f3e8298de7818c5b07c29f7af6257de06cb99c4dbc249e5ba`。配套 Core 为 `e8d2bcfa112353d884d4d85b775bb94768e7fa56`，SDK 为 `0.1.0a25.dev51`。原生对照固定在 GsCore 0.12.2 的 `96cd7353be3100ff982bccc33e554961837c778e`。
