@@ -15,6 +15,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
 
 from port_errors import Unsupported
+from plugin_image_io import install_image_io
 
 _STRIP_PIXELS = 1024 * 1024
 _roots = ()
@@ -407,6 +408,7 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
     global _roots, _fetch
     _roots = tuple(Path(p).resolve() for p in (source_root, data_root) if p is not None)
     _fetch = fetch
+    install_image_io(package)
     module = package("gsuid_core.utils.image.image_tools")
     for helper in (
         get_status_icon,

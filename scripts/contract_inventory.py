@@ -468,6 +468,15 @@ def proof_index():
             "utils.api.mys.account_request.AccountMysApi.get_stoken_by_login_ticket",
             "utils.api.mys.tools.generate_os_ds",
         ],
+        "mys_exchange_arguments_contract": [
+            "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken_cn",
+        ],
+        "image_io_contract": [
+            "utils.image.image_io." + name for name in (
+                "sniff_image_mime", "guess_image_mime_from_name", "unwrap_image_url",
+                "encode_pil_image", "decode_data_or_base64_uri", "bytes_from_inline_image_ref",
+            )
+        ],
     }
     return {
         "gsuid_core." + symbol: "scripts/" + script + ".py"
@@ -485,6 +494,8 @@ PROBE_LIMITS = {
     "cache": "Compared owner-private GsUser/GsCache reads, writes, role refresh and cache maintenance. The same operation across owners requires separate authority.",
     "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
     "image_tools": "Compared fixed drawing inputs, pixels and exceptions. Inputs and rendered surfaces are bounded.",
+    "image_io": "Compared inline references, image types, encoder bytes, frames, cursor positions and errors. Remote and filesystem reads are outside this probe.",
+    "mys_exchange_arguments": "Canonical cookie embedded in full_sk, domestic and overseas single-reference results, domestic default ticket and authority errors. Additional cookie fields and multi-token responses need a wider issuer contract.",
     "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
     "player_delivery": "Original handlers with a private CoreRuntime grant, SQLite and a cooperating loopback issuer. The live scheduler host has no such player issuer. Standalone overseas Star Rail signing remains unavailable.",
     "mys_read_error": "Owner's read-only GET, connection refusal, malformed response, ordered messages, and no-Bot failure. Uncertain requests are not replayed.",

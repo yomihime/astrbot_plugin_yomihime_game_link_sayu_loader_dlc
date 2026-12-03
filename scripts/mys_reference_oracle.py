@@ -16,6 +16,8 @@ from aiohttp import ClientSession, DummyCookieJar, web
 GIT_BLOB = "0d2e6bced22d6afa2c4645977043af1d041f0fb9"
 TICKET = "/fixture-native/ticket"
 COOKIE = "/fixture-native/cookie"
+TICKET_CN = "/fixture-native/domestic-ticket"
+COOKIE_CN = "/fixture-native/domestic-cookie"
 
 
 def fingerprint(value):
@@ -27,7 +29,8 @@ class NativeExchange:
         data = (source / "gsuid_core/utils/api/mys/account_request.py").read_bytes()
         assert hashlib.sha1(b"blob " + str(len(data)).encode() + bytes(1) + data).hexdigest() == GIT_BLOB
         cls, = [item for item in ast.parse(data).body if isinstance(item, ast.ClassDef) and item.name == "AccountMysApi"]
-        names = {"get_cookie_token_by_stoken", "get_all_token_by_stoken_os", "get_stoken_by_login_ticket"}
+        names = {"get_cookie_token_by_stoken", "get_cookie_token_by_stoken_cn",
+                 "get_all_token_by_stoken_os", "get_stoken_by_login_ticket"}
         methods = [m for m in cls.body if isinstance(m, ast.AsyncFunctionDef) and m.name in names]
         assert len(methods) == len(names)
         self.account = account
@@ -42,11 +45,13 @@ class NativeExchange:
             deepcopy=deepcopy, Dict=Dict, Optional=Optional, Union=Union, Any=Any, cast=cast,
             CookieTokenInfo=dict, LoginTicketInfo=dict, SimpleCookie=SimpleCookie, generate_os_ds=proof,
             GET_ALL_TOKEN_BY_STOKEN=SimpleNamespace(get=lambda overseas: COOKIE if overseas is True else None),
-            GET_STOKEN_BY_LOGIN_TICKET=SimpleNamespace(get=lambda overseas: TICKET if overseas is True else None),
+            GET_COOKIE_TOKEN=SimpleNamespace(get=lambda: COOKIE_CN),
+            GET_STOKEN_BY_LOGIN_TICKET=SimpleNamespace(get=lambda overseas: TICKET if overseas else TICKET_CN),
         )
         exec(compile(ast.Module(methods, []), str(source / "gsuid_core/utils/api/mys/account_request.py"), "exec"), env)
         self.project = type("PinnedAccountMethods", (), {name: env[name] for name in names})()
         self.project._HEADER_OS = {"x-rpc-language": "zh-cn"}
+        self.project._HEADER = {}
         self.project.get_overseas_device_id = lambda account_id: str(uuid.uuid3(uuid.NAMESPACE_URL, account_id))
         self.project.get_overseas_device_fp = lambda account_id: hashlib.md5(
             self.project.get_overseas_device_id(account_id).encode("ascii"), usedforsecurity=False

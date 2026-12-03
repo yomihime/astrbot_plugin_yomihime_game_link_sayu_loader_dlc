@@ -89,8 +89,8 @@ async def observe(mode, worker):
                 user_id=ACTOR,
                 bot_id=ADAPTER,
                 group_id="group",
-                uid="000000001",
-                sr_uid="000000003",
+                uid="_000000001__000000005_",
+                sr_uid="_000000003__000000006_",
             )
             == 0
         )
@@ -101,12 +101,14 @@ async def observe(mode, worker):
             writer.execute("BEGIN IMMEDIATE")
             affected = writer.execute(
                 f"UPDATE {table} SET uid=?,sr_uid=? WHERE user_id=? AND bot_id=?",
-                ("000000002", "000000004", ACTOR, ADAPTER),
+                ("_000000002__000000005_", "_000000004__000000006_", ACTOR, ADAPTER),
             )
             assert affected.rowcount == 1
             observations.append(await read())
             finish()
             observations.append(await read())
+        for game, expected in ((None, ["000000002", "000000005"]), ("sr", ["000000004", "000000006"])):
+            assert await GsBind.get_uid_list_by_game(ACTOR, ADAPTER, game) == expected
     return observations
 
 

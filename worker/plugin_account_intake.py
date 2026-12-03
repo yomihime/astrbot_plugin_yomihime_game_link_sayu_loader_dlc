@@ -16,6 +16,26 @@ class IssuerUnavailable(Unsupported):
         super().__init__("account intake requires a trusted host issuer")
 
 
+def _session_credential(stoken, mys_id, full_sk):
+    if type(stoken) is not str or type(mys_id) is not str:
+        raise IssuerUnavailable()
+    prefix = f"stuid={mys_id};stoken="
+    if full_sk is not None and type(full_sk) is not str:
+        raise IssuerUnavailable()
+    if full_sk:
+        if not full_sk.startswith(prefix):
+            raise IssuerUnavailable()
+        embedded = full_sk[len(prefix):]
+        if stoken and stoken != embedded:
+            raise IssuerUnavailable()
+        stoken = embedded
+    # Exactly one unquoted RFC 6265 cookie value. Other fields require a
+    # separate host grant, including when supplied inside the token argument.
+    if not re.fullmatch(r"[!-~]{1,4096}", stoken) or any(c in stoken for c in '",;\\'):
+        raise IssuerUnavailable()
+    return stoken
+
+
 def _confirmed_role_list(raw):
     """Require an unambiguous publisher success before persisting a credential."""
     def distinct_keys(pairs):
@@ -52,25 +72,15 @@ class AccountExchangeMethods:
         return await self.get_cookie_token_by_stoken_cn(stoken, mys_id, full_sk)
 
     async def get_cookie_token_by_stoken_cn(self, stoken, mys_id, full_sk=None):
-        value = await self._exchange_cookie(stoken, mys_id, full_sk, False)
+        stoken = _session_credential(stoken, mys_id, full_sk)
+        value = await _private_reference("cookie", mys_id, stoken, False)
         if type(value) is int:
             return value
         return {"uid": mys_id, "cookie_token": value}
 
-    @staticmethod
-    async def _exchange_cookie(stoken, mys_id, full_sk, is_os):
-        # Extra Cookie fields (including mid) change the native exchange request.
-        # The issuer's single-token grant covers only this canonical credential.
-        if type(stoken) is not str or type(mys_id) is not str:
-            raise IssuerUnavailable()
-        if full_sk is not None and (
-            type(full_sk) is not str or full_sk not in ("", f"stuid={mys_id};stoken={stoken}")
-        ):
-            raise IssuerUnavailable()
-        return await _private_reference("cookie", mys_id, stoken, is_os)
-
     async def get_all_token_by_stoken_os(self, stoken, mys_id, full_sk=None):
-        value = await self._exchange_cookie(stoken, mys_id, full_sk, True)
+        stoken = _session_credential(stoken, mys_id, full_sk)
+        value = await _private_reference("cookie", mys_id, stoken, True)
         if type(value) is int:
             return value
         return {
@@ -83,10 +93,14 @@ class AccountExchangeMethods:
         }
 
     async def get_stoken_by_login_ticket(self, lt, mys_id, is_os=None):
-        value = await _private_reference("session", mys_id, lt, is_os)
-        if type(value) is int:
-            return value
-        return {"list": [{"name": "stoken", "token": value}]}
+        # Native tries domestic first when the caller does not specify a
+        # territory. Only a confirmed business rejection advances to overseas.
+        territories = (False, True) if is_os is None else (is_os,)
+        for territory in territories:
+            value = await _private_reference("session", mys_id, lt, territory)
+            if type(value) is not int:
+                return {"list": [{"name": "stoken", "token": value}]}
+        return value
 
 
 class _CookieIssuer(AccountExchangeMethods):

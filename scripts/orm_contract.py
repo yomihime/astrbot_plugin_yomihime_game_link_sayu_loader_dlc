@@ -460,6 +460,79 @@ async def bind_lifecycle(bind):
     return observations
 
 
+async def legacy_uid_selection(bind, path):
+    """Replay a persisted multi-role row through the pinned public model methods."""
+    from contextlib import closing
+    import sqlite3
+
+    actor, adapter = "uid-owner", "uid-adapter"
+    with closing(sqlite3.connect(path)) as db, db:
+        key = (actor, adapter)
+        original = db.execute(
+            "SELECT uid,pgr_uid FROM WavesBind WHERE user_id=? AND bot_id=?", key
+        ).fetchone()
+        assert original is not None
+
+        def seed(values):
+            db.execute(
+                "UPDATE WavesBind SET uid=?,pgr_uid=? WHERE user_id=? AND bot_id=?",
+                (*values, *key),
+            )
+            db.commit()
+
+        seed(("_000000284__000000285_", "__000000301___000000302"))
+        try:
+            values = {
+                "list": await bind.get_uid_list_by_game(*key),
+                "current": await bind.get_uid_by_game(*key),
+                "duplicate": await bind.insert_waves_uid(*key, "000000285"),
+            }
+            values["stored_after_duplicate"] = (await bind.select_data(*key)).uid
+            values["rotate"] = await bind.switch_uid_by_game(*key)
+            values["insert"] = await bind.insert_waves_uid(*key, "000000286")
+            row = await bind.select_data(*key)
+            values["stored_after_switch_and_insert"] = [row.uid, row.pgr_uid]
+            values["second_game"] = await bind.get_uid_list_by_game(*key, game_name="pgr")
+            seed(("___", row.pgr_uid))
+            values["empty"] = await bind.get_uid_by_game(*key)
+            values["switch_empty"] = await bind.switch_uid_by_game(*key)
+            return values
+        finally:
+            seed(original)
+
+
+async def reject_invalid_stored_uids(bind, path):
+    from contextlib import closing
+    import sqlite3
+    from port_errors import Unsupported
+
+    actor, adapter = "uid-owner", "uid-adapter"
+    with closing(sqlite3.connect(path)) as db, db:
+        key = (actor, adapter)
+        (original,) = db.execute(
+            "SELECT pgr_uid FROM WavesBind WHERE user_id=? AND bot_id=?", key
+        ).fetchone()
+        cases = {
+            "non_numeric": "0001__private",
+            "non_ascii": "_１２３_",
+            "oversized": "_" + "0" * 33,
+            "binary": b"_0001__0002",
+        }
+        update = "UPDATE WavesBind SET pgr_uid=? WHERE user_id=? AND bot_id=?"
+        try:
+            for name, stored in cases.items():
+                db.execute(update, (stored, *key))
+                db.commit()
+                try:
+                    await bind.get_uid_by_game(*key)
+                except Unsupported:
+                    continue
+                raise AssertionError(f"invalid stored UID value admitted: {name}")
+        finally:
+            db.execute(update, (original, *key))
+        return list(cases)
+
+
 async def independent_preferences(orm):
     from contextlib import closing
     import sqlite3
@@ -587,6 +660,7 @@ async def child(kind, source, worker):
             "observations": await business(models, base),
             "preferences": await presentation(models),
             "numeric_uids": await bind_lifecycle(models.WavesBind),
+            "legacy_uid_selection": await legacy_uid_selection(models.WavesBind, base.DB_PATH),
             "account_rows": await account_rows(native=True),
             "account_selection": await account_selection(native=True),
         }
@@ -744,6 +818,10 @@ async def child(kind, source, worker):
     bind = models.WavesBind
     with actor("uid-owner", adapter="uid-adapter", uid_write=True):
         numeric_uids = await bind_lifecycle(bind)
+        try:
+            legacy_selection = await legacy_uid_selection(bind, orm.access().path)
+        except Unsupported as exc:
+            legacy_selection = {"refused": str(exc)}
         assert not plugin_bindings._current.get().writable
 
         @base.with_session
@@ -752,6 +830,9 @@ async def child(kind, source, worker):
 
         for sql in (
             "UPDATE wavesbind SET uid='１２３'",
+            "UPDATE wavesbind SET uid='11__22'",
+            "UPDATE wavesbind SET pgr_uid='__'",
+            "UPDATE wavesbind SET uid='123456789012345678901234567890123'",
             "UPDATE wavesbind SET uid='01_x'",
             "UPDATE wavesbind SET pgr_uid='token'",
             "UPDATE wavesbind SET group_id='group'",
@@ -774,6 +855,7 @@ async def child(kind, source, worker):
         await must_deny(bind.get_uid_by_game("uid-owner", "uid-adapter"))
     with actor("uid-owner", adapter="uid-adapter"):
         await must_deny(bind.delete_uid("uid-owner", "uid-adapter", "000000284"))
+        invalid_uid_cases = await reject_invalid_stored_uids(bind, orm.access().path)
     with actor("uid-owner", adapter="uid-adapter", private=False, uid_write=True):
         await must_deny(bind.get_uid_by_game("uid-owner", "uid-adapter"))
     for name, adapter in (("other", "uid-adapter"), ("uid-owner", "other")):
@@ -916,6 +998,8 @@ async def child(kind, source, worker):
         "observations": observed,
         "preferences": preferences,
         "numeric_uids": numeric_uids,
+        "legacy_uid_selection": legacy_selection,
+        "invalid_stored_uid_cases": invalid_uid_cases,
         "account_rows": records,
         "account_selection": selection,
         "owner_checks": len(limits),
@@ -1000,7 +1084,7 @@ def main():
     if not args.child:
         if any(
             report["native"][k] != report["loader"][k]
-            for k in ("observations", "preferences", "numeric_uids", "account_rows")
+            for k in ("observations", "preferences", "numeric_uids", "legacy_uid_selection", "account_rows")
         ):
             raise SystemExit("native/loader model results differ")
         if (

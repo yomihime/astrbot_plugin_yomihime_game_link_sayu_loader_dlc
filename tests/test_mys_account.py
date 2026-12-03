@@ -46,6 +46,42 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(IssuerUnavailable):
             await self.api.get_stoken_by_login_ticket("fixture", self.uid, True)
 
+    async def test_implicit_region_requires_a_confirmed_rejection_to_advance(self):
+        from player_http import PlayerExchangeUnknown
+        from plugin_account_intake import IssuerUnavailable
+
+        for outcomes in ((-100, "session-reference"), (-100, -200), (IssuerUnavailable(),), (PlayerExchangeUnknown(),)):
+            exchange = AsyncMock(side_effect=outcomes)
+            with patch("plugin_account_intake._private_reference", exchange):
+                if isinstance(outcomes[0], Exception):
+                    with self.assertRaises(type(outcomes[0])):
+                        await self.api.get_stoken_by_login_ticket("ticket", self.uid)
+                else:
+                    actual = await self.api.get_stoken_by_login_ticket("ticket", self.uid)
+                    expected = outcomes[1]
+                    if isinstance(expected, str):
+                        expected = {"list": [{"name": "stoken", "token": expected}]}
+                    self.assertEqual(actual, expected)
+            self.assertEqual([c.args for c in exchange.await_args_list], [
+                ("session", self.uid, "ticket", region) for region in (False, True)[:len(outcomes)]
+            ])
+
+    async def test_full_session_input_cannot_add_cookie_fields(self):
+        from plugin_account_intake import IssuerUnavailable
+
+        exchange = AsyncMock()
+        with patch("plugin_account_intake._private_reference", exchange):
+            for explicit, full in (
+                ("a;mid=b", None),
+                ("", f"stuid={self.uid};stoken=a;mid=b"),
+                ("a", f"stuid={self.uid};stoken=b"),
+                ("", "stuid=other;stoken=a"),
+                ("", f"stuid={self.uid};stoken=a\nb"),
+            ):
+                with self.subTest(explicit=bool(explicit)), self.assertRaises(IssuerUnavailable):
+                    await self.api.get_cookie_token_by_stoken(explicit, self.uid, full)
+        exchange.assert_not_awaited()
+
     async def test_private_owner_scope_required_for_provisioning(self):
         for actor, adapter, private, writable in (
             ("", "adapter", True, True),
