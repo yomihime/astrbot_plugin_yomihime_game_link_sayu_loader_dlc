@@ -19,6 +19,12 @@ from .player_sources import (
     FORM_CHOICES,
     ROLE_SESSION_PATH,
     role_session_target,
+    OWNER_FORMS,
+    APPLICATION_READS,
+    MODULES,
+    REFERENCE_KINDS,
+    digits,
+    issued_reference,
 )
 
 
@@ -46,11 +52,52 @@ class PlayerReads:
         self.sequence = 0
         self.pending_sessions = set()
 
+    async def _resolve_reference(self, frame, source, digest, seq):
+        kind, account = frame["kind"], frame["account_id"]
+        if (
+            self.module not in MODULES.values()
+            or source not in SOURCES.values()
+            or type(kind) is not str
+            or kind not in REFERENCE_KINDS
+            or not digits(account)
+        ):
+            raise ValueError("unapproved issuer reference request")
+        self.sequence = seq
+        result = {"source": source, "invocation": self.nonce, "seq": seq}
+        denied = {**result, "error": "player_read_unavailable"}
+        resolve = getattr(self.http, "resolve_player_reference", None)
+        if resolve is None:
+            return denied
+        try:
+            value = await resolve(
+                source, account_id=account, kind=kind, input_sha256=digest
+            )
+        except (ygl.AccessDenied, ygl.ServiceUnavailable, ygl.InvalidInvocation):
+            return denied
+        except ygl.SourceHttpError as exc:
+            if exc.code in {
+                "credentials_unavailable",
+                "source_not_declared",
+                "request_rejected",
+            }:
+                return denied
+            return {**result, "error": "upstream_error"}
+        if not issued_reference(kind, value):
+            return {**result, "error": "upstream_error"}
+        return {**result, "reference": value}
+
     async def reply(self, frame):
         session = "role_session" in frame
-        form = "player_form" in frame or session
+        record = "owner_form" in frame
+        form = "player_form" in frame or session or record
         keys = {"invocation", "seq", "credential_sha256"}
-        if session:
+        if "player_reference" in frame:
+            operation = "player_reference"
+            keys.update((operation, "kind", "account_id"))
+        elif record:
+            operation = "owner_form"
+            keys.update((operation, "resource", "role_id", "region", "deadline_ns"))
+        elif session:
             operation = "role_session"
             keys.update((operation, "role_id", "region", "deadline_ns"))
         elif form:
@@ -59,6 +106,8 @@ class PlayerReads:
         else:
             operation = "player_get"
             keys.update((operation, "account_id", "role_id", "region"))
+            if "application_sha256" in frame:
+                keys.add("application_sha256")
         if set(frame) != keys:
             raise ValueError("invalid player read frame")
         source = frame[operation]
@@ -72,6 +121,8 @@ class PlayerReads:
             or not re.fullmatch("[0-9a-f]{64}", digest)
         ):
             raise ValueError("unapproved player read frame")
+        if operation == "player_reference":
+            return await self._resolve_reference(frame, source, digest, seq)
         if form:
             deadline = frame["deadline_ns"]
             if type(deadline) is not int or not 0 < deadline < 2**63:
@@ -80,7 +131,19 @@ class PlayerReads:
                 raise ValueError("unapproved player form")
             host, path = FORM_HOST, FORM_PATH
             source_id = FORM_SOURCE
-            if session:
+            if record:
+                resource = frame["resource"]
+                spec = OWNER_FORMS.get(resource) if type(resource) is str else None
+                role, region = frame["role_id"], frame["region"]
+                if spec is None or (
+                    spec.role_scoped and not role_session_target(role, region)
+                ):
+                    raise ValueError("invalid private resource target")
+                if not spec.role_scoped and (role is not None or region is not None):
+                    raise ValueError("unexpected role for account form")
+                path = spec.path
+                compare = {"account_id": None, "role_id": role, "region": region}
+            elif session:
                 role, region = frame["role_id"], frame["region"]
                 if not role_session_target(role, region):
                     raise ValueError("invalid session target")
@@ -102,6 +165,15 @@ class PlayerReads:
             host, path, territory, _ = ROUTES[self.module, source]
             source_id = SOURCES[territory]
             compare = {"account_id": account, "role_id": role, "region": region}
+            if "application_sha256" in frame:
+                application = frame["application_sha256"]
+                if (
+                    (self.module, source) not in APPLICATION_READS
+                    or type(application) is not str
+                    or not re.fullmatch("[0-9a-f]{64}", application)
+                ):
+                    raise ValueError("invalid application comparison")
+                compare["application_sha256"] = application
         self.sequence = seq
         result = {"source": source, "invocation": self.nonce, "seq": seq}
         rejected = {**result, "error": "player_read_unavailable"}

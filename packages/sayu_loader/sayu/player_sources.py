@@ -1,6 +1,7 @@
-"""Pinned GsCore owner GET routes and the claims each upstream request selects."""
+"""Pinned publisher routes and the owner claims each operation requires."""
 
 import re
+from dataclasses import dataclass
 
 
 MAX_BODY = 8 * 1024 * 1024
@@ -23,6 +24,9 @@ ROLE_RESOURCES = {
     "sayugs": {"sayu_gs_note": "genshin/api/dailyNote"},
     "sayusr": {"sayu_sr_note": "hkrpg/api/note"},
 }
+# These signed requests select an enrolled application/device profile in
+# addition to the role and cookie. Other routes cannot submit this comparison.
+APPLICATION_READS = frozenset({("sayusr", "sayu_sr_note_os")})
 # Native overseas enrollment persists the account's published device identity
 # on the game-role row. Domestic device enrollment uses a different contract.
 OVERSEAS_ENROLLED_RECORDS = {
@@ -60,6 +64,19 @@ def resolve_route(module, url):
 
 def digits(value):
     return type(value) is str and re.fullmatch(r"[0-9]{1,32}", value) is not None
+
+
+REFERENCE_KINDS = {"session": "ygls1_", "cookie": "yglc1_"}
+
+
+def issued_reference(kind, value):
+    prefix = REFERENCE_KINDS.get(kind)
+    return (
+        prefix is not None
+        and type(value) is str
+        and value.startswith(prefix)
+        and re.fullmatch("[0-9a-f]{64}", value[len(prefix):]) is not None
+    )
 
 
 def matches(module, source, account_id, role_id, region):
@@ -104,6 +121,34 @@ FORM_CHOICES = ("3", "2")
 FORM_AGENT = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) "
               "AppleWebKit/605.1.15 (KHTML, like Gecko)  KuroGameBox/3.5.0")
 FORM_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
+
+
+@dataclass(frozen=True)
+class OwnerForm:
+    path: str
+    headers: tuple[str, ...]
+    constants: tuple[tuple[str, str], ...]
+    role_scoped: bool = True
+
+
+# Original private operations have different audiences and different wire
+# credentials, even though all four requests use the same publisher origin.
+OWNER_FORMS = {
+    "session_status": OwnerForm(
+        "/user/login/log", ("token", "devCode", "version"), (), role_scoped=False,
+    ),
+    "refresh_record": OwnerForm(
+        "/aki/roleBox/akiBox/refreshData", ("did", "b-at", "devCode"), (("gameId", "3"),),
+    ),
+    "role_summary": OwnerForm(
+        "/aki/roleBox/akiBox/baseData", ("did", "b-at", "devCode"), (("gameId", "3"),),
+    ),
+    "daily_record": OwnerForm(
+        "/gamer/widget/game3/getData", ("token", "did", "b-at", "devCode"),
+        (("type", "2"), ("sizeType", "1"), ("gameId", "3")),
+    ),
+}
+OWNER_FORM_URLS = {"https://" + FORM_HOST + spec.path: key for key, spec in OWNER_FORMS.items()}
 
 
 # Keys are the declared profile and private capability. Dispatchers consume the

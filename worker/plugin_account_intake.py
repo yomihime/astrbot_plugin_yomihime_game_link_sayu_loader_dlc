@@ -4,6 +4,7 @@ import asyncio
 from importlib import import_module
 import json
 from pathlib import Path
+import re
 import sys
 
 from plugin_bindings import _current
@@ -44,10 +45,27 @@ class _CookieIssuer:
     async def get_cookie_token_by_stoken(
         self, stoken, mys_id, full_sk=None, is_os=False
     ):
-        raise IssuerUnavailable()
+        # Extra Cookie fields (including mid) change the native exchange request.
+        # The issuer's single-token grant covers only this canonical credential.
+        if type(stoken) is not str or type(mys_id) is not str or (
+            full_sk is not None and full_sk != f"stuid={mys_id};stoken={stoken}"
+        ):
+            raise IssuerUnavailable()
+        value = await _private_reference("cookie", mys_id, stoken, is_os)
+        if not is_os:
+            return {"uid": mys_id, "cookie_token": value}
+        return {
+            "uid": mys_id,
+            "cookie_token": value,
+            "cookie_token_name": "cookie_token",
+            "cookies": {
+                "stuid": mys_id, "stoken": stoken, "cookie_token": value, "account_id": mys_id,
+            },
+        }
 
     async def get_stoken_by_login_ticket(self, lt, mys_id, is_os=None):
-        raise IssuerUnavailable()
+        value = await _private_reference("session", mys_id, lt, is_os)
+        return {"list": [{"name": "stoken", "token": value}]}
 
     async def get_mihoyo_bbs_info(self, mys_id, cookie=None, is_os=False):
         from gsuid_core.utils.api.mys_api import mys_api
@@ -90,6 +108,23 @@ class _CookieIssuer:
 
 
 intake_issuer = _CookieIssuer()
+
+
+async def _private_reference(kind, account_id, value, is_os):
+    from player_http import MissingPlayerAuthority, resolve_player_reference
+
+    if (type(is_os) is not bool or type(account_id) is not str
+            or not re.fullmatch("[0-9]{1,32}", account_id)
+            or type(value) is not str or not 0 < len(value) <= 4096):
+        raise IssuerUnavailable()
+    try:
+        result = await resolve_player_reference(kind, account_id, value, territory="os" if is_os else "cn")
+    except MissingPlayerAuthority:
+        raise IssuerUnavailable() from None
+    prefix = "ygls1_" if kind == "session" else "yglc1_"
+    if type(result) is not str or not re.fullmatch(prefix + "[0-9a-f]{64}", result):
+        raise IssuerUnavailable()
+    return result
 
 
 def require_account_owner(bot_id, user_id):

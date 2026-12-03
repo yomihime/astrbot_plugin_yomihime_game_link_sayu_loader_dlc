@@ -64,8 +64,9 @@ def player_scope(module, nonce, write, actor, adapter):
         _current.reset(token)
 
 
-async def read_account(url, query, account_id, cookie):
+async def read_account(url, query, account_id, cookie, *, application_sha256=None):
     from plugin_account_intake import require_account_owner
+    from player_sources import APPLICATION_READS
 
     lease = _current.get()
     if (
@@ -95,6 +96,15 @@ async def read_account(url, query, account_id, cookie):
         role, region = query["role_id"], query["server"]
     if not matches(module, source, account_id, role, region):
         raise MissingPlayerAuthority()
+    fields = {}
+    if application_sha256 is not None:
+        if (
+            (module, source) not in APPLICATION_READS
+            or type(application_sha256) is not str
+            or not re.fullmatch("[0-9a-f]{64}", application_sha256)
+        ):
+            raise MissingPlayerAuthority()
+        fields["application_sha256"] = application_sha256
     return await _exchange(
         lease,
         source,
@@ -104,6 +114,7 @@ async def read_account(url, query, account_id, cookie):
             "role_id": role,
             "region": region,
             "credential_sha256": hashlib.sha256(cookie.encode("utf8")).hexdigest(),
+            **fields,
         },
     )
 
@@ -135,6 +146,39 @@ async def read_form(module, source, choice, digest, deadline_ns):
     )
 
 
+async def resolve_player_reference(kind, account_id, value, *, territory="os"):
+    from plugin_account_intake import require_account_owner
+    from player_sources import MODULES, SOURCES, REFERENCE_KINDS, digits
+
+    lease = _current.get()
+    if (
+        not has_player_lease()
+        or lease.module not in MODULES.values()
+        or type(kind) is not str
+        or kind not in REFERENCE_KINDS
+        or type(territory) is not str
+        or territory not in SOURCES
+        or not digits(account_id)
+        or type(value) is not str
+        or not 0 < len(value) <= 4096
+    ):
+        raise MissingPlayerAuthority()
+    require_account_owner(lease.adapter, lease.actor)
+    source = SOURCES[territory]
+    reference = await _exchange(
+        lease,
+        source,
+        {
+            "player_reference": source,
+            "kind": kind,
+            "account_id": account_id,
+            "credential_sha256": hashlib.sha256(value.encode("utf8")).hexdigest(),
+        },
+    )
+    require_account_owner(lease.adapter, lease.actor)
+    return reference
+
+
 def session_owner(lease):
     import plugin_bindings
     from plugin_record_tasks import record_owner
@@ -161,21 +205,39 @@ def session_owner(lease):
 
 
 async def request_role_session(role, region, digest, deadline_ns):
-    from player_sources import FORM_MODULE, FORM_SOURCE, role_session_target
+    from player_sources import role_session_target
+
+    if not role_session_target(role, region):
+        raise MissingPlayerAuthority()
+    return await _owner_form("role_session", role, region, digest, deadline_ns, {})
+
+
+async def request_owner_form(resource, role, region, digest, deadline_ns):
+    from player_sources import OWNER_FORMS, role_session_target
+
+    spec = OWNER_FORMS.get(resource)
+    if spec is None or (spec.role_scoped and not role_session_target(role, region)):
+        raise MissingPlayerAuthority()
+    if not spec.role_scoped and (role is not None or region is not None):
+        raise MissingPlayerAuthority()
+    return await _owner_form(
+        "owner_form", role, region, digest, deadline_ns, {"resource": resource}
+    )
+
+
+async def _owner_form(operation, role, region, digest, deadline_ns, fields):
+    from player_sources import FORM_MODULE, FORM_SOURCE
 
     lease = _current.get()
     session_owner(lease)
-    if (
-        lease.module != FORM_MODULE
-        or not role_session_target(role, region)
-        or not re.fullmatch(r"[0-9a-f]{64}", digest)
-    ):
+    if lease.module != FORM_MODULE or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise MissingPlayerAuthority()
     result = await _exchange(
         lease,
         FORM_SOURCE,
         {
-            "role_session": FORM_SOURCE,
+            operation: FORM_SOURCE,
+            **fields,
             "role_id": role,
             "region": region,
             "credential_sha256": digest,
@@ -188,7 +250,7 @@ async def request_role_session(role, region, digest, deadline_ns):
 
 async def _exchange(lease, source, frame):
     async with lease.io_lock:
-        if "role_session" in frame:
+        if "role_session" in frame or "owner_form" in frame:
             session_owner(lease)
         elif not has_player_lease():
             raise MissingPlayerAuthority()
@@ -196,7 +258,7 @@ async def _exchange(lease, source, frame):
 
 
 async def _locked_exchange(lease, source, frame):
-    form = "player_form" in frame or "role_session" in frame
+    form = bool(frame.keys() & {"player_form", "role_session", "owner_form"})
     lease.sequence += 1
     lease.write({**frame, "invocation": lease.nonce, "seq": lease.sequence})
     # On host cancellation the exchange closes this process. If only the local
@@ -226,6 +288,17 @@ async def _locked_exchange(lease, source, frame):
             if reply["error"] == "player_read_unavailable":
                 raise MissingPlayerAuthority()
             raise PlayerReadFailed()
+        if "player_reference" in frame:
+            from player_sources import issued_reference
+
+            if set(reply) != {
+                "source",
+                "invocation",
+                "seq",
+                "reference",
+            } or not issued_reference(frame["kind"], reply["reference"]):
+                raise PlayerReadFailed()
+            return reply["reference"]
         keys = {"source", "invocation", "seq", "body"}
         if form:
             mime = reply.get("mime")

@@ -568,20 +568,38 @@ class BaseMysApi:
         row = await users.select_data_by_uid(account.uid, game)
         if not matches(row) or not row.mys_id:
             return -51
+        application_sha256 = None
         if header:
-            # The host's delivery contract binds the query and publisher-issued
-            # Cookie/proof. It cannot attest additional caller header fields.
-            raise Unsupported("the player source cannot deliver caller-supplied headers")
+            proof = header.get("DS")
+            if (not is_os or type(proof) is not _IssuerProofIntent
+                    or not proof.current() or header.get("Cookie") != row.cookie):
+                raise Unsupported("the player source cannot deliver caller-supplied headers")
+            application = {
+                name: value for name, value in header.items() if name not in ("DS", "Cookie")
+            }
+            if (not row.device_id or not row.fp or application.get("x-rpc-device_id") != row.device_id
+                    or application.get("x-rpc-device_fp") != row.fp
+                    or not all(type(k) is str and type(v) is str for k, v in application.items())
+                    or len({key.lower() for key in application}) != len(application)):
+                raise Unsupported("the player source requires the enrolled device")
+            # Only compare the request with the host's independently authorized
+            # header profile. No caller-supplied headers go onto the wire.
+            encoded = json.dumps(
+                ["ds", sorted((k.lower(), v) for k, v in application.items())],
+                ensure_ascii=True, separators=(",", ":"),
+            ).encode("ascii")
+            application_sha256 = hashlib.sha256(encoded).hexdigest()
         if enrolled_record and (
             row.device_info or row.device_id != self.get_overseas_device_id(row.mys_id)
             or row.fp != self.get_overseas_device_fp(row.mys_id)
         ):
             raise Unsupported("role record requires the enrolled overseas device profile")
-        raw = await read_account(url, params, row.mys_id, account.cookie)
+        context = {} if application_sha256 is None else {"application_sha256": application_sha256}
+        raw = await read_account(url, params, row.mys_id, account.cookie, **context)
         after = await users.select_data_by_uid(account.uid, game)
         if not authorized() or not matches(after) or after.mys_id != row.mys_id:
             return -51
-        if enrolled_record and (
+        if (enrolled_record or application_sha256 is not None) and (
             after.device_info != row.device_info or after.device_id != row.device_id or after.fp != row.fp
         ):
             return -51
@@ -992,9 +1010,8 @@ def install_mys(package):
     signing.random_hex, signing.random_text, signing.md5 = random_hex, random_text, md5
     # Package modules import these eagerly, even for tasks that never sign.
     # Only a complete, owner-bound request can receive host authorization.
-    signing.get_ds_token = signing.get_web_ds_token = signing.generate_os_ds = (
-        _unbound_signature
-    )
+    signing.get_ds_token = signing.get_web_ds_token = _unbound_signature
+    signing.generate_os_ds = _overseas_proof_intent
     legacy = package("gsuid_core.utils.api.mys_api")
     from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
 
@@ -1008,3 +1025,40 @@ def install_mys(package):
 
 def _unbound_signature(*args, **kwargs):
     raise NotImplementedError("standalone account signatures require a trusted issuer")
+
+
+class _IssuerProofIntent:
+    """Copyable intent used only to request a proof on an authorized full GET."""
+
+    __slots__ = ("owner",)
+
+    def __init__(self, owner):
+        self.owner = owner
+
+    def current(self):
+        from player_http import has_player_lease
+
+        return (self.owner is plugin_bindings._current.get() and self.owner.active
+                and self.owner.account_records and _owns_task(self.owner) and has_player_lease())
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __str__(self):
+        from port_errors import Unsupported
+
+        raise Unsupported("standalone account signatures require a trusted issuer")
+
+    def __reduce__(self):
+        from port_errors import Unsupported
+
+        raise Unsupported("standalone account signatures require a trusted issuer")
+
+
+def _overseas_proof_intent():
+    owner = plugin_bindings._current.get()
+    if owner is not None:
+        intent = _IssuerProofIntent(owner)
+        if intent.current():
+            return intent
+    return _unbound_signature()

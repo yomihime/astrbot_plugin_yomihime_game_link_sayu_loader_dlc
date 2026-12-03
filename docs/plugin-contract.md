@@ -1,5 +1,22 @@
 # Sayu 插件契约基线
 
+## 候选 50 的账号对照
+
+DLC 归档 SHA-256 为 `75ca29f23a1dd4afe0e1750b2d5aaf8c8c7f8a83e72fbff04b6bc53f0626fe92`，配套本地 Core 提交为 `82bd28ae710e01d27517fb52e36fe4d456a49006`。它包含角色表单提交 `4df13e7` 和独立开发的授权引用改动 `3d255a1`。SDK 为 `0.1.0a25.dev50`。三个上游源码提交和 GsCore 对照版本沿用下表及 `profiles/lock.json`。
+
+| 入口 | 两端对照的观察点 |
+| --- | --- |
+| 鸣潮 `ww体力` | 先从空库走原版录入。回环发行方在首次刷新返回过期码 10903。核对每笔已获准的表单、原 handler 签发次数、同一账号行的更新、体力落库、关闭并重开 worker 后的读取，以及宿主交还的图片内容。[过期与重开对照](../scripts/waves_stamina_expiry_contract.py) |
+| 原神、星铁的海外 `core添加` 和 `当前状态` | 两个游戏各从 ticket、stoken 两种测试输入开始。对照原生方法的完整成功返回、角色卡 GET、插件实际写入的一行及另一个用户的空库。随后从保存的会话查询，按原版正文核对文字。设备比对发生在受控游戏服务收到请求前。[整包入口](../scripts/mys_reference_contract.py) · [原生交换方法](../scripts/mys_reference_oracle.py) |
+
+宿主独立核对主体、适配器、账号、来源、用途和授权有效期。鸣潮四条固定表单各自声明路径、头和参数。插件用一次调用提交预期材料摘要，宿主从已授权的来源构造实际请求。星铁海外便笺还提交设备和应用字段的摘要。插件给出的任意头都不能直接成为宿主出站头。
+
+米系测试的发行方同时扮演角色服务和凭据签发方。原生方法对它发起交换请求；此版宿主从已签发授权中解析同一发行方认可的私有引用。引用只在该受控服务生效。该对照覆盖固定成功响应的完整字段、落库及之后的读取。即时交换的网络副作用、业务失败码、轮换、多令牌响应与境内交换仍需另验。星铁整条已授权查询能消费用途受限的证明意图；公开 `generate_os_ds()` 的独立字符串、序列化和相应插件调用仍有差异。
+
+在上述冻结组合上，鸣潮首次查询发出五笔请求，其中一次续期。重开后发出四笔请求，原行仍为体力 47。两次私有图片均为 1150×850。给原生和 worker 相同字体环境后，编码前画布及解码后 977,500 个像素相同。使用日常 Windows 字体库的原生对照在数字和拉丁字母的边缘有差异。原神与星铁共四种输入通过成功路径对照，原神树脂为 174/200，星铁开拓力为 185/300。另一位用户、错误账号以及已撤销授权均未向游戏服务发送请求。
+
+同一 DLC 另在隔离资料中完成三个整包的发现和启停钩子对照。两端各自成功导入星铁 23/23、原神 39/42、鸣潮 33/33 个模块。回环验收包含冻结 worker 的文本、图片以及模块停用后再次加载。下文所列官方 Core 的 WebChat 收件属于先前部署的候选 49。
+
 ## 私聊角色会话与凭据写回
 
 鸣潮 3.8.1 原版 `ww添加` 从空用户库查询两个游戏的角色列表，然后为返回的鸣潮角色申请一次会话。候选 49 在带独立签发授权的本地 Core 上跑通此调用。受控发行端核对了七个请求头和角色、区服两个表单字段。首次调用写入一行，再次调用轮换同一行的派生值。另一位用户没有发出请求；拒绝提供材料和发出请求后取消均保留原行。取消后没有自动重发，下一条绑定命令可以运行。[原包验收脚本](../scripts/waves_credential_renewal_contract.py)
@@ -144,9 +161,9 @@
 | 原版插件 | 入口 | 实际调用与核对范围 |
 | --- | --- | --- |
 | StarRailUID 0.2.0 | 绑定与解绑（同一回调） | `send_link_uid_msg` 调用 `GsBind.insert_uid`、`delete_uid`，按事件提供用户、适配器、群及游戏。重复绑定和两个发送者的结果已作双端对照。 [固定源码](https://github.com/baiqwerdvd/StarRailUID/blob/739a80a26b7a137b6b7b7d45435c769822de06d0/StarRailUID/starrailuid_user/__init__.py#L47) |
-| StarRailUID 0.2.0 | 已绑定账号的状态查询 | 先从 `GsBind.get_uid_list_by_game` 读取当前账号，再用 `GsUser.get_user_cookie_by_uid` 取凭据。读取绑定已核对；合成会话的完整状态查询仍在受信请求证明处停止。 [固定源码](https://github.com/baiqwerdvd/StarRailUID/blob/739a80a26b7a137b6b7b7d45435c769822de06d0/StarRailUID/starrailuid_stamina/draw_stamina_card.py#L111) |
+| StarRailUID 0.2.0 | 已绑定账号的状态查询 | 先从 `GsBind.get_uid_list_by_game` 读取当前账号，再用 `GsUser.get_user_cookie_by_uid` 取凭据。候选 50 对照海外便笺的受控发行方、已登记设备及完整正文。境内请求使用不同的设备证明。[固定源码](https://github.com/baiqwerdvd/StarRailUID/blob/739a80a26b7a137b6b7b7d45435c769822de06d0/StarRailUID/starrailuid_stamina/draw_stamina_card.py#L111) |
 | GenshinUID 6.4.0 | UID 管理 | `send_link_uid_msg` 使用原生的绑定、切换和删除接口。当前用户的重复、解绑和持久化均在冻结 worker 的真实回调中核对。 [固定源码](https://github.com/KimigaiiWuyi/GenshinUID/blob/319b13465a60f96a2db2d5d569ca6a15128a9f2f/GenshinUID/genshinuid_user/__init__.py#L44) |
-| GenshinUID 6.4.0 | 树脂查询 | 原包从绑定行取 UID 列表。测试向两端提供相同的个人记录与受控角色响应，原生有树脂结果，Loader 的签发边界明确拒绝。 [固定源码](https://github.com/KimigaiiWuyi/GenshinUID/blob/319b13465a60f96a2db2d5d569ca6a15128a9f2f/GenshinUID/genshinuid_resin/draw_resin_card.py#L101) |
+| GenshinUID 6.4.0 | 树脂查询 | 原包从绑定行取 UID 列表。海外受控角色服务已对照原版查询返回；境内请求和其他设备配置的授权单列验证。[固定源码](https://github.com/KimigaiiWuyi/GenshinUID/blob/319b13465a60f96a2db2d5d569ca6a15128a9f2f/GenshinUID/genshinuid_resin/draw_resin_card.py#L101) |
 | XutheringWavesUID 3.8.1 | 会话录入及刷新 | `add_cookie` 根据外部角色列表调用 `WavesUser` 的查找、插入或更新，并更新 `WavesBind`。同一文件的刷新路径调用 `WavesUser.select_data_list`。外部角色服务在账号契约测试中使用受控响应，两种游戏角色和两个独立用户的实际 SQLite 行均可检查。 [固定源码](https://github.com/Loping151/XutheringWavesUID/blob/7248f8cda8aa3164aca560e145e306a829e3c49d/XutheringWavesUID/wutheringwaves_user/deal.py#L161) |
 | XutheringWavesUID 3.8.1 | 凭据删除 | 原包调用 `WavesUser.delete_cookie`，传入 UID、发送者、适配器及游戏 ID。返回正文和删除后数据库均纳入账号对照。 [固定源码](https://github.com/Loping151/XutheringWavesUID/blob/7248f8cda8aa3164aca560e145e306a829e3c49d/XutheringWavesUID/wutheringwaves_user/deal.py#L252) |
 

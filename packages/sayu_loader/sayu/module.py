@@ -290,7 +290,7 @@ class Module:
                         await process.stdin.drain()
                         while True:
                             reply = await read_frame(process)
-                            if reply.keys() & {"player_get", "player_form", "role_session"}:
+                            if reply.keys() & {"player_get", "player_form", "role_session", "owner_form", "player_reference"}:
                                 if player is None:
                                     raise ValueError("player read outside authorized account invocation")
                                 answer = await player.reply(reply)
