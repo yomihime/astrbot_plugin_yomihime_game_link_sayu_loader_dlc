@@ -322,6 +322,10 @@ async def check(args, root, scenario=None):
             scenario.external_peer(policy) if hasattr(scenario,"external_peer")
             else player_peer(policy, reply=game_response, material=material)
         )
+        # Every configured source still goes through Core's own issuer validation.
+        approved_peers = getattr(scenario, "approved_peers", (peer,))
+        peers_by_source = {p.config.policy.source_id: p for p in approved_peers}
+        assert len(peers_by_source) == len(approved_peers)
         transport = AioHttpTransport()
         stack.push_async_callback(transport.close)
         key = secrets.token_bytes(32)
@@ -344,8 +348,8 @@ async def check(args, root, scenario=None):
             pump_interval=3600,
             cleanup_timeout=10,
             managed_module_owners={owner},
-            player_issuers=(peer.config,),
-            player_read_policies=(policy,),
+            player_issuers=tuple(p.config for p in approved_peers),
+            player_read_policies=tuple(p.config.policy for p in approved_peers),
         )
         await core.start()
         stack.push_async_callback(core.close, timeout=15)
@@ -385,17 +389,19 @@ async def check(args, root, scenario=None):
             )
             return outcome.result
 
-        async def login():
-            assert (await command("fixture-begin")).status.value == "success"
+        async def login(source_id=None):
+            selected = peers_by_source[source_id] if source_id is not None else peer
+            begin = "fixture-begin" if source_id is None else "fixture-begin " + source_id
+            assert (await command(begin)).status.value == "success"
             if hasattr(scenario, "confirm"):
-                state.code = scenario.confirm(peer,state.session)
+                state.code = scenario.confirm(selected,state.session)
             else:
-                state.code = peer.confirm(
+                state.code = selected.confirm(
                     state.session, ACCOUNT, cookie.encode(), role=UID, region=region
                 )
             assert (await command("fixture-confirm")).status.value == "success"
 
-        await login()
+        await login(getattr(scenario, "initial_login_source", None))
         if getattr(scenario, "check_restart", None):
             return await scenario.check_restart(command, enable, login, binding, digest)
         if scenario is not None:

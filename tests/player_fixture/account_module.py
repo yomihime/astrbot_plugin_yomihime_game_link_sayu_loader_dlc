@@ -30,6 +30,11 @@ class Factory:
                         )
                         if text == "fixture-begin":
                             state.session = await services.accounts.begin_login(context)
+                        elif text.startswith("fixture-begin "):
+                            source_id = text.removeprefix("fixture-begin ")
+                            state.session = await services.accounts.begin_login(
+                                context, source_id=source_id
+                            )
                         elif text == "fixture-confirm":
                             await services.accounts.confirm_player_login(
                                 context, state.session, state.code
