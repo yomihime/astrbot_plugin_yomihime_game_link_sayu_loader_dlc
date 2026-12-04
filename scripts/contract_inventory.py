@@ -171,6 +171,9 @@ def proof_index():
             "utils.database.write_gate.WriteGateTimeout",
         ],
         "stored_user_contract": [
+            "utils.database.base_models.User.get_user_attr_by_uid",
+            "utils.database.base_models.User.get_user_cookie_by_uid",
+            "utils.database.base_models.User.get_user_stoken_by_uid",
             "utils.database.base_models.User.get_user_attr",
             "utils.database.base_models.User.get_user_attr_by_user_id",
             "utils.database.base_models.User.get_user_cookie_by_user_id",

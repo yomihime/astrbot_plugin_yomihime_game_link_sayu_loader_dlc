@@ -90,6 +90,7 @@ async def observe(side, phase, worker):
                     user_id=actor,
                     bot_id=adapter,
                     uid=uid,
+                    sr_uid="102" if name == "first" else None,
                     cookie="fixture-cookie-" + name,
                     stoken="fixture-session-" + name,
                 )
@@ -115,6 +116,30 @@ async def observe(side, phase, worker):
     with owner("actor", "x"):
         assert await GsUser.cookie_validate("101", "gs") is False
         seen["expired_first_still_selected"] = True
+        # The same role number belongs to different rows in the two games.
+        for game, role in ((None, "second"), ("gs", "second"), ("sr", "first")):
+            row = await GsUser.select_data_by_uid("102", game)
+            assert row.uid == ("101" if game == "sr" else "102")
+            assert await GsUser.get_user_attr_by_uid("102", "bot_id", game) == "x"
+            cookie = await GsUser.get_user_cookie_by_uid("102", game)
+            session = await GsUser.get_user_stoken_by_uid("102", game)
+            assert (cookie, session) == (
+                "fixture-cookie-" + role,
+                "fixture-session-" + role,
+            )
+        for method in (
+            GsUser.select_data_by_uid,
+            GsUser.get_user_cookie_by_uid,
+            GsUser.get_user_stoken_by_uid,
+        ):
+            assert await method("missing-role", "sr") is None
+        assert (
+            await GsUser.get_user_attr_by_uid(
+                "missing-role", "fixture_missing_column", "sr"
+            )
+            is None
+        )
+        seen["game_scoped_role_selection"] = True
         if phase == "reopen":
             await GsUser.update_data_by_uid_without_bot_id(
                 "101", "gs", cookie="", stoken=None
