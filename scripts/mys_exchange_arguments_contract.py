@@ -1,0 +1,204 @@
+"""Compare account method arguments through a frozen worker and loopback issuer."""
+
+import argparse
+import asyncio
+from dataclasses import replace
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mys_live_exchange_contract import Scenario as LiveExchange
+from mys_package_session_fixture import ACCOUNT
+from mys_reference_oracle import COOKIE, COOKIE_CN, TICKET, TICKET_CN, fingerprint
+from player_delivery_contract import check, offline_worker
+
+
+class Arguments(LiveExchange):
+    def __init__(self, args, root):
+        super().__init__(args, root)
+        self.overseas = args.territory == "os"
+        if not self.overseas:
+            self.region = "cn_gf01" if self.game == "genshin" else "prod_gf_cn"
+        self.worker_script = __file__
+        self.native_calls = []
+
+    def test_plugin(self, generation):
+        source = generation / "fixture-arguments"
+        name = "GenshinUID" if self.game == "genshin" else "StarRailUID"
+        package = source / name
+        package.mkdir(parents=True, exist_ok=True)
+        fixture = (
+            Path(__file__).resolve().parents[1]
+            / "tests/player_fixture/exchange_arguments.py"
+        )
+        shutil.copyfile(fixture, package / "__init__.py")
+        return str(source)
+
+    def player_policy(self, owner):
+        policy = super().player_policy(owner)
+        if self.overseas:
+            return policy
+        return replace(
+            policy,
+            source_id="sayu_player_cn",
+            host="api-takumi-record.mihoyo.com",
+            path=self.path.replace("/game_record/", "/game_record/app/"),
+        )
+
+    def external_peer(self, policy):
+        from aiohttp import web
+        from tests.fixtures.player_delivery import player_peer
+        from tests.fixtures.player_exchange import LiveIssuer
+
+        self.live = LiveIssuer(self.desired_root / "issuer.sqlite", self.issue)
+
+        async def original(request):
+            path = request.path
+            if path in (TICKET_CN, TICKET):
+                assert request.method == "GET" and not request.cookies
+                assert dict(request.query) == {
+                    "login_ticket": self.ticket,
+                    "token_types": "3",
+                    "uid": ACCOUNT,
+                }
+                result = {"list": [{"name": "stoken", "token": self.session}]}
+            else:
+                assert dict(request.cookies) == {
+                    "stuid": ACCOUNT,
+                    "stoken": self.session_input,
+                }
+                if path == COOKIE_CN:
+                    assert request.method == "GET" and dict(request.query) == {
+                        "stoken": self.session_input,
+                        "uid": ACCOUNT,
+                    }
+                    result = {"uid": ACCOUNT, "cookie_token": self.cookie}
+                else:
+                    assert (
+                        path == COOKIE
+                        and request.method == "POST"
+                        and not request.query
+                    )
+                    assert await request.json() == {"dst_token_types": [1, 2, 4]}
+                    result = {"tokens": [{"token_type": 4, "token": self.cookie}]}
+            if path in (TICKET, COOKIE):
+                self.native_exchange.proofs.remove(request.headers["DS"])
+            self.native_calls.append(path)
+            return web.json_response({"retcode": 0, "data": result})
+
+        def configure(app, peer):
+            self.live.configure(app, peer)
+            for path in (TICKET, TICKET_CN, COOKIE_CN):
+                app.router.add_get(path, original)
+            app.router.add_post(COOKIE, original)
+
+        return player_peer(policy, configure_app=configure)
+
+    async def check_restart(self, command, enable, login, binding, digest):
+        from aiohttp import ClientSession, DummyCookieJar
+
+        native = self.native_exchange.project
+        zone = "os" if self.overseas else "cn"
+        ticket_zone = "os" if self.overseas else "auto"
+        async with ClientSession(
+            trust_env=False, cookie_jar=DummyCookieJar()
+        ) as client:
+
+            async def request(url, method, header, **kw):
+                assert url in (TICKET, TICKET_CN, COOKIE, COOKIE_CN)
+                async with client.request(
+                    method,
+                    self.peer.config.issuer + url,
+                    ssl=self.peer.config.tls,
+                    headers=header,
+                    params=kw.get("params"),
+                    json=kw.get("data"),
+                    allow_redirects=False,
+                ) as reply:
+                    assert reply.status == 200
+                    return await reply.json()
+
+            native._mys_request = request
+            session = await native.get_stoken_by_login_ticket(
+                self.ticket, ACCOUNT, **({"is_os": True} if self.overseas else {})
+            )
+            cookie = await native.get_cookie_token_by_stoken(
+                "",
+                ACCOUNT,
+                f"stuid={ACCOUNT};stoken={self.session_input}",
+                is_os=self.overseas,
+            )
+        assert self.native_calls == (
+            [TICKET, COOKIE] if self.overseas else [TICKET_CN, COOKIE_CN]
+        )
+        for case, territory, value, result in (
+            ("ticket", ticket_zone, self.ticket, session),
+            ("cookie", zone, self.session_input, cookie),
+        ):
+            reply = await command(
+                f"exchangefixture {case} {territory} {ACCOUNT} {value}"
+            )
+            assert reply.status.value == "success", (
+                case,
+                zone,
+                getattr(reply.error, "code", None),
+            )
+            assert [b.text for b in reply.document.ordered_blocks] == [
+                "projection " + fingerprint(result)
+            ]
+        assert [kind for kind, _ in self.issued] == ["session", "cookie"]
+        for who, case, region in (
+            ("alice", "extra", zone),
+            ("bob", "cookie", zone),
+            ("alice", "ticket", "auto" if self.overseas else "os"),
+        ):
+            value = self.ticket if case == "ticket" else self.session_input
+            reply = await command(
+                f"exchangefixture {case} {region} {ACCOUNT} {value}", who
+            )
+            assert reply.status.value == "error"
+        assert [kind for kind, _ in self.issued] == ["session", "cookie"]
+        return dict(
+            package=digest,
+            worker=binding[2],
+            territory=zone,
+            native_requests=self.native_calls,
+            live_exchanges=2,
+            equal_method_returns=2,
+            denied_without_extra_exchange=3,
+        )
+
+
+def main():
+    if sys.argv[1:2] == ["--worker-child"]:
+        return offline_worker(*sys.argv[2:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("core", "package", "native", "reference-source", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--core-commit", required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
+    parser.add_argument("--territory", choices=("cn", "os"), required=True)
+    args = parser.parse_args()
+    args.source, args.kind, args.native_python = (
+        "sayu_player_" + args.territory,
+        "session",
+        None,
+    )
+    head = subprocess.check_output(
+        ["git", "-C", str(args.core), "rev-parse", "HEAD"], text=True
+    ).strip()
+    assert head == args.core_commit
+    subprocess.run(["git", "-C", str(args.core), "diff", "--quiet", "HEAD"], check=True)
+    with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+        report = asyncio.run(check(args, Path(tmp), Arguments(args, Path(tmp))))
+    report["core_commit"] = head
+    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+
+
+if __name__ == "__main__":
+    main()

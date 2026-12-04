@@ -1,0 +1,175 @@
+import asyncio
+from contextlib import closing
+from contextvars import copy_context
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
+from plugin_bindings import GsBind, binding_scope
+
+
+class BindingFieldsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+
+        class Profile(GsBind):
+            path = Path(folder) / "bindings.sqlite3"
+
+        self.model = Profile
+        with closing(sqlite3.connect(Profile.path)) as db, db:
+            db.execute(
+                "CREATE TABLE bindings (user_id TEXT, bot_id TEXT, group_id TEXT, "
+                "uid TEXT, sr_uid TEXT, bb_uid TEXT, bbb_uid TEXT, zzz_uid TEXT, wd_uid TEXT, "
+                "PRIMARY KEY(user_id,bot_id))"
+            )
+            db.execute(
+                "INSERT INTO bindings (rowid,user_id,bot_id,group_id,uid) "
+                "VALUES(9,'a','bot','room','0001'),(10,'b','bot',NULL,'0002')"
+            )
+
+    async def test_full_insert_accepts_unassigned_id_only_for_owned_records(self):
+        model = self.model
+        data = {"user_id": "owner", "bot_id": "bot", "id": None, "group_id": None}
+        with binding_scope("owner", "bot", True, account_records=True):
+            for uid in ("0001", "0002"):
+                self.assertEqual(await model.full_insert_data(**data, uid=uid), 0)
+            for override in (
+                {"id": 40}, {"id": False}, {"user_id": "a"},
+                {"bot_id": "other"}, {"group_id": "unowned"},
+            ):
+                with self.subTest(override=override), self.assertRaises(NotImplementedError):
+                    await model.full_insert_data(**(data | override))
+            rows = await model.select_data_list("owner", "bot")
+            self.assertEqual([row.uid for row in rows], ["0001", "0002"])
+            self.assertGreater(rows[0].id, 10)
+            self.assertGreater(rows[1].id, rows[0].id)
+        with binding_scope("owner", "bot", True, uid_write=True):
+            with self.assertRaises(NotImplementedError):
+                await model.full_insert_data(**data)
+
+    async def test_private_fields_and_identity(self):
+        model = self.model
+        with binding_scope("a", "bot", True, account_records=True):
+            await model.update_data("a", "bot", mys_id="0008", uid="0003_0001")
+            for actor, bot in (("b", "bot"), ("a", "alt")):
+                with self.assertRaises(NotImplementedError):
+                    await model.update_data(actor, bot, mys_id="0007")
+                with self.assertRaises(NotImplementedError):
+                    await model.select_data(actor, bot)
+            for change in ({"id": 12}, {"rowid": "1"}, {"cookie": "sample"},
+                           {"group_id": "newroom", "mys_id": "0007"}):
+                with self.assertRaises(NotImplementedError):
+                    await model.update_data("a", "bot", **change)
+            with self.assertRaises(NotImplementedError):
+                await asyncio.create_task(model.update_data("a", "bot", mys_id=None))
+            context = copy_context()
+        with self.assertRaises(NotImplementedError):
+            await asyncio.create_task(model.select_data("a", "bot"), context=context)
+        for options in ({}, {"uid_write": True}, {"writable": True}):
+            with binding_scope("a", "bot", True, **options):
+                row = await model.select_data("a", "bot")
+                self.assertIsNone(row.mys_id)
+                self.assertEqual((row.id, row.uid, row.group_id), (9, "0003_0001", "room"))
+                for field in ("mys_id", "uid", "sr_uid"):
+                    with self.assertRaises(NotImplementedError):
+                        await model.update_data("a", "bot", **{field: None})
+        with binding_scope("a", "bot", False, account_records=True):
+            with self.assertRaises(NotImplementedError):
+                await model.update_data("a", "bot", uid=None)
+        with binding_scope("a", "bot", True, account_records=True):
+            self.assertEqual((await model.select_data("a")).mys_id, "0008")
+        with binding_scope("b", "bot", True, account_records=True):
+            row = await model.select_data("b")
+            self.assertEqual((row.id, row.uid, row.mys_id), (10, "0002", None))
+
+    async def test_failed_first_update_rolls_back_schema_and_data(self):
+        with closing(sqlite3.connect(self.model.path)) as db, db:
+            db.execute("CREATE TRIGGER reject_migration BEFORE UPDATE ON bindings "
+                       "BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END")
+        with binding_scope("a", "bot", True, account_records=True):
+            with self.assertRaises(sqlite3.IntegrityError):
+                await self.model.update_data("a", "bot", mys_id="0004", uid="0003")
+        with closing(sqlite3.connect(self.model.path)) as db:
+            self.assertNotIn("mys_id", [r[1] for r in db.execute("PRAGMA table_info(bindings)")])
+            self.assertEqual(db.execute("SELECT rowid,uid FROM bindings ORDER BY rowid").fetchall(),
+                             [(9, "0001"), (10, "0002")])
+
+    async def test_uid_only_missing_group_ack_and_invalid_game(self):
+        with binding_scope("absent", "bot", True, uid_write=True):
+            self.assertEqual(await self.model.update_data("absent", "bot", group_id=""), 0)
+            self.assertIsNone(await self.model.get_uid_by_game("absent", "bot", "account"))
+            with self.assertRaises(NotImplementedError):
+                await self.model.update_data("absent", "bot", group_id="room")
+            with self.assertRaises(NotImplementedError):
+                await self.model.update_data("other", "bot", group_id="")
+            self.assertIsNone(await self.model.select_data("absent", "bot"))
+        with binding_scope("a", "bot", True, uid_write=True):
+            with self.assertRaises(NotImplementedError):
+                await self.model.update_data("a", "bot", group_id="")
+            with self.assertRaises(ValueError):
+                await self.model.get_uid_by_game("a", "bot", "account")
+            with self.assertRaises(ValueError):
+                await self.model.insert_uid("a", "bot", "123", game_name="insert")
+
+    async def test_non_string_legacy_uid_has_no_list(self):
+        with closing(sqlite3.connect(self.model.path)) as db, db:
+            db.execute("UPDATE bindings SET uid=? WHERE user_id='a'", (b"invalid",))
+        with binding_scope("a", "bot", True, uid_write=True):
+            self.assertIsNone(await self.model.get_uid_list_by_game("a", "bot"))
+            self.assertEqual(await self.model.switch_uid_by_game("a", "bot"), -1)
+            self.assertEqual(await self.model.insert_uid("a", "bot", "002"), 0)
+            self.assertEqual(await self.model.get_uid_by_game("a", "bot"), "002")
+
+    async def test_multirow_native_ids_survive_legacy_inserts(self):
+        model = self.model
+        with binding_scope("a", "bot", True, account_records=True):
+            await model.full_insert_data(user_id="a", bot_id="bot", uid="0300")
+            self.assertEqual([r.id for r in await model.select_data_list("a")], [9, 11])
+            for scope in ({"uid": "0300"}, {"user_id": "a"}, {"user_id": "b", "bot_id": "bot"}):
+                with self.assertRaises(NotImplementedError):
+                    await model.data_exist(**scope)
+            with self.assertRaises(NotImplementedError):
+                await model.full_insert_data(user_id="b", bot_id="bot", uid="0500")
+            with self.assertRaises(NotImplementedError):
+                await model.full_insert_data(user_id="a", bot_id="bot", id=40)
+        # The downgraded writer names legacy columns and allocates an implicit rowid.
+        with closing(sqlite3.connect(model.path)) as db, db:
+            db.execute("INSERT INTO bindings (user_id,bot_id,uid) VALUES ('c','bot','0400')")
+            self.assertEqual(db.execute("SELECT rowid FROM bindings WHERE user_id='c'").fetchone(), (12,))
+            db.execute("UPDATE bindings SET uid='0200' WHERE user_id='a' AND bot_id='bot'")
+            db.execute("CREATE TRIGGER fail_extra BEFORE UPDATE ON binding_extra "
+                       "BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END")
+        with binding_scope("a", "bot", True, account_records=True):
+            with self.assertRaises(sqlite3.IntegrityError):
+                await model.insert_data("a", "bot", uid="0300", sr_uid="1000")
+            rows = await model.select_data_list("a", "bot")
+            self.assertEqual([(r.id,r.uid,r.sr_uid) for r in rows], [(9,"0200",None),(11,"0300",None)])
+        with binding_scope("a", "bot", True, uid_write=True):
+            for fn in (model.insert_data, model.full_insert_data, model.delete_data):
+                with self.assertRaises(NotImplementedError):
+                    await fn(user_id="a", bot_id="bot", uid="0200")
+            with self.assertRaises(NotImplementedError):
+                await model.select_rows(user_id="a", bot_id="bot")
+
+    async def test_concurrent_binding_inserts_use_one_id_sequence(self):
+        async def insert(index):
+            actor = "a" if index % 2 else "new-owner"
+            with binding_scope(actor, "bot", True, account_records=True):
+                return await self.model.full_insert_data(user_id=actor, bot_id="bot", uid=str(index))
+
+        await asyncio.gather(*(asyncio.to_thread(asyncio.run, insert(i)) for i in range(6)))
+        with closing(sqlite3.connect(self.model.path)) as db:
+            rows = db.execute(
+                "SELECT rowid,user_id,uid FROM bindings UNION ALL "
+                "SELECT id,user_id,uid FROM binding_extra ORDER BY 1"
+            ).fetchall()
+        self.assertEqual([r[0] for r in rows], list(range(9, 17)))
+        self.assertEqual({(r[1], r[2]) for r in rows[2:]},
+                         {("a" if i % 2 else "new-owner", str(i)) for i in range(6)})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,247 @@
+"""The host must fence indeterminate issuance even when the plugin retries."""
+
+import asyncio
+import secrets
+import time
+import unittest
+from dataclasses import dataclass
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from test_module_worker_recovery import adapter
+
+
+@dataclass(frozen=True)
+class ExchangeResult:
+    code: int
+    reference: str | None
+
+
+@dataclass(frozen=True)
+class ReferenceField:
+    purpose: str
+    version: int
+    reference: str
+
+
+@dataclass(frozen=True)
+class FieldsResult:
+    code: int
+    fields: tuple = ()
+    account_alias: str | None = None
+
+
+class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        loader = adapter(None)
+        self.sdk = loader.ygl
+        loader.ygl.PlayerReadExpectation = SimpleNamespace
+        loader.ygl.HttpRequest = lambda source, path, method: SimpleNamespace(
+            source_id=source, path=path, method=method
+        )
+        self.fetch = AsyncMock()
+        self.nonce = secrets.token_hex(16)
+        self.reader = loader.PlayerReads(
+            "sayuww", self.nonce, SimpleNamespace(fetch_player=self.fetch)
+        )
+        self.frame = {
+            "role_session": "sayu_waves_roles",
+            "role_id": str(secrets.randbelow(100_000_000)),
+            "region": secrets.token_hex(16),
+            "credential_sha256": secrets.token_hex(32),
+            "invocation": self.nonce,
+            "seq": 1,
+            "deadline_ns": time.monotonic_ns() + 10**10,
+        }
+
+    async def test_cancel_after_dispatch_fences_native_retry(self):
+        started = asyncio.Event()
+
+        async def block(request, *, expected):
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.path, "/aki/roleBox/requestToken")
+            self.assertIsNone(expected.account_id)
+            self.assertEqual(expected.role_id, self.frame["role_id"])
+            self.assertEqual(expected.region, self.frame["region"])
+            started.set()
+            await asyncio.Future()
+
+        self.fetch.side_effect = block
+        first = asyncio.create_task(self.reader.reply(self.frame))
+        await asyncio.wait_for(started.wait(), 2)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        second = await self.reader.reply({**self.frame, "seq": 2})
+        self.assertEqual(second["error"], "upstream_error")
+        self.fetch.assert_awaited_once()
+
+    async def test_expired_before_dispatch_preserves_later_request(self):
+        self.assertEqual(
+            (await self.reader.reply({**self.frame, "deadline_ns": 1}))["error"],
+            "timeout",
+        )
+        self.fetch.assert_not_called()
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            final_url="https://api.kurobbs.com/aki/roleBox/requestToken",
+            body=b'{"code":405,"data":{}}',
+        )
+        for seq in (2, 3):
+            self.assertIn("body", await self.reader.reply({**self.frame, "seq": seq}))
+        self.assertEqual(self.fetch.await_count, 2)
+
+    async def test_account_resource_rejects_role_before_dispatch(self):
+        frame = dict(self.frame)
+        frame["owner_form"] = frame.pop("role_session")
+        frame["resource"] = "session_status"
+        with self.assertRaises(ValueError):
+            await self.reader.reply(frame)
+        self.fetch.assert_not_called()
+        path = "/user/login/log"
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            body=b'{"code":0}',
+            final_url="https://api.kurobbs.com" + path,
+        )
+        await self.reader.reply({**frame, "role_id": None, "region": None})
+        request = self.fetch.await_args.args[0]
+        self.assertEqual((request.method, request.path), ("POST", path))
+        self.assertIsNone(self.fetch.await_args.kwargs["expected"].role_id)
+
+    async def test_reference_is_limited_to_issuer_purpose_and_module(self):
+        self.sdk.PlayerExchangeResult = ExchangeResult
+        token = secrets.token_hex(32)
+        frame = {
+            "player_reference": "sayu_player_os",
+            "kind": "cookie",
+            "account_id": "1",
+            "credential_sha256": self.frame["credential_sha256"],
+            "invocation": self.nonce,
+            "seq": 1,
+        }
+        with self.assertRaises(ValueError):
+            await self.reader.reply(frame)
+        self.reader.module = "sayugs"
+        legacy = self.reader.http.resolve_player_reference = AsyncMock()
+        self.assertEqual(
+            (await self.reader.reply(frame))["error"], "player_read_unavailable"
+        )
+        legacy.assert_not_called()
+        self.reader.http.exchange_player_reference = exchange = AsyncMock(
+            return_value=ExchangeResult(0, "ygls1_" + token)
+        )
+        self.assertEqual(
+            (await self.reader.reply({**frame, "seq": 2}))["error"], "player_exchange_unknown"
+        )
+        exchange.return_value = ExchangeResult(0, "yglc1_" + token)
+        self.assertEqual(
+            (await self.reader.reply({**frame, "seq": 3}))["reference"],
+            exchange.return_value.reference,
+        )
+        exchange.assert_awaited_with(
+            "sayu_player_os",
+            kind="cookie",
+            account_id="1",
+            input_sha256=frame["credential_sha256"],
+        )
+        exchange.return_value = ExchangeResult(-100, None)
+        reply = await self.reader.reply({**frame, "seq": 4})
+        self.assertEqual((reply["code"], reply["reference"]), (-100, None))
+        for seq, invalid in enumerate((ExchangeResult(True, None), ExchangeResult(-100, "extra")), 5):
+            exchange.return_value = invalid
+            reply = await self.reader.reply({**frame, "seq": seq})
+            self.assertEqual(reply["error"], "player_exchange_unknown")
+        unknown = self.sdk.SourceHttpError()
+        unknown.code = "outcome_unknown"
+        exchange.side_effect = unknown
+        calls = exchange.await_count
+        reply = await self.reader.reply({**frame, "seq": 7})
+        self.assertEqual(reply["error"], "player_exchange_unknown")
+        self.assertEqual(exchange.await_count, calls + 1)
+        legacy.assert_not_called()
+
+    async def test_complete_scoped_fields_or_a_single_explicit_error(self):
+        self.sdk.PlayerExchangeFieldsResult = FieldsResult
+        self.sdk.PlayerReferenceField = ReferenceField
+        self.reader.module = "sayugs"
+        scalar = self.reader.http.exchange_player_reference = AsyncMock()
+        frame = {
+            "player_reference": "sayu_player_os",
+            "projection": "account_tokens",
+            "kind": "cookie",
+            "account_id": "1",
+            "credential_sha256": self.frame["credential_sha256"],
+            "invocation": self.nonce,
+            "seq": 1,
+        }
+        self.assertEqual((await self.reader.reply(frame))["error"], "player_read_unavailable")
+        exchange = self.reader.http.exchange_player_fields = AsyncMock()
+        cookie = ReferenceField("cookie", 2, "v2_yglc1_" + secrets.token_hex(32))
+        session = ReferenceField("session", 1, "ygls1_" + secrets.token_hex(32))
+        login = ReferenceField("login", 2, "v2_ygll1_" + secrets.token_hex(32))
+        valid = FieldsResult(0, (cookie, session, login), "fixture-alias")
+        exchange.return_value = valid
+        reply = await self.reader.reply({**frame, "seq": 2})
+        self.assertEqual(reply["fields"], {
+            "cookie_token": cookie.reference, "session": session.reference,
+            "ltoken": login.reference, "mid": valid.account_alias,
+        })
+        exchange.return_value = FieldsResult(-100)
+        reply = await self.reader.reply({**frame, "seq": 3})
+        self.assertEqual((reply["code"], reply["fields"]), (-100, None))
+        for seq, invalid in enumerate((
+            FieldsResult(0, (session,)), FieldsResult(0, (cookie, cookie)),
+            FieldsResult(0, (ReferenceField("cookie", 1, cookie.reference),)),
+            FieldsResult(0, (ReferenceField("cookie", 1, session.reference),)),
+            FieldsResult(0, (cookie,), "extra=value"), FieldsResult(-100, (cookie,)),
+            ExchangeResult(0, cookie.reference),
+        ), 4):
+            exchange.return_value = invalid
+            self.assertEqual(
+                (await self.reader.reply({**frame, "seq": seq}))["error"], "player_exchange_unknown"
+            )
+        calls = exchange.await_count
+        for override in ({"player_reference": "sayu_player_cn"}, {"kind": "session"}):
+            with self.assertRaises(ValueError):
+                await self.reader.reply({**frame, "seq": self.reader.sequence + 1, **override})
+        self.assertEqual(exchange.await_count, calls)
+        scalar.assert_not_awaited()
+
+    async def test_device_comparison_is_never_dropped_on_an_older_host(self):
+        self.reader.module = "sayusr"
+        frame = {
+            "player_get": "sayu_sr_note_os",
+            "role_id": self.frame["role_id"],
+            "account_id": "1",
+            "region": "prod_official_asia",
+            "invocation": self.nonce,
+            "seq": 1,
+            "credential_sha256": self.frame["credential_sha256"],
+            "application_sha256": secrets.token_hex(32),
+        }
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200,
+            headers={"Content-Type": "application/json"},
+            final_url="https://bbs-api-os.hoyolab.com/game_record/hkrpg/api/note",
+            body=b"{}",
+        )
+        response = await self.reader.reply(frame)
+        self.assertIn("body", response)
+        self.assertEqual(
+            self.fetch.await_args.kwargs["expected"].application_sha256,
+            frame["application_sha256"],
+        )
+        self.reader.http.fetch_player = AsyncMock()
+
+        def legacy(account_id, role_id, region, credential_sha256):
+            raise AssertionError("issuer comparison was discarded")
+
+        self.sdk.PlayerReadExpectation = legacy
+        self.assertEqual(
+            (await self.reader.reply({**frame, "seq": 2}))["error"],
+            "player_read_unavailable",
+        )
+        self.reader.http.fetch_player.assert_not_called()

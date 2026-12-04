@@ -1,0 +1,185 @@
+"""Pinned publisher routes and the owner claims each operation requires."""
+
+import re
+from dataclasses import dataclass
+
+
+MAX_BODY = 8 * 1024 * 1024
+MODULES = {"genshin": "sayugs", "starrail": "sayusr"}
+HOSTS = {"cn": "api-takumi-record.mihoyo.com", "os": "bbs-api-os.hoyolab.com"}
+SOURCES = {"cn": "sayu_player_cn", "os": "sayu_player_os"}
+ROUTES = {}
+REGIONS = {
+    ("sayugs", "cn"): {"cn_gf01", "cn_qd01"},
+    ("sayugs", "os"): {"os_usa", "os_euro", "os_asia", "os_cht"},
+    ("sayusr", "cn"): {"prod_gf_cn", "prod_qd_cn"},
+    ("sayusr", "os"): {
+        "prod_official_usa",
+        "prod_official_euro",
+        "prod_official_asia",
+        "prod_official_cht",
+    },
+}
+ROLE_RESOURCES = {
+    "sayugs": {"sayu_gs_note": "genshin/api/dailyNote"},
+    "sayusr": {"sayu_sr_note": "hkrpg/api/note"},
+}
+# These signed requests select an enrolled application/device profile in
+# addition to the role and cookie. Other routes cannot submit this comparison.
+APPLICATION_READS = frozenset({("sayusr", "sayu_sr_note_os")})
+# Native overseas enrollment persists the account's published device identity
+# on the game-role row. Domestic device enrollment uses a different contract.
+OVERSEAS_ENROLLED_RECORDS = {
+    "sayugs": {
+        "sayu_gs_index_os": "/game_record/genshin/api/index",
+        "sayu_gs_gcg_info_os": "/game_record/genshin/api/gcg/basicInfo",
+        "sayu_gs_gcg_deck_os": "/game_record/genshin/api/gcg/deckList",
+    }
+}
+for module, resources in ROLE_RESOURCES.items():
+    for territory, host in HOSTS.items():
+        prefix = "/game_record/app/" if territory == "cn" else "/game_record/"
+        for resource, path in resources.items():
+            ROUTES[module, f"{resource}_{territory}"] = (
+                host, prefix + path, territory, "role",
+            )
+        ROUTES[module, f"sayu_record_card_{territory}"] = (
+            host,
+            "/game_record/card/wapi/getGameRecordCard",
+            territory,
+            "account",
+        )
+for module, resources in OVERSEAS_ENROLLED_RECORDS.items():
+    for resource, path in resources.items():
+        ROUTES[module, resource] = (HOSTS["os"], path, "os", "role")
+
+
+def resolve_route(module, url):
+    for (owner, resource), spec in ROUTES.items():
+        host, path, _, _ = spec
+        if owner == module and url == f"https://{host}{path}":
+            return resource, spec
+    return None
+
+
+def digits(value):
+    return type(value) is str and re.fullmatch(r"[0-9]{1,32}", value) is not None
+
+
+REFERENCE_KINDS = {"session": "ygls1_", "cookie": "yglc1_"}
+
+
+def issued_reference(kind, value):
+    prefix = REFERENCE_KINDS.get(kind)
+    return (
+        prefix is not None
+        and type(value) is str
+        and value.startswith(prefix)
+        and re.fullmatch("[0-9a-f]{64}", value[len(prefix):]) is not None
+    )
+
+
+def valid_exchange_result(kind, code, reference):
+    if type(code) is not int:
+        return False
+    if code == 0:
+        return issued_reference(kind, reference)
+    return -(2**31) <= code < 0 and reference is None
+
+
+def valid_account_tokens(fields):
+    """The private worker only accepts issuer references in their declared roles."""
+    if type(fields) is not dict or "cookie_token" not in fields:
+        return False
+    prefixes = {"session": "ygls1_", "ltoken": "ygll1_", "cookie_token": "yglc1_"}
+    for name, value in fields.items():
+        if type(value) is not str:
+            return False
+        if name == "mid":
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+                return False
+        elif name not in prefixes or not re.fullmatch(
+            r"(?:v2_)?" + prefixes[name] + "[0-9a-f]{64}", value
+        ):
+            return False
+    return True
+
+
+def matches(module, source, account_id, role_id, region):
+    spec = ROUTES.get((module, source))
+    if spec is None or not digits(account_id):
+        return False
+    if spec[3] == "account":
+        return role_id is None and region is None
+    return (
+        digits(role_id) and type(region) is str and region in REGIONS[module, spec[2]]
+    )
+# Publisher-approved account role discovery, available only through the host's
+# separate, credential-aware fixed-form capability.
+FORM_SOURCE = "sayu_waves_roles"
+FORM_MODULE = "sayuww"
+FORM_CAPABILITY = "account_remote"
+FORM_HOST = "api.kurobbs.com"
+FORM_PATH = "/gamer/role/list"
+ROLE_SESSION_PATH = "/aki/roleBox/requestToken"
+ROLE_SESSION_WRITEBACK = {
+    "plugin": "XutheringWavesUID",
+    "model_module": "plugins.XutheringWavesUID.XutheringWavesUID.utils.database.models",
+    "model": "WavesUser",
+    "table": "wavesuser",
+    "role": "uid",
+    "partition": ("game_id", 3),
+    "user": "user_id",
+    "adapter": "bot_id",
+    "token": "cookie",
+    "device": "did",
+    "value": "bat",
+}
+
+
+def role_session_target(role, region):
+    return (digits(role) and type(region) is str
+            and re.fullmatch("[0-9a-f]{32}", region) is not None)
+
+
+FORM_PARAMETER = "gameId"
+FORM_CHOICES = ("3", "2")
+FORM_AGENT = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko)  KuroGameBox/3.5.0")
+FORM_TYPE = "application/x-www-form-urlencoded; charset=utf-8"
+
+
+@dataclass(frozen=True)
+class OwnerForm:
+    path: str
+    headers: tuple[str, ...]
+    constants: tuple[tuple[str, str], ...]
+    role_scoped: bool = True
+
+
+# Original private operations have different audiences and different wire
+# credentials, even though all four requests use the same publisher origin.
+OWNER_FORMS = {
+    "session_status": OwnerForm(
+        "/user/login/log", ("token", "devCode", "version"), (), role_scoped=False,
+    ),
+    "refresh_record": OwnerForm(
+        "/aki/roleBox/akiBox/refreshData", ("did", "b-at", "devCode"), (("gameId", "3"),),
+    ),
+    "role_summary": OwnerForm(
+        "/aki/roleBox/akiBox/baseData", ("did", "b-at", "devCode"), (("gameId", "3"),),
+    ),
+    "daily_record": OwnerForm(
+        "/gamer/widget/game3/getData", ("token", "did", "b-at", "devCode"),
+        (("type", "2"), ("sizeType", "1"), ("gameId", "3")),
+    ),
+}
+OWNER_FORM_URLS = {"https://" + FORM_HOST + spec.path: key for key, spec in OWNER_FORMS.items()}
+
+
+# Keys are the declared profile and private capability. Dispatchers consume the
+# registered port, leaving protocol/host details in this source declaration.
+FORM_BINDINGS = {("waves", FORM_CAPABILITY): FORM_MODULE}
+REMOTE_FORM_PORTS = {(module, cap) for (_, cap), module in FORM_BINDINGS.items()}
+PLAYER_BINDINGS = {(profile, "account"): module for profile, module in MODULES.items()}
+PLAYER_BINDINGS.update(FORM_BINDINGS)

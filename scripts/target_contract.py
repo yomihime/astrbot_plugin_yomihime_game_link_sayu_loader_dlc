@@ -1,0 +1,359 @@
+"""Compare target, attachment and interaction behavior with a pinned native Bot."""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+
+RECIPIENT = "fixture-room"
+
+
+async def targeted_cases(bot, segment):
+    await bot.target_send("first", "group", RECIPIENT)
+    await bot.target_send(
+        [segment.text("second"), segment.file(b"\x00fixture\xff", "sample.bin")],
+        "group",
+        RECIPIENT,
+    )
+
+
+def interaction_event(event_type, user="origin-user", text="initial"):
+    return event_type(
+        user_type="group",
+        user_id=user,
+        group_id="inbound-room",
+        bot_id="astrbot",
+        real_bot_id="astrbot",
+        bot_self_id="fixture",
+        text=text,
+    )
+
+
+async def interaction_cases(bot, deliver):
+    def state():
+        mode = getattr(bot, "receive_mode", None)
+        return dict(
+            mode=getattr(mode, "value", None),
+            single=getattr(bot, "receive_tag", None),
+            multi=getattr(bot, "mutiply_tag", None),
+            current=bot.ev.text,
+        )
+
+    rows = []
+    for multi, action in (
+        (False, "success"),
+        (False, "timeout"),
+        (False, "cancel"),
+        (True, "success"),
+        (True, "success"),
+        (True, "timeout"),
+        (True, "cancel"),
+        (False, "success"),
+    ):
+        row = dict(action=action, multi=multi, before=state())
+        method = bot.receive_mutiply_resp if multi else bot.receive_resp
+        waiting = asyncio.create_task(
+            method(timeout=0.02 if action == "timeout" else 2)
+        )
+        await asyncio.sleep(0)
+        row["waiting"] = state()
+        if action == "success":
+            deliver(multi, "origin-user", "answer-" + str(len(rows)))
+        if action == "cancel":
+            waiting.cancel()
+        try:
+            answer = await waiting
+        except (asyncio.CancelledError, TimeoutError) as exc:
+            row["result"] = type(exc).__name__
+        else:
+            row["result"] = None if answer is None else [answer.user_id, answer.text]
+            if answer is not None:
+                row["current_is_reply"] = bot.ev is answer
+        row["after"] = state()
+        rows.append(row)
+    return rows
+
+
+async def other_participant_case(bot, deliver):
+    waiting = asyncio.create_task(bot.receive_mutiply_resp(timeout=2))
+    await asyncio.sleep(0)
+    deliver(True, "second-user", "group-answer")
+    try:
+        event = await waiting
+    except ValueError as exc:
+        return type(exc).__name__
+    return (
+        "other_participant_returned" if event.user_id == "second-user" else "unexpected"
+    )
+
+
+async def direct_cases(bot, segment, observe):
+    results = []
+    at = segment.at("origin-user")
+    for action in (
+        bot.send([at, segment.text("hello"), at], at_sender=True),
+        bot.send(at),
+        bot.send(segment.node([at, segment.text("inside")])),
+        bot.send(["first", "second"]),
+        bot.receive_resp("one-way", is_recive=False, at_sender=True),
+        bot.receive_resp(None, ["a", "b"], is_recive=False, timeout=7),
+        bot.receive_resp("choose", ["a", "b"], True, is_recive=False, sep="/"),
+    ):
+        assert await action is None
+        results.append(await observe())
+    return results
+
+
+def summaries(convert, message):
+    return [
+        convert([]),
+        convert(
+            [
+                message("text", "first"),
+                message("image", "private-image"),
+                message("record", "private-audio"),
+                message("video", "private-video"),
+                message("file", "name.txt|private-file"),
+                message("file", None),
+                message("node", [message("text", "inner")]),
+                message("at", "actor"),
+                message("text", 9),
+            ]
+        ),
+    ]
+
+
+async def native():
+    sys.addaudithook(offline)
+    sys.path.insert(0, str(Path.cwd()))
+    from gsuid_core.bot import Bot, _Bot, message_list_to_str
+    from gsuid_core.models import Event, Message
+    from gsuid_core.segment import MessageSegment
+    from starlette.websockets import WebSocketState
+
+    frames = []
+
+    class Adapter:
+        application_state = WebSocketState.CONNECTED
+
+        async def send_bytes(self, data):
+            packet = json.loads(data)
+            frames.append(
+                {key: packet[key] for key in ("target_type", "target_id", "content")}
+            )
+
+    transport = _Bot("offline-contract", Adapter())
+    ev = interaction_event(Event)
+    bot = Bot(transport, ev)
+    transport.start_send_worker()
+    try:
+        await targeted_cases(bot, MessageSegment)
+        await asyncio.wait_for(transport._send_queue.join(), 5)
+
+        def deliver(multi, user, text):
+            response = interaction_event(Event, user, text)
+            if multi:
+                assert bot.get_mutiply_instances()[bot.session_id] is bot
+                bot.mutiply_resp.append(response)
+                bot.set_mutiply_event()
+            else:
+                assert bot.get_instances()[bot.session_id] is bot
+                bot.resp.append(response)
+                bot.set_event()
+
+        responses = await interaction_cases(bot, deliver)
+        participant = await other_participant_case(bot, deliver)
+        saved_frames = frames.copy()
+        frames.clear()
+        direct = Bot(
+            transport,
+            Event(
+                bot_id="astrbot",
+                real_bot_id="astrbot",
+                bot_self_id="fixture",
+                user_type="direct",
+                user_id="origin-user",
+            ),
+        )
+
+        async def observe_direct():
+            await asyncio.wait_for(transport._send_queue.join(), 5)
+            assert all(
+                f["target_type"] == "direct" and f["target_id"] == "origin-user"
+                for f in frames
+            )
+            parts = [part for frame in frames for part in frame["content"]]
+            frames.clear()
+            return parts
+
+        direct_messages = await direct_cases(direct, MessageSegment, observe_direct)
+    finally:
+        transport._send_task.cancel()
+        await asyncio.gather(transport._send_task, return_exceptions=True)
+    return {
+        "frames": saved_frames,
+        "interactive": responses,
+        "group_other_participant": participant,
+        "direct": direct_messages,
+        "summaries": summaries(message_list_to_str, Message),
+    }
+
+
+async def loader(worker):
+    sys.path.insert(0, str(worker or ROOT / "worker"))
+    from sayu_compat import (
+        Bot,
+        Event,
+        Message,
+        MessageSegment,
+        UnsupportedMessage,
+        message_list_to_str,
+    )
+    from target_transport import BoundTarget
+
+    frames = []
+
+    async def emit(parts):
+        frames.append(
+            {"target_type": "group", "target_id": RECIPIENT, "content": parts}
+        )
+
+    class Interaction:
+        def __init__(self):
+            self.events = {False: asyncio.Queue(), True: asyncio.Queue()}
+
+        def deliver(self, multi, user, text):
+            self.events[multi].put_nowait(interaction_event(Event, user, text))
+
+        async def receive(self, multi):
+            return await self.events[multi].get()
+
+    conversation = Interaction()
+    bound = Bot(
+        ev=interaction_event(Event),
+        target_transport=BoundTarget("group", RECIPIENT, emit),
+        interaction=conversation,
+    )
+    await targeted_cases(bound, MessageSegment)
+    responses = await interaction_cases(bound, conversation.deliver)
+    participant = await other_participant_case(bound, conversation.deliver)
+    production = Bot()
+    refused = []
+    for name, operation in (
+        ("unbound_target", production.target_send("test", "group", RECIPIENT)),
+        ("different_target", bound.target_send("test", "group", "other")),
+        ("different_kind", bound.target_send("test", "direct", RECIPIENT)),
+        ("recall", bound.target_send("test", "group", RECIPIENT, wait_recall=True)),
+        (
+            "current_reply_file",
+            production.send(MessageSegment.file(b"x", "sample.bin")),
+        ),
+        ("receive_resp", production.receive_resp("prompt", timeout=2)),
+        ("receive_mutiply_resp", production.receive_mutiply_resp("prompt", timeout=2)),
+    ):
+        try:
+            await operation
+        except UnsupportedMessage:
+            refused.append(name)
+        else:
+            raise AssertionError(f"unexpected success for {name}")
+    assert not production.messages and not bound.messages and len(frames) == 2
+    direct = Bot(ev=Event(user_type="direct", user_id="origin-user"))
+
+    def as_wire(part):
+        kind, data = next(iter(part.items()))
+        return {
+            "type": kind,
+            "data": [as_wire(p) for p in data] if kind == "node" else data,
+        }
+
+    async def observe_direct():
+        parts = [as_wire(p) for p in direct.messages]
+        direct.messages.clear()
+        return parts
+
+    direct_messages = await direct_cases(direct, MessageSegment, observe_direct)
+    return {
+        "frames": frames,
+        "interactive": responses,
+        "group_other_participant": participant,
+        "direct": direct_messages,
+        "summaries": summaries(message_list_to_str, Message),
+        "explicitly_unsupported": refused,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+    )
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--worker", type=Path, help="Use the exact packaged worker archive"
+    )
+    parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.native_child:
+        receipt = asyncio.run(native())
+    else:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            sources = copy_reference(args.reference, work)
+            output = work / "native.json"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-IB",
+                    "-X",
+                    "utf8",
+                    __file__,
+                    "--native-child",
+                    "--output",
+                    str(output),
+                ],
+                cwd=work,
+                timeout=120,
+                check=True,
+            )
+            observed = json.loads(output.read_bytes())
+        projected = asyncio.run(loader(args.worker))
+        differences = [
+            key
+            for key in ("frames", "interactive", "direct", "summaries")
+            if observed[key] != projected[key]
+        ]
+        if (
+            observed["group_other_participant"] != "other_participant_returned"
+            or projected["group_other_participant"] != "UnsupportedMessage"
+        ):
+            differences.append("participant_authority")
+        receipt = {
+            "reference": REFERENCE_COMMIT,
+            "sources": sources,
+            "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest()
+            if args.worker
+            else None,
+            "differences": differences,
+            "native": observed,
+            "loader": projected,
+        }
+    args.output.write_text(
+        json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    if receipt.get("differences"):
+        raise AssertionError(
+            "native and Loader differ: " + ", ".join(receipt["differences"])
+        )
+
+
+if __name__ == "__main__":
+    main()

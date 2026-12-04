@@ -1,0 +1,693 @@
+"""Index the pinned native Python surface and its static consumers without importing it."""
+
+import argparse
+import ast
+import hashlib
+import json
+import zipfile
+import warnings
+from collections import defaultdict
+from pathlib import Path
+
+REFERENCE = "96cd7353be3100ff982bccc33e554961837c778e"
+SOURCE_INDEX = "c538fa380d3b5ed12afc013be0e6218d1f75e47eb33d19c3fab87b229b487ff0"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def parse(path):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return ast.parse(path.read_bytes(), filename=path.name)
+
+
+def files(root):
+    entries = []
+    for path in sorted((root / "gsuid_core").rglob("*.py")):
+        if "plugins" in path.relative_to(root).parts[:2]:
+            continue  # Native test runners may stage a plugin here.
+        data = path.read_bytes().replace(b"\r\n", b"\n")
+        sha = hashlib.sha1(
+            b"blob " + str(len(data)).encode() + b"\0" + data
+        ).hexdigest()
+        entries.append((path.relative_to(root).as_posix(), sha))
+    payload = "".join(f"{path} {sha}\n" for path, sha in sorted(entries))
+    if hashlib.sha256(payload.encode()).hexdigest() != SOURCE_INDEX:
+        raise ValueError(
+            f"GsCore sources differ from {REFERENCE} ({len(entries)} files)"
+        )
+    return [root / name for name, _ in sorted(entries)]
+
+
+def consumers():
+    result = defaultdict(set)
+    locks = json.loads((ROOT / "profiles/lock.json").read_bytes())
+    for key, lock in locks.items():
+        digest = lock["snapshot_sha256"]
+        archive = ROOT / ".sayu-local" / "runtime" / f"{lock['package']}-{digest}.zip"
+        with archive.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"{key} differs from its pinned archive")
+            stream.seek(0)
+            with zipfile.ZipFile(stream) as zipped:
+                for name in zipped.namelist():
+                    if not name.endswith(".py"):
+                        continue
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
+                        tree = ast.parse(zipped.read(name), filename=name)
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.ImportFrom) and (
+                            node.module or ""
+                        ).startswith("gsuid_core"):
+                            for item in node.names:
+                                result[f"{node.module}.{item.name}"].add(key)
+                        if isinstance(node, ast.Import):
+                            for item in node.names:
+                                if item.name.startswith("gsuid_core"):
+                                    result[item.name].add(key)
+    return result
+
+
+def symbols(body, prefix="", referenced=frozenset()):
+    def exposed(name):
+        return not name.startswith("_") or prefix + name in referenced
+
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if exposed(node.name) or (
+                prefix and node.name.startswith("__") and node.name.endswith("__")
+            ):
+                name = prefix + node.name
+                yield name, node, type(node).__name__
+                if isinstance(node, ast.ClassDef):
+                    yield from symbols(node.body, name + ".", referenced)
+        elif isinstance(node, (ast.AnnAssign, ast.Assign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and exposed(target.id):
+                    yield prefix + target.id, node, "attribute"
+        elif isinstance(node, (ast.Import, ast.ImportFrom)) and not prefix:
+            for item in node.names:
+                name = item.asname or item.name.split(".", 1)[0]
+                if exposed(name):
+                    yield name, node, "import"
+        elif isinstance(node, ast.TypeAlias) and exposed(node.name.id):
+            yield prefix + node.name.id, node, "type_alias"
+        elif isinstance(node, (ast.If, ast.Try, ast.TryStar)):
+            yield from symbols(node.body, prefix, referenced)
+            yield from symbols(node.orelse, prefix, referenced)
+            if isinstance(node, (ast.Try, ast.TryStar)):
+                for handler in node.handlers:
+                    yield from symbols(handler.body, prefix, referenced)
+                yield from symbols(node.finalbody, prefix, referenced)
+
+
+def explicit_exports(tree):
+    """Read top-level literal __all__ declarations from the locked reference."""
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+                names = ast.literal_eval(node.value)
+                if not isinstance(names, (list, tuple)) or not all(isinstance(n, str) for n in names):
+                    raise ValueError("unexpected __all__ in pinned plugin API inventory")
+                return frozenset(names)
+    return None
+
+
+def proof_index():
+    # An entry names the probe that exercises part of a symbol's surface.
+    # It never promotes untested arguments or inherited APIs to verified status.
+    probes = {
+        "trigger_contract": [
+            "trigger.Trigger.check_command",
+            "trigger.Trigger.get_command",
+            "trigger.Trigger.gap_positions",
+            "trigger.dispatch_sort_key",
+        ],
+        "layout_contract": [
+            "server.GsServer.load_dir_plugins",
+            "server.read_meta_plugin_info",
+            "meta_plugins.require",
+            "meta_plugins.provides_of",
+            "meta_plugins.import_api",
+            "meta_plugins.bind_meta_plugin_facade",
+            "meta_plugins.unregister_meta_plugin",
+            "meta_plugins.list_meta_plugins",
+        ],
+        "message_contract": [
+            "models.normalize_node_items",
+            "models.format_node_preview",
+            "models.Event",
+            "models.Message",
+            "models.MessageSend",
+            "models.MessageReceive",
+            "models.TaskContext",
+            "models.TaskContext.__post_init__",
+            "models.TaskContext.__lt__",
+            "models.TraceContext",
+            "models.HttpTraceContext",
+            "models.HttpTraceLife",
+            "models.HttpTraceListItem",
+            "models.HttpTraceDetail",
+            "models.HttpTraceLogLine",
+            "models.HttpTraceJsonlRecord",
+            "message_models.Button",
+            "models.Event.get_meta",
+            "models.Event.session_id",
+            "segment.MessageSegment",
+            "segment.process_buttons",
+        ],
+        "sqlite_transaction_contract": [
+            "utils.database.base_models.with_read_session",
+            "utils.database.base_models.with_session",
+            "utils.database.base_models.with_session_budget",
+            "utils.database.base_models.DatabaseWriteTimeout",
+            "utils.database.base_models.sqlite_gated_write",
+            "utils.database.base_models.get_all_table_ddl",
+            "utils.database.base_models.get_simple_schema_info",
+            "utils.database.base_models.is_sqlite_backend",
+            "utils.database.write_gate.SqliteWriteGate.hold",
+            "utils.database.write_gate.WriteGateTimeout",
+        ],
+        "stored_user_contract": [
+            "utils.database.base_models.User.get_user_attr_by_uid",
+            "utils.database.base_models.User.get_user_cookie_by_uid",
+            "utils.database.base_models.User.get_user_stoken_by_uid",
+            "utils.database.base_models.User.get_user_attr",
+            "utils.database.base_models.User.get_user_attr_by_user_id",
+            "utils.database.base_models.User.get_user_cookie_by_user_id",
+            "utils.database.base_models.User.get_user_stoken_by_user_id",
+            "utils.database.base_models.User.user_exists",
+            "utils.database.base_models.User.cookie_validate",
+            "utils.database.base_models.User.mark_invalid",
+        ],
+        "orm_contract": [
+            "utils.database.base_models.Bind",
+            "utils.database.base_models.Bind.get_uid_list_by_game",
+            "utils.database.base_models.Bind.switch_uid_by_game",
+            "utils.database.base_models.BaseModel",
+            "utils.database.base_models.User",
+            "utils.database.startup.exec_list",
+            "utils.database.models.GsUID.get_main_uid",
+            "utils.database.base_models.BaseIDModel.base_select_data",
+            "utils.database.base_models.User.select_data_by_uid",
+            "utils.database.base_models.User.delete_user_data_by_uid",
+            "utils.database.base_models.BaseModel.update_data_by_uid_without_bot_id",
+            "utils.api.mys.base_request.BaseMysApi.get_uid",
+            "utils.api.mys.base_request.BaseMysApi.get_ck",
+            "utils.api.mys.base_request.BaseMysApi.get_stoken",
+            "utils.api.mys.base_request.BaseMysApi.get_device_id",
+            "utils.api.mys.base_request.BaseMysApi.get_user_device_id",
+        ],
+        "image_tools_contract": [
+            "utils.image.image_tools." + name
+            for name in (
+                "crop_center_img",
+                "easy_alpha_composite",
+                "draw_text_by_line",
+                "CustomizeImage",
+                "draw_pic_with_ring",
+                "get_color_bg",
+                "get_event_avatar",
+                "get_avatar_with_ring",
+                "get_pic",
+            )
+        ],
+        "mys_account_contract": [
+            "utils.api.mys.base_request.BaseMysApi.endpoint_request",
+            "utils.api.mys.base_request.BaseMysApi.get_server_id",
+            "utils.api.mys.api.ApiEndpoint.get",
+        ],
+        "player_delivery_contract": [
+            "utils.api.mys.request.MysApi.get_mihoyo_bbs_info",
+            "utils.api.mys.request.MysApi.get_daily_data",
+        ],
+        "mys_read_error_contract": [
+            "utils.api.mys.base_request.BaseMysApi._mys_request",
+            "utils.api.mys.base_request.BaseMysApi._mys_req_get",
+        ],
+        "account_refresh_contract": [
+            "utils.cookie_manager.add_ck.get_ck_by_stoken",
+            "utils.cookie_manager.add_ck.refresh_ck_by_uid_list",
+            "buildin_plugins.core_command.user_login.send_refresh_ck_msg",
+        ],
+        "upstream_account_contract": [
+            "buildin_plugins.core_command.user_login.send_add_ck_msg",
+        ],
+        "cache_contract": [
+            "utils.database.models.GsCache",
+            *(
+                "utils.database.base_models.Cache." + name
+                for name in (
+                    "select_cache_cookie", "insert_cache_data", "refresh_cache",
+                )
+            ),
+        ],
+        "account_enumeration_contract": [
+            "utils.database.base_models." + name
+            for name in (
+                "BaseBotIDModel.get_all_data",
+                "Bind.get_all_uid_list_by_game",
+                "User.get_all_user",
+                "User.get_all_cookie",
+                "User.get_all_stoken",
+                "User.get_all_error_cookie",
+                "User.get_all_push_user_list",
+                "User.get_all_sign_user_list",
+                "User.get_push_user_list",
+                "User.get_sign_user_list",
+            )
+        ],
+        "mys_cache_contract": ["utils.cache.gs_cache"],
+        "mys_models_contract": [
+            "utils.api.mys.models", "utils.api.mys.api",
+            "utils.api.mys.api.ApiEndpoint.__str__", "utils.api.mys.api.ApiEndpoint.has_cn",
+            "utils.api.mys.api.ApiEndpoint.has_os",
+            *(
+                "utils.api.mys.api." + name.id
+                for stmt in parse(ROOT / "worker/plugin_mys_schema/api.py").body
+                if isinstance(stmt, ast.Assign)
+                for name in stmt.targets if isinstance(name, ast.Name) and name.id.isupper()
+            ),
+        ],
+        "subscribe_contract": ["subscribe.GsCoreSubscribe"],
+        "help_contract": [
+            "help.model.PluginHelp",
+            "help.draw_new_plugin_help.get_new_help",
+            "help.draw_plugin_help.get_help",
+            "utils.error_reply.draw_error_img",
+            "utils.error_reply.get_error_type",
+            "utils.image.convert.get_str_size",
+            "utils.image.convert.text2pic",
+            "utils.image.mys.bbs.soup_to_img",
+        ],
+        "scheduler_contract": [
+            "aps.get_all_aps_job",
+            "aps.remove_repeat_job",
+            "aps.add_scheduled_job",
+            "aps.start_scheduler",
+            "aps.shutdown_scheduler",
+        ],
+        "ai_contract": [
+            "ai_core", "ai_core.resource",
+            *("ai_core.resource." + name for name in (
+                "local_embedding_images", "PERSONA_PATH", "PROMPT_GROUP_PATH",
+                "SKILLS_PATH", "FILE_PATH", "MEM_PATH", "MEM_DB_URL",
+                "OPENAI_CONFIGS_PATH", "ANTHROPIC_CONFIGS_PATH", "GEMINI_CONFIGS_PATH",
+                "MCP_CONFIGS_PATH", "MISC_PATH", "AI_SESSION_LOGS_PATH",
+                "AI_SUBAGENT_LOGS_PATH", "AI_SESSION_IMAGES_PATH", "COMMAND_EXEC_PATH",
+                "TOOLCHAIN_PATH",
+            )),
+            "utils.api.mys.tools.random_hex", "utils.api.mys.tools.random_text",
+            "utils.api.mys.tools.md5",
+        ],
+        "app_life_contract": [
+            "app_life",
+            "utils.cookie_manager.qrlogin.get_qrcode_base64",
+        ],
+        "shutdown_event_contract": ["shutdown.shutdown_event", "app_life.lifespan"],
+        "sign_contract": ["utils.sign.sign.sign_in"],
+        "genshin_role_records_contract": [
+            "utils.api.mys.request.MysApi.get_info",
+            "utils.api.mys.request.MysApi.get_gcg_info",
+            "utils.api.mys.request.MysApi.get_gcg_deck",
+        ],
+        "mys_bbs_contract": ["utils.api.mys.request.MysApi.get_bbs_post_detail"],
+        "pool_contract": [
+            "pool.to_thread",
+            "pool.run_in_thread_pool",
+            "pool.shutdown_pools",
+        ],
+        "inbound_adapter_contract": [
+            "handler.handle_event",
+            "handler.decode_inbound_frame",
+        ],
+        "bot_identity_contract": [
+            "models.MessageReceive.bot_self_id",
+            "models.Event.WS_BOT_ID",
+            "models.Event.real_bot_id",
+            "models.Event.__hash__",
+            "models.Event.__eq__",
+        ],
+        "cache_maintenance_contract": [
+            "utils.database.base_models.Cache.delete_error_cache",
+            "utils.database.base_models.Cache.delete_all_cache",
+        ],
+        "user_language_contract": [
+            "bot.call_bot",
+            "bot.Bot.get_lang",
+            "bot.Bot.t",
+            "utils.database.models.CoreUser.get_user_lang",
+            "utils.database.models.CoreUser.set_user_lang",
+            "utils.database.models.CoreUser.get_group_ids_for_user",
+            "utils.database.models.CoreUser.get_names_by_ids",
+        ],
+        "minigg_contract": ["utils.api.minigg.request.minigg_request"],
+        "minigg_catalog_contract": [
+            "utils.api.minigg.request." + name
+            for name in (
+                "get_weapon_info", "get_weapon_costs", "get_weapon_stats",
+                "get_character_info", "get_character_costs", "get_character_stats",
+                "get_talent_info", "get_constellation_info", "get_others_info",
+            )
+        ],
+        "waves_owner_preference_contract": ["bot.Bot.send_option"],
+        "core_config_log_contract": ["config.core_config", "logger.logger"],
+        "data_path_contract": ["data_store.get_res_path"],
+        "native_contract": [
+            "server.GsServer.load_plugin",
+            "server.GsServer.cached_import",
+            "server.on_core_start",
+            "server.on_core_shutdown",
+            "aps.scheduler",
+            "sv.SV.on_fullmatch",
+            "sv.SV.on_command",
+            "handler.msg_process",
+            "bot.Bot.send",
+        ],
+        "service_contract": [
+            "sv.SV.set",
+            "sv.Plugins.set",
+            "sv.SV.enable",
+            "sv.SV.disable",
+        ],
+        "sv_routing_contract": [
+            "sv.get_plugin_available_prefix",
+            "sv.get_plugin_prefixs",
+            "trigger.registry_version",
+        ],
+        "waves_account_lookup_contract": ["utils.database.startup.trans_adapter"],
+        "waves_binding_cleanup_contract": ["utils.database.base_models.Bind.delete_uid"],
+        "binding_upsert_contract": ["utils.database.base_models.BaseIDModel.batch_insert_data_with_update"],
+        "binding_contract": [
+            "utils.database.models.GsBind",
+            "utils.database.base_models.Bind.insert_uid",
+            "utils.database.base_models.Bind.bind_exists",
+            "utils.database.base_models.Bind.get_bind_group",
+            "utils.database.base_models.Bind.get_bind_group_list",
+            "utils.database.base_models.BaseIDModel.batch_insert_data",
+            "utils.database.base_models.BaseIDModel.select_rows",
+            "utils.database.base_models.BaseIDModel.data_exist",
+            "utils.database.base_models.BaseIDModel.full_insert_data",
+            "utils.database.base_models.BaseIDModel.update_data_by_data",
+            "utils.database.base_models.BaseBotIDModel.update_data_by_xx",
+            "utils.database.base_models.BaseIDModel.delete_row",
+            "utils.database.base_models.BaseModel.insert_data",
+            "utils.database.base_models.BaseModel.delete_data",
+            "utils.database.base_models.BaseModel.select_data_list",
+            "utils.database.api.get_uid",
+            "utils.api.mys.base_request.BaseMysApi.get_overseas_device_id",
+            "utils.api.mys.base_request.BaseMysApi.get_overseas_device_fp",
+            *(
+                "utils.cookie_manager.add_ck." + name
+                for name in (
+                    "get_account_id", "get_cookie_value", "serialize_cookie",
+                    "get_persist_cookie_data", "is_overseas_account", "get_all_bind_uid",
+                    "deal_ck", "draw_add_ck_pic", "_deal_ck_to_pic",
+                )
+            ),
+            *("utils.database.utils." + name for name in ("SERVER", "SR_SERVER", "ZZZ_SERVER")),
+            "utils.image.image_tools.get_status_icon",
+            "utils.image.image_tools.get_v4_bg",
+            *(
+                "utils.database.models.GsBind." + method
+                for method in (
+                    "insert_uid",
+                    "delete_uid",
+                    "switch_uid_by_game",
+                    "get_uid_by_game",
+                    "get_uid_list_by_game",
+                    "update_data",
+                    "select_data",
+                    "bind_exists",
+                    "get_bind_group",
+                    "get_bind_group_list",
+                )
+            ),
+        ],
+        "push_model_contract": [
+            "utils.database.base_models.Push",
+            "utils.database.base_models.Push.select_data_by_uid",
+            "utils.database.config_switch.set_database_value",
+        ],
+        "config_contract": [
+            "utils.plugins_config.gs_config.StringConfig." + method
+            for method in ("__init__", "get_config", "set_config", "get_raw_config")
+        ] + [
+            "utils.plugins_config.gs_config." + name
+            for name in (
+                "core_plugins_config", "pic_upload_config", "send_pic_config",
+                "log_config", "pic_gen_config", "sp_config", "database_config",
+                "message_cache_config", "status_config", "pass_config", "bm_config",
+            )
+        ],
+        "config_manager_contract": [
+            "utils.plugins_config.gs_config.ConfigSetManager." + method
+            for method in (
+                "get_config", "get_all_configs", "list_available", "exists",
+                "copy", "delete", "create_default", "drop_cache", "clear_cache",
+            )
+        ],
+        "profile_store_contract": [
+            "config.PluginConfigStore." + method
+            for method in ("get", "get_all", "set", "mark_dirty", "save", "save_dirty", "save_all")
+        ],
+        "target_contract": [
+            "bot.BotReceiveMode",
+            "bot.Bot.receive_mode",
+            "bot.message_list_to_str",
+            "bot.Bot.send",
+            "bot.Bot.target_send",
+            "bot.Bot.receive_resp",
+            "bot.Bot.receive_mutiply_resp",
+        ],
+        "adapter_log_contract": [
+            "bot.Bot.logger",
+            *["gs_logger.GsLogger." + name for name in (
+                "__init__", "get_msg_send", "_send", "info", "warning", "error", "success"
+            )],
+        ],
+        "package_discovery_contract": [
+            "server.GsServer.resolve_plugin_path",
+            "server.GsServer.load_dir_plugins",
+            "server.should_load_plugin",
+        ],
+        "startup_order_contract": ["server.on_core_start_before", "server.core_start_before_execute"],
+        "binding_snapshot_contract": ["utils.database.base_models.Bind.get_uid_by_game"],
+        "mys_role_card_loader_contract": [
+            "utils.api.mys_api._MysApi", "utils.api.mys_api.gsconfig",
+            "utils.api.mys.base_request.BaseMysApi.simple_mys_req_by_region",
+            "utils.api.mys.base_request.BaseMysApi.simple_mys_req",
+        ],
+        "mys_live_exchange_contract": [
+            "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken",
+            "utils.api.mys.account_request.AccountMysApi.get_stoken_by_login_ticket",
+            "utils.api.mys.tools.generate_os_ds",
+        ],
+        "mys_exchange_arguments_contract": [
+            "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken_cn",
+        ],
+        "mys_multi_exchange_contract": [
+            "utils.api.mys.account_request.AccountMysApi.get_all_token_by_stoken_os",
+        ],
+        "image_io_contract": [
+            "utils.image.image_io." + name for name in (
+                "sniff_image_mime", "guess_image_mime_from_name", "unwrap_image_url",
+                "encode_pil_image", "decode_data_or_base64_uri", "bytes_from_inline_image_ref",
+            )
+        ],
+    }
+    return {
+        "gsuid_core." + symbol: "scripts/" + script + ".py"
+        for script, names in probes.items()
+        for symbol in names
+    }
+
+
+# These are the observed limits of each probe, not blanket claims about a module.
+PROBE_LIMITS = {
+    "stored_user": "Synthetic GsUser rows, explicit and omitted adapters, missing fields, invalidation and two process generations. The Loader keeps adapter files separate when native omits the adapter filter.",
+    "data_path": "Existing local files, directory creation, cwd-relative targets and reopen across two processes. Loader anchors returned paths to the profile and denies targets outside it.",
+    "trigger": "Registered callbacks, ordering and match samples; adapter-specific triggers need a trusted event.",
+    "layout": "Pinned ordinary and meta-plugin layouts; cross-profile imports require a host grant.",
+    "message": "Compared wire models and message segments; delivery acknowledgments depend on the adapter.",
+    "orm": "Compared private SQLite models and sessions. Ordered UID lists and role switching were exercised on the pinned WavesBind model, including legacy lists and empty selections. Owner data stays partitioned by actor and adapter.",
+    "cache": "Compared owner-private GsUser/GsCache reads, writes, role refresh and cache maintenance. The same operation across owners requires separate authority.",
+    "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
+    "image_tools": "Compared fixed drawing inputs, pixels and exceptions. Inputs and rendered surfaces are bounded.",
+    "image_io": "Compared inline references, image types, encoder bytes, frames, cursor positions and errors. Remote and filesystem reads are outside this probe.",
+    "mys_exchange_arguments": "Canonical cookie embedded in full_sk, domestic and overseas single-reference results, domestic default ticket and authority errors. Additional fields in the submitted cookie require separate authority.",
+    "mys_multi_exchange": (
+        "Confirmed overseas sets with versioned cookie, login and session references. "
+        "Compared cookie field order, role cards, owner isolation and queries after both processes reopened. "
+        "After a lost receipt the Loader fences resubmission. Native may submit again. "
+        "Domestic enrollment after a device-service denial still differs."
+    ),
+    "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
+    "player_delivery": "Original handlers with a private CoreRuntime grant, SQLite and a cooperating loopback issuer. The live scheduler host has no such player issuer. Standalone overseas Star Rail signing remains unavailable.",
+    "mys_read_error": "Owner's read-only GET, connection refusal, malformed response, ordered messages, and no-Bot failure. Uncertain requests are not replayed.",
+    "account_refresh": "Original owner handler, checked target lists, missing and malformed credentials, persisted rows and reopening. A valid Stoken still needs an external issuer.",
+    "account_enumeration": "Compared raw lists with a private administrator grant. Ordinary production chat cannot enumerate.",
+    "upstream_account": "Original chat callback on synthetic inputs and isolated storage. External session issuance and signed game reads remain unavailable on the Loader.",
+    "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
+    "mys_models": "Compared pinned model definitions and public endpoint values and regions. A declaration does not authorize network access.",
+    "subscribe": "Compared role-scoped records. End-to-end scheduled external delivery requires a target grant.",
+    "help": "Compared help drawing and output bytes. Host projection has separate size and legibility limits.",
+    "scheduler": "Compared job registration and management. See scheduler_timing_contract.py for misfires and retirement.",
+    "ai": "Disabled registry, resource directory layout, and seeded string helper samples. Enabled providers and live model calls remain open.",
+    "app_life": "In-process ASGI and QR form behavior. Public HTTP exposure and real accounts remain open.",
+    "shutdown_event": "Same plugin completed background work at shutdown across two native lifespans and two worker generations.",
+    "sign": "Controlled external HTTP and synthetic account data. Real account actions remain untested.",
+    "mys_bbs": "Compared controlled public post responses. Production service acceptance remains open.",
+    "genshin_role_records": "Original overseas Genshin handlers with synthetic enrollment, fixed role authorization and a loopback TLS publisher. A repeated index query revalidates across calls; domestic and custom devices remain open.",
+    "pool": "Generation-owned thread executor. Isolated subprocess execution remains open.",
+    "inbound_adapter": "Compared controlled adapter frames. Production YGL lacks trusted raw frames and role grants.",
+    "bot_identity": "Compared event equality, receiving bot identity, mentions and session keys for adapter frames and command text. Command events have no websocket connection.",
+    "user_language": "Compared bound-user language, group limits, nickname selection and translation lookup. Other users require another grant.",
+    "push_model": "Compared SrPush, UID lookup, mutations and reopening. With --config-switch, maps field hints to actual model writes and checks ordinary/denied owners. No notification delivery.",
+    "sqlite_transaction": "Compared first-savepoint durability, rollback, concurrent updates and reopening. Guarded account writes keep an outer transaction. Cross-owner visibility differs.",
+    "minigg": "Compared controlled external responses and errors. Live availability depends on the publisher.",
+    "minigg_catalog": "Compared finite public catalog queries and success bodies. Core can withhold provider error bodies.",
+    "waves_owner_preference": "Compared text-only option replies, including hiding the button action for owned UID lists; rich adapters remain open.",
+    "waves_account_lookup": "Compared two upstream account lookup methods on isolated synthetic owner rows before and after reopening, including duplicate and pre-migration rows.",
+    "waves_binding_cleanup": "Compared the fixed plugin's call to Bind.delete_uid and its subsequent owner-scoped cleanup, including a repeated removal and a process restart. Record creation is reported separately.",
+    "core_config_log": "Compared local configuration and logging. Host-wide configuration changes require host authorization.",
+    "native": "Two generations of the same self-owned test plugin. Unexercised event shapes remain open.",
+    "service": "Compared local service gates and priority. Cross-profile management requires host authorization.",
+    "sv_routing": "Compared prefix resolution, registration snapshots, registry versions and authorized route settings across two generations. Shared cross-plugin dispatch is native-only.",
+    "binding": "Compared isolated UID lists, mutations, Cookie field selection, region precedence and local account-derived IDs. The inherited Bind methods were exercised on GsBind: UID insertion, an existing owner, and the first and full group list after write and reopen. Credential exchange and external authentication remain open.",
+    "binding_upsert": "Compared GsBind conflict targets, selected columns, chunk commits, cancellation and restart. Explicit IDs require an existing binding owned by the current user and adapter.",
+    "config": "Compared profile-local configuration loading, types and persistence. Other managers require separate probes.",
+    "config_manager": "Compared profile-local config sets, file operations and cache identity. Shared host ACL is separate.",
+    "profile_store": "Compared local service switches, priority, deferred writes and migration. Input aliasing and live routing updates differ.",
+    "target": "Controlled target adapter and ordered frames. Real target authorization and receipts remain open.",
+    "adapter_log": "Four native wire levels, connection replacement and native error behavior. The local adapter retains level counts only.",
+    "package_discovery": "Resolved the current pinned package and compared ordered package names, paths and entry types. Other profiles are isolated.",
+    "startup_order": "Compared the scheduler state in startup and shutdown hooks. The worker withholds ready until startup completes.",
+    "binding_snapshot": "Compared committed UID reads while a second SQLite connection holds a write transaction, and after commit or rollback.",
+    "mys_role_card_loader": "Compared account-level region requests and plugin subclass dispatch with a test identity and controlled service. Game-device authentication is a separate transport contract.",
+    "mys_live_exchange": (
+        "Overseas single-reference exchange through the public API and original chat handlers. "
+        "Checks include issuer failures, rotation, saved-session reads and uncertain submissions. "
+        "The native standalone proof is a string. The Loader requires a complete authorized request. "
+        "The separate multi-field probe covers compound overseas results."
+    ),
+}
+
+
+def contract_record(symbol, kind, node, probe):
+    record = {"symbol": symbol, "kind": kind, "behavior_probe": probe}
+    definition = symbol
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        definition += "(" + ast.unparse(node.args) + ")"
+        if node.returns is not None:
+            definition += " -> " + ast.unparse(node.returns)
+    elif isinstance(node, ast.ClassDef) and node.bases:
+        definition += "(" + ", ".join(map(ast.unparse, node.bases)) + ")"
+    elif isinstance(node, ast.AnnAssign):
+        definition += ": " + ast.unparse(node.annotation)
+    elif isinstance(node, (ast.Import, ast.ImportFrom, ast.TypeAlias)):
+        definition = ast.unparse(node)
+    record["native_declaration"] = definition
+    if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        documentation = ast.get_docstring(node)
+        if documentation:
+            record["native_doc_summary"] = documentation.split("\n\n", 1)[0]
+            record["docstring_has_usage_example"] = any(
+                marker in documentation for marker in ("使用范例", "使用示例", "Example:", "Examples:", ">>> ")
+            )
+    if probe is None:
+        record["loader_status"] = "unverified"
+        record["gap"] = "No symbol-level native comparison indexed."
+    else:
+        record["loader_status"] = "sampled"
+        record["scope_and_gap"] = PROBE_LIMITS[Path(probe).stem.removesuffix("_contract")]
+    return record
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument(
+        "--contracts", action="store_true",
+        help="Emit a JSON line for each native declaration with its behavior and limits",
+    )
+    parser.add_argument(
+        "--observe-loader", type=Path, metavar="PYTHON",
+        help="With --contracts, inspect the same names from inside an isolated packaged worker",
+    )
+    parser.add_argument("--worker", type=Path, help="Derive the offline fixture from this sealed worker")
+    parser.add_argument("--worker-sha256", help="Expected digest of the sealed worker")
+    args = parser.parse_args()
+    if args.observe_loader and not args.contracts:
+        parser.error("--observe-loader requires --contracts")
+    if bool(args.worker) != bool(args.worker_sha256) or (args.worker and not args.observe_loader):
+        parser.error("--worker and --worker-sha256 must be used together with --observe-loader")
+    sources = files(args.reference)
+    uses = consumers()
+    proofs = proof_index()
+    referenced = set(uses) | set(proofs)
+    # Include the containing class when a probe exercises a nested private method.
+    referenced.update(name.rpartition(".")[0] for name in tuple(referenced))
+    if not args.contracts:
+        print("symbol\tkind\tsource\tline\texplicit_plugin_imports\tbehavior_probe")
+    declarations = defaultdict(list)
+    records = []
+    for path in sources:
+        rel = path.relative_to(args.reference)
+        module = ".".join(rel.with_suffix("").parts).removesuffix(".__init__")
+        tree = parse(path)
+        exports = explicit_exports(tree)
+        prefix = module + "."
+        local_names = {name[len(prefix):] for name in referenced if name.startswith(prefix)}
+        local_names.update(exports or ())
+        for name, node, kind in [("", tree, "module"), *symbols(tree.body, referenced=local_names)]:
+            line = getattr(node, "lineno", 1)
+            symbol = module + ("." + name if name else "")
+            if args.contracts:
+                record = contract_record(symbol, kind, node, proofs.get(symbol))
+                record.update(native_source=rel.as_posix(), line=line,
+                              fixed_plugin_imports=sorted(uses[symbol]))
+                record["listed_in_module_all"] = None if exports is None or not name else name in exports
+                if exports is not None and not name:
+                    record["module_all"] = sorted(exports)
+                if args.observe_loader:
+                    if name:
+                        declarations[module].append(name)
+                    else:
+                        declarations[module] = []
+                    records.append((module, name, record))
+                else:
+                    print(json.dumps(record, ensure_ascii=False))
+                continue
+            print(
+                symbol,
+                kind,
+                rel.as_posix(),
+                line,
+                ",".join(sorted(uses[symbol])),
+                proofs.get(symbol, "unverified"),
+                sep="\t",
+            )
+    if args.observe_loader:
+        from surface_observation import observe
+
+        digest, observations = observe(
+            declarations, args.observe_loader, worker=args.worker, expected_digest=args.worker_sha256
+        )
+        for module, name, record in records:
+            observation = observations[module]
+            state = observation["module"]
+            if state == "imported" and name:
+                state = observation["members"][name]
+            record.update(worker_lookup=state, probe_worker_sha256=digest)
+            if args.worker:
+                record["source_worker_sha256"] = args.worker_sha256
+            if "error_type" in observation:
+                record["import_error_type"] = observation["error_type"]
+            print(json.dumps(record, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
