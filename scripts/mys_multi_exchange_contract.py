@@ -39,6 +39,7 @@ GAMES = {
     "starrail": ("sr", "hkrpg/api/note", "prod_official_usa"),
 }
 CARD = "/game_record/card/wapi/getGameRecordCard"
+REFUSED_NOTE = {"retcode": -100, "message": "test session refused", "data": None}
 
 
 def fixtures(kind):
@@ -108,6 +109,57 @@ def check_row(row, actor, adapter, values, kind):
     return list(cookie_fields(row[4]))
 
 
+def preference_steps(game):
+    prefix = GAMES[game][0]
+    default = "100" if game == "genshin" else "200"
+    setting = prefix + "设置体力阈值173"
+    return (
+        ("unset", setting, "send_config_ev", "请先开启功能", []),
+        (
+            "enable",
+            prefix + "开启体力推送",
+            "open_switch_func",
+            "开启体力功能",
+            [default],
+        ),
+        ("update", setting, "send_config_ev", "设置体力为173", ["173"]),
+        ("disable", prefix + "关闭体力推送", "open_switch_func", "关闭体力功能", []),
+        ("removed", setting, "send_config_ev", "请先开启功能", []),
+    )
+
+
+def preference_values(paths, game):
+    task = "[原神] 体力" if game == "genshin" else "[星铁] 体力"
+    values = []
+    for path in paths:
+        if path.suffix not in (".db", ".sqlite3") or not path.is_file():
+            continue
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute(
+                "select 1 from sqlite_master where lower(name)='subscribe'"
+            ).fetchone():
+                values.extend(
+                    str(row[0])
+                    for row in db.execute(
+                        "select extra_message from subscribe where task_name=? and uid=? order by id",
+                        (task, UID),
+                    )
+                )
+    return values
+
+
+def document_lines(document, *, require_text=False):
+    lines = []
+    for block in getattr(document, "ordered_blocks", ()):
+        if block.kind == "text":
+            lines.append(block.text)
+        elif block.kind == "table":
+            lines.extend([*block.columns, *(str(c) for row in block.rows for c in row)])
+        elif require_text:
+            raise ValueError("unexpected preference response block")
+    return lines
+
+
 async def native_handler(libraries, game, kind, values):
     import aiohttp
 
@@ -133,6 +185,17 @@ async def native_handler(libraries, game, kind, values):
     cookies = stored(values, kind)
     if values.get("reopen"):
         messages = [messages[-1]]
+        if values.get("check_preferences"):
+            messages.extend(
+                (name, "A", command) for name, command, *_ in preference_steps(game)
+            )
+        if values.get("check_stored_rejection"):
+            messages.extend(
+                (label, "A", prefix + "当前状态")
+                for label in ("refused_note", "next_note")
+            )
+    active_label = None
+    preference_history = []
 
     @asynccontextmanager
     async def native(*args, **kwargs):
@@ -211,7 +274,11 @@ async def native_handler(libraries, game, kind, values):
                         if cat == "card"
                         else dict(role_id=UID, server=region)
                     )
-                    payload = account_response(u.path, game)
+                    payload = (
+                        REFUSED_NOTE
+                        if cat == "note" and active_label == "refused_note"
+                        else account_response(u.path, game)
+                    )
                 calls.append(cat)
                 return FixtureResponse(payload)
 
@@ -219,9 +286,19 @@ async def native_handler(libraries, game, kind, values):
                 original_send, handlers = backend
 
                 async def observe_send(*args, **kw):
+                    nonlocal active_label
+                    active_label = messages[args[2]][0]
                     parts = await original_send(*args, **kw)
                     observe_send.diagnostics = original_send.diagnostics
                     owner_counts.append(len(enrolled_rows(Path.cwd(), game)))
+                    if (
+                        values.get("reopen")
+                        and values.get("check_preferences")
+                        and active_label not in ("refused_note", "next_note")
+                    ):
+                        preference_history.append(
+                            preference_values((Path.cwd() / "data").rglob("*"), game)
+                        )
                     return parts
 
                 observe_send.diagnostics = []
@@ -243,8 +320,45 @@ async def native_handler(libraries, game, kind, values):
             True,
         )
     if values.get("reopen"):
-        (note,) = result["cases"]
-        assert calls == ["note"] and owner_counts == [1]
+        note, *preferences = result["cases"]
+        expected_calls = 1
+        note_sequence = {}
+        if values.get("check_stored_rejection"):
+            expected_calls += 2
+            preferences, sequence = preferences[:-2], preferences[-2:]
+            for label, case in zip(
+                ("refused_note", "next_note"), sequence, strict=True
+            ):
+                assert case["case"] == label and any(
+                    h.endswith(".send_daily_info") for h in case["executed_handlers"]
+                )
+                assert case["parts"] and all("text" in part for part in case["parts"])
+                note_sequence[label] = sha(
+                    "".join(part["text"] for part in case["parts"])
+                )
+            normal = sha("".join(part["text"] for part in note["parts"]))
+            assert (
+                note_sequence["refused_note"] != normal
+                and note_sequence["next_note"] == normal
+            )
+        assert calls == ["note"] * expected_calls and owner_counts == [1] * len(
+            result["cases"]
+        )
+        steps = preference_steps(game) if values.get("check_preferences") else ()
+        if steps:
+            assert preference_history[0] == []
+        observed = {}
+        for step, case, rows in zip(
+            steps, preferences, preference_history[1:], strict=True
+        ):
+            name, _, handler, expected, thresholds = step
+            assert any(h.endswith("." + handler) for h in case["executed_handlers"]), (
+                name
+            )
+            assert all("text" in part for part in case["parts"]), name
+            content = "".join(part["text"] for part in case["parts"])
+            assert expected in content and rows == thresholds, name
+            observed[name] = dict(text_sha256=sha(content), thresholds=rows)
         assert any(
             name.endswith(".send_daily_info") for name in note["executed_handlers"]
         )
@@ -254,7 +368,13 @@ async def native_handler(libraries, game, kind, values):
             "".join(p.get("text", "") for p in note["parts"]).replace("\n", "").strip()
         )
         assert text
-        return {"calls": calls, "rows": 1, "note_text_sha256": sha(text)}
+        return {
+            "calls": calls,
+            "rows": 1,
+            "note_text_sha256": sha(text),
+            **({"preferences": observed} if steps else {}),
+            **({"note_sequence": note_sequence} if note_sequence else {}),
+        }
     bind, refused, lost, enroll, note = result["cases"]
     assert all("error" not in r for r in (bind, refused, lost, enroll, note))
     assert any(x.endswith(".send_add_ck_msg") for x in enroll["executed_handlers"])
@@ -321,6 +441,7 @@ class Multiple:
         self.failed = values["rejected_input"]
         self.unknown = values["lost_input"]
         self.accepted = []
+        self.refuse_note = False
         self.initial_digest = sha(secrets.token_hex(20))
 
     def player_policy(self, owner):
@@ -425,6 +546,8 @@ class Multiple:
                 if path == self.note
                 else {"uid": ACCOUNT}
             )
+            if path == self.note and self.refuse_note:
+                return REFUSED_NOTE
             return account_response(path, self.args.profile)
 
         return player_peer(
@@ -453,7 +576,7 @@ class Multiple:
         )
         return token
 
-    def rows(self, actor):
+    def owner_database(self, actor):
         state = sys.modules["sayu_player_fixture_state"]
         (identity,) = [
             v for k, v in state.identities.items() if k.endswith(":" + actor)
@@ -464,6 +587,10 @@ class Multiple:
             / "orm"
             / (sha(json.dumps([adapter, who], ensure_ascii=True)) + ".sqlite3")
         )
+        return db, who, adapter
+
+    def rows(self, actor):
+        db, who, adapter = self.owner_database(actor)
         if not db.exists():
             return []
         field = "uid" if self.args.profile == "genshin" else "sr_uid"
@@ -578,14 +705,7 @@ class Multiple:
         await enable(True)
         assert self.rows("alice") == [original["cookie_fields"]]
         note = await command(prefix + "当前状态")
-        text = []
-        for block in getattr(note.document, "ordered_blocks", ()):
-            if block.kind == "text":
-                text.append(block.text)
-            if block.kind == "table":
-                text.extend(
-                    [*block.columns, *(str(c) for row in block.rows for c in row)]
-                )
+        text = document_lines(note.document)
         match = (
             sha("".join(text).replace("\n", "").strip()) == original["note_text_sha256"]
         )
@@ -595,6 +715,44 @@ class Multiple:
             assert not requested_note and not match
         else:
             assert requested_note and note.status.value == "success" and match
+        preferences = {}
+        if self.values.get("check_preferences"):
+            before_preferences = list(calls())
+            for name, text, *_ in preference_steps(game):
+                reply = await command(text)
+                content = "\n".join(document_lines(reply.document, require_text=True))
+                actual = dict(
+                    text_sha256=sha(content),
+                    thresholds=preference_values(
+                        [self.owner_database("alice")[0]], game
+                    ),
+                )
+                assert not preference_values([self.owner_database("bob")[0]], game)
+                expected = original["reopened"]["preferences"][name]
+                preferences[name] = dict(
+                    **actual,
+                    status=reply.status.value,
+                    error=reply.error.code.value if reply.error else None,
+                    equivalent=reply.status.value == "success" and actual == expected,
+                )
+            assert calls() == before_preferences
+        note_sequence = {}
+        if self.values.get("check_stored_rejection"):
+            for label in ("refused_note", "next_note"):
+                self.refuse_note = label == "refused_note"
+                before = len(calls())
+                reply = await command(prefix + "当前状态")
+                body = "\n".join(document_lines(reply.document, require_text=True))
+                assert calls()[before:] == [self.note], label
+                assert self.rows("alice") == [
+                    original["cookie_fields"]
+                ] and not self.rows("bob")
+                note_sequence[label] = dict(
+                    status=reply.status.value,
+                    text_sha256=sha(body),
+                    equivalent=reply.status.value == "success"
+                    and sha(body) == original["reopened"]["note_sequence"][label],
+                )
         self.issuer.unconfirmed = True
         before = len(calls())
         unknown = await command(
@@ -637,6 +795,8 @@ class Multiple:
             stored_note_requested=requested_note,
             stored_note_matches=match,
             stored_note_status=note.status.value,
+            **({"stored_session_preferences": preferences} if preferences else {}),
+            **({"stored_note_sequence": note_sequence} if note_sequence else {}),
         )
 
 
@@ -681,7 +841,17 @@ def main():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=tuple(GAMES), required=True)
     parser.add_argument("--kind", choices=("ticket", "session"), required=True)
+    parser.add_argument(
+        "--check-stored-rejection",
+        action="store_true",
+        help="Compare a refused status read and a fresh successful read with the same stored session.",
+    )
     parser.add_argument("--native-only", action="store_true")
+    parser.add_argument(
+        "--check-preferences",
+        action="store_true",
+        help="Compare owner preference commands after reopening. Write all observations before failing on a difference.",
+    )
     parser.add_argument(
         "--without-device-profile",
         action="store_true",
@@ -696,7 +866,17 @@ def main():
     parser.add_argument("--core-commit")
     parser.add_argument("--native", type=Path)
     args = parser.parse_args()
+    if args.check_stored_rejection and (
+        args.expect_legacy or args.without_device_profile
+    ):
+        parser.error(
+            "stored rejection comparison requires the authorized status-read fixture"
+        )
+    if args.check_preferences and args.expect_legacy:
+        parser.error("preference comparison requires a successful enrollment")
     values = fixtures(args.kind)
+    values["check_preferences"] = args.check_preferences
+    values["check_stored_rejection"] = args.check_stored_rejection
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         if args.native_only:
@@ -720,6 +900,19 @@ def main():
     args.output.write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8"
     )
+
+    if any(
+        not item["equivalent"]
+        for item in report.get("stored_note_sequence", {}).values()
+    ):
+        raise SystemExit("Stored status read differs. See the comparison receipt.")
+    if any(
+        not item["equivalent"]
+        for item in report.get("stored_session_preferences", {}).values()
+    ):
+        raise SystemExit(
+            "Stored preference behavior differs. See the comparison receipt."
+        )
 
 
 if __name__ == "__main__":

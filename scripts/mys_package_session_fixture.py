@@ -17,6 +17,8 @@ def handler_trace(calls):
         "send_add_ck_msg",
         "send_link_uid_msg",
         "send_daily_info",
+        "send_config_ev",
+        "open_switch_func",
         "insert_through_public_model",
     }
     previous = sys.getprofile()
