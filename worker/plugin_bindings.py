@@ -205,11 +205,11 @@ def _insert_row(db, owner_key, fields, *, extra):
     return db.execute("SELECT rowid FROM bindings WHERE user_id=? AND bot_id=?", owner_key).fetchone()[0]
 
 
-def _binding_batch_owner(model):
+def _binding_write_owner(model):
     import plugin_orm
 
     if model not in _registered_paths:
-        raise NotImplementedError("batch requires the registered binding model")
+        raise NotImplementedError("binding writes require the registered binding model")
     if plugin_orm._bound.get() is not None or (
         plugin_orm._runtime is not None and plugin_orm._runtime.writer_task is asyncio.current_task()
     ):
@@ -223,7 +223,7 @@ def _add_binding_chunk(model, rows):
     from sqlalchemy.orm.attributes import set_committed_value
     from sqlalchemy.orm.exc import StaleDataError, UnmappedInstanceError
 
-    owner = _binding_batch_owner(model)
+    owner = _binding_write_owner(model)
     key = (owner.actor, owner.adapter) if owner else (None, None)
     changed = []
     pending = []
@@ -321,7 +321,7 @@ def _binding_conflict_sql(model, update_key, index_elements):
 def _upsert_binding_chunk(model, rows, update_key, index_elements):
     from sqlalchemy.exc import DBAPIError
 
-    owner = _binding_batch_owner(model)
+    owner = _binding_write_owner(model)
     key = (owner.actor, owner.adapter) if owner else (None, None)
     with _transaction(model, *key, write=True, account=True) as db:
         # The legacy primary table has an extra UNIQUE(user_id, bot_id) and
@@ -509,6 +509,22 @@ class GsBind:
     @classmethod
     async def update_data_by_xx(cls, by, **data):
         return cls._update_matching(by, data, skip_empty=False)
+
+    @classmethod
+    async def update_data_by_uid_without_bot_id(cls, uid, game_name=None, **data):
+        owner = _binding_write_owner(cls)
+        if owner is None or type(uid) is not str or not uid:
+            raise NotImplementedError("binding updates require a private owner and a role identifier")
+        if "group_id" in data:
+            raise NotImplementedError("a role identifier does not authorize changing a group association")
+        column = cls.get_gameid_name(game_name)
+        if column not in _COLUMNS:
+            raise ValueError("not a stored game UID column")
+        return cls._update_matching(
+            {"user_id": owner.actor, "bot_id": owner.adapter, column: uid},
+            data,
+            skip_empty=False,
+        )
 
     @classmethod
     def _update_matching(cls, select_data, update_data, *, skip_empty):
