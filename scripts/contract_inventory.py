@@ -170,6 +170,15 @@ def proof_index():
             "utils.database.write_gate.SqliteWriteGate.hold",
             "utils.database.write_gate.WriteGateTimeout",
         ],
+        "stored_user_contract": [
+            "utils.database.base_models.User.get_user_attr",
+            "utils.database.base_models.User.get_user_attr_by_user_id",
+            "utils.database.base_models.User.get_user_cookie_by_user_id",
+            "utils.database.base_models.User.get_user_stoken_by_user_id",
+            "utils.database.base_models.User.user_exists",
+            "utils.database.base_models.User.cookie_validate",
+            "utils.database.base_models.User.mark_invalid",
+        ],
         "orm_contract": [
             "utils.database.base_models.Bind",
             "utils.database.base_models.Bind.get_uid_list_by_game",
@@ -495,6 +504,7 @@ def proof_index():
 
 # These are the observed limits of each probe, not blanket claims about a module.
 PROBE_LIMITS = {
+    "stored_user": "Synthetic GsUser rows, explicit and omitted adapters, missing fields, invalidation and two process generations. The Loader keeps adapter files separate when native omits the adapter filter.",
     "data_path": "Existing local files, directory creation, cwd-relative targets and reopen across two processes. Loader anchors returned paths to the profile and denies targets outside it.",
     "trigger": "Registered callbacks, ordering and match samples; adapter-specific triggers need a trusted event.",
     "layout": "Pinned ordinary and meta-plugin layouts; cross-profile imports require a host grant.",
