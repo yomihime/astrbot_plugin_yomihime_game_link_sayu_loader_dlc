@@ -10,11 +10,12 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from catalog_assets import catalog_index
+from catalog_assets import catalog_index, public_ids
 from environments import selected
 from cookie_input_assets import verified_cookie_input
 from image_assets import verified_assets
 from help_assets import verified_help
+from hakush_assets import verified_hakush
 from locale_assets import verified_locales
 from orm_assets import verified_orm_models
 from snapshot import file_digest, pinned_snapshot, zip_entry
@@ -90,6 +91,7 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
         if index is not None:
             files["catalog_index.py"] = index
     license_path = "licenses/gsuid_core-COPYING.txt"
+    files.update(verified_hakush(LOCAL / "reference"))
     files["plugin_ai_resources/resource.py"] = verified_source(
         LOCAL / "reference",
         "gsuid_core/ai_core/resource.py",
@@ -224,6 +226,13 @@ def build(*, fresh_data=False, offline=False, public_resources_only=False):
     files["packages/sayu_loader/sayu/runtime.py"] = (
         "WORKERS = " + pprint.pformat(workers, width=100) + "\n"
     ).encode()
+    ids = {}
+    for key, binding in workers.items():
+        for category, values in public_ids(binding[3], locks[key]).items():
+            if category in ids and ids[category] != values:
+                raise ValueError("conflicting public ID mappings")
+            ids[category] = values
+    files["packages/sayu_loader/sayu/public_ids.py"] = ("IDS = " + repr(ids) + "\n").encode("ascii")
     if not offline:
         # The build binds one published catalog vocabulary to the shared SDK
         # adapter. Profiles without a declaration do not contribute an index.

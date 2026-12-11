@@ -267,7 +267,7 @@ class DatasetAttachmentTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(wire.await_count, 1)
                     second = (await reader.attachment(url, {}))[1]
                     self.assertNotEqual(first, second)
-                    wire.assert_awaited_with(key, parent, {})
+                    wire.assert_awaited_with(key, parent.source, {})
                     self.assertEqual((await reader.attachment(url, {}))[1], second)
                     self.assertEqual(wire.await_count, 2)
                 for idx, changed in enumerate(((503, b""), (200, b'{"retcode":0,"data":{"list":[]}}'))):

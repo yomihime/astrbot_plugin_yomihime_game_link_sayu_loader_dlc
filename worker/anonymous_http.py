@@ -61,13 +61,13 @@ async def get_catalog(selector):
     return await _exchange(SOURCE, {"total": 1.3}, {"selector": selector}, MAX_BODY)
 
 
-async def get_dataset(selector, spec, timeout):
+async def get_dataset(selector, source, timeout):
     from anonymous_sources import DATASET_BODY_LIMIT
     from httpx import RequestError, TimeoutException
 
     try:
         return await _exchange(
-            spec.source, timeout, {"selector": selector}, DATASET_BODY_LIMIT, PublicSourceError
+            source, timeout, {"selector": selector}, DATASET_BODY_LIMIT, PublicSourceError
         )
     except PublicSourceError as exc:
         # Core keeps the upstream's error body private. HTTP-aware readers

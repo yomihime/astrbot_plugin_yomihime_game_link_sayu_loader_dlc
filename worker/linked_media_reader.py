@@ -97,7 +97,7 @@ class DatasetReader:
         for media in self.hints:
             if media.dataset == selector:
                 self.hints[media] = frozenset()
-        status, body = await get_dataset(selector, spec, timeout)
+        status, body = await get_dataset(selector, spec.source, timeout)
         bind_dataset(selector, status, body)
         if current() is not None:
             for media in self.hints:

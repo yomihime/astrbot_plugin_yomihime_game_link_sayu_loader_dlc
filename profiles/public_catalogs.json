@@ -1,9 +1,11 @@
 {
   "GenshinUID": {
     "characters": {
+      "id_category": "character",
       "path": "GenshinUID/GenshinUID/utils/map/data/avatarId2Name_mapping_6.4.0.json"
     },
     "weapons": {
+      "id_category": "weapon",
       "path": "GenshinUID/GenshinUID/utils/map/data/weaponId2Name_mapping_6.4.0.json"
     },
     "artifacts": {

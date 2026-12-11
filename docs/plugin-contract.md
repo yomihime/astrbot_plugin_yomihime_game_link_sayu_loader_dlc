@@ -1,5 +1,13 @@
 # Sayu 插件契约基线
 
+## Hakush 公开角色与武器资料
+
+候选 76 的三份 worker 均缺少 `gsuid_core.utils.api.hakush`。候选 77 从固定 GsCore 0.12.2 源码校验并打包了模型、端点和四个公开读取函数，保留原生字典解析与异常行为。HTTP 传输使用当前 YGL 根命令的匿名来源授权。三个 profile 的 `query` 和 `direct` 可读取两份列表；详情限于固定公开映射中的 120 个角色 ID 和 246 个武器 ID。宿主用自己的映射构造路径，来源固定为 `api.hakush.in`，禁用重定向。[封装入口](../scripts/hakush_assets.py) · [传输实现](../worker/plugin_hakush.py)
+
+固定原生解释器和三份冻结 worker 分别执行了相同的受控请求。四端的 HTTP 方法、完整 URL、User-Agent、字典结果、非字典结果和无效 JSON 的异常位置一致。25 个 TypedDict 的类型、必填与可选字段及字典构造也逐项一致。未登记 ID 和没有根命令授权的调用均未到达测试服务。另有一项错误差异：测试服务以 HTTP 404 返回 JSON 字典时，原生仍能读取该字典；YGL 的来源错误只提供状态，Loader 解析空正文时抛出 `JSONDecodeError`。任意 URL、自定义 POST 和发布方实时可用性仍未验证。[原生与冻结 worker 对照](../scripts/hakush_contract.py)
+
+本轮 DLC ZIP SHA-256 为 `db2373c0866d99730dd3127d6af012ea43d21917e2c1ea2740424e6df2935433`，配套 Core 为 `2440344`，含 0.2.13 主线 `2d64486`。账号对照复验了鸣潮体力续期、写回、重开与图片，原神 ticket 和星铁会话的录入、角色列表及已存会话查询。四模块隔离收件、超时、停用及复启通过，FF14 保留 `partial_success`。候选 77 的清单有 408 条原生声明关联了具名行为样本，另有 23,414 条待验。现场 WebChat、新盲测及现场回退待验；回退使用候选 76 整包及其配套 worker。
+
 ## 插件覆写缓存读取与写入方法
 
 候选 76 在角色会话选择过程中调用插件自己的 `Cache.select_cache_cookie` 和 `insert_cache_data`。覆写方法可以通过 `super()` 读写同一角色的缓存，捕获唯一约束错误，再读回已写入的值。读取结果交给插件前，Loader 在当前用户、适配器和指定账号表上复核角色与凭据。轮替凭据后，覆写方法无法取得旧值。[选择入口](../worker/plugin_account_cookie.py) · [缓存读写](../worker/plugin_orm_cache.py)

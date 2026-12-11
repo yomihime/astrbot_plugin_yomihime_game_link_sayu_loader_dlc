@@ -110,6 +110,14 @@
       ],
       "sources": [
         {
+          "source_id": "sayu_hakush",
+          "host": "api.hakush.in",
+          "timeout_seconds": 4,
+          "requests_per_minute": 30,
+          "requests_per_hour": 240,
+          "max_redirects": 0
+        },
+        {
           "source_id": "sayu_player_cn",
           "host": "api-takumi-record.mihoyo.com",
           "authorization_only": true,
@@ -226,6 +234,14 @@
       ],
       "sources": [
         {
+          "source_id": "sayu_hakush",
+          "host": "api.hakush.in",
+          "timeout_seconds": 4,
+          "requests_per_minute": 30,
+          "requests_per_hour": 240,
+          "max_redirects": 0
+        },
+        {
           "source_id": "sayu_player_cn",
           "host": "api-takumi-record.mihoyo.com",
           "authorization_only": true,
@@ -321,6 +337,14 @@
         "default_name": "XutheringWavesUID"
       },
       "sources": [
+        {
+          "source_id": "sayu_hakush",
+          "host": "api.hakush.in",
+          "timeout_seconds": 4,
+          "requests_per_minute": 30,
+          "requests_per_hour": 240,
+          "max_redirects": 0
+        },
         {
           "source_id": "sayu_waves_stats",
           "host": "wh.loping151.site",

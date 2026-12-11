@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 # Older fixed-IP reads apply wherever that module already holds a bound scope.
 # Catalog reads are restricted to top-level public-data commands.
 READ_POLICIES = {
+    "starrail": ("sayusr", frozenset({"query", "direct"}), True),
     "waves": ("sayuww", None, False),
     "genshin": ("sayugs", frozenset({"query", "direct"}), True),
 }
@@ -87,8 +88,28 @@ DATASETS = {
     },
     "rerun": Dataset(*_TEYVAT, "/ys/getRerunList.php", headers=_TEYVAT_AGENT),
 }
-DATASET_SOURCES = frozenset(item.source for item in DATASETS.values())
+HAKUSH_SOURCE = "sayu_hakush"
+HAKUSH_HOST = "api.hakush.in"
+HAKUSH_HEADER = (("user-agent", "gsuid-utils/0.12.2"),)
+DATASET_SOURCES = frozenset(item.source for item in DATASETS.values()) | {HAKUSH_SOURCE}
 DATASET_BODY_LIMIT = 1024 * 1024
+
+
+def hakush_dataset(route, selector):
+    from .public_ids import IDS
+
+    if type(selector) is not str or route not in PROFILE_MODULES.values():
+        return None
+    kind, sep, role = selector.partition(":")
+    if kind not in ("character", "weapon"):
+        return None
+    if sep:
+        if role not in IDS.get(kind, ()):
+            return None
+        path = f"/gi/data/zh/{kind}/{role}.json"
+    else:
+        path = f"/gi/data/{kind}.json"
+    return Dataset(route, HAKUSH_SOURCE, HAKUSH_HOST, path, headers=HAKUSH_HEADER)
 
 
 def dataset_command(route, context):

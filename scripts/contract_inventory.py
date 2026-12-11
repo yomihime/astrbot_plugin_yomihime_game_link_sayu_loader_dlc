@@ -269,6 +269,13 @@ def probes_by_symbol():
             )
         ],
         "mys_cache_contract": ["utils.cache.gs_cache"],
+        "hakush_contract": [
+            "utils.api.hakush.models",
+            *("utils.api.hakush.request." + name for name in (
+                "get_hakush_char_list", "get_hakush_weapon_list",
+                "get_hakush_char_data", "get_hakush_weapon_data",
+            )),
+        ],
         "mys_models_contract": [
             "utils.api.mys.models", "utils.api.mys.api",
             "utils.api.mys.api.ApiEndpoint.__str__", "utils.api.mys.api.ApiEndpoint.has_cn",
@@ -563,6 +570,7 @@ PROBE_LIMITS = {
     "upstream_account": "Original chat callback on synthetic inputs and isolated storage. External session issuance and signed game reads remain unavailable on the Loader.",
     "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
     "mys_models": "Compared pinned model definitions and public endpoint values and regions. A declaration does not authorize network access.",
+    "hakush": "Compared all 25 TypedDict models and four public readers in each sealed profile against GsCore. Checked method, URL, user agent, dictionary and non-dictionary results, and malformed JSON. Host detail requests are limited to IDs in the pinned public catalog. Live provider availability and arbitrary private requests remain unverified.",
     "subscribe": "Compared role-scoped records. End-to-end scheduled external delivery requires a target grant.",
     "help": "Compared required help fields, duplicate registration, owner cleanup, rendering and cached output. Host projection has separate size and legibility limits.",
     "scheduler": "Compared job registration and management. See scheduler_timing_contract.py for misfires and retirement.",

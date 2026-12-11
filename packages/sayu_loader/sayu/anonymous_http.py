@@ -7,7 +7,7 @@ from .. import _api_v2 as ygl
 from . import catalog_sources as catalog
 from .anonymous_sources import (
     DATASETS, DATASET_BODY_LIMIT, DATASET_SOURCES, MAX_BODY, SOURCES,
-    dataset_command, valid_body,
+    HAKUSH_SOURCE, dataset_command, hakush_dataset, valid_body,
 )
 from .linked_media import InvocationMedia, MediaBudget
 from .media_sources import PUBLISHED_MEDIA
@@ -65,8 +65,8 @@ class AnonymousReads:
             raise ValueError("stale anonymous read")
         self.sequence = sequence
         headers = None
+        reply = {"source": source, "invocation": self.nonce, "seq": sequence}
         if media is not None:
-            reply = {"source": source, "invocation": self.nonce, "seq": sequence}
             selector = frame["selector"]
             try:
                 async with asyncio.timeout(budget / 1000):
@@ -85,7 +85,12 @@ class AnonymousReads:
             return {**reply, "status": 200, "body": base64.b64encode(data).decode("ascii")}
         if is_dataset:
             selector = frame["selector"]
-            spec = DATASETS.get(selector) if isinstance(selector, str) else None
+            if source == HAKUSH_SOURCE:
+                spec = hakush_dataset(self.profile, selector)
+                if spec is None:
+                    return {**reply, "error": "unavailable"}
+            else:
+                spec = DATASETS.get(selector) if isinstance(selector, str) else None
             if spec is None or (spec.source, spec.route) != (source, self.profile):
                 raise ValueError("undeclared public dataset")
             host, path, query, headers = spec.host, spec.path, spec.query, dict(spec.headers)
@@ -94,12 +99,7 @@ class AnonymousReads:
             host = catalog.HOST
         else:
             host, path, query, shape = self.specs[source]
-        result = {
-            "source": source,
-            "invocation": self.nonce,
-            "seq": sequence,
-            "error": "unavailable",
-        }
+        result = {**reply, "error": "unavailable"}
         if is_dataset and not self.dataset_access:
             return result
         refresh = []

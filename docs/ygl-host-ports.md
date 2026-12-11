@@ -1,5 +1,11 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 匿名来源的 HTTP 错误正文
+
+Hakush 的原生资料读取器会对 404 响应继续调用 `json()`。在受控服务返回 JSON 字典的用例里，只有状态码不足以复现结果。配套 Core `2440344` 的 `SourceHttpError` 在来源层保留状态和重试信息，调用方无法取得该正文。[Core 来源处理](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/2440344c1ae02ce1c07c0c79479fd4c199e24cf2/infrastructure/http.py#L746)
+
+若要补齐该行为，可由 Core 允许已声明的匿名 GET 来源按指定状态和 MIME 类型返回有大小上限的错误正文。授权应绑定本次调用，并沿用已有的超时、重定向和流量限制。验收应同时覆盖有效 JSON、空正文、超限正文和来源撤权；账号来源继续使用已有的受保护错误语义。[DLC 对照](../scripts/hakush_contract.py)
+
 原生对照固定为 GsCore 0.12.2。Core 的账号候选已同步到 0.2.13，提交为 `a74c2dd`。DLC 通过 `scopes.bind(ctx)` 确认当前命令，并在独立的插件数据库登记用户提交的 UID。私聊 `account` 命令也可以操作该用户的插件账号行。游戏服务的登录授权、全局账户清单及跨会话投递需要各自的权限。[账号候选 #38](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/38)
 
 Core 在现有分派入口为前台保留容量，统一处理排队、执行期限及取消，并将可信聊天入口观察到的单聊或群聊类型传给命令。DLC 的 `account` 命令要求明确的单聊类型。
