@@ -7,6 +7,7 @@ from contextvars import copy_context
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -57,6 +58,7 @@ async def check_replacement_row(users, scope, uid):
 
 
 async def selection(mode, scope, reopen):
+    from plugins.Fixture import RoleCache
     from gsuid_core.utils.api.mys_api import mys_api
     from gsuid_core.utils.database.models import GsCache, GsUser
 
@@ -83,6 +85,9 @@ async def selection(mode, scope, reopen):
                 await selected(uid, GsCache, {"unknown": "x"})
             ]
             assert report["valid_precedes_condition"] == "primary"
+            assert await selected(uid, RoleCache, {"region": []}) == "fixture-primary"
+            assert await selected(uid, object(), {"region": []}) == "fixture-primary"
+            assert await RoleCache.select_cache_cookie(uid, "gs") is None
             await GsUser.mark_invalid("fixture-primary", "expired")
             assert await GsCache.select_cache_cookie(uid, "gs") is None
             report["empty_condition"] = identifiers[await selected(uid)]
@@ -114,11 +119,54 @@ async def selection(mode, scope, reopen):
                 value == "fixture-secondary"
                 and await GsCache.select_cache_cookie(uid, "gs") == value
             )
+            assert await RoleCache.select_cache_cookie(uid, "gs") is None
+            assert await selected(uid, RoleCache, {"region": "cn_gf01"}, "gs") == value
+            await GsUser.full_insert_data(
+                user_id="one", bot_id="fixture", zzz_uid=other_uid,
+                cookie="fixture-zenless", status="expired",
+            )
+            assert await RoleCache.insert_cache_data("fixture-zenless", zzz_uid=other_uid)
             await GsUser.mark_invalid(value, "expired")
         report["cached_before_filter"] = identifiers[
             await selected(uid, GsCache, {"unknown": "ignored"}, "gs")
         ]
         assert report["cached_before_filter"] == "secondary"
+        report["custom_cache"] = {
+            "role_hit": identifiers[await selected(uid, RoleCache, {"region": []}, "gs")],
+            "other_column": await RoleCache.select_cache_cookie(other_uid, "zzz") == "fixture-zenless",
+        }
+        assert report["custom_cache"] == {"role_hit": "secondary", "other_column": True}
+        if mode == "loader":
+            from port_errors import Unsupported
+
+            for actor, adapter in (("other", "fixture"), ("one", "other")):
+                with scope(actor, adapter):
+                    assert await RoleCache.select_cache_cookie(uid, "gs") is None
+                    try:
+                        await RoleCache.insert_cache_data("fixture-secondary", uid=uid)
+                    except Unsupported:
+                        pass
+                    else:
+                        raise AssertionError("an unrelated owner cached a session")
+            with scope(account=False):
+                try:
+                    await RoleCache.select_cache_cookie(uid, "gs")
+                except Unsupported:
+                    pass
+                else:
+                    raise AssertionError("a cache read lacked an account grant")
+        if reopen:
+            assert await RoleCache.refresh_cache(uid, "gs")
+            assert await RoleCache.select_cache_cookie(uid, "gs") is None
+            assert await RoleCache.select_cache_cookie(other_uid, "zzz") == "fixture-zenless"
+            assert await GsCache.select_cache_cookie(uid, "gs") == "fixture-secondary"
+            assert await RoleCache.delete_error_cache(GsUser)
+            # The pinned User.get_all_error_cookie looks only through the
+            # default get_all_user result, which excludes rows with a status.
+            assert await RoleCache.select_cache_cookie(other_uid, "zzz") == "fixture-zenless"
+            assert await RoleCache.delete_all_cache(GsUser)
+            assert await RoleCache.select_cache_cookie(other_uid, "zzz") is None
+            assert await GsCache.select_cache_cookie(uid, "gs") == "fixture-secondary"
         assert await selected(uid) is None
         if reopen:
             await GsUser.update_data_by_xx(
@@ -193,11 +241,23 @@ async def selection(mode, scope, reopen):
 async def exercise(mode, archive, legacy, selection_phase=None):
     sys.addaudithook(offline)
     work = Path.cwd()
+    source = work / "gsuid_core/plugins" if mode == "native" else work / "plugins"
+    if selection_phase:
+        fixture = build_local.ROOT / "tests/cache_fixture/Fixture"
+        shutil.copytree(
+            fixture, source / "Fixture", dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
     if mode == "native":
         sys.path.insert(0, str(work))
         from gsuid_core.utils.database import base_models
 
         await base_models.init_database()
+        if selection_phase:
+            from gsuid_core.gss import gss
+
+            for entry in gss.load_plugin(source / "Fixture"):
+                gss.cached_import(*entry)
         from gsuid_core.utils.database import startup
 
         await startup.create_core_tables()
@@ -213,15 +273,17 @@ async def exercise(mode, archive, legacy, selection_phase=None):
         from service_settings import management_scope
 
         data = work / "private"
-        source = work / "plugins"
         source.mkdir(exist_ok=True)
         install("Fixture", "gs", data, source_root=source)
         runtime = PluginRuntime(data)
-        runtime.install(source, "Fixture")
-        orm = runtime.orm
         with management_scope(writable=True):
-            async with orm.startup():
-                await orm.migrate()
+            if selection_phase:
+                await runtime.start(source, "Fixture")
+            else:
+                runtime.install(source, "Fixture")
+                async with runtime.orm.startup():
+                    await runtime.orm.migrate()
+        orm = runtime.orm
 
         def scope(actor="one", adapter="fixture", private=True, account=True):
             return binding_scope(actor, adapter, private, account_records=account)

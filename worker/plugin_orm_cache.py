@@ -1,4 +1,4 @@
-"""Owner-private access to the fixed GsCore credential cache."""
+"""Owner-private access to declared credential cache tables."""
 
 import sqlite3
 
@@ -6,22 +6,24 @@ from sqlalchemy import select
 from port_errors import Unsupported
 
 
-_ROLES = {"uid", "sr_uid", "mys_id"}
+# Identifiers declared on the pinned GsUser model. A plugin can select the
+# subset it stores in its cache, including a game absent from the built-in cache.
+CACHE_ROLES = frozenset({"uid", "sr_uid", "bb_uid", "bbb_uid", "zzz_uid", "wd_uid", "mys_id"})
 _METHODS = {"select_cache_cookie", "refresh_cache", "insert_cache_data"}
 _MAINTENANCE = {"delete_all_cache", "delete_error_cache"}
 
 
-def check_cache_call(model, function):
-    from plugin_account_models import GsCache
+def check_cache_call(runtime, model, function):
     from plugin_account_cookie import _cached_cookie
     from plugin_orm_models import Cache
 
-    if model is GsCache and function is _cached_cookie.__wrapped__:
+    if model not in runtime.credential_caches:
+        raise Unsupported("credential cache requires a registered private table")
+    if function is _cached_cookie.__wrapped__:
         return "select_role_cookie"
     name = getattr(function, "__name__", None)
     if (
-        model is not GsCache
-        or name not in _METHODS | _MAINTENANCE
+        name not in _METHODS | _MAINTENANCE
         or getattr(Cache, name).__func__.__wrapped__ is not function
     ):
         raise Unsupported("credential cache operation requires a separate grant")
@@ -78,7 +80,7 @@ async def require_owner_cookie(owner, session, cookie, roles):
         type(cookie) is not str
         or not cookie
         or not roles
-        or not roles.keys() <= _ROLES
+        or not roles.keys() <= CACHE_ROLES
         or any(type(v) not in (str, int) or not str(v) for v in roles.values())
     ):
         raise Unsupported("credential cache requires an existing owner account")

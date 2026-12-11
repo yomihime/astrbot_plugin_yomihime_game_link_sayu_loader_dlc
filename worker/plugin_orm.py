@@ -29,6 +29,7 @@ from port_errors import Unsupported
 import plugin_bindings
 from plugin_orm_bind import BIND_ERROR, guard_bind, permits_bind, uid_columns
 from plugin_orm_cache import (
+    CACHE_ROLES,
     call_cache, check_cache_call, guard_maintenance, maintenance_permits,
 )
 from plugin_orm_cleanup import Cleanup, DeleteSession, declarations
@@ -387,6 +388,7 @@ class PluginORM:
         self.enrollment_insert = None
         self.derived_mapping = None
         self.cache_tables = set()
+        self.credential_caches = set()
 
     def path(self, name):
         path = self.root / name
@@ -518,7 +520,7 @@ class PluginORM:
                 or not role
             ):
                 raise Unsupported("role records require the current owner, adapter and role")
-        cache_operation = check_cache_call(model, function) if cache else None
+        cache_operation = check_cache_call(self, model, function) if cache else None
         identity = json.dumps([owner.adapter, owner.actor], ensure_ascii=True).encode()
         path = self.path(hashlib.sha256(identity).hexdigest() + ".sqlite3")
         preference = None
@@ -731,16 +733,7 @@ class PluginORM:
                         and database == "main"
                         and (first or "").casefold() == "gsuser"
                         and not trigger
-                        and second
-                        in {
-                            "id",
-                            "user_id",
-                            "bot_id",
-                            "cookie",
-                            "uid",
-                            "sr_uid",
-                            "mys_id",
-                        }
+                        and (second in {"id", "user_id", "bot_id", "cookie"} or second in CACHE_ROLES)
                     )
                 elif (
                     not access.startup
@@ -937,6 +930,15 @@ class PluginORM:
                     self.preferences[cls] = (table.name, columns)
         reserved = self.account_tables | self.bind_tables | ambiguous | {
             models.Subscribe.__table__.name.casefold(), models.CoreUser.__table__.name.casefold()
+        }
+        self.credential_caches = {
+            model
+            for model, mapping in self.accounts.items()
+            if model in seen
+            and mapping is not None
+            and model.__bases__ == (cache,)
+            and mapping[0].casefold() not in ambiguous
+            and getattr(model.get_gameid_name, "__func__", None) is cache.get_gameid_name.__func__
         }
         self.cleanups = {
             model: ops for model, ops in cleanups.items()
