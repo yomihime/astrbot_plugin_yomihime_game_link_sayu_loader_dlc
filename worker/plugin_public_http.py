@@ -4,7 +4,6 @@ import http.client
 import ipaddress
 from functools import lru_cache
 from threading import Condition, Lock
-from pathlib import Path
 import re
 import socket
 import ssl
@@ -33,12 +32,18 @@ class PublishedImages:
             self.urls = frozenset(verified_urls)
             return
         self.urls = set()
-        if source is None or not plugin or not plugin.isidentifier():
+        if source is None or not plugin:
             return
-        root = Path(source).resolve() / plugin
-        if root.resolve() != root:
-            raise Unsupported("plugin image manifest outside its source")
-        for path in root.rglob("*.py"):
+        from plugin_meta import PackageLayout
+
+        try:
+            layout = PackageLayout(source, plugin)
+        except ValueError:
+            return
+        root = layout.resolve_plugin_path(plugin)
+        if root is None or (root.is_file() and root.suffix != ".py"):
+            return
+        for path in (root.rglob("*.py") if root.is_dir() else (root,)):
             if path.resolve() == path:
                 self.urls.update(
                     m.group().decode("ascii")

@@ -107,16 +107,32 @@ def safe_name(name):
     )
 
 
-def write_snapshot(repository, spec, output):
+def snapshot_source(spec):
     package = spec["package"]
+    if not safe_name(package) or "/" in package:
+        raise ValueError("unsafe snapshot package name")
+    source_file = spec.get("source_file")
+    if source_file is not None and (
+        not isinstance(source_file, str)
+        or not safe_name(source_file)
+        or not source_file.endswith(".py")
+    ):
+        raise ValueError("invalid single-file plugin path")
+    return package, source_file
+
+
+def write_snapshot(repository, spec, output):
+    package, source_file = snapshot_source(spec)
     tree = subprocess.check_output(
         git(
             repository,
             "--no-lazy-fetch",
+            "--literal-pathspecs",
             "ls-tree",
             "-r",
             "-z",
             spec["commit"],
+            *(["--", source_file] if source_file is not None else []),
         )
     )
     names = set()
@@ -137,9 +153,11 @@ def write_snapshot(repository, spec, output):
                 header, raw_name = record.split(b"\t", 1)
                 mode, kind, oid = header.split()
                 name = raw_name.decode("utf-8")
+                if source_file is not None and name != source_file:
+                    raise ValueError("single-file plugin must name a tracked file")
                 if kind != b"blob" or mode not in (b"100644", b"100755"):
                     raise ValueError(f"Unsupported Git object: {name!r}")
-                if not safe_name(package) or "/" in package or not safe_name(name):
+                if not safe_name(name):
                     raise ValueError(f"Unsafe snapshot entry: {name!r}")
                 if name.casefold() in names:
                     raise ValueError(f"Duplicate snapshot entry: {name!r}")
@@ -153,7 +171,8 @@ def write_snapshot(repository, spec, output):
                 raw = process.stdout.read(size)
                 if len(raw) != size or process.stdout.read(1) != b"\n":
                     raise RuntimeError(f"Incomplete Git blob for {name!r}")
-                dest.writestr(zip_entry(f"{package}/{name}"), raw)
+                member = f"{package}.py" if source_file is not None else f"{package}/{name}"
+                dest.writestr(zip_entry(member), raw)
         finally:
             process.stdin.close()
         if process.wait():
@@ -163,9 +182,16 @@ def write_snapshot(repository, spec, output):
 
 
 def pinned_snapshot(directory, spec, runtime):
+    package, source_file = snapshot_source(spec)
     expected = spec["snapshot_sha256"]
-    target = runtime / f"{spec['package']}-{expected}.zip"
+    target = runtime / f"{package}-{expected}.zip"
     if target.exists() and file_digest(target) == expected:
+        with zipfile.ZipFile(target) as cached:
+            members = cached.namelist()
+            if source_file is not None and members != [package + ".py"]:
+                raise ValueError("pinned archive differs from the single-file layout")
+            if source_file is None and (not members or not all(name.startswith(package + "/") for name in members)):
+                raise ValueError("pinned archive differs from the package directory layout")
         return target
     runtime.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=runtime, suffix=".tmp", delete=False) as temp:

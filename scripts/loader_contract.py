@@ -4,17 +4,49 @@ import argparse
 import asyncio
 import importlib
 import json
+import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 from types import ModuleType
 
 from build_local import ROOT, archive, digest, worker_archive
 
-from contract_inputs import PHASES, event_for
+from contract_inputs import commands_for_layout, event_for
 
 
-async def run(core, interpreter):
+def single_file_snapshot(root, plugin, content):
+    from snapshot import pinned_snapshot, zip_entry
+
+    repo = root / "upstream"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    name = f"{plugin}.py"
+    (repo / name).write_bytes(content)
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "-c", "core.autocrlf=false", "add", "--", name], check=True)
+    subprocess.run(
+        [
+            *git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgSign=false", "commit", "-qm", "standalone fixture",
+        ],
+        check=True,
+    )
+    expected = root / "expected.zip"
+    with zipfile.ZipFile(expected, "w") as candidate:
+        candidate.writestr(zip_entry(name), content)
+    spec = {
+        "directory": repo.name,
+        "package": plugin,
+        "source_file": name,
+        "commit": subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip(),
+        "snapshot_sha256": digest(expected.read_bytes()),
+    }
+    return pinned_snapshot(root, spec, root / "snapshots")
+
+
+async def run(core, interpreter, *, single_file=False):
     sys.path.insert(0, str(core.parent))
     sdk = importlib.import_module(f"{core.name}.yomihime_game_link_sdk")
     sys.path.insert(0, str(ROOT / "packages"))
@@ -28,11 +60,13 @@ async def run(core, interpreter):
             p.relative_to(fixture).as_posix(): p.read_bytes()
             for p in fixture.rglob("*.py")
         }
-        source = archive(fixture_files)
         plugin = "contract_probe"
-        worker = worker_archive({"package": plugin, "prefix": "cp"})
-        source_file = root / "source.zip"
-        source_file.write_bytes(source)
+        worker = worker_archive({"package": plugin, "prefix": "cp"}, offline=True)
+        if single_file:
+            source_file = single_file_snapshot(root, plugin, fixture_files[f"{plugin}/__init__.py"])
+        else:
+            source_file = root / "source.zip"
+            source_file.write_bytes(archive(fixture_files))
         worker_file = root / "probe.pyz"
         worker_file.write_bytes(worker)
         data = root / "persistent-data"
@@ -42,7 +76,7 @@ async def run(core, interpreter):
                 str(worker_file),
                 digest(worker),
                 str(source_file),
-                digest(source),
+                digest(source_file.read_bytes()),
                 str(data),
             )
         }
@@ -52,7 +86,7 @@ async def run(core, interpreter):
         registered_query = module.handlers().capabilities["query"]
         offset = 0
         prior_identity = None
-        for phase_index, commands in enumerate(PHASES):
+        for phase_index, commands in enumerate(commands_for_layout(single_file)):
             await module.start()
             try:
                 from types import SimpleNamespace
@@ -128,6 +162,8 @@ async def run(core, interpreter):
         return {
             "fixture_sha256": digest(fixture_files[f"{plugin}/__init__.py"]),
             "worker_sha256": digest(worker),
+            "source_sha256": digest(source_file.read_bytes()),
+            "source_layout": "single" if single_file else "directory",
             "phases": phases,
         }
 
@@ -137,8 +173,9 @@ if __name__ == "__main__":
     parser.add_argument("--core", type=Path, required=True)
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--single-file", action="store_true", help="Stage the same fixture from a pinned standalone Git file")
     args = parser.parse_args()
-    result = asyncio.run(run(args.core.resolve(), args.python.resolve()))
+    result = asyncio.run(run(args.core.resolve(), args.python.resolve(), single_file=args.single_file))
     encoded = json.dumps(result, indent=2, ensure_ascii=False)
     if args.output:
         args.output.write_text(encoded + "\n", encoding="utf-8")

@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from contextvars import copy_context
 import hashlib
 import json
@@ -59,6 +59,123 @@ def stage_import_probe(source):
         + ("if not Path('retry').exists():\n    raise ValueError('fixture failure')\n"),
         encoding="utf8",
     )
+
+
+VARIANTS = {
+    "single": ("SingleProbe", ["SingleProbe.py"]),
+    "directory": ("Simple-dev", ["Simple-dev/__init__.py"]),
+    "full": ("Full-dev", ["Full-dev/__full__.py", "Full-dev/__init__.py", "Full-dev/sub/__init__.py"]),
+    "nested": ("Nest-dev", ["Nest-dev/__nest__.py", "Nest-dev/Nest/__init__.py", "Nest-dev/Nest/sub/__init__.py"]),
+}
+
+
+def stage_variant(source, variant):
+    _, files = VARIANTS[variant]
+    for file in files:
+        path = source / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The original loader may import a child under two qualified names.
+        # Exercise relative imports before the server reaches the child entry.
+        is_initializer = path.name == "__init__.py" and path.parent.name != "sub"
+        relative = (
+            "from .sub import marker as child_marker\n"
+            if variant in ("full", "nested") and is_initializer
+            else ""
+        )
+        callback = ""
+        if is_initializer or variant == "single":
+            callback = (
+                "from gsuid_core.sv import SV\n"
+                "service = SV('variant service')\n"
+                "assert service.self_plugin_name == Path(__file__).relative_to("
+                "next(p for p in Path(__file__).parents if p.name == 'plugins')).parts[0]\n"
+                "assert service.plugins.name == service.self_plugin_name\n"
+                "assert service.plugins.force_prefix == [] and not service.plugins.allow_empty_prefix\n"
+                "@service.on_fullmatch('variantcheck', block=True)\n"
+                "async def reply(bot, event):\n"
+                "    await bot.send('variant received')\n"
+            )
+        path.write_text(
+            "from pathlib import Path\n"
+            "with Path('import-names').open('a', encoding='utf8') as f:\n"
+            "    f.write(__name__ + '\\n')\n"
+            "marker = object()\n" + relative + callback,
+            encoding="utf8",
+        )
+
+
+def observe_variant(side, worker, source, variant):
+    name, _ = VARIANTS[variant]
+    with asyncio.Runner() as runner, ExitStack() as cleanup:
+        runner.get_loop()
+        sys.addaudithook(offline)
+        if side == "native":
+            sys.path.insert(0, str(Path.cwd()))
+            from gsuid_core import server
+
+            server.BUILDIN_PLUGIN_PATH = Path.cwd() / "empty-builtins"
+            server.BUILDIN_PLUGIN_PATH.mkdir()
+            from gsuid_core.utils.database.base_models import init_database
+            from sv_routing_contract import native_chat_sender
+
+            runner.run(init_database())
+            sender = native_chat_sender()
+            send = runner.run(sender.__aenter__())
+            cleanup.callback(lambda: runner.run(sender.__aexit__(None, None, None)))
+        else:
+            sys.path.insert(0, str(worker))
+            import sayu_compat
+            from plugin_runtime import PluginRuntime
+            from service_settings import management_scope
+
+            data = Path.cwd() / "data"
+            sayu_compat.install(name, "vp", data, source_root=source)
+            runtime = PluginRuntime(data)
+            runtime.install(source, name)
+
+            async def send(text):
+                with management_scope():
+                    try:
+                        parts = await sayu_compat.dispatch(
+                            text, actor_id="actor", conversation_kind="direct"
+                        )
+                    except sayu_compat.NoMatch:
+                        return []
+                return [part["text"] for part in parts]
+        from gsuid_core.gss import gss
+        from gsuid_core.server import should_load_plugin
+
+        path = gss.resolve_plugin_path(name)
+        assert path is not None
+        if variant == "single":
+            assert gss.resolve_plugin_path(name + ".py") == path
+            assert gss.load_plugin(name + ".py") == gss.load_plugin(name)
+        result = []
+        trace = Path("import-names")
+        for dev in (True, False, True):
+            with management_scope(writable=True) if side == "loader" else nullcontext():
+                runner.run(gss.load_plugins(dev_mode=dev), context=copy_context())
+            # Read the same declarations the native directory walk selected.
+            selected = should_load_plugin(path, dev)
+            entries = gss.load_plugin(name, dev and path.name.endswith("-dev")) if selected else []
+            for key, file, kind in entries:
+                loaded = sys.modules[key]
+                assert gss.cached_import(key, file, kind).marker is loaded.marker
+                if hasattr(loaded, "child_marker"):
+                    assert loaded.child_marker is sys.modules[key + ".sub"].marker
+            result.append({
+                "selected": selected,
+                "declarations": [
+                    (key, file.relative_to(source).as_posix(), kind) for key, file, kind in entries
+                ],
+                "executions": trace.read_text("utf8").splitlines() if trace.exists() else [],
+                "replies": runner.run(send("variantcheck")),
+            })
+        assert result[0]["selected"] == (variant != "single") and result[1]["selected"]
+        assert result[1]["executions"] == result[2]["executions"] and result[1]["executions"]
+        for row in result:
+            assert row["replies"] == (["variant received"] if row["executions"] else [])
+        return result
 
 
 def stage_meta_probe(source):
@@ -321,6 +438,7 @@ def observe(side, worker, locks, source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variant", choices=tuple(VARIANTS))
     parser.add_argument(
         "--reference", type=Path, default=ROOT / ".sayu-local/reference"
     )
@@ -353,7 +471,9 @@ def main():
     if args.game:
         locks = {args.game: locks[args.game]}
     if args.side:
-        if args.meta:
+        if args.variant:
+            result = observe_variant(args.side, worker, args.source, args.variant)
+        elif args.meta:
             result = observe_meta(args.side, worker, args.source)
         elif args.imports:
             result = observe_imports(args.side, worker, args.source)
@@ -378,7 +498,9 @@ def main():
                 work.mkdir()
                 if side == "native":
                     copy_reference(args.reference.resolve(), work)
-                    if args.imports:
+                    if args.variant:
+                        stage_variant(source, args.variant)
+                    elif args.imports:
                         stage_import_probe(source)
                     elif args.meta:
                         stage_meta_probe(source)
@@ -406,7 +528,9 @@ def main():
                 ]
                 if args.game:
                     cmd.extend(["--game", args.game])
-                if args.imports:
+                if args.variant:
+                    cmd.extend(["--variant", args.variant])
+                elif args.imports:
                     cmd.append("--imports")
                 elif args.meta:
                     cmd.append("--meta")

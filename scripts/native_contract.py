@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from contract_inputs import PHASES, event_for  # noqa: E402
+from contract_inputs import PHASES, commands_for_layout, event_for  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "contract_fixture" / "contract_probe"
@@ -94,6 +94,7 @@ def normalized(receipt):
 
 def validate(receipt, *, has_native_master):
     phases = normalized(receipt)
+    single_file = receipt.get("source_layout") == "single"
     if len(phases) != 2:
         raise ValueError("missing worker generation")
     expected = [
@@ -115,7 +116,7 @@ def validate(receipt, *, has_native_master):
         ["import", "start", "start-error", "state", "shutdown"],
     ]
     for i, phase in enumerate(phases):
-        if [c["input"] for c in phase["commands"]] != PHASES[i]:
+        if [c["input"] for c in phase["commands"]] != commands_for_layout(single_file)[i]:
             raise ValueError(f"input sequence differs in generation {i}")
         if [row["label"] for row in phase["trace"]] != expected[i]:
             raise ValueError(f"trace differs in generation {i}")
@@ -134,7 +135,7 @@ def validate(receipt, *, has_native_master):
         ["direct actor2"],
         [],
         ["admin owner 0"] if has_native_master else [],
-    ] or messages[1] != [["count 1/3"]]:
+    ] or messages[1] != ([["count 1/3"], []] if single_file else [["count 1/3"]]):
         raise ValueError("reply, blocking or state behavior differs")
     event = next(row.copy() for row in phases[0]["trace"] if row["label"] == "inspect")
     event.pop("label")
@@ -152,7 +153,7 @@ def offline(event, args):
         raise PermissionError(f"offline fixture blocked {event}")
 
 
-async def run_phase(work, phase, *, configure_master=True):
+async def run_phase(work, phase, *, configure_master=True, single_file=False):
     sys.addaudithook(offline)
     sys.path.insert(0, str(work))
     from gsuid_core.utils.database.base_models import init_database
@@ -187,7 +188,8 @@ async def run_phase(work, phase, *, configure_master=True):
     old_reports = set(reports.glob("*.json"))
     previous = len(trace.read_text("utf8").splitlines()) if trace.exists() else 0
     server = GsServer()
-    modules = server.load_plugin(work / "gsuid_core" / "plugins" / "contract_probe")
+    plugin_name = "contract_probe.py" if single_file else "contract_probe"
+    modules = server.load_plugin(work / "gsuid_core" / "plugins" / plugin_name)
     if not isinstance(modules, list) or len(modules) != 1:
         raise RuntimeError(f"fixture discovery failed: {modules!r}")
     for module in modules:
@@ -202,7 +204,8 @@ async def run_phase(work, phase, *, configure_master=True):
     process = asyncio.create_task(bot._process())
     commands = []
     try:
-        for number, text in enumerate(PHASES[phase], start=1):
+        inputs = commands_for_layout(single_file)[phase]
+        for number, text in enumerate(inputs, start=1):
             event = event_for(phase, number)
             frame = {
                 "bot_id": event["adapter_id"],
@@ -253,7 +256,7 @@ async def run_phase(work, phase, *, configure_master=True):
         report = json.loads(path.read_text("utf8"))
         if report.get("event") == "fixture controlled failure":
             controlled_errors += 1
-    if controlled_errors != PHASES[phase].count("cpfail"):
+    if controlled_errors != inputs.count("fail" if single_file else "cpfail"):
         raise ValueError("native exception report does not match the failure stimulus")
     await asyncio.sleep(0.55)
     return {
@@ -271,6 +274,7 @@ def main():
         "--reference", type=Path, default=ROOT / ".sayu-local/reference"
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--single-file", action="store_true", help="Install the fixture as a standalone plugin")
     parser.add_argument(
         "--without-master",
         action="store_true",
@@ -285,16 +289,16 @@ def main():
     args = parser.parse_args()
     if args.phase is not None:
         receipt = asyncio.run(
-            run_phase(Path.cwd(), args.phase, configure_master=not args.without_master)
+            run_phase(Path.cwd(), args.phase, configure_master=not args.without_master, single_file=args.single_file)
         )
     else:
         base = ROOT / ".sayu-local/reference-env"
         base.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="run-", dir=base))
         sources = copy_reference(args.reference, work)
-        plugin = work / "gsuid_core/plugins/contract_probe"
-        plugin.mkdir(parents=True)
-        source = plugin / "__init__.py"
+        plugins = work / "gsuid_core/plugins"
+        source = plugins / ("contract_probe.py" if args.single_file else "contract_probe/__init__.py")
+        source.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(FIXTURE / "__init__.py", source)
         phases = []
         for i in range(len(PHASES)):
@@ -312,6 +316,7 @@ def main():
                         "--output",
                         str(output),
                         *(["--without-master"] if args.without_master else []),
+                        *(["--single-file"] if args.single_file else []),
                     ],
                     cwd=work,
                     stdout=log,
@@ -328,6 +333,7 @@ def main():
                 (work / "uv.lock").read_bytes()
             ).hexdigest(),
             "fixture_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "source_layout": "single" if args.single_file else "directory",
             "phases": phases,
         }
     args.output.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), "utf8")
@@ -335,6 +341,8 @@ def main():
         validate(receipt, has_native_master=not args.without_master)
         if args.compare_loader:
             loader = json.loads(args.compare_loader.read_text("utf8"))
+            if loader.get("source_layout", "directory") != receipt["source_layout"]:
+                raise ValueError("native and loader source layouts differ")
             validate(loader, has_native_master=False)
             if loader.get("fixture_sha256") != receipt["fixture_sha256"]:
                 raise ValueError("native and loader fixture hashes differ")

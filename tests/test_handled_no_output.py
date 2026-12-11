@@ -16,6 +16,7 @@ class SilentCallbackTests(IsolatedAsyncioTestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         host.install("QuietFixture", "q", self.root, runtime_mode="package")
+        host.Plugins("QuietFixture", force_prefix=["q"])
 
     async def invoke(self, text):
         return await host.dispatch(

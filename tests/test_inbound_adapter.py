@@ -15,6 +15,7 @@ class InboundAdapterTests(unittest.IsolatedAsyncioTestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         host.install("InboundFixture", "ib", Path(folder.name), runtime_mode="package")
+        host.Plugins("InboundFixture", force_prefix=["ib"])
 
     def decode(self, segments, roles=None):
         wire = json.dumps(

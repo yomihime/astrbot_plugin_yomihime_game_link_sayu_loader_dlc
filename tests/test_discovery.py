@@ -27,6 +27,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def install(self):
         host.install("Example", "ex", self.root / "data", source_root=self.source)
+        host.Plugins("Example", force_prefix=["ex"])
 
     def write(self, path, text):
         path = self.plugin / path

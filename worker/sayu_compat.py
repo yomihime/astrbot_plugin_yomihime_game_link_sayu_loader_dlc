@@ -230,7 +230,7 @@ class SV:
         self.enabled = enabled
         self.aside = aside
         self.TL = {}
-        self.self_plugin_name = _plugin
+        self.self_plugin_name = _service_store.name if _service_store else _plugin
         self.white_list, self.black_list = list(white_list), list(black_list)
         self._restrictions = {
             "pm": pm,
@@ -242,8 +242,9 @@ class SV:
         if _service_store is not None:
             _service_store.restore("service", self)
             _services[name] = self
-            self.plugins = _plugin_settings.get(_plugin) or Plugins(
-                _plugin, force_prefix=[_prefix] if _prefix else [], _implicit=True
+            owner = self.self_plugin_name
+            self.plugins = _plugin_settings.get(owner) or Plugins(
+                owner, allow_empty_prefix=False, _implicit=True
             )
             sys.modules["gsuid_core.sv"].SL.detail_lst.setdefault(
                 self.plugins, []
@@ -280,7 +281,7 @@ class SV:
             if _service_store is None and (not self.enabled or self._acl_blocked):
                 raise Unsupported("restricted service")
             words = (commands,) if isinstance(commands, str) else commands
-            settings = _plugin_settings.get(_plugin)
+            settings = _plugin_settings.get(self.self_plugin_name)
             prefixes = settings.prefixes if settings else (_prefix,)
             for word in dict.fromkeys(words):
                 if not isinstance(word, str) or not word:
@@ -406,7 +407,7 @@ class Plugins:
         _implicit=False,
         **options,
     ):
-        if name != _plugin or options:
+        if options or (name != _plugin and (_service_store is None or name != _service_store.name)):
             raise Unsupported("unsupported plugin configuration")
         if getattr(self, "_initialized", False):
             return
@@ -446,7 +447,7 @@ class Plugins:
         self._acl_blocked = bool(
             black_list or white_list or bot_black_list or bot_white_list
         )
-        if _service_store is not None:
+        if _service_store is not None and name == _service_store.name:
             _service_store.restore("plugin", self, declared=not _implicit)
         _plugin_settings[name] = self
         self._initialized = True
@@ -454,6 +455,8 @@ class Plugins:
     def set(self, is_lazy=True, **changes):
         if _service_store is None or _plugin_settings.get(self.name) is not self:
             raise Unsupported("plugin management requires the active package")
+        if self.name != _service_store.name:
+            raise KeyError(self.name)
         _service_store.update("plugin", self, changes, is_lazy)
 
 
@@ -1025,14 +1028,20 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
         runtime_mode = getattr(
             sys.modules.get("game_profile"), "RUNTIME_MODE", "package"
         )
-    _service_store = select_service_profile(
-        _data_root, plugin, runtime_mode == "package"
-    )
     _source = (
         Path(source_root).resolve()
         if source_root
         else (Path.cwd() / "source").resolve()
     )
+    owner = plugin
+    if source_root and runtime_mode == "package":
+        from plugin_meta import PackageLayout
+
+        entry = PackageLayout(_source, plugin).resolve_plugin_path(plugin)
+        if entry is not None and entry.is_file() and entry.suffix == ".py":
+            # Native SV uses the first installed path component, including .py.
+            owner = entry.name
+    _service_store = select_service_profile(_data_root, owner, runtime_mode == "package")
     core = package("gsuid_core")
     package("gsuid_core.version").__version__ = core.__version__ = "0.12.2"
     install_app_life(package)
@@ -1165,7 +1174,7 @@ def _authorized(subject, event, mapped):
 
 def _match(route, event, mapped):
     kind = event.user_type.upper()
-    settings = _plugin_settings.get(_plugin)
+    settings = _plugin_settings.get(_service_store.name if _service_store else _plugin)
     if settings and (
         not _authorized(settings, event, mapped)
         or settings.area not in ("SV", "ALL", kind)

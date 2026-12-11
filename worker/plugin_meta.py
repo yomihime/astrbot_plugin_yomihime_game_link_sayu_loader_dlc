@@ -49,7 +49,8 @@ class PackageLayout:
     """Read package declarations only within the generation's pinned source."""
 
     def __init__(self, source, owner):
-        if not owner.isidentifier() or owner.startswith("_"):
+        self.base_name = owner.removesuffix("-dev")
+        if not self.base_name.isidentifier() or self.base_name.startswith("_"):
             raise ValueError("invalid package name")
         self.owner = owner
         self.root = Path(source).resolve() / owner
@@ -62,19 +63,21 @@ class PackageLayout:
         return path
 
     def resolve_plugin_path(self, plugin_name):
+        single = self.root.with_suffix(".py")
+        if plugin_name == single.name:
+            return single if self._checked(single).is_file() else None
         if plugin_name != self.owner:
             return None
-        if self._checked(self.root).is_dir():
+        if self._checked(self.root).exists():
             return self.root
-        single = self._checked(self.root.with_suffix(".py"))
-        return single if single.is_file() else None
+        return single if self._checked(single).is_file() else None
 
     def should_load_plugin(self, plugin, dev_mode):
         path = Path(plugin).absolute()
         if path not in (self.root, self.root.with_suffix(".py")):
             raise Unsupported("plugin metadata outside this profile")
         self._checked(path)
-        if not dev_mode:
+        if not dev_mode or path.name.endswith("-dev"):
             return True
         if path.is_dir():
             self._checked(path / "__meta_plugin__.py")
@@ -86,6 +89,7 @@ class PackageLayout:
         if plugin_parent != "plugins" or directory not in (
             self.root,
             self.root / self.owner,
+            self.root / self.base_name,
         ):
             raise Unsupported("package discovery outside this profile")
         self._checked(directory)
@@ -116,11 +120,12 @@ class PackageLayout:
                 return f"❌ 插件{path.name}不存在!"
         namespace = f"plugins.{self.owner}"
         if path.is_file():
-            return [(namespace, path, "single")]
+            return [(namespace, path, "single")] if path.suffix == ".py" else []
         if self._checked(path / "__full__.py").is_file():
             return self.load_dir_plugins(path, "plugins", dev_mode=dev_mode)
-        nested = self._checked(path / self.owner)
-        if self._checked(path / "__nest__.py").is_file() or nested.is_dir():
+        marked_nested = self._checked(path / "__nest__.py").is_file()
+        if marked_nested or self._checked(path / self.owner).is_dir():
+            nested = self._checked(path / self.base_name)
             if nested.is_dir():
                 return self.load_dir_plugins(nested, "plugins", nest=True, dev_mode=dev_mode)
             return []

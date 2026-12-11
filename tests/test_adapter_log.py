@@ -59,7 +59,7 @@ class AdapterLogTests(unittest.TestCase):
 
             captured = StringIO()
             with redirect_stdout(captured), redirect_stderr(captured):
-                parts = asyncio.run(compat.dispatch("extest"))
+                parts = asyncio.run(compat.dispatch("test"))
             self.assertEqual(parts, [{"text": "reply"}])
             self.assertEqual(compat.adapter_log_counts(), {"WARNING": 1})
             self.assertEqual(list(logger._diagnostics.recent), before)

@@ -25,6 +25,7 @@ class PortsTests(unittest.TestCase):
         return asyncio.run(host.dispatch(text, **event))
 
     def test_order_aliases_block_and_event_fields(self):
+        host.Plugins("Example", force_prefix=["ex"])
         service = host.SV("reader")
         calls = []
 
@@ -62,6 +63,7 @@ class PortsTests(unittest.TestCase):
         self.assertIsNot(calls[-1], calls[-2])
 
     def test_gates_prefix_and_area(self):
+        host.Plugins("Example", force_prefix=["ex"])
         for service in (
             host.SV("restricted", pm=2),
             host.SV("disabled", enabled=False),
@@ -92,6 +94,7 @@ class PortsTests(unittest.TestCase):
         )
 
     def test_keyword_tie_preserves_registration_order(self):
+        host.Plugins("Example", force_prefix=["ex"])
         service = host.SV("keywords")
 
         @service.on_keyword("a", block=True)
@@ -124,6 +127,7 @@ class PortsTests(unittest.TestCase):
             self.dispatch("tail")
 
     def test_registration_rollback_and_reinstall(self):
+        host.Plugins("Example", force_prefix=["ex"])
         async def handler(bot, ev):
             await bot.send("handled")
 
@@ -143,6 +147,7 @@ class PortsTests(unittest.TestCase):
             self.dispatch("exsample")
 
     def test_ordered_nodes_images_and_unsupported_output(self):
+        host.Plugins("Example", force_prefix=["ex"])
         pixel = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA"
             "C0lEQVR42mP8/x8AAwMCAO+jgd8AAAAASUVORK5CYII="

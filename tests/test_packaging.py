@@ -68,6 +68,7 @@ class SnapshotTest(unittest.TestCase):
                 "LICENSE": b"license\n",
                 "ICON.png": b"root image",
                 "Game/__init__.py": b"\n",
+                "Game/[probe].py": b"# pinned\n",
                 "Game/service/__init__.py": b"some_handler = 1\n",
                 "Game/service/asset.bin": bytes(range(256)),
             }
@@ -107,6 +108,26 @@ class SnapshotTest(unittest.TestCase):
             runtime = root / "runtime"
             cached = pinned_snapshot(root, spec, runtime)
             self.assertEqual(archive.read_bytes(), cached.read_bytes())
+            single = dict(spec, source_file="Game/__init__.py")
+            with self.assertRaisesRegex(ValueError, "single-file layout"):
+                pinned_snapshot(root, single, runtime)
+            standalone = root / "single.zip"
+            write_snapshot(repo, single, standalone)
+            with zipfile.ZipFile(standalone) as bundle:
+                self.assertEqual(bundle.namelist(), ["Game.py"])
+                self.assertEqual(bundle.read("Game.py"), sources["Game/__init__.py"])
+            single["snapshot_sha256"] = file_digest(standalone)
+            self.assertEqual(
+                pinned_snapshot(root, single, runtime).read_bytes(), standalone.read_bytes()
+            )
+            with self.assertRaisesRegex(ValueError, "package directory layout"):
+                pinned_snapshot(root, dict(spec, snapshot_sha256=single["snapshot_sha256"]), runtime)
+            write_snapshot(repo, dict(single, source_file="Game/[probe].py"), standalone)
+            with zipfile.ZipFile(standalone) as bundle:
+                self.assertEqual(bundle.read("Game.py"), sources["Game/[probe].py"])
+            for bad in ("Game", "../Game.py", "Game/private.py"):
+                with self.assertRaises(ValueError):
+                    write_snapshot(repo, dict(single, source_file=bad), standalone)
             cached.write_bytes(b"corrupt")
             self.assertEqual(
                 file_digest(pinned_snapshot(root, spec, runtime)),

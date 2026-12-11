@@ -106,7 +106,7 @@ class BotInteractionTests(unittest.IsolatedAsyncioTestCase):
             for name in ("single", "multi"):
                 with self.assertRaises(UnsupportedMessage):
                     await host.dispatch(
-                        "rc" + name,
+                        name,
                         actor_id="owner",
                         adapter_id="local",
                         conversation_kind="direct",

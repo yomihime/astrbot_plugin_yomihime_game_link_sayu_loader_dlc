@@ -37,7 +37,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             await bot.send("command")
 
         self.assertEqual(
-            await host.dispatch("exping"), [{"text": "observer"}, {"text": "command"}]
+            await host.dispatch("ping"), [{"text": "observer"}, {"text": "command"}]
         )
         self.assertTrue(all(tasks))
         self.assertEqual(len(set(tasks)), 2)
@@ -69,12 +69,12 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 service.on_command("original")(temporary)
                 service.on_fullmatch("new")(temporary)
                 self.assertEqual(
-                    await host.dispatch("exoriginal"), [{"text": "temporary"}]
+                    await host.dispatch("original"), [{"text": "temporary"}]
                 )
                 raise ValueError("module initialization failed")
-        self.assertEqual(await host.dispatch("exoriginal"), [{"text": "original"}])
+        self.assertEqual(await host.dispatch("original"), [{"text": "original"}])
         with self.assertRaises(host.NoMatch):
-            await host.dispatch("exnew")
+            await host.dispatch("new")
 
     async def test_meta_callback_keeps_adapter_text(self):
         service = host.SV("meta-event")
@@ -101,9 +101,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         service.on_file("json")(echo)
         service.on_meta("poke")(echo)
         with self.assertRaises(host.NoMatch):
-            await host.dispatch("exrun")
+            await host.dispatch("run")
         for expected, event in (
-            ("run", host.Event(raw_text="exrun", is_tome=True)),
+            ("run", host.Event(raw_text="run", is_tome=True)),
             ("json", host.Event(file="base64://e30=", file_name="data.json")),
             ("poke", host.Event(meta_event_type="poke")),
         ):

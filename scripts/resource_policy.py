@@ -247,8 +247,8 @@ def from_snapshot(
         stream.seek(0)
         with ZipFile(stream) as source:
             for name in source.namelist():
-                if not name.startswith(lock["package"] + "/") or not name.endswith(
-                    ".py"
+                if not name.endswith(".py") or (
+                    name != lock["package"] + ".py" and not name.startswith(lock["package"] + "/")
                 ):
                     continue
                 body = source.read(name)

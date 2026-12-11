@@ -200,6 +200,16 @@ class BrokerTest(TestCase):
             with self.assertRaises(ValueError):
                 from_snapshot(archive, dict(lock, snapshot_sha256="0" * 64))
 
+    def test_standalone_manifest_reads_only_the_owned_file(self):
+        with TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "sources.zip"
+            url = "https://publisher.example.org/owned.png"
+            with ZipFile(archive, "w") as z:
+                z.writestr("Fixture.py", f"icon = {url!r}")
+                z.writestr("Other.py", "icon = 'https://publisher.example.org/other.png'")
+            lock = {"package": "Fixture", "snapshot_sha256": sha256(archive.read_bytes()).hexdigest()}
+            self.assertEqual(from_snapshot(archive, lock), ([url], []))
+
     def test_image_helpers_and_broker_use_the_same_exact_url_set(self):
         image = self.profile.STATIC_RESOURCE_URLS[0]
         catalog = PublishedImages(None, "Fixture", verified_urls=[image])

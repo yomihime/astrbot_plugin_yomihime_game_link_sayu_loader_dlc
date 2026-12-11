@@ -71,10 +71,6 @@ async def runtime(work, worker):
         core_start_execute,
         core_shutdown_execute,
     )
-    from gsuid_core.handler import decode_inbound_frame, handle_event
-    from gsuid_core.bot import _Bot
-    from starlette.websockets import WebSocketState
-
     server = GsServer()
     for name in (NAME, "routing_rival"):
         for entry in server.load_plugin(work / "gsuid_core/plugins" / name):
@@ -82,6 +78,25 @@ async def runtime(work, worker):
     plugin_config_store.save_all()
     await core_start_before_execute()
     await core_start_execute()
+
+    try:
+        async with native_chat_sender() as send:
+            yield (
+                send,
+                nullcontext,
+                lambda: json.loads(
+                    (work / "data/plugins_configs" / (NAME + ".json")).read_bytes()
+                ),
+            )
+    finally:
+        await core_shutdown_execute()
+
+
+@asynccontextmanager
+async def native_chat_sender():
+    from gsuid_core.handler import decode_inbound_frame, handle_event
+    from gsuid_core.bot import _Bot
+    from starlette.websockets import WebSocketState
 
     class Adapter:
         application_state = WebSocketState.CONNECTED
@@ -120,18 +135,11 @@ async def runtime(work, worker):
         return values
 
     try:
-        yield (
-            send,
-            nullcontext,
-            lambda: json.loads(
-                (work / "data/plugins_configs" / (NAME + ".json")).read_bytes()
-            ),
-        )
+        yield send
     finally:
         process.cancel()
         bot._send_task.cancel()
         await asyncio.gather(process, bot._send_task, return_exceptions=True)
-        await core_shutdown_execute()
 
 
 async def phase(work, worker, reload):
