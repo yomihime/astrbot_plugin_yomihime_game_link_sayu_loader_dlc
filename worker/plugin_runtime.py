@@ -1,8 +1,6 @@
 """Import a pinned plugin package and own its hooks and scheduled jobs for one generation."""
 
 import asyncio
-import importlib
-import importlib.util
 import inspect
 import sys
 from dataclasses import dataclass
@@ -43,22 +41,6 @@ class Hook:
 def module_entries(source, plugin):
     """Resolve the entrypoints in native registration order inside one profile."""
     return [(name, path) for name, path, _ in PackageLayout(source, plugin).entrypoints()]
-
-
-def load_entry(name, path):
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"no importer for {name}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(name, None)
-        raise
-    return module
 
 
 class PluginRuntime:
@@ -170,21 +152,19 @@ class PluginRuntime:
         self.load(source, plugin)
 
     def load(self, source, plugin):
-        entries = module_entries(source, plugin)
+        server = self.adapters.server
+        entries = server.load_plugin(plugin)
+        if not isinstance(entries, list) or not entries:
+            raise ImportError(f"missing package initializer for {plugin}")
         root = Path(source) / plugin
-        if root.is_dir():
-            from gsuid_core.i18n import discover_and_register_plugin_locales
-
-            discover_and_register_plugin_locales(root, plugin)
         namespace = f"plugins.{plugin}"
-        if any(name.startswith(namespace + ".") for name, _ in entries):
+        if namespace not in sys.modules and any(
+            name.startswith(namespace + ".") for name, _, _ in entries
+        ):
             package(namespace, root)
-        for directory in (source, *(path.parent.parent for _, path in entries)):
-            if str(directory) not in sys.path:
-                sys.path.append(str(directory))
-        for name, path in entries:
+        for name, path, kind in entries:
             try:
-                load_entry(name, path)
+                server.cached_import(name, path, kind)
             except Exception as exc:
                 # Native GsServer isolates errors at the discovered module boundary.
                 # Keep every failure visible without exporting plugin error text.
@@ -232,6 +212,7 @@ class PluginRuntime:
         try:
             await self.run_hooks("shutdown", self.shutdown_hooks)
         finally:
+            self.adapters.retired = True
             self.shutdown_pools()
             self.adapters.server.is_load = False
             self.meta.unregister_meta_plugin(self.plugin)

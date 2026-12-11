@@ -51,7 +51,8 @@ def compare():
     from gsuid_core.server import GsServer
     from gsuid_core import meta_plugins, server as native_server
     from plugin_meta import install_meta
-    from plugin_runtime import load_entry, module_entries
+    from plugin_gss import load_entry
+    from plugin_runtime import module_entries
 
     source = root / "plugins"
     source.mkdir(exist_ok=True)

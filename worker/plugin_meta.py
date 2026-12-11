@@ -102,21 +102,36 @@ class PackageLayout:
                     entries.append((f"{prefix}.{child.name}", init, "module"))
         return entries
 
-    def entrypoints(self):
-        path = self.resolve_plugin_path(self.owner)
+    def load_plugin(self, plugin, dev_mode=False):
+        if isinstance(plugin, str):
+            path = self.resolve_plugin_path(plugin)
+            if path is None:
+                return f"❌ 插件{plugin}不存在!"
+        else:
+            path = Path(plugin).absolute()
+            if path not in (self.root, self.root.with_suffix(".py")):
+                raise Unsupported("package discovery outside this profile")
+            self._checked(path)
+            if not path.exists():
+                return f"❌ 插件{path.name}不存在!"
         namespace = f"plugins.{self.owner}"
-        if path is not None:
-            if path.is_file():
-                return [(namespace, path, "single")]
-            if self._checked(path / "__full__.py").is_file():
-                return self.load_dir_plugins(path, "plugins")
-            nested = self._checked(path / self.owner)
-            if self._checked(path / "__nest__.py").is_file() or nested.is_dir():
-                return self.load_dir_plugins(nested, "plugins", nest=True)
-            init = self._checked(path / "__init__.py")
-            if init.is_file():
-                return [(namespace, init, "plugin")]
-        raise ImportError(f"missing package initializer for {self.owner}")
+        if path.is_file():
+            return [(namespace, path, "single")]
+        if self._checked(path / "__full__.py").is_file():
+            return self.load_dir_plugins(path, "plugins", dev_mode=dev_mode)
+        nested = self._checked(path / self.owner)
+        if self._checked(path / "__nest__.py").is_file() or nested.is_dir():
+            if nested.is_dir():
+                return self.load_dir_plugins(nested, "plugins", nest=True, dev_mode=dev_mode)
+            return []
+        init = self._checked(path / "__init__.py")
+        return [(namespace, init, "plugin")] if init.is_file() else []
+
+    def entrypoints(self):
+        entries = self.load_plugin(self.owner)
+        if not isinstance(entries, list) or not entries:
+            raise ImportError(f"missing package initializer for {self.owner}")
+        return entries
 
 
 class MetaPluginNotFoundError(RuntimeError):
