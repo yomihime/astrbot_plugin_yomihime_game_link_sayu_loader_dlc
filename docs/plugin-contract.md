@@ -2,6 +2,8 @@
 
 ## Core 0.2.13 的接收身份与账号对照
 
+**代码回退限制。** 官方 Core 0.2.13（`2d644863`）与下述候选分别从各自的归档加载，用全新 SQLite 库依次打开。官方包首次建库为 schema 310，候选升级到 330，随后只换回官方包会在启动时收到 `MigrationChecksumError: applied migration is missing`。单独保留的升级前合成库可以被官方包重新打开，测试行仍在。这个试验验证了数据库初始化，现场整包回退仍待验收；在要求保留共享数据的实例上，不能凭原代码包承诺可回退。[双包回退对照](../scripts/core_schema_rollback_contract.py)
+
 Loader 68 使用下节同一归档。独立 Core 接收身份候选 `2440344` 基于 `a74c2dd`，归档 SHA-256 为 `7be70bb0c32e5f6fb2de2716b4f207b0a405f8c13efcc3175803440bf239f644`，SDK dev56 wheel 为 `4ac360a396e5cdb416a62baba0aeef3426b0abd99d6206f7c574948a18534cd2`。两种合成接收身份和缺省身份依次经过 Core 作用域、冻结 worker 与原版星铁回调，插件的 Event 和 Bot 均观察到预期值，三次别名查询均返回停云。另有 27 项 Core 上下文与宿主入口测试、24 项 SDK 安装与公开接口测试通过。[独立 Core 草稿](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) · [入口对照脚本](../scripts/command_receiver_contract.py)
 
 在这一配套提交上重新运行三个账号回调。鸣潮重新生成原生和 Loader 的过期及重开结果，两次请求序列、会话写回以及两张体力图的像素对照通过。原神 ticket 和星铁会话的录入、交换、角色列表、隔离读回、已存会话查询及录入图片分别通过固定原生对照。三项使用本机受控服务与测试身份。该组合的正式 WebChat 收件、现场回退及新盲测仍待验收。
