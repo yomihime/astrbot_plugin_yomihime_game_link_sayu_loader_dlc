@@ -3,8 +3,8 @@
 from sqlalchemy import func, insert, or_, select
 
 from plugin_bindings import _current
-from plugin_orm import with_read_session, with_session
-from plugin_orm_cache import require_owner_cookie
+from plugin_orm import _bound, with_bound_read_session, with_read_session, with_session
+from plugin_orm_cache import read_cache_source, require_owner_cookie
 from port_errors import Unsupported
 
 
@@ -26,25 +26,29 @@ def _private_owner(model):
     return owner
 
 
-async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_name=None):
+def inherited_cache_methods(cache_model):
     from plugin_orm import _runtime
     from plugin_orm_models import Cache
 
+    return (
+        isinstance(cache_model, type) and cache_model in _runtime.credential_caches
+        and getattr(cache_model.select_cache_cookie, "__func__", None) is Cache.select_cache_cookie.__func__
+        and getattr(cache_model.insert_cache_data, "__func__", None) is Cache.insert_cache_data.__func__
+    )
+
+
+async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_name=None):
     _private_owner(cls)
     if condition is not None and type(condition) is not dict:
         raise TypeError("expected a condition mapping")
     # Freeze the selector before waiting for a connection or write lease.
     first = next(iter(condition.items()), None) if condition else None
-    if (
-        isinstance(cache_model, type) and cache_model in _runtime.credential_caches
-        and getattr(cache_model.select_cache_cookie, "__func__", None) is Cache.select_cache_cookie.__func__
-        and getattr(cache_model.insert_cache_data, "__func__", None) is Cache.insert_cache_data.__func__
-    ):
+    if inherited_cache_methods(cache_model):
         return await _cached_cookie(cache_model, cls, uid, game_name, first)
     return await _read_cookie(cls, uid, game_name, first, cache_model)
 
 
-@with_read_session
+@with_bound_read_session
 async def _read_cookie(user, session, uid, game_name, first, cache):
     return await _select_cookie(session, user, uid, game_name, first, cache, read_only=True)
 
@@ -103,6 +107,8 @@ async def _cached_cookie(cache, session, user, uid, game_name, first):
 
 
 async def _select_cookie(session, user, uid, game_name, first, cache, *, read_only=False):
+    _, access = _bound.get()
+    hooks = user not in access.root.default_cookie_users
     owner = _current.get()
     if type(uid) not in (int, str) or not str(uid).strip():
         raise ValueError("account queries require a role ID")
@@ -118,9 +124,19 @@ async def _select_cookie(session, user, uid, game_name, first, cache, *, read_on
     row = (
         await session.execute(select(user.cookie, user.status).where(*matched).limit(1))
     ).first()
-    if row is None:
+    if hooks:
+        with read_cache_source(access, user):
+            exists = await user.user_exists(uid, game_name)
+            if row is None:
+                return None
+            if exists and await user.cookie_validate(uid, game_name):
+                selected = await user.get_user_cookie_by_uid(uid, game_name)
+                if selected is not None and not (type(selected) is str and selected == row.cookie):
+                    await require_owner_cookie(owner, session, selected, {col_name: uid}, [user])
+                return selected
+    elif row is None:
         return None
-    if not row.status:
+    elif not row.status:
         return row.cookie
 
     if cache is not None:
@@ -134,26 +150,30 @@ async def _select_cookie(session, user, uid, game_name, first, cache, *, read_on
             await require_owner_cookie(owner, session, cached, {col_name: uid}, [user])
             return cached
 
-    query = select(user.cookie).where(*owned, user.cookie != "")
-    if first is not None:
-        if type(first) is not tuple or len(first) != 2:
-            raise Unsupported("session selection requires one account condition")
-        key, value = first
-        if type(key) is not str or type(value) not in (str, bytes, int, float, bool, type(None)):
-            raise Unsupported("session selection requires a scalar account condition")
-        column = user.__table__.columns.get(key)
-        if column is None:
-            raise AttributeError(f"unknown account column {key!r}")
-        # The native query uses only the first condition and shuffles its results.
-        query = query.where(
-            column == value, or_(user.status.is_(None), user.status == "")
-        ).order_by(func.random())
+    if first is None and hooks:
+        with read_cache_source(access, user):
+            rows = await user.get_all_user()
+            selected = next((r.cookie for r in rows if not r.status and r.cookie), None)
     else:
-        query = query.where(user.status.is_(None))
-    selected = await session.scalar(query.limit(1))
+        selected = await session.scalar(candidate_query(user, owned, first))
     if selected is not None and cache is not None:
         await require_owner_cookie(owner, session, selected, {col_name: uid}, [user])
         await session.execute(
             insert(cache.__table__).values(cookie=selected, **{col_name: uid})
         )
     return selected
+
+
+def candidate_query(user, owned, first):
+    query = select(user.cookie).where(*owned, user.cookie != "").limit(1)
+    if first is None:
+        return query.where(user.status.is_(None))
+    if type(first) is not tuple or len(first) != 2:
+        raise Unsupported("session selection requires one account condition")
+    key, value = first
+    if type(key) is not str or type(value) not in (str, bytes, int, float, bool, type(None)):
+        raise Unsupported("session selection requires a scalar account condition")
+    column = user.__table__.columns.get(key)
+    if column is None:
+        raise AttributeError(f"unknown account column {key!r}")
+    return query.where(column == value, or_(user.status.is_(None), user.status == "")).order_by(func.random())

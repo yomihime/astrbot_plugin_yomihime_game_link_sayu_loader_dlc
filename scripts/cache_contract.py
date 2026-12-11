@@ -107,6 +107,7 @@ async def selection(mode, scope, reopen):
     }
     selected = GsUser.get_random_cookie
     report = {"plugin_account_source": await plugin_account_source(mode, scope, reopen)}
+    report["plugin_session_policy"] = await plugin_session_policy(mode, scope, reopen)
     with scope():
         if not reopen:
             for value in ("fixture-primary", "fixture-secondary"):
@@ -288,6 +289,73 @@ async def selection(mode, scope, reopen):
                 else:
                     raise AssertionError("child task inherited session access")
     return report
+
+
+async def plugin_session_policy(mode, scope, reopen):
+    from plugins.Fixture.session_cache import ReviewCache, ReviewUser, cleanup_calls, selection_calls
+
+    keep, drop = "fixture-policy-keep", "fixture-policy-drop"
+    expected = [("errors", "ReviewUser"), ("rows", "ReviewUser", False)]
+    observed = {}
+    with scope():
+        role = "review-priority"
+        primary, last = "fixture-review-primary", "fixture-review-last"
+        primary_calls = [("exists", role, "game"), ("valid", role, "game")]
+        if not reopen:
+            for cookie in (primary, "fixture-review-backup", last):
+                await ReviewUser.full_insert_data(user_id="one", bot_id="fixture", game_uid=role, cookie=cookie)
+            cleanup_calls.clear()
+            selection_calls.clear()
+            assert await ReviewUser.get_random_cookie(role, ReviewCache, game_name="game") == primary
+            assert selection_calls == [*primary_calls, ("bound", role, "game")] and not cleanup_calls
+            observed["bound"] = list(selection_calls)
+            await ReviewUser.mark_invalid(primary, "expired")
+            selection_calls.clear()
+            assert await ReviewUser.get_random_cookie(role, condition={"cookie": last}, game_name="game") == last
+            assert selection_calls == primary_calls and not cleanup_calls
+            selection_calls.clear()
+            assert await ReviewUser.get_random_cookie(role, game_name="game") == last
+            assert selection_calls == primary_calls and cleanup_calls == [("rows", "ReviewUser", True)]
+            cleanup_calls.clear()
+            selection_calls.clear()
+            assert await ReviewUser.get_random_cookie(role, ReviewCache, game_name="game") == last
+            assert selection_calls == primary_calls and cleanup_calls == [("rows", "ReviewUser", True)]
+            observed["cache_fill"] = [*selection_calls, *cleanup_calls]
+        cleanup_calls.clear()
+        selection_calls.clear()
+        assert await ReviewUser.get_random_cookie(role, ReviewCache, game_name="game") == last
+        assert selection_calls == primary_calls and not cleanup_calls
+        observed["cache_hit"] = list(selection_calls)
+        if not reopen:
+            for role, cookie, status in (("review-one", keep, "undecided"), ("review-two", drop, "discard")):
+                await ReviewUser.full_insert_data(
+                    user_id="one", bot_id="fixture", game_uid=role, cookie=cookie, status=status,
+                )
+                assert await ReviewCache.insert_cache_data(cookie, game_uid=role)
+            cleanup_calls.clear()
+            try:
+                await ReviewCache.delete_error_cache(ReviewUser)
+            except ValueError as exc:
+                assert str(exc) == "fixture policy undecided"
+                observed["error"] = [type(exc).__name__, *cleanup_calls]
+            else:
+                raise AssertionError("cleanup ignored the policy error")
+            assert cleanup_calls == expected
+            assert await ReviewCache.select_cache_cookie("review-one", "game") == keep
+            assert await ReviewCache.select_cache_cookie("review-two", "game") == drop
+            await ReviewUser.mark_invalid(keep, "retain")
+            cleanup_calls.clear()
+            assert await ReviewCache.delete_error_cache(ReviewUser)
+            assert cleanup_calls == expected
+            observed["cleanup"] = list(cleanup_calls)
+        assert await ReviewCache.select_cache_cookie("review-one", "game") == keep
+        assert await ReviewCache.select_cache_cookie("review-two", "game") is None
+        if mode == "loader":
+            with scope("another", "fixture"):
+                assert await ReviewUser.get_random_cookie(role, ReviewCache, game_name="game") is None
+                assert await ReviewCache.select_cache_cookie("review-one", "game") is None
+            assert await ReviewUser.get_random_cookie("never-enrolled", game_name="game") is None
+    return observed
 
 
 async def exercise(mode, archive, legacy, selection_phase=None):

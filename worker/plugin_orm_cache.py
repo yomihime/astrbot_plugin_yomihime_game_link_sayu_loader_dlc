@@ -1,6 +1,7 @@
 """Owner-private access to declared credential cache tables."""
 
 import sqlite3
+from contextlib import contextmanager
 
 from sqlalchemy import select
 from port_errors import Unsupported
@@ -12,6 +13,15 @@ _MAINTENANCE = {"delete_all_cache", "delete_error_cache"}
 
 def role_column(name):
     return isinstance(name, str) and (name in {"uid", "mys_id"} or name.endswith("_uid"))
+
+
+@contextmanager
+def read_cache_source(access, user):
+    access.reading_cache_user = user
+    try:
+        yield
+    finally:
+        access.reading_cache_user = None
 
 
 def standalone_sources(runtime, function, values):
@@ -81,9 +91,13 @@ async def guard_maintenance(driver, access):
 
 
 def maintenance_permits(access, action, table, column, database, trigger):
-    if not access.maintaining_cache or database != "main" or trigger:
+    if database != "main" or trigger:
         return False
     source = access.root.accounts[access.cache_user][0]
+    if access.reading_cache_user:
+        return table == source and action == sqlite3.SQLITE_READ
+    if not access.maintaining_cache:
+        return False
     if access.cache_operation == "select_role_cookie":
         if table == source:
             return action == sqlite3.SQLITE_READ
@@ -93,7 +107,7 @@ def maintenance_permits(access, action, table, column, database, trigger):
     if table != source:
         return False
     if access.cache_operation == "delete_error_cache":
-        return action == sqlite3.SQLITE_READ
+        return False
     return ((action == sqlite3.SQLITE_READ and column in {"id", "status"})
             or (action == sqlite3.SQLITE_UPDATE and column == "status"))
 
@@ -139,25 +153,21 @@ async def verify_cookie(access, session, cookie, roles):
 
 async def call_cache(access, function, model, session, values, args, kwargs):
     if access.cache_operation:
-        from plugin_orm_models import User
-
         user = access.cache_user
+        if access.cache_operation == "delete_error_cache":
+            with read_cache_source(access, user):
+                errors = await error_cookies(user, session)
+
+            class SelectedErrors:
+                @staticmethod
+                async def get_all_error_cookie():
+                    return errors
+
+            user = SelectedErrors
         access.maintaining_cache = True
         try:
             if access.cache_operation == "select_role_cookie":
                 return await function(model, session, *args, **kwargs)
-            if access.cache_operation == "delete_error_cache":
-                # The public GsUser enumeration facade requires a profile-wide
-                # administrator grant. Bind the two pinned model operations
-                # directly to this already validated private transaction.
-                class PrivateUserRows:
-                    get_all_error_cookie = classmethod(User.get_all_error_cookie.__func__)
-
-                    @staticmethod
-                    async def get_all_user(without_error=True):
-                        return await User.get_all_user.__func__.__wrapped__(user, session, without_error)
-
-                return await function(model, session, PrivateUserRows)
             return await function(model, session, user)
         finally:
             access.maintaining_cache = False
@@ -179,3 +189,24 @@ async def call_cache(access, function, model, session, values, args, kwargs):
         column = model.get_gameid_name(values["game_name"])
         await verify_cookie(access, session, result, {column: values["uid"]})
     return result
+
+
+async def error_cookies(user, session):
+    from plugin_account_models import GsUser
+    from plugin_orm_models import User
+
+    if user is GsUser:
+        # The public built-in enumeration facade has a separate admin grant.
+        # Use the fixed private row query on this transaction.
+        class PrivateUserRows:
+            get_all_error_cookie = classmethod(User.get_all_error_cookie.__func__)
+
+            @staticmethod
+            async def get_all_user(without_error=True):
+                return await User.get_all_user.__func__.__wrapped__(GsUser, session, without_error)
+
+        user = PrivateUserRows
+    errors = tuple(await user.get_all_error_cookie())
+    if any(type(value) is not str for value in errors):
+        raise Unsupported("credential cache cleanup requires a list of session strings")
+    return errors

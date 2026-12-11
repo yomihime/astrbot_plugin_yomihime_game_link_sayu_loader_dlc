@@ -109,6 +109,7 @@ class Access:
     cache_sources: tuple = ()
     cache_operation: str | None = None
     maintaining_cache: bool = False
+    reading_cache_user: type | None = None
     role: str | None = None
     write_caller: asyncio.Task | None = None
     revoked: bool = False
@@ -213,15 +214,17 @@ async def run_budgeted_write(access, run, operation, seconds):
         revoke()
 
 
-def session_decorator(function, read_only, budget_s=None):
+def session_decorator(function, read_only, budget_s=None, *, bind_reads=False):
     signature = inspect.signature(function)
 
     @wraps(function)
     async def wrapper(self, *args, **kwargs):
         if function is _runtime.native_cookie_selector and self in _runtime.credential_users:
-            from plugin_account_cookie import get_random_cookie
+            from plugin_account_cookie import get_random_cookie, inherited_cache_methods
 
-            return await get_random_cookie(self, *args, **kwargs)
+            cache = signature.bind(self, None, *args, **kwargs).arguments.get("cache_model")
+            if self in _runtime.default_cookie_users or cache is None or inherited_cache_methods(cache):
+                return await get_random_cookie(self, *args, **kwargs)
         values = None
         if (
             plugin_bindings._current.get() is not None
@@ -249,7 +252,10 @@ def session_decorator(function, read_only, budget_s=None):
                 raise Unsupported("derived field updates require their own transaction")
             if previous.touch is not None:
                 raise Unsupported("account usage timestamps require their own transaction")
-            if access.cache or previous.cache:
+            if access.cache or previous.cache or previous.reading_cache_user is not None:
+                if (read_only and access.origin is previous.origin and self is previous.reading_cache_user
+                        and function in _runtime.native_user_reads):
+                    return await function(self, session, *args, **kwargs)
                 raise Unsupported("credential cache requires its own owner transaction")
             if access.role is not None or previous.role is not None:
                 raise Unsupported("role records require their own owner transaction")
@@ -272,7 +278,7 @@ def session_decorator(function, read_only, budget_s=None):
             ) as session:
                 # A joined read is a leaf as well: its model callback cannot
                 # grant a nested gather or open a separate write transaction.
-                bind_session = not read_only or isinstance(access.origin, RecordOwner)
+                bind_session = bind_reads or not read_only or isinstance(access.origin, RecordOwner)
                 token = _bound.set((session, access)) if bind_session else None
                 try:
                     inserted = None
@@ -329,6 +335,10 @@ def session_decorator(function, read_only, budget_s=None):
 
 def with_session(function):
     return session_decorator(function, False)
+
+
+def with_bound_read_session(function):
+    return session_decorator(function, True, bind_reads=True)
 
 
 def with_session_budget(budget_s):
@@ -396,7 +406,9 @@ class PluginORM:
         self.cache_tables = set()
         self.credential_caches = set()
         self.credential_users = set()
+        self.default_cookie_users = set()
         self.native_cookie_selector = None
+        self.native_user_reads = ()
 
     def path(self, name):
         path = self.root / name
@@ -947,18 +959,22 @@ class PluginORM:
         # The shared selector implements these inherited User operations.
         # Plugin-defined implementations still run through their own methods.
         inputs = (
-            "get_gameid_name", "user_exists", "select_data_by_uid", "cookie_validate",
-            "get_user_cookie_by_uid", "get_user_attr_by_uid", "get_all_user", "get_all_error_cookie",
+            "user_exists", "select_data_by_uid", "cookie_validate",
+            "get_user_cookie_by_uid", "get_user_attr_by_uid", "get_all_user",
         )
         self.credential_users = {
             model for model, mapping in self.accounts.items()
             if model in seen and mapping is not None and model.__bases__ == (user,)
             and mapping[0].casefold() not in ambiguous
             and {"id", "user_id", "bot_id", "cookie", "status"} <= mapping[1].keys()
-            and (model is models.GsUser or all(
+            and getattr(model.get_gameid_name, "__func__", None) is user.get_gameid_name.__func__
+        }
+        self.default_cookie_users = {
+            model for model in self.credential_users
+            if model is models.GsUser or all(
                 getattr(getattr(model, key), "__func__", None) is getattr(user, key).__func__
                 for key in inputs
-            ))
+            )
         }
         self.cleanups = {
             model: ops for model, ops in cleanups.items()
@@ -1095,6 +1111,9 @@ def install_orm(package, data_root, plugin):
     gate = import_module("gsuid_core.utils.database.write_gate")
     _runtime = PluginORM(data_root, plugin, gate.sqlite_write_gate)
     _runtime.native_cookie_selector = native.User.get_random_cookie.__func__.__wrapped__
+    _runtime.native_user_reads = (
+        native.User.get_all_user.__func__.__wrapped__, native.User.select_data_by_uid.__func__.__wrapped__,
+    )
     base = package("gsuid_core.utils.database.base_models")
     for name in ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push"):
         setattr(base, name, getattr(native, name))
