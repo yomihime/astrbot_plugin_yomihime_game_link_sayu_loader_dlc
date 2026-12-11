@@ -473,6 +473,8 @@ def proof_index():
         "package_discovery_contract": [
             "server.GsServer.load_plugin",
             "server.GsServer.cached_import",
+            "server.GsServer.bind_loaded_meta_plugin",
+            "gss.load_gss",
             "server.GsServer.resolve_plugin_path",
             "server.GsServer.load_dir_plugins",
             "server.should_load_plugin",

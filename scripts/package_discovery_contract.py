@@ -59,6 +59,102 @@ def stage_import_probe(source):
     )
 
 
+def stage_meta_probe(source):
+    root = source / "ProviderProbe"
+    (root / "api").mkdir(parents=True)
+    (root / "__full__.py").touch()
+    (root / "__meta_plugin__.py").touch()
+    (root / "__init__.py").write_text(
+        "from gsuid_core.gss import gss\nloading_at_import = gss.is_load\n",
+        encoding="utf8",
+    )
+    (root / "api/__init__.py").write_text("value = 73\n", encoding="utf8")
+
+
+def observe_meta(side, worker, source):
+    name = "ProviderProbe"
+    with asyncio.Runner() as runner:
+        runner.get_loop()  # Create the loopback wakeup socket before the offline policy.
+        sys.addaudithook(offline)
+        if side == "native":
+            sys.path.insert(0, str(Path.cwd()))
+            from gsuid_core import server
+
+            # This comparison has one installed plugin and an empty built-in directory.
+            server.BUILDIN_PLUGIN_PATH = Path.cwd() / "empty-builtins"
+            server.BUILDIN_PLUGIN_PATH.mkdir()
+        else:
+            sys.path.insert(0, str(worker))
+            import sayu_compat
+            from plugin_runtime import PluginRuntime
+            from service_settings import management_scope
+
+            private = Path.cwd() / "data"
+            sayu_compat.install(name, "mp", private, source_root=source)
+            runtime = PluginRuntime(private)
+            runtime.install(source, name)
+        from gsuid_core import meta_plugins, server
+        from gsuid_core.gss import gss, load_gss
+
+        assert not gss.is_load
+        if side == "native":
+            runner.run(load_gss())
+        else:
+            with management_scope(writable=True):
+                runtime.load(source, name)
+        primary, api = entries = gss.load_plugin(name)
+        loading_at_import = gss.cached_import(*primary).loading_at_import
+        assert loading_at_import and gss.is_load
+        provider = gss.cached_import(*api)
+        assert meta_plugins.require(name) is provider
+        assert meta_plugins.import_api(name) is provider
+        meta_plugins.unregister_meta_plugin(name)
+        assert (
+            name not in meta_plugins.list_meta_plugins()
+            and name + ".api" not in sys.modules
+        )
+        info = server.read_meta_plugin_info(source / name)
+        assert gss.bind_loaded_meta_plugin(info, entries) is None
+        assert (
+            meta_plugins.require(name) is provider
+            and sys.modules[name + ".api"] is provider
+        )
+        runner.run(load_gss())
+        assert meta_plugins.require(name) is provider
+        result = {
+            "import_flag": loading_at_import,
+            "provider": meta_plugins.list_meta_plugins(),
+            "value": provider.value,
+        }
+        if side == "loader":
+            from port_errors import Unsupported
+
+            for invalid in (
+                [("plugins.Other.api", api[1], api[2])],
+                [(api[0], primary[1], api[2])],
+            ):
+                try:
+                    gss.bind_loaded_meta_plugin(info, invalid)
+                except Unsupported:
+                    pass
+                else:
+                    raise AssertionError(
+                        "foreign declaration accepted by provider registry"
+                    )
+            runner.run(runtime.stop())
+            assert (
+                name not in meta_plugins.list_meta_plugins()
+                and name + ".api" not in sys.modules
+            )
+            try:
+                gss.bind_loaded_meta_plugin(info, entries)
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("retired generation rebound a provider")
+        return result
+
+
 def observe_imports(side, worker, source):
     loop = asyncio.new_event_loop() if side == "loader" else None
     try:
@@ -207,10 +303,16 @@ def main():
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--worker-sha256")
     parser.add_argument("--game", choices=("starrail", "genshin", "waves"))
-    parser.add_argument(
+    probes = parser.add_mutually_exclusive_group()
+    probes.add_argument(
         "--imports",
         action="store_true",
         help="exercise public imports and the generation cache with a local plugin",
+    )
+    probes.add_argument(
+        "--meta",
+        action="store_true",
+        help="load and rebind a local infrastructure plugin",
     )
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
@@ -226,11 +328,12 @@ def main():
     if args.game:
         locks = {args.game: locks[args.game]}
     if args.side:
-        result = (
-            observe_imports(args.side, worker, args.source)
-            if args.imports
-            else observe(args.side, worker, locks, args.source)
-        )
+        if args.meta:
+            result = observe_meta(args.side, worker, args.source)
+        elif args.imports:
+            result = observe_imports(args.side, worker, args.source)
+        else:
+            result = observe(args.side, worker, locks, args.source)
     else:
         result = {"reference": REFERENCE_COMMIT}
         with tempfile.TemporaryDirectory(prefix="sayu-discovery-") as tmp:
@@ -252,6 +355,8 @@ def main():
                     copy_reference(args.reference.resolve(), work)
                     if args.imports:
                         stage_import_probe(source)
+                    elif args.meta:
+                        stage_meta_probe(source)
                     else:
                         stage_layouts(source, locks)
                 output = work / "result.json"
@@ -278,6 +383,8 @@ def main():
                     cmd.extend(["--game", args.game])
                 if args.imports:
                     cmd.append("--imports")
+                elif args.meta:
+                    cmd.append("--meta")
                 subprocess.run(cmd, cwd=work, check=True, timeout=120)
                 result[side] = json.loads(output.read_bytes())
         if result["native"] != result["loader"]:

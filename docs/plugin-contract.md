@@ -1,5 +1,11 @@
 # Sayu 插件契约基线
 
+## 初始化时的加载标记与基础设施插件
+
+候选 66 中，插件在模块顶层读取 `gss.is_load` 得到 `False`。原生 `load_gss()` 在导入前设置该标记，同一处读取得到 `True`。候选 67 将设置时机移到第一个初始化器之前，并让启动流程和插件共用 `GsServer.bind_loaded_meta_plugin`。
+
+同一自有基础设施插件分别经原生 `load_gss()` 和 Loader 启动。初始化器均读到 `True`，`require`、`import_api` 和短名均返回插件执行时创建的同一 API 模块。注销后再次绑定恢复该模块，已加载时再次调用 `load_gss()` 保留原实例。Loader 还验证了跨 profile 声明被拒，以及停用后无法重新发布旧接口。候选 67 的 ZIP SHA-256 为 `10f1a2561e3a6afecf256d3c8b3f2dc3a3cddd969daa04b09bea4b63396adf12`，仍配套 Core `85e16325`。本次仅复验改动涉及的加载契约，三款游戏的账号对照绑定下述候选 66。可用候选 66 整包及其锁定 worker 回退。[双端测试，使用 `--meta`](../scripts/package_discovery_contract.py)
+
 ## Core 0.2.13 配套候选与插件导入
 
 候选 66 配套 Core `85e16325`，包含官方 0.2.13 的 `2d644863`。GsCore 参照仍为 0.12.2 的 `96cd7353`。三个独立 worker 从同一冻结 DLC 取得，ZIP SHA-256 为 `23f12eef75cc6e00aa2d7bcf909c87e2ca5f7b06d5fefdc8791242ebedc04ec3`。

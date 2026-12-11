@@ -162,6 +162,9 @@ class PluginRuntime:
             name.startswith(namespace + ".") for name, _, _ in entries
         ):
             package(namespace, root)
+        # load_gss marks the generation before executing plugin code. An
+        # initializer may itself call load_gss and must see the current load.
+        server.is_load = True
         for name, path, kind in entries:
             try:
                 server.cached_import(name, path, kind)
@@ -173,14 +176,9 @@ class PluginRuntime:
                     self.on_import_error(name, exc)
             else:
                 self.modules[name] = None
-        self.adapters.server.is_load = True
         info = read_meta_plugin_info(root)
-        if info and not self.meta.bind_meta_plugin_facade(
-            info.provides, plugin, self.modules
-        ):
-            from gsuid_core.logger import logger
-
-            logger.warning("Infrastructure plugin has no loaded API facade")
+        if info:
+            server.bind_loaded_meta_plugin(info, entries)
         from sayu_compat import flush_loaded_service_settings
 
         flush_loaded_service_settings()

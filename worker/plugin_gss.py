@@ -149,6 +149,20 @@ def install_gss(package, server_module, *, layout=None):
             finally:
                 importing.discard(module_name)
 
+        def bind_loaded_meta_plugin(self, info, modules):
+            if registry.retired or layout is None or info.plugin_name != layout.owner:
+                raise Unsupported("infrastructure provider belongs to another generation")
+            from gsuid_core.logger import logger
+            from gsuid_core.meta_plugins import bind_meta_plugin_facade
+
+            names = []
+            for name, path, kind in modules:
+                if declarations.get(name) != (path, kind):
+                    raise Unsupported("infrastructure module is outside this profile")
+                names.append(name)
+            if not bind_meta_plugin_facade(info.provides, info.plugin_name, names):
+                logger.warning("Infrastructure plugin has no loaded API facade")
+
     if layout is not None:
         def load_dir_plugins(self, plugin, plugin_parent, nest=False, dev_mode=False):
             return layout.load_dir_plugins(plugin, plugin_parent, nest, dev_mode)
