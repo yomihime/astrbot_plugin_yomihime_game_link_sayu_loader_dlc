@@ -7,6 +7,7 @@ uses an independently authorized loopback issuer and destination.
 
 import argparse
 import asyncio
+import base64
 from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, nullcontext
 import hashlib
 from http.cookies import SimpleCookie
@@ -23,6 +24,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mys_domestic_enrollment_contract import run_native, sha
+from image_contract_fixture import pixel_signature, set_image_quality
 from mys_native_enrollment import (
     enrolled_rows,
     read_frame,
@@ -356,6 +358,17 @@ async def native_handler(libraries, game, kind, values):
 
     work = Path.cwd()
     with ExitStack() as stack:
+        if values.get("check_intake_image") and not values.get("reopen"):
+            set_image_quality(work / "data", 37)
+            original_compact = upstream.compact
+
+            def observe_part(kind, data):
+                part = original_compact(kind, data)
+                if kind == "image":
+                    part["pixels"] = pixel_signature(base64.b64decode(data.removeprefix("base64://"), validate=True))
+                return part
+
+            stack.enter_context(patch.object(upstream, "compact", observe_part))
         stack.enter_context(patch.object(upstream, "native", native))
         stack.enter_context(
             patch.object(upstream.mys_session, "scenarios", lambda *a, **kw: messages)
@@ -446,6 +459,8 @@ async def native_handler(libraries, game, kind, values):
         "session_fields": ["stuid", "stoken", "mid"],
         "note_text_sha256": sha(pieces),
         "intake_images": 1,
+        **({"intake_image": next(p["pixels"] for p in enroll["parts"] if "pixels" in p)}
+           if values.get("check_intake_image") else {}),
     }
 
 
@@ -485,6 +500,9 @@ class Multiple:
     def __init__(self, args, root, values):
         self.args, self.root, self.values = args, root, values
         self.profile = root / "profile"
+        if values.get("check_intake_image"):
+            set_image_quality(self.profile / "resources", 37)
+        self.intake_images = {}
         self.fields = stored(values, args.kind)
         self.note = "/game_record/" + GAMES[args.profile][1]
         self.region = GAMES[args.profile][2]
@@ -493,6 +511,18 @@ class Multiple:
         self.accepted = []
         self.refuse_note = False
         self.initial_digest = sha(secrets.token_hex(20))
+
+    async def observe_result(self, services, context, result):
+        if not self.values.get("check_intake_image") or result.document is None:
+            return
+        from yomihime_game_link_sdk import CacheVisibility
+
+        for block in result.document.ordered_blocks:
+            if block.kind == "image":
+                assert block.visibility.value == "private"
+                scope = await services.scopes.bind(context)
+                content = await scope.resources.read(block.asset_id, visibility=CacheVisibility.USER)
+                self.intake_images[block.asset_id] = pixel_signature(content)
 
     def player_policy(self, owner):
         from ygl_test_subject.services.player_source import (
@@ -666,6 +696,9 @@ class Multiple:
             self.values,
             child_script=__file__,
             reopen=True,
+            # Match the isolated worker's library search path. On Windows an
+            # unrelated system FriBidi DLL changes Pillow's text layout engine.
+            inherit_path=not self.values.get("check_intake_image"),
         )
         assert "error" not in original, original
         assert original["reopened"]["note_text_sha256"] == original["note_text_sha256"]
@@ -748,6 +781,10 @@ class Multiple:
         assert [b.kind for b in result.document.ordered_blocks] == [
             "image"
         ] and calls() == [CARD]
+        if self.values.get("check_intake_image"):
+            block, = result.document.ordered_blocks
+            intake_image = self.intake_images[block.asset_id]
+            assert intake_image == original["intake_image"], ("role enrollment image", intake_image, original["intake_image"])
         assert self.rows("alice") == [original["cookie_fields"]] and not self.rows(
             "bob"
         )
@@ -858,6 +895,7 @@ class Multiple:
             stored_note_matches=match,
             **({"expired_first_role_reads": len(note_reads)} if self.values.get("expired_first") else {}),
             stored_note_status=note.status.value,
+            **({"intake_image": intake_image} if self.values.get("check_intake_image") else {}),
             **({"stored_session_preferences": preferences} if preferences else {}),
             **({"stored_note_sequence": note_sequence} if note_sequence else {}),
         )
@@ -910,6 +948,8 @@ def main():
         help="Compare a refused status read and a fresh successful read with the same stored session.",
     )
     parser.add_argument("--native-only", action="store_true")
+    parser.add_argument("--check-intake-image", action="store_true",
+                        help="compare the native enrollment card pixels with the private SDK image at JPEG quality 37")
     parser.add_argument("--expired-first", action="store_true",
                         help="compare the default and the original handler's headers when the first role session is expired")
     parser.add_argument(
@@ -931,8 +971,8 @@ def main():
     parser.add_argument("--core-commit")
     parser.add_argument("--native", type=Path)
     args = parser.parse_args()
-    if args.expired_first and args.expect_legacy:
-        parser.error("--expired-first requires successful enrollment")
+    if (args.expired_first or args.check_intake_image) and args.expect_legacy:
+        parser.error("the stored session and intake image comparisons require successful enrollment")
     if args.check_stored_rejection and (
         args.expect_legacy or args.without_device_profile
     ):
@@ -942,6 +982,7 @@ def main():
     if args.check_preferences and args.expect_legacy:
         parser.error("preference comparison requires a successful enrollment")
     values = fixtures(args.kind)
+    values["check_intake_image"] = args.check_intake_image
     values["expired_first"] = args.expired_first
     values["check_preferences"] = args.check_preferences
     values["check_stored_rejection"] = args.check_stored_rejection
@@ -955,6 +996,7 @@ def main():
                 values,
                 child_script=__file__,
                 reopen=True,
+                inherit_path=not args.check_intake_image,
             )
             assert "error" not in native, native
             assert native["reopened"]["note_text_sha256"] == native["note_text_sha256"]

@@ -136,7 +136,7 @@ async def deal_ck(bot_id, mes, user_id, mode="PIC"):
         # The native post-commit summary embeds the submitted secrets. Project
         # only its fixed success markers to both the text and image renderers.
         message = (
-            "添加Stoken成功！\n添加Cookies成功！"
+            "添加Stoken成功!\n添加Cookies成功！"
             if message.startswith("添加Stoken成功!\n")
             else "添加Cookies成功！"
         )

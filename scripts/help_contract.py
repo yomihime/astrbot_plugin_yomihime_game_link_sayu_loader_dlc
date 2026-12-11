@@ -14,13 +14,16 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_local import worker_archive  # noqa: E402
+from image_contract_fixture import set_image_quality  # noqa: E402
 from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
 
 
-async def observe(mode, archive):
+async def observe(mode, archive, image_quality=False):
     from PIL import Image
 
     work = Path.cwd()
+    if image_quality:
+        set_image_quality(work / ("data" if mode == "native" else "resources"), 37)
     if mode == "native":
         sys.path.insert(0, str(work))
     else:
@@ -97,6 +100,10 @@ async def observe(mode, archive):
     )
     save("classic", await get_help(*old, column=3))
     save("classic-cached", await get_help(*old, column=3))
+    if image_quality:
+        from gsuid_core.utils.image.convert import pic_quality
+        assert pic_quality == 37
+        return result
     from bs4 import BeautifulSoup
     from gsuid_core.utils.error_reply import (
         draw_error_img,
@@ -146,19 +153,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("loader", "native"))
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.add_argument("--image-quality", action="store_true", help="compare both help styles at JPEG quality 37")
     parser.add_argument(
         "--reference", type=Path, default=ROOT / ".sayu-local/reference"
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.mode:
-        result = asyncio.run(observe(args.mode, args.archive))
+        result = asyncio.run(observe(args.mode, args.archive, args.image_quality))
     else:
         result = {"reference": REFERENCE_COMMIT}
         with tempfile.TemporaryDirectory(prefix="sayu-help-") as tmp:
             root = Path(tmp)
-            archive = root / "worker.pyz"
-            archive.write_bytes(worker_archive({"package": "Fixture", "prefix": "fx"}))
+            archive = args.archive.resolve() if args.archive else root / "worker.pyz"
+            if not args.archive:
+                archive.write_bytes(worker_archive({"package": "Fixture", "prefix": "fx"}))
+            result["worker_sha256"] = sha256(archive.read_bytes()).hexdigest()
             for mode in ("loader", "native"):
                 work = root / mode
                 work.mkdir()
@@ -167,7 +178,7 @@ def main():
                 output = work / "observed.json"
                 subprocess.run(
                     [
-                        sys.executable,
+                        str(args.loader_python.resolve()) if mode == "loader" else sys.executable,
                         "-IB",
                         "-X",
                         "utf8",
@@ -178,6 +189,7 @@ def main():
                         str(archive),
                         "--output",
                         str(output),
+                        *(["--image-quality"] if args.image_quality else []),
                     ],
                     cwd=work,
                     timeout=90,

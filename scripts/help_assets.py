@@ -86,9 +86,9 @@ def verified_help(reference=None):
         src = src.replace("from .model import", "from gsuid_core.help.model import")
         src = src.replace(
             "from gsuid_core.utils.plugins_config.gs_config import pic_gen_config",
+            "from gsuid_core.utils.plugins_config.gs_config import pic_gen_config\n"
             "from plugin_help import asset_root, open_help_image",
         )
-        src = src.replace('pic_gen_config.get_config("PicQuality").data', "85")
         src = src.replace("Path(__file__).parent", "asset_root()")
         if filename == MODERN:
             # Only the fixed renderer can issue canvas outputs; untrusted asset

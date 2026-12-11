@@ -234,7 +234,7 @@ async def native_handler(libraries, game, kind, values):
     }
 
 
-def run_native(args, work, binding, values, *, child_script=__file__, reopen=False):
+def run_native(args, work, binding, values, *, child_script=__file__, reopen=False, inherit_path=True):
     copy_reference(args.reference_source, work)
     lock = json.loads(
         (Path(__file__).resolve().parents[1] / "profiles/lock.json").read_bytes()
@@ -248,12 +248,10 @@ def run_native(args, work, binding, values, *, child_script=__file__, reopen=Fal
             archive.extractall(work / "gsuid_core/plugins")
     home = work / "private-home"
     home.mkdir()
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k.upper()
-        in {"SYSTEMROOT", "WINDIR", "LANG", "PATH", "PROCESSOR_ARCHITECTURE"}
-    }
+    inherited = {"SYSTEMROOT", "WINDIR", "LANG", "PROCESSOR_ARCHITECTURE"}
+    if inherit_path:
+        inherited.add("PATH")
+    env = {key: value for key, value in os.environ.items() if key.upper() in inherited}
     env.update(
         dict.fromkeys(
             (

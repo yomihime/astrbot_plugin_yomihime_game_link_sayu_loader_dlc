@@ -3,6 +3,7 @@ from io import BytesIO
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -18,6 +19,9 @@ from port_errors import Unsupported
 
 class LocalCanvasesTest(TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(sys.modules, {
+            "gsuid_core.utils.image.convert": SimpleNamespace(pic_quality=73),
+        }))
         drawing.clear_generated()
         self.addCleanup(drawing.clear_generated)
 
@@ -82,7 +86,7 @@ class LocalCanvasesTest(TestCase):
                 sayu_compat.convert_img_sync(image)
             output = drawing.encode_canvas(image)
             stream = BytesIO()
-            image.save(stream, "JPEG", quality=85)
+            image.save(stream, "JPEG", quality=73)
             self.assertEqual(output, stream.getvalue())
             part = {"image": base64.b64encode(output).decode("ascii")}
             with patch.object(images, "MAX_PIXELS", 500):

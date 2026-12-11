@@ -90,15 +90,16 @@ def resize_decoration(image, size):
 
 
 def encode_canvas(image):
+    from gsuid_core.utils.image.convert import pic_quality
     from sayu_compat import _media_bytes
 
     _check(image.size, CANVAS_PIXELS)
     data = _EncodedCanvas()
     if image.mode == "RGB":
-        image.save(data, "JPEG", quality=85)
+        image.save(data, "JPEG", quality=pic_quality)
     else:
         with image.convert("RGB") as rgb:
-            rgb.save(data, "JPEG", quality=85)
+            rgb.save(data, "JPEG", quality=pic_quality)
     out = _media_bytes(data.getvalue())
     _remember(out, image.size)
     return out

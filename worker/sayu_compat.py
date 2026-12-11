@@ -470,7 +470,10 @@ class MessageSegment:
         from PIL import Image
 
         if isinstance(img, Image.Image):
-            data = _encode_image(img.convert("RGB"))
+            from gsuid_core.segment import pic_quality
+
+            with img.convert("RGB") as rgb:
+                data = _encode_image(rgb, quality=pic_quality, subsampling=0)
         elif isinstance(img, str) and img.startswith("http"):
             return Message("image", "link://" + img)
         elif isinstance(img, str) and img.startswith(("file://", "base64://")):
@@ -602,11 +605,11 @@ def _image_bytes(value):
     return value
 
 
-def _encode_image(image):
+def _encode_image(image, **options):
     if not 0 < image.width * image.height <= MAX_INPUT_PIXELS:
         raise UnsupportedMessage("invalid image dimensions")
     stream = BytesIO()
-    image.save(stream, format="PNG")
+    image.save(stream, format="PNG", **options)
     return stream.getvalue()
 
 
@@ -644,13 +647,18 @@ def convert_img_sync(img, is_base64=False):
     if img.format == "GIF":
         img.save(stream, format="GIF")
     else:
-        img.convert("RGB").save(stream, format="JPEG", quality=85)
+        from gsuid_core.utils.image.convert import pic_quality
+
+        with img.convert("RGB") as rgb:
+            rgb.save(stream, format="JPEG", quality=pic_quality)
     data = _media_bytes(stream.getvalue())
     return "base64://" + base64.b64encode(data).decode("ascii") if is_base64 else data
 
 
 async def convert_img(img, is_base64=False):
-    return await asyncio.to_thread(convert_img_sync, img, is_base64)
+    from gsuid_core.utils.image.convert import _convert_img_sync
+
+    return await _convert_img_sync(img, is_base64)
 
 
 def worker_font(source, package_name, size):
@@ -1098,7 +1106,7 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     downloads = install_downloads(package, _data_root)
     install_minigg(package, _data_root)
     install_public_api()
-    install_pool(package)
+    pool = install_pool(package)
     install_settings(package, _data_root, plugin)
     package("gsuid_core.utils.image")
     profile = sys.modules.get("game_profile")
@@ -1119,8 +1127,12 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
         Path(__file__).parent / "plugin_public_ports" / "bbs",
     )
     conversion = package("gsuid_core.utils.image.convert")
+    from gsuid_core.utils.plugins_config.gs_config import pic_gen_config
+
+    conversion.pic_quality = segments.pic_quality = pic_gen_config.get_config("PicQuality").data
     conversion.convert_img = convert_img
     conversion.convert_img_sync = convert_img_sync
+    conversion._convert_img_sync = pool.to_thread(convert_img_sync)
     for name in (
         "str_lenth",
         "get_str_size",

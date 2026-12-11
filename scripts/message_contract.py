@@ -1,7 +1,11 @@
 """Compare plugin message, task and trace models against the pinned runtime."""
 
 import argparse
+import asyncio
+import base64
+from contextvars import ContextVar
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
@@ -253,19 +257,79 @@ def segments(api, button, path):
     return msgspec.to_builtins(result)
 
 
+async def image_quality_probe(quality):
+    from gsuid_core import segment
+    from gsuid_core.pool import shutdown_pools
+    from gsuid_core.utils.image import convert
+    from gsuid_core.utils.plugins_config.gs_config import pic_gen_config
+    from PIL import Image
+
+    assert pic_gen_config.get_config("PicQuality").data == quality
+    assert convert.pic_quality == segment.pic_quality == quality
+    caller = ContextVar("image_conversion_caller", default="worker thread")
+    caller.set("calling task")
+    contexts = []
+    with Image.new("RGBA", (29, 17)) as source:
+        source.putdata([(i % 251, i * 71 % 251, i * 19 % 251, 80) for i in range(29 * 17)])
+        original_convert = source.convert
+
+        def observe_context(*args, **kwargs):
+            contexts.append(caller.get())
+            return original_convert(*args, **kwargs)
+
+        source.convert = observe_context
+        converted = []
+        for value in (quality, 91):
+            convert.pic_quality = value
+            expected = BytesIO()
+            with original_convert("RGB") as rgb:
+                rgb.save(expected, format="JPEG", quality=value)
+            jpeg = convert.convert_img_sync(source)
+            uri = await convert.convert_img(source, is_base64=True)
+            assert jpeg == expected.getvalue() and uri == "base64://" + base64.b64encode(jpeg).decode()
+            converted.append(sha256(jpeg).hexdigest())
+        assert converted[0] != converted[1]
+        assert contexts == ["calling task", "worker thread"] * 2
+        conversion_contexts = list(contexts)
+        png = segment.MessageSegment.image(source)
+        assert png.type == "image" and png.data.startswith("base64://")
+        raw = base64.b64decode(png.data.removeprefix("base64://"), validate=True)
+        with Image.open(BytesIO(raw)) as decoded, original_convert("RGB") as rgb:
+            assert decoded.format == "PNG" and decoded.mode == "RGB" and decoded.tobytes() == rgb.tobytes()
+        shutdown_pools()
+        try:
+            await convert.convert_img(source)
+        except RuntimeError as exc:
+            assert "shutdown" in str(exc)
+        else:
+            raise AssertionError("conversion started in a retired thread pool")
+        return {
+            "quality": quality, "jpeg": converted, "png": sha256(raw).hexdigest(),
+            "contexts": conversion_contexts, "after_shutdown": "RuntimeError",
+        }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--worker", type=Path, help="Run the Loader half from this worker archive")
+    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.add_argument("--image-quality", action="store_true", help="compare only the configured image conversion")
     parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
 
     if args.side:
+        # Windows creates a loopback wakeup socket while constructing an event
+        # loop. Create it before installing the offline audit hook for plugins.
+        loop = asyncio.new_event_loop() if args.image_quality else None
         sys.addaudithook(offline)
         work = Path.cwd()
+        if args.image_quality:
+            from image_contract_fixture import set_image_quality
+            set_image_quality(work / ("data" if args.side == "native" else "resources"), 37)
         if args.side == "native":
             sys.path.insert(0, str(work))
         else:
@@ -273,6 +337,13 @@ def main():
             from sayu_compat import install
 
             install("message_fixture", "", work, source_root=work)
+        if loop is not None:
+            try:
+                result = loop.run_until_complete(image_quality_probe(37))
+            finally:
+                loop.close()
+            args.output.write_text(json.dumps(result), encoding="utf8")
+            return
         from gsuid_core import models, segment
         from gsuid_core.message_models import Button
         result = observe(models, Button)
@@ -296,11 +367,14 @@ def main():
                 copy_reference(args.reference.resolve(), work)
             result = work / "result.json"
             command = [
-                sys.executable, "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()),
+                str(args.loader_python.resolve()) if side == "loader" else sys.executable,
+                "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()),
                 "--side", side, "--reference", str(work), "--output", str(result),
             ]
             if worker and side == "loader":
                 command.extend(["--worker", str(worker)])
+            if args.image_quality:
+                command.append("--image-quality")
             subprocess.run(command, cwd=work, check=True)
             report[side] = json.loads(result.read_bytes())
     assert report["native"] == report["loader"]
