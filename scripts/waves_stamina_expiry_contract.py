@@ -7,6 +7,8 @@ The account and stamina databases start empty on both sides.
 Use --images DIR to retain the two synthetic cards. For a matched Windows font
 environment add --private-font-path to the native run. Run
 compare NATIVE_JSON SDK_JSON [--equal-pixels] for the business and image checks.
+Pass --check-receiver to the SDK run and comparison to verify the receiving
+bot stored by the original handler before and after reopening its database.
 """
 
 import argparse
@@ -43,6 +45,7 @@ BASE = PREFIX + "baseData"
 DAILY = "/gamer/widget/game3/getData"
 SESSION = "/aki/roleBox/requestToken"
 FROZEN49 = "603c8a6f083df3912b4f3f909e0f72058b6edbd81d5dca7de2fb518e0d7d3f9d"
+RECEIVER = "fixture"
 
 
 def form_specs():
@@ -101,18 +104,20 @@ def assets(root, manifest):
     return result
 
 
-def stamina(root):
-    values = []
+def stamina_records(root):
+    rows = []
     for path in sorted((*root.rglob("*.sqlite3"), *root.rglob("*.db"))):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             if db.execute(
                 "select 1 from sqlite_master where lower(name)='wavesstaminarecord'"
             ).fetchone():
-                values.extend(
-                    row[0]
-                    for row in db.execute("select mr_value from wavesstaminarecord")
+                rows.extend(
+                    dict(stamina=value, receiver=receiver)
+                    for value, receiver in db.execute(
+                        "select mr_value, bot_self_id from wavesstaminarecord"
+                    )
                 )
-    return values
+    return rows
 
 
 def require_order(paths, expired):
@@ -301,24 +306,28 @@ def run_native():
                     stage = cases[n][0]
                     wire.clear()
                     pre = stored(work / "data")
+                    previous_records = stamina_records(work / "data")
                     trace = work / "data" / "card-trace.jsonl"
                     start = len(draws(trace))
                     observer = rendering_observer(trace)
                     sys.setprofile(observer)
                     threading.setprofile(observer)
                     try:
-                        parts = await send(actor, text, n, adapter)
+                        parts = await send(actor, text, n, adapter, bot_self_id=RECEIVER)
                     finally:
                         sys.setprofile(None)
                         threading.setprofile(None)
                     observed.diagnostics = send.diagnostics
                     after = stored(work / "data")
                     if stage in {"expired", "again"}:
+                        records = stamina_records(work / "data")
                         facts[stage] = dict(
                             wire=wire[:],
                             render=draws(trace)[start:],
                             parts=parts,
-                            stamina=stamina(work / "data"),
+                            stamina=[r["stamina"] for r in records],
+                            previous_records=previous_records,
+                            records=records,
                             rotated=pre[0]["bat"] != after[0]["bat"],
                             persisted=after[0]["bat"] == issued,
                         )
@@ -408,6 +417,7 @@ def run_sdk():
     for name in ("core", "native", "package", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--expect-frozen49", action="store_true")
+    parser.add_argument("--check-receiver", action="store_true")
     parser.add_argument("--core-commit", help="Verify the Core checkout against this full commit")
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
@@ -516,12 +526,15 @@ def run_sdk():
                     await enable(False)
                     await enable(True)
                 before = stored(self.profile)
-                before_stamina = stamina(self.profile)
+                previous_records = stamina_records(self.profile)
                 trace = self.profile / "card-trace.jsonl"
                 start = len(draws(trace))
                 offset = len(peer.requests)
-                out = await command("ww体力")
+                out = await command(
+                    "ww体力", bot_self_id=RECEIVER if args.check_receiver else None
+                )
                 after = stored(self.profile)
+                records = stamina_records(self.profile)
                 images = []
                 for block in out.document.ordered_blocks if out.document else ():
                     if block.kind == "image":
@@ -544,8 +557,10 @@ def run_sdk():
                     render=draws(trace)[start:],
                     rotated=before[0]["bat"] != after[0]["bat"],
                     persisted=after[0]["bat"] == peer.session_values["91"],
-                    stamina=stamina(self.profile),
-                    before_stamina=before_stamina,
+                    stamina=[r["stamina"] for r in records],
+                    before_stamina=[r["stamina"] for r in previous_records],
+                    records=records,
+                    previous_records=previous_records,
                 )
             return dict(
                 facts=facts,
@@ -577,7 +592,7 @@ def run_sdk():
                 assert row["blocks"] == ["image"] and row["status"] == "success"
 
 
-def compare(native_path, sdk_path, *, equal_pixels=False):
+def compare(native_path, sdk_path, *, equal_pixels=False, check_receiver=False):
     reference = json.loads(Path(native_path).read_bytes())
     sdk = json.loads(Path(sdk_path).read_bytes())
     assert (
@@ -588,6 +603,11 @@ def compare(native_path, sdk_path, *, equal_pixels=False):
     for stage in ("expired", "reopened"):
         left, right = reference[stage], sdk["facts"][stage]
         assert left["stamina"] == right["stamina"] == [47]
+        if check_receiver:
+            expected = [dict(stamina=47, receiver=RECEIVER)]
+            previous = [] if stage == "expired" else expected
+            assert left["previous_records"] == right["previous_records"] == previous
+            assert left["records"] == right["records"] == expected
         assert left["rotated"] == right["rotated"] == (stage == "expired")
         assert left["persisted"] and right["persisted"]
         for paths in ([r["path"] for r in left["wire"]], right["paths"]):
@@ -623,7 +643,11 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker-child"]:
         watched_worker(*sys.argv[2:])
     elif sys.argv[1:2] == ["compare"]:
-        compare(*sys.argv[2:4], equal_pixels="--equal-pixels" in sys.argv)
+        compare(
+            *sys.argv[2:4],
+            equal_pixels="--equal-pixels" in sys.argv,
+            check_receiver="--check-receiver" in sys.argv,
+        )
     elif "--mode" in sys.argv:
         run_native()
     else:

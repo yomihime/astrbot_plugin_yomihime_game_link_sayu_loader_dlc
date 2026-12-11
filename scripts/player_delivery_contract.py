@@ -382,9 +382,13 @@ async def check(args, root, scenario=None):
 
         await enable(True)
 
-        async def command(text, who="alice", *, capability=state.capability):
+        async def command(
+            text, who="alice", *, capability=state.capability, bot_self_id=None
+        ):
             event = _Event("FriendMessage", message="/ygl " + route + " " + capability)
             event.sender = event.conversation = who
+            if bot_self_id is not None:
+                event.get_self_id = lambda: bot_self_id
             outcome = await core.invoke_command(
                 owner, capability, {"text": text}, ingress=ingress.make(event)
             )
