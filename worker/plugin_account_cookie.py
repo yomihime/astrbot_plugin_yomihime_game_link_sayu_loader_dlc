@@ -9,12 +9,12 @@ from port_errors import Unsupported
 
 
 def _private_owner(model):
-    from plugin_account_models import GsUser
+    from plugin_orm import _runtime
     from plugin_mys import _owns_task
 
     owner = _current.get()
     if (
-        model is not GsUser
+        model not in _runtime.credential_users
         or not owner
         or not owner.active
         or not owner.account_records
@@ -40,7 +40,7 @@ async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_nam
         and getattr(cache_model.select_cache_cookie, "__func__", None) is Cache.select_cache_cookie.__func__
         and getattr(cache_model.insert_cache_data, "__func__", None) is Cache.insert_cache_data.__func__
     ):
-        return await _cached_cookie(cache_model, uid, game_name, first)
+        return await _cached_cookie(cache_model, cls, uid, game_name, first)
     return await _read_cookie(cls, uid, game_name, first, cache_model)
 
 
@@ -52,6 +52,10 @@ async def _read_cookie(user, session, uid, game_name, first, cache):
 @with_read_session
 async def replacement_row(user, session, uid, game, first_id, cookie, row_id=None, *, return_first=False):
     """Resolve a selected cookie to the same owner's enrolled role and device."""
+    from plugin_account_models import GsUser
+
+    if user is not GsUser:
+        raise Unsupported("replacement requires the registered service account model")
     owner = _private_owner(user)
     if (
         type(uid) not in (str, int)
@@ -94,10 +98,8 @@ async def replacement_row(user, session, uid, game, first_id, cookie, row_id=Non
 
 
 @with_session
-async def _cached_cookie(cache, session, uid, game_name, first):
-    from plugin_account_models import GsUser
-
-    return await _select_cookie(session, GsUser, uid, game_name, first, cache)
+async def _cached_cookie(cache, session, user, uid, game_name, first):
+    return await _select_cookie(session, user, uid, game_name, first, cache)
 
 
 async def _select_cookie(session, user, uid, game_name, first, cache, *, read_only=False):
@@ -129,7 +131,7 @@ async def _select_cookie(session, user, uid, game_name, first, cache, *, read_on
             select(cache.cookie).where(cache_role.collate("BINARY") == uid).limit(1)
         )
         if cached is not None:
-            await require_owner_cookie(owner, session, cached, {col_name: uid})
+            await require_owner_cookie(owner, session, cached, {col_name: uid}, [user])
             return cached
 
     query = select(user.cookie).where(*owned, user.cookie != "")
@@ -150,7 +152,7 @@ async def _select_cookie(session, user, uid, game_name, first, cache, *, read_on
         query = query.where(user.status.is_(None))
     selected = await session.scalar(query.limit(1))
     if selected is not None and cache is not None:
-        await require_owner_cookie(owner, session, selected, {col_name: uid})
+        await require_owner_cookie(owner, session, selected, {col_name: uid}, [user])
         await session.execute(
             insert(cache.__table__).values(cookie=selected, **{col_name: uid})
         )

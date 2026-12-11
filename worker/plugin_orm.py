@@ -29,8 +29,8 @@ from port_errors import Unsupported
 import plugin_bindings
 from plugin_orm_bind import BIND_ERROR, guard_bind, permits_bind, uid_columns
 from plugin_orm_cache import (
-    CACHE_ROLES,
-    call_cache, check_cache_call, guard_maintenance, maintenance_permits,
+    call_cache, check_cache_call, guard_maintenance, guard_sources, maintenance_permits,
+    role_column, standalone_sources,
 )
 from plugin_orm_cleanup import Cleanup, DeleteSession, declarations
 from plugin_orm_derived import DerivedWrite, FieldMapping, preserve_enrollment_keys, watch_enrollment
@@ -104,7 +104,9 @@ class Access:
     binding: tuple[str, frozenset[str]] | None = None
     account: tuple[str, dict[str, str]] | None = None
     cache: bool = False
-    checking_cache_owner: bool = False
+    checking_cache_owner: str | None = None
+    cache_user: type | None = None
+    cache_sources: tuple = ()
     cache_operation: str | None = None
     maintaining_cache: bool = False
     role: str | None = None
@@ -216,12 +218,16 @@ def session_decorator(function, read_only, budget_s=None):
 
     @wraps(function)
     async def wrapper(self, *args, **kwargs):
+        if function is _runtime.native_cookie_selector and self in _runtime.credential_users:
+            from plugin_account_cookie import get_random_cookie
+
+            return await get_random_cookie(self, *args, **kwargs)
         values = None
         if (
             plugin_bindings._current.get() is not None
             and isinstance(self, type)
             and (self in _runtime.role_models or self in _runtime.cleanups or self in _runtime.records
-                 or self is _runtime.derived_model)
+                 or self is _runtime.derived_model or self in _runtime.credential_caches)
         ):
             bound_args = signature.bind(self, None, *args, **kwargs)
             if function in _runtime.records.get(self, {}):
@@ -389,6 +395,8 @@ class PluginORM:
         self.derived_mapping = None
         self.cache_tables = set()
         self.credential_caches = set()
+        self.credential_users = set()
+        self.native_cookie_selector = None
 
     def path(self, name):
         path = self.root / name
@@ -521,6 +529,10 @@ class PluginORM:
             ):
                 raise Unsupported("role records require the current owner, adapter and role")
         cache_operation = check_cache_call(self, model, function) if cache else None
+        cache_user = (values or {}).get("user") if cache_operation else None
+        if cache_operation and cache_user not in self.credential_users:
+            raise Unsupported("cache operation requires a registered private account source")
+        cache_sources = standalone_sources(self, function, values or {}) if cache and not cache_operation else ()
         identity = json.dumps([owner.adapter, owner.actor], ensure_ascii=True).encode()
         path = self.path(hashlib.sha256(identity).hexdigest() + ".sqlite3")
         preference = None
@@ -564,7 +576,7 @@ class PluginORM:
         return Access(
             self, path, write, False, owner, task, preference, binding, account, cache,
             role=role, cleanup=cleanup, record=record, touch=touch, derived=derived, issuance=issuance,
-            cache_operation=cache_operation,
+            cache_operation=cache_operation, cache_user=cache_user, cache_sources=cache_sources,
         )
 
     def owner_files(self):
@@ -731,9 +743,9 @@ class PluginORM:
                     allowed = (
                         action == sqlite3.SQLITE_READ
                         and database == "main"
-                        and (first or "").casefold() == "gsuser"
+                        and (first or "").casefold() == access.checking_cache_owner
                         and not trigger
-                        and (second in {"id", "user_id", "bot_id", "cookie"} or second in CACHE_ROLES)
+                        and (second in {"id", "user_id", "bot_id", "cookie"} or role_column(second))
                     )
                 elif (
                     not access.startup
@@ -781,16 +793,6 @@ class PluginORM:
                 connection.run_async(lambda driver: guard_account(driver, access))
                 if access.issuance and access.writable:
                     connection.run_async(lambda driver: preserve_enrollment_keys(driver, access.account[0], self.derived_mapping))
-            if access.cache:
-                from plugin_account_models import GsUser
-                from plugin_orm_preferences import guard_physical_table
-
-                table, columns = self.accounts[GsUser]
-                connection.run_async(
-                    lambda driver: guard_physical_table(
-                        driver, table, columns.keys(), column_types=columns
-                    )
-                )
             connection.run_async(lambda driver: driver.set_authorizer(authorize))
 
         @event.listens_for(db.sync_engine, "begin")
@@ -799,7 +801,7 @@ class PluginORM:
             # closes. Owner/role validation and writes need a single snapshot.
             if explicit_begin:
                 conn.exec_driver_sql("BEGIN")
-            if access.role is not None or access.touch is not None or access.cache_operation or access.derived:
+            if access.role is not None or access.touch is not None or access.cache_operation or access.cache_sources or access.derived:
                 # Validate legacy schema and row ownership against the snapshot used by
                 # the actual role method. The trusted setup itself installs TEMP triggers.
                 async def guard_transaction(driver):
@@ -807,6 +809,8 @@ class PluginORM:
                     try:
                         if access.cache_operation:
                             await guard_maintenance(driver, access)
+                        elif access.cache_sources:
+                            await guard_sources(driver, access)
                         elif access.derived is not None:
                             await access.derived.guard(driver)
                         elif access.touch is not None:
@@ -939,6 +943,22 @@ class PluginORM:
             and model.__bases__ == (cache,)
             and mapping[0].casefold() not in ambiguous
             and getattr(model.get_gameid_name, "__func__", None) is cache.get_gameid_name.__func__
+        }
+        # The shared selector implements these inherited User operations.
+        # Plugin-defined implementations still run through their own methods.
+        inputs = (
+            "get_gameid_name", "user_exists", "select_data_by_uid", "cookie_validate",
+            "get_user_cookie_by_uid", "get_user_attr_by_uid", "get_all_user", "get_all_error_cookie",
+        )
+        self.credential_users = {
+            model for model, mapping in self.accounts.items()
+            if model in seen and mapping is not None and model.__bases__ == (user,)
+            and mapping[0].casefold() not in ambiguous
+            and {"id", "user_id", "bot_id", "cookie", "status"} <= mapping[1].keys()
+            and (model is models.GsUser or all(
+                getattr(getattr(model, key), "__func__", None) is getattr(user, key).__func__
+                for key in inputs
+            ))
         }
         self.cleanups = {
             model: ops for model, ops in cleanups.items()
@@ -1074,6 +1094,7 @@ def install_orm(package, data_root, plugin):
     database.__path__.append(str(Path(__file__).parent / "plugin_db_ports"))
     gate = import_module("gsuid_core.utils.database.write_gate")
     _runtime = PluginORM(data_root, plugin, gate.sqlite_write_gate)
+    _runtime.native_cookie_selector = native.User.get_random_cookie.__func__.__wrapped__
     base = package("gsuid_core.utils.database.base_models")
     for name in ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push"):
         setattr(base, name, getattr(native, name))

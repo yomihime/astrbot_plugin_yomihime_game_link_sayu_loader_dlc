@@ -1,3 +1,3 @@
-from .session_cache import RoleCache
+from .session_cache import GameCache, RoleCache, RoleUser
 
-__all__ = ["RoleCache"]
+__all__ = ["GameCache", "RoleCache", "RoleUser"]

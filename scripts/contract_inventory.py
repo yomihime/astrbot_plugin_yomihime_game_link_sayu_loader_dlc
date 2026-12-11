@@ -544,7 +544,7 @@ PROBE_LIMITS = {
     "layout": "Pinned ordinary and meta-plugin layouts; cross-profile imports require a host grant.",
     "message": "Compared wire models, segments and image encoding at two configured JPEG qualities, including async thread-pool shutdown. Delivery acknowledgments depend on the adapter.",
     "orm": "Compared private SQLite models and sessions. Ordered UID lists and role switching were exercised on the pinned WavesBind model, including legacy lists and empty selections. Owner data stays partitioned by actor and adapter.",
-    "cache": "Compared owner-private GsUser/GsCache and a plugin-declared Cache table across reopen. --selection-only compares valid and expired session selection, independent role columns, refresh and maintenance. Unrelated owners cannot populate the table. Custom User sources and overridden cache algorithms are outside this comparison.",
+    "cache": "Compared built-in and plugin-declared User and Cache tables across reopen. --selection-only checks valid and expired sessions, independent role columns, filtering, refresh and source-specific maintenance. Loader rejects a cache hit enrolled only in another account source. Overridden selection algorithms remain unverified.",
     "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
     "image_tools": "Compared fixed drawing inputs, pixels and exceptions. Inputs and rendered surfaces are bounded.",
     "image_io": "Compared inline references, image types, encoder bytes, frames, cursor positions and errors. Remote and filesystem reads are outside this probe.",

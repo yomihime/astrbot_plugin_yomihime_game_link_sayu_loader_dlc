@@ -57,8 +57,45 @@ async def check_replacement_row(users, scope, uid):
     assert (await pinned(return_first=True)).id == first.id
 
 
+async def plugin_account_source(mode, scope, reopen):
+    from plugins.Fixture import GameCache, RoleCache, RoleUser
+
+    uid = "fixture-game-role"
+    primary, secondary = "fixture-game-first", "fixture-game-second"
+    with scope():
+        if not reopen:
+            for cookie in (primary, secondary):
+                await RoleUser.full_insert_data(
+                    user_id="one", bot_id="fixture", game_uid=uid, region="local", cookie=cookie
+                )
+            assert await RoleUser.get_random_cookie(uid, GameCache, game_name="game") == primary
+            await RoleUser.mark_invalid(primary, "expired")
+            assert await RoleUser.get_random_cookie(uid, GameCache, {"region": "local"}, "game") == secondary
+            await RoleUser.mark_invalid(secondary, "limit30")
+        assert await GameCache.select_cache_cookie(uid, "game") == secondary
+        assert await RoleUser.get_random_cookie(uid, GameCache, {"missing": "ignored"}, "game") == secondary
+        if mode == "loader":
+            from port_errors import Unsupported
+
+            with scope("another", "fixture"):
+                assert await RoleUser.get_random_cookie(uid, GameCache, game_name="game") is None
+            try:
+                await RoleCache.insert_cache_data(secondary, game_uid=uid)
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("a cache accepted an undeclared role")
+        if reopen:
+            assert await GameCache.delete_error_cache(user=RoleUser)
+            assert await GameCache.select_cache_cookie(uid, "game") == secondary
+            assert await GameCache.delete_all_cache(RoleUser)
+            assert await GameCache.select_cache_cookie(uid, "game") is None
+            assert await RoleUser.get_random_cookie(uid, game_name="game") == secondary
+    return "cleared_and_limit_reset" if reopen else "cached_by_declared_role"
+
+
 async def selection(mode, scope, reopen):
-    from plugins.Fixture import RoleCache
+    from plugins.Fixture import RoleCache, RoleUser
     from gsuid_core.utils.api.mys_api import mys_api
     from gsuid_core.utils.database.models import GsCache, GsUser
 
@@ -69,7 +106,7 @@ async def selection(mode, scope, reopen):
         "fixture-secondary": "secondary",
     }
     selected = GsUser.get_random_cookie
-    report = {}
+    report = {"plugin_account_source": await plugin_account_source(mode, scope, reopen)}
     with scope():
         if not reopen:
             for value in ("fixture-primary", "fixture-secondary"):
@@ -126,6 +163,21 @@ async def selection(mode, scope, reopen):
                 cookie="fixture-zenless", status="expired",
             )
             assert await RoleCache.insert_cache_data("fixture-zenless", zzz_uid=other_uid)
+            await RoleUser.full_insert_data(
+                user_id="one", bot_id="fixture", zzz_uid=other_uid,
+                status="expired", cookie="fixture-unrelated-source",
+            )
+            if mode == "loader":
+                from port_errors import Unsupported
+
+                try:
+                    await RoleUser.get_random_cookie(other_uid, RoleCache, game_name="zzz")
+                except Unsupported:
+                    pass
+                else:
+                    raise AssertionError("used a cached session from another account table")
+            else:
+                assert await RoleUser.get_random_cookie(other_uid, RoleCache, game_name="zzz") == "fixture-zenless"
             await GsUser.mark_invalid(value, "expired")
         report["cached_before_filter"] = identifiers[
             await selected(uid, GsCache, {"unknown": "ignored"}, "gs")
