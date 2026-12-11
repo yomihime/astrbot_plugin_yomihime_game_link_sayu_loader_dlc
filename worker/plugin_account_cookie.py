@@ -1,10 +1,10 @@
 """Select a stored session in the active owner's account database."""
 
-from sqlalchemy import func, insert, or_, select
+from sqlalchemy import func, or_, select
 
 from plugin_bindings import _current
 from plugin_orm import _bound, with_bound_read_session, with_read_session, with_session
-from plugin_orm_cache import read_cache_source, require_owner_cookie
+from plugin_orm_cache import RoleCacheCall, read_cache_source, require_owner_cookie
 from port_errors import Unsupported
 
 
@@ -26,15 +26,10 @@ def _private_owner(model):
     return owner
 
 
-def inherited_cache_methods(cache_model):
+def registered_cache(cache_model):
     from plugin_orm import _runtime
-    from plugin_orm_models import Cache
 
-    return (
-        isinstance(cache_model, type) and cache_model in _runtime.credential_caches
-        and getattr(cache_model.select_cache_cookie, "__func__", None) is Cache.select_cache_cookie.__func__
-        and getattr(cache_model.insert_cache_data, "__func__", None) is Cache.insert_cache_data.__func__
-    )
+    return isinstance(cache_model, type) and cache_model in _runtime.credential_caches
 
 
 async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_name=None):
@@ -43,7 +38,7 @@ async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_nam
         raise TypeError("expected a condition mapping")
     # Freeze the selector before waiting for a connection or write lease.
     first = next(iter(condition.items()), None) if condition else None
-    if inherited_cache_methods(cache_model):
+    if registered_cache(cache_model):
         return await _cached_cookie(cache_model, cls, uid, game_name, first)
     return await _read_cookie(cls, uid, game_name, first, cache_model)
 
@@ -142,10 +137,8 @@ async def _select_cookie(session, user, uid, game_name, first, cache, *, read_on
     if cache is not None:
         if read_only:
             raise Unsupported("session selection requires the registered credential cache methods")
-        cache_role = getattr(cache, cache.get_gameid_name(game_name))
-        cached = await session.scalar(
-            select(cache.cookie).where(cache_role.collate("BINARY") == uid).limit(1)
-        )
+        with RoleCacheCall(cache, col_name, uid, inserting=False).invoke(access):
+            cached = await cache.select_cache_cookie(uid, game_name)
         if cached is not None:
             await require_owner_cookie(owner, session, cached, {col_name: uid}, [user])
             return cached
@@ -158,9 +151,9 @@ async def _select_cookie(session, user, uid, game_name, first, cache, *, read_on
         selected = await session.scalar(candidate_query(user, owned, first))
     if selected is not None and cache is not None:
         await require_owner_cookie(owner, session, selected, {col_name: uid}, [user])
-        await session.execute(
-            insert(cache.__table__).values(cookie=selected, **{col_name: uid})
-        )
+        with RoleCacheCall(cache, col_name, uid, inserting=True).invoke(access):
+            await cache.insert_cache_data(selected, **{col_name: uid})
+        await require_owner_cookie(owner, session, selected, {col_name: uid}, [user])
     return selected
 
 

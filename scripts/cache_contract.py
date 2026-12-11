@@ -108,6 +108,7 @@ async def selection(mode, scope, reopen):
     selected = GsUser.get_random_cookie
     report = {"plugin_account_source": await plugin_account_source(mode, scope, reopen)}
     report["plugin_session_policy"] = await plugin_session_policy(mode, scope, reopen)
+    report["plugin_cache_policy"] = await plugin_cache_policy(mode, scope, reopen)
     with scope():
         if not reopen:
             for value in ("fixture-primary", "fixture-secondary"):
@@ -289,6 +290,79 @@ async def selection(mode, scope, reopen):
                 else:
                     raise AssertionError("child task inherited session access")
     return report
+
+
+async def plugin_cache_policy(mode, scope, reopen):
+    from plugins.Fixture import session_cache as plugin
+
+    user, cache = plugin.RoleUser, plugin.PolicyCache
+    role, active = "cache-policy-role", "fixture-cache-active"
+    read = ("read", role, "game")
+    write = ("write", ("game_uid", role))
+    async def selected():
+        return await user.get_random_cookie(role, cache, {"region": "cache-policy"}, "game")
+
+    observed = {}
+    with scope():
+        if not reopen:
+            for cookie in ("fixture-cache-first", active):
+                await user.full_insert_data(
+                    user_id="one", bot_id="fixture", game_uid=role, region="cache-policy", cookie=cookie,
+                )
+            plugin.cache_calls.clear()
+            assert await selected() == "fixture-cache-first" and not plugin.cache_calls
+            await user.mark_invalid("fixture-cache-first", "expired")
+            for policy in ("defer", "undecided", "store"):
+                plugin.cache_policy = policy
+                plugin.cache_calls.clear()
+                if policy == "undecided":
+                    try:
+                        await selected()
+                    except ValueError as exc:
+                        assert str(exc) == "fixture cache undecided"
+                    else:
+                        raise AssertionError("cache hook error was lost")
+                else:
+                    assert await selected() == active
+                observed[policy] = list(plugin.cache_calls)
+                assert observed[policy] == ([read, write, ("duplicate",)] if policy == "store" else [read, write])
+                assert await cache.select_cache_cookie(role, "game") == (active if policy == "store" else None)
+            failed_role = "cache-policy-failure"
+            for cookie, status in (("fixture-error-first", "expired"), ("fixture-error-second", None)):
+                await user.full_insert_data(
+                    user_id="one", bot_id="fixture", game_uid=failed_role, region="after-store",
+                    cookie=cookie, status=status,
+                )
+            plugin.cache_policy = "after-store"
+            try:
+                await user.get_random_cookie(failed_role, cache, {"region": "after-store"}, "game")
+            except LookupError as exc:
+                assert str(exc) == "fixture write completed"
+            else:
+                raise AssertionError("a completed inner write masked the hook error")
+            finally:
+                plugin.cache_policy = "store"
+        failed_value = await cache.select_cache_cookie("cache-policy-failure", "game")
+        observed["after_store_failure"] = failed_value is not None
+        assert failed_value == "fixture-error-second"
+        plugin.cache_calls.clear()
+        assert await selected() == active
+        observed["hit"] = list(plugin.cache_calls)
+        assert observed["hit"] == [read]
+        if reopen and mode == "loader":
+            from port_errors import Unsupported
+
+            with scope("another", "fixture"):
+                assert await user.get_random_cookie(role, cache, game_name="game") is None
+            await user.update_data_by_xx({"cookie": active}, cookie="fixture-cache-rotated")
+            plugin.cache_reads.clear()
+            try:
+                await selected()
+            except Unsupported:
+                assert not plugin.cache_reads
+            else:
+                raise AssertionError("callback received a cache row after credential rotation")
+    return observed
 
 
 async def plugin_session_policy(mode, scope, reopen):
@@ -671,8 +745,9 @@ def main():
                     mode: report[mode]["reopen"].pop("scope_differences")
                     for mode in ("native", "loader")
                 }
-                assert report["native"] == report["loader"]
     opts.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+    if not opts.child and opts.selection_only:
+        assert report["native"] == report["loader"], "session contract differs; see the saved comparison"
 
 
 if __name__ == "__main__":

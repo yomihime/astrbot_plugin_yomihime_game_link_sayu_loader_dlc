@@ -2,8 +2,9 @@
 
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from port_errors import Unsupported
 
 
@@ -22,6 +23,70 @@ def read_cache_source(access, user):
         yield
     finally:
         access.reading_cache_user = None
+
+
+@dataclass(frozen=True)
+class RoleCacheCall:
+    model: type
+    column: str
+    uid: str | int
+    inserting: bool
+
+    @contextmanager
+    def invoke(self, access):
+        # Plugin overrides run without the selector's two-table SQL grant.
+        access.cache_callback = self
+        access.maintaining_cache = False
+        try:
+            yield
+        finally:
+            access.cache_callback = None
+            access.maintaining_cache = True
+
+    async def leaf(self, access, function, session, values):
+        from plugin_orm_models import Cache
+
+        lookup = function is Cache.select_cache_cookie.__func__.__wrapped__
+        if lookup:
+            game = values.get("game_name")
+            if game is not None and type(game) is not str:
+                raise Unsupported("credential cache lookup requires a game name")
+            column = Cache.get_gameid_name.__func__(self.model, game)
+            uid = values["uid"]
+        elif self.inserting and function is Cache.insert_cache_data.__func__.__wrapped__:
+            roles = values.get("data", {})
+            if len(roles) != 1:
+                raise Unsupported("session selection requires its enrolled role")
+            column, uid = next(iter(roles.items()))
+        else:
+            raise Unsupported("operation is outside the current role cache callback")
+        if (type(column) is not str or column != self.column
+                or type(uid) not in (str, int) or str(uid) != str(self.uid)):
+            raise Unsupported("session selection requires its enrolled role")
+        table = self.model.__table__
+        access.maintaining_cache = True
+        try:
+            if lookup:
+                query = select(table.c.cookie).where(table.c[column].collate("BINARY") == uid)
+                cookie = await session.scalar(query.limit(1))
+                if cookie is None:
+                    return None
+            else:
+                cookie = values["cookie"]
+            await require_owner_cookie(access.origin, session, cookie, {column: uid}, [access.cache_user])
+            if lookup:
+                return cookie
+            async with session.begin_nested():
+                await session.execute(insert(table).values(cookie=cookie, **{column: uid}))
+            # The pinned SQLite driver starts no outer write for the selector's
+            # preceding SELECTs. Releasing this first write savepoint persists
+            # the insert, even if the plugin subsequently raises. Our explicit
+            # owner-check transaction contains only this validated cache write.
+            access.check()
+            await session.commit()
+            return True
+        finally:
+            access.maintaining_cache = False
 
 
 def standalone_sources(runtime, function, values):

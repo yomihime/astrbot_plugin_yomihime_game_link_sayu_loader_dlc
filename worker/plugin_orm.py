@@ -29,7 +29,7 @@ from port_errors import Unsupported
 import plugin_bindings
 from plugin_orm_bind import BIND_ERROR, guard_bind, permits_bind, uid_columns
 from plugin_orm_cache import (
-    call_cache, check_cache_call, guard_maintenance, guard_sources, maintenance_permits,
+    RoleCacheCall, call_cache, check_cache_call, guard_maintenance, guard_sources, maintenance_permits,
     role_column, standalone_sources,
 )
 from plugin_orm_cleanup import Cleanup, DeleteSession, declarations
@@ -110,6 +110,7 @@ class Access:
     cache_operation: str | None = None
     maintaining_cache: bool = False
     reading_cache_user: type | None = None
+    cache_callback: RoleCacheCall | None = None
     role: str | None = None
     write_caller: asyncio.Task | None = None
     revoked: bool = False
@@ -220,10 +221,10 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False):
     @wraps(function)
     async def wrapper(self, *args, **kwargs):
         if function is _runtime.native_cookie_selector and self in _runtime.credential_users:
-            from plugin_account_cookie import get_random_cookie, inherited_cache_methods
+            from plugin_account_cookie import get_random_cookie, registered_cache
 
             cache = signature.bind(self, None, *args, **kwargs).arguments.get("cache_model")
-            if self in _runtime.default_cookie_users or cache is None or inherited_cache_methods(cache):
+            if self in _runtime.default_cookie_users or cache is None or registered_cache(cache):
                 return await get_random_cookie(self, *args, **kwargs)
         values = None
         if (
@@ -253,6 +254,9 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False):
             if previous.touch is not None:
                 raise Unsupported("account usage timestamps require their own transaction")
             if access.cache or previous.cache or previous.reading_cache_user is not None:
+                callback = previous.cache_callback
+                if callback and self is callback.model and access.origin is previous.origin:
+                    return await callback.leaf(previous, function, session, values)
                 if (read_only and access.origin is previous.origin and self is previous.reading_cache_user
                         and function in _runtime.native_user_reads):
                     return await function(self, session, *args, **kwargs)
@@ -273,8 +277,12 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False):
         async def run(driver):
             import plugin_db_budget
 
-            async with AsyncSession(
-                db, expire_on_commit=False, close_resets_only=False
+            # A role-cache selector can release its first SQLite savepoint
+            # before the plugin callback returns. Keep the budget's driver
+            # attached across the resulting transaction boundaries.
+            bind = db.connect() if access.cache_operation == "select_role_cookie" else nullcontext(db)
+            async with bind as connection, AsyncSession(
+                connection, expire_on_commit=False, close_resets_only=False
             ) as session:
                 # A joined read is a leaf as well: its model callback cannot
                 # grant a nested gather or open a separate write transaction.
