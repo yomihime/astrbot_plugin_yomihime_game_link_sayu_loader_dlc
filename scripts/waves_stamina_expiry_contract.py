@@ -34,7 +34,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import upstream_account_contract as native
-from player_delivery_contract import check, offline_worker
+from player_delivery_contract import add_core_archive_options, check, offline_worker
 from waves_role_list_contract import Scenario as RoleList, PUBLISHER_AGENT
 from waves_refresh_dispatch_contract import stored
 
@@ -419,6 +419,7 @@ def run_sdk():
     parser.add_argument("--expect-frozen49", action="store_true")
     parser.add_argument("--check-receiver", action="store_true")
     parser.add_argument("--core-commit", help="Verify the Core checkout against this full commit")
+    add_core_archive_options(parser)
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
     assert not args.expect_frozen49 or args.sha256 == FROZEN49
@@ -577,6 +578,8 @@ def run_sdk():
         )
     assert core_revision() == revision
     report["core_commit"] = revision
+    if args.core_archive_sha256:
+        report["core_archive_sha256"] = args.core_archive_sha256
     args.output.write_text(json.dumps(report, indent=2), "utf8")
     for stage, row in report["facts"].items():
         if args.expect_frozen49:

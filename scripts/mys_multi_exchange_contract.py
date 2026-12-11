@@ -912,6 +912,8 @@ async def check_pair(args, root, values):
     report = await delivery.check(args, root, Multiple(args, root, values))
     report["core"] = head
     report["core_clean_required"] = True
+    if args.core_archive_sha256:
+        report["core_archive_sha256"] = args.core_archive_sha256
     return report
 
 
@@ -969,6 +971,7 @@ def main():
     )
     parser.add_argument("--core", type=Path)
     parser.add_argument("--core-commit")
+    delivery.add_core_archive_options(parser)
     parser.add_argument("--native", type=Path)
     args = parser.parse_args()
     if (args.expired_first or args.check_intake_image) and args.expect_legacy:

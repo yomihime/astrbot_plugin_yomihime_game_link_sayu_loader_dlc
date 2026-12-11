@@ -130,8 +130,53 @@ def offline_worker(archive, source, data):
         runpy.run_path(archive, run_name="__main__")
 
 
+def add_core_archive_options(parser):
+    parser.add_argument("--core-archive", type=Path, help="Run Core and its SDK from this frozen ZIP")
+    parser.add_argument("--core-archive-sha256", help="Expected SHA-256 of the complete Core ZIP")
+
+
+def core_test_root(args, root):
+    checkout = args.core.resolve()
+    archive = getattr(args, "core_archive", None)
+    expected = getattr(args, "core_archive_sha256", None)
+    if archive is None and expected is None:
+        return checkout
+    if not archive or not expected or not getattr(args, "core_commit", None):
+        raise ValueError("packaged Core requires its archive, SHA-256 and reference commit")
+    # Hash and extract the same open file, using the paired Core's own manifest verifier.
+    with archive.open("rb") as stream:
+        if sha256(stream.read()).hexdigest() != expected:
+            raise ValueError("Core archive SHA-256 mismatch")
+        stream.seek(0)
+        scripts = checkout / "scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            verifier = runpy.run_path(str(scripts / "repository_archive.py"))
+            verifier["repository_files"](stream)
+        finally:
+            sys.path.remove(str(scripts))
+        stream.seek(0)
+        package = root / "core"
+        package.mkdir()
+        with ZipFile(stream) as frozen:
+            if json.loads(frozen.read("BUILD.json"))["source_commit"] != args.core_commit:
+                raise ValueError("Core archive commit differs from the fixture checkout")
+            frozen.extractall(package)
+    # The release omits the controlled issuer and adapter fixtures.
+    shutil.copytree(
+        checkout / "tests", package / "tests", ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+    )
+    # The adapter event fixture imports these build helpers for its own test module.
+    for name in ("build_release.py", "build_dashboard_zip.py", "release_envelope.py"):
+        target = package / "scripts" / name
+        if not target.exists():
+            shutil.copyfile(scripts / name, target)
+    return package
+
+
 async def check(args, root, scenario=None):
-    sys.path[:0] = [str(args.core.resolve()), str(ROOT / "scripts")]
+    core_root = core_test_root(args, root)
+    sys.path[:0] = [str(core_root), str(ROOT / "scripts")]
     import tests  # The reference checkout's canonical SDK aliases.
     from tests.fixtures.player_delivery import player_peer
     from tests.host.test_astrbot_runtime import _Event
@@ -157,7 +202,8 @@ async def check(args, root, scenario=None):
     import yomihime_game_link_sdk as sdk
     from mys_package_session_fixture import ACCOUNT, COOKIE, UID, account_response
 
-    assert Path(tests.__file__).resolve().is_relative_to(args.core.resolve())
+    for component in (tests, sdk, sys.modules[CoreRuntime.__module__]):
+        assert Path(component.__file__).resolve().is_relative_to(core_root)
     package = args.package.resolve()
     digest = sha256(package.read_bytes()).hexdigest()
     assert digest == args.sha256
