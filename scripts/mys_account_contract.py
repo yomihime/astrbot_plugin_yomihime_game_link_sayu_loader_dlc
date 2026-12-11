@@ -13,6 +13,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
 
 
@@ -22,6 +23,47 @@ COOKIE = "fixture-session"
 DEVICE = "fixture-device"
 FP = "fixture-fp"
 SR_UID = "700000001"
+
+
+async def plugin_role_reads(api_type, role, *, cookie, stoken, fp, device):
+    calls = []
+
+    class PluginApi(api_type):
+        async def get_uid(self, uid, game_name=None):
+            await asyncio.sleep(0)
+            calls.append(("uid", uid, game_name))
+            if uid == "reject":
+                raise LookupError("unresolved plugin role")
+            return role
+
+        def get_server_id(self, uid, game_name=None):
+            calls.append(("region", uid, game_name))
+            return super().get_server_id(uid, game_name)
+
+    api = PluginApi()
+    outcomes = {}
+    for name, method, extra, expected in (
+        ("owner", api.get_ck, ("OWNER",), cookie),
+        ("random", api.get_ck, ("RANDOM",), cookie),
+        ("other_mode", api.get_ck, ("custom",), cookie),
+        ("unset_mode", api.get_ck, (None,), cookie),
+        ("session", api.get_stoken, (), stoken),
+        ("fp", api.get_user_fp, (), fp),
+        ("device", api.get_user_device_id, (), device),
+    ):
+        calls.clear()
+        assert await method("alias", *extra, game_name="gs") == expected, name
+        assert calls == [("uid", "alias", "gs")] + ([("region", role, "gs")] if name == "random" else [])
+        outcomes[name] = [call[0] for call in calls]
+        calls.clear()
+        try:
+            await method("reject", *extra, game_name="gs")
+        except LookupError as exc:
+            assert str(exc) == "unresolved plugin role"
+        else:
+            raise AssertionError(f"{name} lost the plugin resolver error")
+        assert calls == [("uid", "reject", "gs")]
+    return outcomes
 
 
 class Capture:
@@ -221,6 +263,7 @@ async def main_async(work, worker):
                 bot_id="adapter",
                 uid=UID,
                 cookie=COOKIE,
+                stoken="fixture-role-session",
                 fp=FP,
                 device_id=DEVICE,
                 region="cn_gf01",
@@ -233,6 +276,9 @@ async def main_async(work, worker):
 
     with native_capture.native_transport():
         native_api = _MysApi()
+        native_reads = await plugin_role_reads(
+            _MysApi, UID, cookie=COOKIE, stoken="fixture-role-session", fp=FP, device=DEVICE
+        )
         native = await exercise(native_api, DAILY_NOTE, native_capture)
         native.append(await overseas_record(native_api, ApiEndpoint, native_capture))
         native_shapes = await response_shapes(native_api, DAILY_NOTE, native_capture)
@@ -250,6 +296,7 @@ async def main_async(work, worker):
         UID,
         COOKIE,
         lambda *args: {"DS": "test-authorization"},
+        stoken="fixture-role-session",
         device_id=DEVICE,
         fp=FP,
     )
@@ -267,6 +314,10 @@ async def main_async(work, worker):
         ),
     ):
         api = mys.MysApi()
+        reads = await plugin_role_reads(
+            type(api), UID, cookie=COOKIE, stoken=session.stoken, fp=FP, device=DEVICE
+        )
+        assert reads == native_reads
         result = await exercise(api, mys.ENDPOINTS["DAILY_NOTE"], loader_capture)
         with mys.account_scope("sr", replace(session, uid=SR_UID)):
             result.append(await overseas_record(api, mys.ApiEndpoint, loader_capture))
@@ -345,7 +396,7 @@ async def main_async(work, worker):
             {"retcode": 0, "code": -42},
         ]
         assert all(r["requests"] == 1 for r in shapes)
-    return result, headers, {"native": native_shapes, "loader": shapes}
+    return result, headers, {"native": native_shapes, "loader": shapes}, reads
 
 
 def main():
@@ -363,7 +414,7 @@ def main():
         copy_reference(args.reference, work)
         sys.path.insert(0, str(work))
         try:
-            result, headers, shapes = asyncio.run(
+            result, headers, shapes, reads = asyncio.run(
                 main_async(work, args.worker.resolve())
             )
         finally:
@@ -376,8 +427,9 @@ def main():
                 {
                     "reference": REFERENCE_COMMIT,
                     "worker_sha256": hashlib.sha256(
-                        (args.worker / "plugin_mys.py").read_bytes()
+                        (args.worker if args.worker.is_file() else args.worker / "plugin_mys.py").read_bytes()
                     ).hexdigest(),
+                    "role_lookup": reads,
                     "cases": result,
                     "response_shapes": shapes,
                     "headers": headers,

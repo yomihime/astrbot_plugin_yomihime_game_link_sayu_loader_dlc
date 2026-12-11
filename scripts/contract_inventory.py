@@ -205,6 +205,7 @@ def probes_by_symbol():
             "utils.api.mys.base_request.BaseMysApi.get_uid",
             "utils.api.mys.base_request.BaseMysApi.get_ck",
             "utils.api.mys.base_request.BaseMysApi.get_stoken",
+            "utils.api.mys.base_request.BaseMysApi.get_user_fp",
             "utils.api.mys.base_request.BaseMysApi.get_device_id",
             "utils.api.mys.base_request.BaseMysApi.get_user_device_id",
         ],

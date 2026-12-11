@@ -1,5 +1,11 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 已有账号缺少设备字段时的外部签发
+
+GsCore 0.12.2 的 `BaseMysApi.get_user_fp` 在角色行的 `fp` 为 SQL NULL 时向外部服务申请值并写回。配套 Core 的玩家读取接口可核对既有应用资料与设备字段，其输出契约没有独立签发后的设备字段。候选 79 在该分支发出明确错误。[原生读取器](https://github.com/Genshin-bots/gsuid_core/blob/96cd7353be3100ff982bccc33e554961837c778e/gsuid_core/utils/api/mys/base_request.py#L149) · [Core 应用资料](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/2440344c1ae02ce1c07c0c79479fd4c199e24cf2/services/player_delivery.py)
+
+如需支持独立签发，建议沿用现有玩家会话和发行方授权，让受控服务返回指定设备字段及对应账号。Loader 收到结果后需在写事务内复核所属用户、适配器、角色与原记录，确保换绑期间的结果不会覆盖新记录。此项设计尚待 Core 独立实现与双端验收。
+
 ### 匿名来源的 HTTP 错误正文
 
 Hakush 的原生资料读取器会对 404 响应继续调用 `json()`。在受控服务返回 JSON 字典的用例里，只有状态码不足以复现结果。配套 Core `2440344` 的 `SourceHttpError` 在来源层保留状态和重试信息，调用方无法取得该正文。[Core 来源处理](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/2440344c1ae02ce1c07c0c79479fd4c199e24cf2/infrastructure/http.py#L746)

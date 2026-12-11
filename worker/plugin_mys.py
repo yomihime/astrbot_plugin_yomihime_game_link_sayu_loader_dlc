@@ -167,6 +167,21 @@ def _owner_models():
     return None
 
 
+def _require_role(uid):
+    if type(uid) is not int and (not isinstance(uid, str) or not uid.strip()):
+        raise ValueError("account queries require a role ID")
+
+
+async def _account_reader(api, uid, game_name):
+    canonical = await api.get_uid(uid, game_name)
+    models = _owner_models()
+    if models is None:
+        return canonical, GsUser
+    # A plugin may override the resolver. SQL NULL must not select an unset role column.
+    _require_role(canonical)
+    return canonical, models.GsUser
+
+
 class GsUser:
     @classmethod
     async def get_user_attr_by_uid(cls, uid, attr, game_name=None):
@@ -269,47 +284,36 @@ class BaseMysApi:
         if models is not None:
             # Unset alias columns are SQL NULL; looking up None could select
             # an arbitrary role instead of proving the caller named a role.
-            if type(uid) is not int and (not isinstance(uid, str) or not uid.strip()):
-                raise ValueError("account queries require a role ID")
+            _require_role(uid)
             return await models.GsUID.get_main_uid(uid, game_name)
         return uid
 
     async def get_ck(self, uid, mode="RANDOM", game_name=None):
-        if mode not in ("RANDOM", "OWNER"):
-            return None
-        models = _owner_models()
-        if models is not None:
-            uid = await self.get_uid(uid, game_name)
-            if mode == "OWNER":
-                return await models.GsUser.get_user_cookie_by_uid(uid, game_name)
-            condition = None
-            if game_name in ("gs", "sr") or (game_name == "zzz" and len(uid) >= 10):
-                column = "region" if game_name == "gs" else f"{game_name}_region"
-                condition = {column: self.get_server_id(uid, game_name)}
-            return await models.GsUser.get_random_cookie(uid, condition=condition, game_name=game_name)
-        return await GsUser.get_user_cookie_by_uid(uid, game_name)
+        uid, users = await _account_reader(self, uid, game_name)
+        if mode != "RANDOM":
+            return await users.get_user_cookie_by_uid(uid, game_name=game_name)
+        condition = None
+        if game_name in ("gs", "sr") or (game_name == "zzz" and len(uid) >= 10):
+            column = "region" if game_name == "gs" else f"{game_name}_region"
+            condition = {column: self.get_server_id(uid, game_name)}
+        return await users.get_random_cookie(uid, condition=condition, game_name=game_name)
 
     async def get_stoken(self, uid, game_name=None):
-        models = _owner_models()
-        if models is not None:
-            return await models.GsUser.get_user_stoken_by_uid(
-                await self.get_uid(uid, game_name), game_name
-            )
-        return await GsUser.get_user_stoken_by_uid(uid, game_name)
+        uid, users = await _account_reader(self, uid, game_name)
+        return await users.get_user_stoken_by_uid(uid, game_name)
 
     async def get_user_fp(self, uid, game_name=None):
-        models = _owner_models()
-        if models is not None:
-            return await models.GsUser.get_user_attr_by_uid(
-                await self.get_uid(uid, game_name), "fp", game_name
-            )
-        return await GsUser.get_user_attr_by_uid(uid, "fp", game_name)
+        uid, users = await _account_reader(self, uid, game_name)
+        if users is GsUser:
+            return await users.get_user_attr_by_uid(uid, "fp", game_name)
+        row = await users.select_data_by_uid(uid, game_name)
+        if row is not None and row.fp is None:
+            raise NotImplementedError("account device fingerprint issuer unavailable")
+        return row.fp if row is not None else None
 
     async def get_user_device_id(self, uid, game_name=None):
-        models = _owner_models()
-        if models is not None:
-            canonical = await self.get_uid(uid, game_name)
-            users = models.GsUser
+        canonical, users = await _account_reader(self, uid, game_name)
+        if users is not GsUser:
             row = await users.select_data_by_uid(canonical, game_name)
             if row is None:
                 # Native returns a fresh UUID even when its UPDATE matched zero
@@ -322,7 +326,7 @@ class BaseMysApi:
             return await initialize_device(
                 users, canonical, game_name, self.get_device_id()
             )
-        return await GsUser.get_user_attr_by_uid(uid, "device_id", game_name)
+        return await GsUser.get_user_attr_by_uid(canonical, "device_id", game_name)
 
     async def simple_mys_req(
         self, endpoint, uid, params=None, header=None, cookie=None, game_name=None

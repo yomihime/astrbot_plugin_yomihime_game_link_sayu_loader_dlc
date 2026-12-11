@@ -92,6 +92,7 @@ async def presentation(models):
 
 
 async def account_selection(*, native=False):
+    from mys_account_contract import plugin_role_reads
     from gsuid_core.utils.api.mys_api import mys_api
     from gsuid_core.utils.database.models import GsUID, GsUser
 
@@ -121,6 +122,10 @@ async def account_selection(*, native=False):
     )
     await GsUID.full_insert_data(main_uid=sr_spare, game_name="sr", uid_1=aliases[0])
     await GsUID.full_insert_data(main_uid=spare, game_name=None, uid_1=aliases[0])
+    custom_reads = await plugin_role_reads(
+        type(mys_api), primary, cookie="fixture-cookie-primary", stoken="fixture-stoken-primary",
+        fp="fixture-fp-primary", device="fixture-device-primary",
+    )
 
     async def selected(uid, game, suffix):
         return {
@@ -154,6 +159,11 @@ async def account_selection(*, native=False):
         assert all((await selected(None, "sr", "spare")).values())
         absent_role = "matched_unset_alias"
     else:
+        class MissingRole(type(mys_api)):
+            async def get_uid(self, uid, game_name=None):
+                return None
+
+        missing = MissingRole()
         for read, args in (
             (mys_api.get_uid, (None, "sr")),
             (mys_api.get_ck, (None, "RANDOM", "sr")),
@@ -161,6 +171,10 @@ async def account_selection(*, native=False):
             (mys_api.get_stoken, (None, "sr")),
             (mys_api.get_user_fp, (None, "sr")),
             (mys_api.get_user_device_id, (None, "sr")),
+            (missing.get_ck, ("alias", "custom", "sr")),
+            (missing.get_stoken, ("alias", "sr")),
+            (missing.get_user_fp, ("alias", "sr")),
+            (missing.get_user_device_id, ("alias", "sr")),
         ):
             try:
                 await read(*args)
@@ -218,6 +232,16 @@ async def account_selection(*, native=False):
     await GsUser.full_insert_data(
         **owner, uid=device_role, cookie="fixture-device-duplicate", device_id="old-value"
     )
+    if not native:
+        try:
+            await mys_api.get_user_fp(device_role, "gs")
+        except NotImplementedError as exc:
+            assert "fingerprint issuer" in str(exc)
+        else:
+            raise AssertionError("missing fingerprint issuer looked like a successful read")
+        assert (await GsUser.select_data_by_uid(device_role, "gs")).fp is None
+    await GsUser.update_data_by_uid_without_bot_id(device_role, "gs", fp="")
+    assert await mys_api.get_user_fp(device_role, "gs") == ""
     first_device = await mys_api.get_user_device_id(device_role, "gs")
     assert UUID(first_device).version == 4 and str(UUID(first_device)) == first_device
     assert await mys_api.get_user_device_id(device_role, "gs") == first_device
@@ -239,6 +263,7 @@ async def account_selection(*, native=False):
     return {
         "same": {
             "aliases_and_fields": checks,
+            "plugin_role_reads": custom_reads,
             "status": inactive,
             "device_generated_stored_reused_renewed": True,
         },

@@ -216,7 +216,8 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
                     await self.api.endpoint_request(self.endpoint, self.uid, **fields),
                     -51,
                 )
-            self.assertIsNone(await self.api.get_ck(self.uid, mode="unknown"))
+            self.assertEqual(await self.api.get_ck(self.uid, mode="unknown"), self.account.cookie)
+            self.assertIsNone(await self.api.get_ck("100000002", mode="unknown"))
             self.assertIsNone(await self.api.get_ck("100000002"))
             self.assertEqual(
                 await self.api._mys_request(
