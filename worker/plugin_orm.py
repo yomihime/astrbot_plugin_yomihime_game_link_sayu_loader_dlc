@@ -888,7 +888,7 @@ class PluginORM:
         bind = sys.modules["gsuid_core.utils.database.base_models"].Bind
         user = sys.modules["gsuid_core.utils.database.base_models"].User
         cache = sys.modules["gsuid_core.utils.database.base_models"].Cache
-        tables = {models.Subscribe.__table__, models.CoreUser.__table__}
+        tables = {models.Subscribe.__table__, models.CoreUser.__table__, models.GsPush.__table__}
         todo = list(SQLModel.__subclasses__())
         seen = set()
         mapped_names = set()
@@ -1040,7 +1040,7 @@ class PluginORM:
 def install_orm(package, data_root, plugin):
     global _runtime
     import plugin_orm_models as native
-    from plugin_account_models import GsCache, GsUser, GsUID
+    from plugin_account_models import GsCache, GsPush, GsUser, GsUID
     from plugin_core_user import CoreUser
 
     class Subscribe(native.BaseModel, table=True):
@@ -1103,8 +1103,9 @@ def install_orm(package, data_root, plugin):
     base.get_simple_schema_info = reflect_schema(native.get_simple_schema_info)
     package("gsuid_core.utils.database.startup").exec_list = _runtime.migrations
     models = sys.modules["gsuid_core.utils.database.models"]
-    models.GsUser, models.GsUID = GsUser, GsUID
-    models.GsCache = GsCache
+    for model in (GsUser, GsUID, GsCache, GsPush):
+        model.__module__ = models.__name__
+        setattr(models, model.__name__, model)
     models.Subscribe = Subscribe
     models.CoreUser = CoreUser
     return _runtime

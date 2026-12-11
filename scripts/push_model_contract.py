@@ -1,4 +1,4 @@
-"""Compare the pinned StarRailUID push table in native and archived Loader SQLite sessions."""
+"""Compare push settings in native and archived Loader SQLite sessions."""
 
 import argparse
 import asyncio
@@ -21,7 +21,65 @@ MODEL = "StarRailUID/StarRailUID/utils/database/model.py"
 UID = "100000081"
 
 
-async def check(mode, phase, archive, config_switch=False):
+async def builtin_settings(mode, phase, scope):
+    import pickle
+    from gsuid_core.utils.database import models
+    from gsuid_core.utils.database.base_models import Push
+    from gsuid_core.utils.database.config_switch import set_database_value
+
+    table = models.GsPush
+    assert table.__bases__ == (Push,)
+    paths = {}
+    for name in ("GsPush", "GsCache", "GsUID", "GsUser"):
+        cls = getattr(models, name)
+        assert cls.__module__ == models.__name__
+        assert pickle.loads(pickle.dumps(cls)) is cls
+        paths[name] = cls.__module__
+
+    async def read():
+        row = await table.select_data_by_uid("settings-role")
+        return row.model_dump() if row else None
+
+    async def change(field):
+        return await set_database_value(table, "gs", "gs开启", field, "settings-role", "adapter", "on")
+
+    result = {"classes": paths}
+    with scope(write=True):
+        if phase == "seed":
+            assert await read() is None
+            assert await change("不存在") is None
+            assert await read() is None
+            result["reply"] = await change("体力")
+            assert result["reply"] == "✅体力推送\n📝已设置为on"
+        row = await read()
+        assert row["resin_push"] == "on" and row["uid"] == "settings-role"
+        assert row["resin_value"] == 140 and row["coin_value"] == 2100
+        result["persisted"] = row
+        if phase == "reopen":
+            result["reply"] = await change("宝钱")
+            result["update"] = await table.update_data_by_uid("settings-role", "adapter", resin_value=173)
+            result["changed"] = await read()
+            assert result["changed"]["coin_push"] == "on" and result["changed"]["resin_value"] == 173
+            result["delete"] = await table.delete_row(uid="settings-role")
+            assert await read() is None
+    if mode == "loader" and phase == "seed":
+        from port_errors import Unsupported
+
+        for actor, adapter in (("other", "adapter"), ("current", "other")):
+            with scope(actor, adapter):
+                assert await read() is None
+        with scope():
+            try:
+                await change("宝钱")
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("read-only delivery changed push settings")
+            assert await read() == row
+    return result
+
+
+async def check(mode, phase, archive, config_switch=False, builtin_only=False):
     sys.addaudithook(offline)
     work = Path.cwd()
     if mode == "native":
@@ -59,6 +117,24 @@ async def check(mode, phase, archive, config_switch=False):
                 preferences=True,
                 account_records=True,
             )
+
+    if builtin_only:
+        if mode == "native":
+            from gsuid_core.utils.database.models import GsPush
+
+            async with base.engine.begin() as connection:
+                await connection.run_sync(GsPush.__table__.create, checkfirst=True)
+        else:
+            with management_scope(writable=True):
+                async with runtime.orm.startup():
+                    await runtime.orm.migrate()
+        try:
+            return await builtin_settings(mode, phase, scope)
+        finally:
+            if mode == "native":
+                await base.engine.dispose()
+            else:
+                await runtime.stop()
 
     from gsuid_core.utils.database.base_models import Push, BaseBotIDModel
     from gsuid_core.webconsole import site
@@ -206,6 +282,7 @@ async def check(mode, phase, archive, config_switch=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--builtin-only", action="store_true", help="compare the built-in GsPush table and public account model identities")
     parser.add_argument("--config-switch", action="store_true", help="also exercise the pinned field-hint helper")
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
@@ -218,26 +295,20 @@ def main():
     parser.add_argument("--libraries", type=Path)
     args = parser.parse_args()
     if args.child:
-        if args.child == "native":
+        if args.child == "native" and not args.builtin_only:
             # This plugin imports fastapi-amis-admin, which needs the plugin's
             # pinned FastAPI version on both sides of the offline comparison.
             sys.path.insert(0, str(args.libraries))
-        report = asyncio.run(check(args.child, args.phase, args.worker, args.config_switch))
+        report = asyncio.run(check(args.child, args.phase, args.worker, args.config_switch, args.builtin_only))
     else:
         lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
-        snapshot = (
-            ROOT / ".sayu-local/runtime" / f"{PLUGIN}-{lock['snapshot_sha256']}.zip"
-        )
-        assert (
-            hashlib.sha256(snapshot.read_bytes()).hexdigest() == lock["snapshot_sha256"]
-        )
-        with ZipFile(snapshot) as z:
-            source = z.read(MODEL)
-        report = {
-            "reference": REFERENCE_COMMIT,
-            "snapshot": lock["snapshot_sha256"],
-            "model_sha256": hashlib.sha256(source).hexdigest(),
-        }
+        report = {"reference": REFERENCE_COMMIT}
+        if not args.builtin_only:
+            snapshot = ROOT / ".sayu-local/runtime" / f"{PLUGIN}-{lock['snapshot_sha256']}.zip"
+            assert hashlib.sha256(snapshot.read_bytes()).hexdigest() == lock["snapshot_sha256"]
+            with ZipFile(snapshot) as z:
+                source = z.read(MODEL)
+            report.update(snapshot=lock["snapshot_sha256"], model_sha256=hashlib.sha256(source).hexdigest())
         with tempfile.TemporaryDirectory() as dir_name:
             root = Path(dir_name)
             libraries = subprocess.check_output(
@@ -261,13 +332,10 @@ def main():
                 work.mkdir()
                 if mode == "native":
                     copy_reference(args.reference.resolve(), work)
-                target = (
-                    work
-                    / ("gsuid_core/plugins" if mode == "native" else "plugins")
-                    / MODEL
-                )
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(source)
+                if not args.builtin_only:
+                    target = work / ("gsuid_core/plugins" if mode == "native" else "plugins") / MODEL
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(source)
                 report[mode] = []
                 for phase in ("seed", "reopen"):
                     out = work / "observation.json"
@@ -281,6 +349,7 @@ def main():
                             "--child",
                             mode,
                             *(["--config-switch"] if args.config_switch else []),
+                            *(["--builtin-only"] if args.builtin_only else []),
                             "--libraries",
                             libraries,
                             "--phase",
