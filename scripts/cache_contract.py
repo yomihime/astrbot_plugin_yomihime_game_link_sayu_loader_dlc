@@ -17,6 +17,40 @@ import build_local  # noqa: E402
 from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
 
 
+async def check_replacement_row(users, scope, uid):
+    from plugin_account_cookie import replacement_row
+
+    first = await users.select_data_by_uid(uid, "gs")
+    candidate = await replacement_row(users, uid, "gs", first.id, "fixture-secondary")
+    assert candidate is not None and candidate.id != first.id
+
+    async def pinned():
+        return await replacement_row(
+            users, uid, "gs", first.id, candidate.cookie, candidate.id
+        )
+
+    for field, changed in (
+        ("mys_id", "different-account"),
+        ("region", "wrong-region"),
+        ("device_id", "different-device"),
+        ("fp", "different-fingerprint"),
+        ("device_info", "different-profile"),
+        ("uid", "different-role"),
+        ("status", "expired"),
+    ):
+        old = getattr(candidate, field)
+        assert (
+            await users.update_data_by_xx({"id": candidate.id}, **{field: changed}) == 0
+        )
+        assert await pinned() is None
+        assert await users.update_data_by_xx({"id": candidate.id}, **{field: old}) == 0
+    with scope("other", "fixture"):
+        assert await pinned() is None
+    with scope("one", "other"):
+        assert await pinned() is None
+    assert (await pinned()).id == candidate.id
+
+
 async def selection(mode, scope, reopen):
     from gsuid_core.utils.api.mys_api import mys_api
     from gsuid_core.utils.database.models import GsCache, GsUser
@@ -36,6 +70,7 @@ async def selection(mode, scope, reopen):
                     user_id="one",
                     bot_id="fixture",
                     uid=uid,
+                    mys_id="fixture-owner-account",
                     region="cn_gf01",
                     cookie=value,
                 )
@@ -55,6 +90,8 @@ async def selection(mode, scope, reopen):
                 report["public_api"],
                 report["owner_api"],
             ) == ("secondary", "secondary", "primary")
+            if mode == "loader":
+                await check_replacement_row(GsUser, scope, uid)
             try:
                 await selected(uid, condition={"absent_field": "x"})
             except AttributeError:

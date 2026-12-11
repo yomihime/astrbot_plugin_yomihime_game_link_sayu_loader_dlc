@@ -8,13 +8,13 @@ from plugin_orm_cache import require_owner_cookie
 from port_errors import Unsupported
 
 
-async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_name=None):
-    from plugin_account_models import GsCache, GsUser
+def _private_owner(model):
+    from plugin_account_models import GsUser
     from plugin_mys import _owns_task
 
     owner = _current.get()
     if (
-        cls is not GsUser
+        model is not GsUser
         or not owner
         or not owner.active
         or not owner.account_records
@@ -23,6 +23,13 @@ async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_nam
         raise Unsupported(
             "session selection requires the current private account owner"
         )
+    return owner
+
+
+async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_name=None):
+    from plugin_account_models import GsCache
+
+    _private_owner(cls)
     if condition is not None and type(condition) is not dict:
         raise TypeError("expected a condition mapping")
     # Freeze the selector before waiting for a connection or write lease.
@@ -37,6 +44,47 @@ async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_nam
 @with_read_session
 async def _read_cookie(user, session, uid, game_name, first):
     return await _select_cookie(session, user, uid, game_name, first)
+
+
+@with_read_session
+async def replacement_row(user, session, uid, game, first_id, cookie, row_id=None):
+    """Resolve a selected cookie to the same owner's enrolled role and device."""
+    owner = _private_owner(user)
+    if (
+        type(uid) not in (str, int)
+        or type(cookie) is not str
+        or not cookie
+        or type(game) is not str
+        or game not in ("gs", "sr")
+        or type(first_id) is not int
+        or (row_id is not None and type(row_id) is not int)
+    ):
+        raise Unsupported("expected a stored role and session identifier")
+    role = getattr(user, user.get_gameid_name(game))
+    owned_role = (
+        user.user_id.collate("BINARY") == owner.actor,
+        user.bot_id.collate("BINARY") == owner.adapter,
+        role.collate("BINARY") == uid,
+    )
+    first = await session.scalar(select(user).where(*owned_role).limit(1))
+    if first is None or first.id != first_id or not first.mys_id:
+        return None
+    region_field = "region" if game == "gs" else f"{game}_region"
+    region = getattr(user, region_field)
+    query = select(user).where(
+        *owned_role,
+        user.cookie.collate("BINARY") == cookie,
+        or_(user.status.is_(None), user.status == ""),
+        user.mys_id.collate("BINARY") == first.mys_id,
+        region.collate("BINARY") == getattr(first, region_field),
+        *(
+            getattr(user, key).collate("BINARY").is_(getattr(first, key))
+            for key in ("device_id", "fp", "device_info")
+        ),
+    )
+    if row_id is not None:
+        query = query.where(user.id == row_id)
+    return await session.scalar(query.limit(1))
 
 
 @with_session

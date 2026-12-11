@@ -379,7 +379,7 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
                 async def read():
                     return await self.api._read_stored_role(
                         account, "gs", mys.ENDPOINTS[name].os, params, None,
-                        (7, "cookie", "RANDOM"), lambda: True,
+                        mys._StoredSession(7, "cookie", "RANDOM"), lambda: True,
                     )
 
                 for changes in ({"fp": None}, {"device_id": None}, {"device_info": "custom-device"}):

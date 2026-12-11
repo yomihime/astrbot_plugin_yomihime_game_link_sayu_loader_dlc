@@ -7,7 +7,7 @@ uses an independently authorized loopback issuer and destination.
 
 import argparse
 import asyncio
-from contextlib import ExitStack, asynccontextmanager, closing
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, nullcontext
 import hashlib
 from http.cookies import SimpleCookie
 import json
@@ -107,6 +107,38 @@ def check_row(row, actor, adapter, values, kind):
     assert row[4] == serialized(stored(values, kind))
     assert row[5] == full_session(values)
     return list(cookie_fields(row[4]))
+
+
+@contextmanager
+def earlier_expired_session(files, cookie):
+    """Place an expired row before the enrolled test session for one handler call."""
+    eligible = []
+    for path in files:
+        if path.suffix not in (".db", ".sqlite3") or not path.is_file():
+            continue
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='gsuser'").fetchone():
+                matches = db.execute(
+                    "SELECT id FROM gsuser WHERE uid=? AND mys_id=? AND cookie=?",
+                    (UID, ACCOUNT, cookie),
+                ).fetchall()
+                eligible.extend((path, row_id) for (row_id,) in matches)
+    ((path, row_id),) = eligible
+    with closing(sqlite3.connect(path)) as db:
+        columns = [r[1] for r in db.execute("PRAGMA table_info(gsuser)")]
+        assert all(name.isidentifier() and name.isascii() for name in columns)
+        expressions = {"id": ":older", "status": "'expired'", "cookie": "'retired-fixture-session'"}
+        projection = ", ".join(expressions.get(name, f'"{name}"') for name in columns)
+        older = db.execute("SELECT MIN(id)-1 FROM gsuser").fetchone()[0]
+        with db:
+            db.execute(f"INSERT INTO gsuser SELECT {projection} FROM gsuser WHERE id=:current",
+                       {"current": row_id, "older": older})
+        try:
+            yield
+        finally:
+            with db:
+                assert db.execute("DELETE FROM gsuser WHERE id=? AND status='expired' AND cookie='retired-fixture-session'",
+                                  (older,)).rowcount == 1
 
 
 def preference_steps(game):
@@ -288,7 +320,11 @@ async def native_handler(libraries, game, kind, values):
                 async def observe_send(*args, **kw):
                     nonlocal active_label
                     active_label = messages[args[2]][0]
-                    parts = await original_send(*args, **kw)
+                    setup = nullcontext()
+                    if values.get("expired_first") and values.get("reopen") and active_label == "status":
+                        setup = earlier_expired_session((Path.cwd() / "data").rglob("*"), serialized(cookies))
+                    with setup:
+                        parts = await original_send(*args, **kw)
                     observe_send.diagnostics = original_send.diagnostics
                     owner_counts.append(len(enrolled_rows(Path.cwd(), game)))
                     if (
@@ -704,13 +740,25 @@ class Multiple:
         await enable(False)
         await enable(True)
         assert self.rows("alice") == [original["cookie_fields"]]
-        note = await command(prefix + "当前状态")
+        setup = nullcontext()
+        if self.values.get("expired_first"):
+            setup = earlier_expired_session(
+                [self.owner_database("alice")[0]], serialized(stored(self.values, kind))
+            )
+        before_note = len(calls())
+        with setup:
+            note = await command(prefix + "当前状态")
         text = document_lines(note.document)
         match = (
             sha("".join(text).replace("\n", "").strip()) == original["note_text_sha256"]
         )
         # A deployment may separately require a trusted device-bearing application profile.
-        requested_note = self.note in calls()
+        note_reads = calls()[before_note:]
+        requested_note = self.note in note_reads
+        if self.values.get("expired_first"):
+            assert note_reads == [self.note] and match, (
+                "expired-first status", len(note_reads), requested_note, match
+            )
         if game == "starrail" and self.args.without_device_profile:
             assert not requested_note and not match
         else:
@@ -794,6 +842,7 @@ class Multiple:
             unknown_submissions=1,
             stored_note_requested=requested_note,
             stored_note_matches=match,
+            **({"expired_first_role_reads": len(note_reads)} if self.values.get("expired_first") else {}),
             stored_note_status=note.status.value,
             **({"stored_session_preferences": preferences} if preferences else {}),
             **({"stored_note_sequence": note_sequence} if note_sequence else {}),
@@ -847,6 +896,8 @@ def main():
         help="Compare a refused status read and a fresh successful read with the same stored session.",
     )
     parser.add_argument("--native-only", action="store_true")
+    parser.add_argument("--expired-first", action="store_true",
+                        help="place an expired session before the enrolled Genshin role during the reopened status read")
     parser.add_argument(
         "--check-preferences",
         action="store_true",
@@ -866,6 +917,8 @@ def main():
     parser.add_argument("--core-commit")
     parser.add_argument("--native", type=Path)
     args = parser.parse_args()
+    if args.expired_first and (args.profile != "genshin" or args.expect_legacy):
+        parser.error("--expired-first compares the Genshin RANDOM cookie request after successful enrollment")
     if args.check_stored_rejection and (
         args.expect_legacy or args.without_device_profile
     ):
@@ -875,6 +928,7 @@ def main():
     if args.check_preferences and args.expect_legacy:
         parser.error("preference comparison requires a successful enrollment")
     values = fixtures(args.kind)
+    values["expired_first"] = args.expired_first
     values["check_preferences"] = args.check_preferences
     values["check_stored_rejection"] = args.check_stored_rejection
     with tempfile.TemporaryDirectory() as tmp:
