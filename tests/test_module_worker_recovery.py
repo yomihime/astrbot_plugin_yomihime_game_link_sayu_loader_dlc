@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -454,6 +455,63 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(next_reply["pid"], original.pid)
             self.assertEqual(self.records(label), [original.pid])
             self.assertIsNotNone(original.returncode)
+
+    async def test_stop_waits_for_old_source_removal_without_blocking_the_loop(self):
+        old = self.module.generation
+        old_path = Path(old.name)
+        remove = old.cleanup
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        threads = []
+
+        def held_removal():
+            threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise TimeoutError("host could not run while removing old sources")
+            remove()
+
+        with patch.object(old, "cleanup", held_removal):
+            try:
+                with self.assertRaises(ValueError):
+                    await self.request("bad")
+                await asyncio.wait_for(entered.wait(), 5)
+                self.assertEqual(len(threads), 1)
+                self.assertNotEqual(threads[0], threading.get_ident())
+                self.assertTrue(old_path.is_dir())
+                recovery = self.module.recovery
+                stopping = asyncio.create_task(self.module.stop())
+                await asyncio.sleep(0)
+                self.assertFalse(stopping.done())
+                self.assertFalse(recovery.done())
+            finally:
+                release.set()
+            await asyncio.wait_for(stopping, 5)
+        self.assertFalse(old_path.exists())
+        self.assertIsNone(self.module.process)
+        self.assertEqual(len(self.records("bad")), 1)
+
+    async def test_failed_start_finishes_private_source_cleanup_off_loop(self):
+        await self.module.stop()
+        binding = list(self.adapter.WORKERS["probe"])
+        binding[4] = "0" * 64
+        remove = TemporaryDirectory.cleanup
+        observed = []
+
+        def record_removal(folder):
+            observed.append((threading.get_ident(), Path(folder.name)))
+            remove(folder)
+
+        with patch.dict(self.adapter.WORKERS, {"probe": tuple(binding)}):
+            with patch.object(TemporaryDirectory, "cleanup", record_removal):
+                with self.assertRaisesRegex(ValueError, "source archive digest changed"):
+                    await self.module.start()
+        self.assertEqual(len(observed), 1)
+        thread, folder = observed[0]
+        self.assertNotEqual(thread, threading.get_ident())
+        self.assertFalse(folder.exists())
+        self.assertEqual(len(self.records("boot")), 1)
 
     async def test_cancel_after_write_and_cancel_while_restoring(self):
         first = self.module.process

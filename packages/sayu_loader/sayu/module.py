@@ -82,6 +82,16 @@ def profile_salt(data):
     return salt
 
 
+async def cleanup_generation(folder):
+    """Wait for private source removal without blocking unrelated host commands."""
+    removal = asyncio.create_task(asyncio.to_thread(folder.cleanup))
+    try:
+        await asyncio.shield(removal)
+    except asyncio.CancelledError:
+        await removal
+        raise
+
+
 class Module:
     def __init__(self, key, services):
         self.key = key
@@ -139,7 +149,7 @@ class Module:
             await asyncio.gather(staging, return_exceptions=True)
             if process is not None:
                 await close_worker(process, abort=True)
-            folder.cleanup()
+            await cleanup_generation(folder)
             raise
 
     async def start(self):
@@ -156,7 +166,7 @@ class Module:
             raise ygl.ServiceUnavailable()
         previous = self.generation
         self.generation, self.process, self.salt = await self._launch(self.binding)
-        previous.cleanup()
+        await cleanup_generation(previous)
 
     def _begin_recovery(self):
         if self.recovery is None or self.recovery.done():
@@ -188,7 +198,7 @@ class Module:
                     await close_worker(process)
             finally:
                 if generation is not None:
-                    await asyncio.to_thread(generation.cleanup)
+                    await cleanup_generation(generation)
 
     async def check_health(self):
         ready = (
