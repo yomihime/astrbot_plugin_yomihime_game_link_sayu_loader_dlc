@@ -10,13 +10,39 @@ from io import BytesIO
 import sys
 import tempfile
 import zipfile
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from build_local import ROOT, ROOT_NAME
+
+
+@asynccontextmanager
+async def managed_card_renderer(font_module, renderer_type, fixture):
+    """Start the host's font service with the pinned font in isolated storage."""
+    raw = fixture.read_bytes()
+    if (
+        len(raw) != font_module.FONT_SIZE
+        or hashlib.sha256(raw).hexdigest() != font_module.FONT_SHA256
+    ):
+        raise ValueError("Core test font differs from the paired release")
+    with tempfile.TemporaryDirectory(prefix="sayu-font-") as directory:
+        root = Path(directory)
+        (root / font_module.FONT_FILENAME).write_bytes(raw)
+        manager = font_module.ManagedFont(root)
+        manager.start()
+        try:
+            async with asyncio.timeout(10):
+                while manager.status()["state"] == "checking":
+                    await asyncio.sleep(0.01)
+            status = manager.status()
+            if status["source"] != "canonical" or status["state"] != "ready":
+                raise RuntimeError("Core did not load the verified test font")
+            yield renderer_type(font_provider_factory=manager.provider)
+        finally:
+            await manager.close()
 
 
 def verify_damage_chart_pages(original, document, renderer, sdk):
@@ -57,7 +83,7 @@ def verify_damage_chart_pages(original, document, renderer, sdk):
     return [hashlib.sha256(page.content).hexdigest() for page in observed]
 
 
-async def check(core, cases, list_commands=False):
+async def check(core, cases, list_commands=False, font_fixture=None):
     sys.path.insert(0, str(core.parent))
 
     def load(name):
@@ -155,8 +181,12 @@ async def check(core, cases, list_commands=False):
                         "GenshinUID/GenshinUID/genshinuid_etcimg/img_data/伤害乘区.jpg"
                     )
                 assert hashlib.sha256(raw).hexdigest() == expected
-                renderer = load("presentation.command_card").CommandCardRenderer()
-                pages = verify_damage_chart_pages(raw, doc, renderer, sdk)
+                fonts = load("services.managed_font")
+                fixture = font_fixture or core / "presentation/assets/fonts" / fonts.FONT_FILENAME
+                async with managed_card_renderer(
+                    fonts, load("presentation.command_card").CommandCardRenderer, fixture
+                ) as image_renderer:
+                    pages = verify_damage_chart_pages(raw, doc, image_renderer, sdk)
                 return f"{route} JPEG bytes={len(raw)} sha256={expected}, Core pages={pages}"
             message = await rendered_text(doc)
             assert expected in message, (route, message)
@@ -328,10 +358,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, required=True)
     parser.add_argument(
+        "--font-fixture", type=Path, help="Core's pinned test font for offline card comparison"
+    )
+    parser.add_argument(
         "--list-commands",
         action="store_true",
         help="List the built candidate's upstream registrations without dispatching any chat command.",
     )
     args = parser.parse_args()
     cases = json.loads((ROOT / "profiles/cases.json").read_bytes())
-    asyncio.run(check(args.core.resolve(), cases, args.list_commands))
+    asyncio.run(check(args.core.resolve(), cases, args.list_commands, args.font_fixture))
