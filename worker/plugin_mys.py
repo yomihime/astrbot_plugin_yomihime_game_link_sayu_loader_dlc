@@ -196,19 +196,27 @@ class GsUser:
 
 
 @dataclass(frozen=True)
+class _RandomSelection:
+    first_id: int
+    row_id: int
+    cookie: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class _StoredSession:
     row_id: int
     field: str
     mode: str
-    first_id: int | None = None
+    selection: _RandomSelection | None = None
 
     async def current_row(self, users, account, game):
-        if self.first_id is None:
+        if self.selection is None:
             return await users.select_data_by_uid(account.uid, game)
         from plugin_account_cookie import replacement_row
 
         return await replacement_row(
-            users, account.uid, game, self.first_id, account.cookie, self.row_id
+            users, account.uid, game, self.selection.first_id, self.selection.cookie,
+            self.selection.row_id, return_first=self.row_id == self.selection.first_id,
         )
 
 
@@ -375,7 +383,8 @@ class BaseMysApi:
                 raise NotImplementedError(
                     "external record target needs its own authorization"
                 )
-            first_id = None
+            selection = None
+            effective_mode = cookie_mode
             if cookie_mode == "RANDOM" and row.status:
                 if cookie_type != "cookie" or game not in ("gs", "sr"):
                     return -51
@@ -384,10 +393,18 @@ class BaseMysApi:
                 selected = cookie if cookie is not None else await self.get_ck(uid, "RANDOM", game)
                 if type(selected) is not str or not selected:
                     return -51
-                first_id = row.id
-                row = await replacement_row(models.GsUser, uid, game, first_id, selected)
-                if row is None:
+                eligible = await replacement_row(models.GsUser, uid, game, row.id, selected)
+                if eligible is None:
                     return -51
+                selection = _RandomSelection(row.id, eligible.id, selected)
+                # Native merges an explicit owner Cookie after selecting a default.
+                # Only the protected host read can authorize the resulting request.
+                if (cookie is None and ds_mode == "auto" and ds_q is None and ds_body is None
+                        and header and header.get("Cookie") == row.cookie
+                        and type(header.get("DS")) is _IssuerProofIntent and header["DS"].current()):
+                    effective_mode = "OWNER"
+                else:
+                    row = eligible
             account = Account(
                 uid,
                 row.cookie,
@@ -396,7 +413,7 @@ class BaseMysApi:
                 fp=row.fp,
                 device_info=row.device_info,
             )
-            stored = _StoredSession(row.id, cookie_type, cookie_mode, first_id)
+            stored = _StoredSession(row.id, cookie_type, effective_mode, selection)
         credential = account.stoken if cookie_type == "stoken" else account.cookie
         if not credential or (cookie is not None and cookie != credential):
             return -51

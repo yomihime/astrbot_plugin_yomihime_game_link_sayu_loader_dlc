@@ -24,9 +24,9 @@ async def check_replacement_row(users, scope, uid):
     candidate = await replacement_row(users, uid, "gs", first.id, "fixture-secondary")
     assert candidate is not None and candidate.id != first.id
 
-    async def pinned():
+    async def pinned(*, return_first=False):
         return await replacement_row(
-            users, uid, "gs", first.id, candidate.cookie, candidate.id
+            users, uid, "gs", first.id, candidate.cookie, candidate.id, return_first=return_first
         )
 
     for field, changed in (
@@ -36,6 +36,7 @@ async def check_replacement_row(users, scope, uid):
         ("fp", "different-fingerprint"),
         ("device_info", "different-profile"),
         ("uid", "different-role"),
+        ("cookie", "different-session"),
         ("status", "expired"),
     ):
         old = getattr(candidate, field)
@@ -43,12 +44,16 @@ async def check_replacement_row(users, scope, uid):
             await users.update_data_by_xx({"id": candidate.id}, **{field: changed}) == 0
         )
         assert await pinned() is None
+        assert await pinned(return_first=True) is None
         assert await users.update_data_by_xx({"id": candidate.id}, **{field: old}) == 0
     with scope("other", "fixture"):
         assert await pinned() is None
+        assert await pinned(return_first=True) is None
     with scope("one", "other"):
         assert await pinned() is None
+        assert await pinned(return_first=True) is None
     assert (await pinned()).id == candidate.id
+    assert (await pinned(return_first=True)).id == first.id
 
 
 async def selection(mode, scope, reopen):

@@ -110,8 +110,10 @@ def check_row(row, actor, adapter, values, kind):
 
 
 @contextmanager
-def earlier_expired_session(files, cookie):
-    """Place an expired row before the enrolled test session for one handler call."""
+def earlier_expired_session(files, cookie, game):
+    """Present an expired first row and a valid default for one reopened read."""
+    role_field = {"genshin": "uid", "starrail": "sr_uid"}[game]
+    owner_header = game == "starrail"
     eligible = []
     for path in files:
         if path.suffix not in (".db", ".sqlite3") or not path.is_file():
@@ -119,26 +121,38 @@ def earlier_expired_session(files, cookie):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='gsuser'").fetchone():
                 matches = db.execute(
-                    "SELECT id FROM gsuser WHERE uid=? AND mys_id=? AND cookie=?",
+                    f"SELECT id, status FROM gsuser WHERE {role_field}=? AND mys_id=? AND cookie=?",
                     (UID, ACCOUNT, cookie),
                 ).fetchall()
-                eligible.extend((path, row_id) for (row_id,) in matches)
-    ((path, row_id),) = eligible
+                eligible.extend((path, *row) for row in matches)
+    ((path, row_id, status),) = eligible
+    assert not status
     with closing(sqlite3.connect(path)) as db:
         columns = [r[1] for r in db.execute("PRAGMA table_info(gsuser)")]
         assert all(name.isidentifier() and name.isascii() for name in columns)
-        expressions = {"id": ":older", "status": "'expired'", "cookie": "'retired-fixture-session'"}
+        # Genshin uses the selected default. Star Rail sets the first owner's
+        # Cookie in its headers after finding a default; only that Cookie is issued.
+        expressions = {"id": ":duplicate", "cookie": "'alternate-fixture-session'"}
+        if not owner_header:
+            expressions["status"] = "'expired'"
         projection = ", ".join(expressions.get(name, f'"{name}"') for name in columns)
-        older = db.execute("SELECT MIN(id)-1 FROM gsuser").fetchone()[0]
+        duplicate = db.execute("SELECT MAX(id)+1 FROM gsuser" if owner_header else
+                               "SELECT MIN(id)-1 FROM gsuser").fetchone()[0]
         with db:
             db.execute(f"INSERT INTO gsuser SELECT {projection} FROM gsuser WHERE id=:current",
-                       {"current": row_id, "older": older})
+                       {"current": row_id, "duplicate": duplicate})
+            if owner_header:
+                assert db.execute("UPDATE gsuser SET status='expired' WHERE id=? AND cookie=?",
+                                  (row_id, cookie)).rowcount == 1
         try:
             yield
         finally:
             with db:
-                assert db.execute("DELETE FROM gsuser WHERE id=? AND status='expired' AND cookie='retired-fixture-session'",
-                                  (older,)).rowcount == 1
+                assert db.execute("DELETE FROM gsuser WHERE id=? AND cookie='alternate-fixture-session'",
+                                  (duplicate,)).rowcount == 1
+                if owner_header:
+                    assert db.execute("UPDATE gsuser SET status=? WHERE id=? AND cookie=? AND status='expired'",
+                                      (status, row_id, cookie)).rowcount == 1
 
 
 def preference_steps(game):
@@ -322,7 +336,7 @@ async def native_handler(libraries, game, kind, values):
                     active_label = messages[args[2]][0]
                     setup = nullcontext()
                     if values.get("expired_first") and values.get("reopen") and active_label == "status":
-                        setup = earlier_expired_session((Path.cwd() / "data").rglob("*"), serialized(cookies))
+                        setup = earlier_expired_session((Path.cwd() / "data").rglob("*"), serialized(cookies), game)
                     with setup:
                         parts = await original_send(*args, **kw)
                     observe_send.diagnostics = original_send.diagnostics
@@ -743,7 +757,7 @@ class Multiple:
         setup = nullcontext()
         if self.values.get("expired_first"):
             setup = earlier_expired_session(
-                [self.owner_database("alice")[0]], serialized(stored(self.values, kind))
+                [self.owner_database("alice")[0]], serialized(stored(self.values, kind)), game
             )
         before_note = len(calls())
         with setup:
@@ -755,7 +769,7 @@ class Multiple:
         # A deployment may separately require a trusted device-bearing application profile.
         note_reads = calls()[before_note:]
         requested_note = self.note in note_reads
-        if self.values.get("expired_first"):
+        if self.values.get("expired_first") and not self.args.without_device_profile:
             assert note_reads == [self.note] and match, (
                 "expired-first status", len(note_reads), requested_note, match
             )
@@ -897,7 +911,7 @@ def main():
     )
     parser.add_argument("--native-only", action="store_true")
     parser.add_argument("--expired-first", action="store_true",
-                        help="place an expired session before the enrolled Genshin role during the reopened status read")
+                        help="compare the default and the original handler's headers when the first role session is expired")
     parser.add_argument(
         "--check-preferences",
         action="store_true",
@@ -917,8 +931,8 @@ def main():
     parser.add_argument("--core-commit")
     parser.add_argument("--native", type=Path)
     args = parser.parse_args()
-    if args.expired_first and (args.profile != "genshin" or args.expect_legacy):
-        parser.error("--expired-first compares the Genshin RANDOM cookie request after successful enrollment")
+    if args.expired_first and args.expect_legacy:
+        parser.error("--expired-first requires successful enrollment")
     if args.check_stored_rejection and (
         args.expect_legacy or args.without_device_profile
     ):

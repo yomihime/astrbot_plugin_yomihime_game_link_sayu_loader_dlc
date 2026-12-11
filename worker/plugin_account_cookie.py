@@ -47,7 +47,7 @@ async def _read_cookie(user, session, uid, game_name, first):
 
 
 @with_read_session
-async def replacement_row(user, session, uid, game, first_id, cookie, row_id=None):
+async def replacement_row(user, session, uid, game, first_id, cookie, row_id=None, *, return_first=False):
     """Resolve a selected cookie to the same owner's enrolled role and device."""
     owner = _private_owner(user)
     if (
@@ -84,7 +84,10 @@ async def replacement_row(user, session, uid, game, first_id, cookie, row_id=Non
     )
     if row_id is not None:
         query = query.where(user.id == row_id)
-    return await session.scalar(query.limit(1))
+    selected = await session.scalar(query.limit(1))
+    if selected is not None and return_first:
+        return first
+    return selected
 
 
 @with_session
