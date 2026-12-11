@@ -87,7 +87,10 @@ class PluginRuntime:
         package("plugins", source)
         server = package("gsuid_core.server")
         self.meta = install_meta(package("gsuid_core.meta_plugins"), server, plugin)
-        self.adapters = install_gss(package, server, layout=PackageLayout(source, plugin))
+        self.layout = PackageLayout(source, plugin)
+        self.adapters = install_gss(
+            package, server, layout=self.layout, import_profile=self.import_profile
+        )
         for name, hooks in (
             ("start_before", self.before_hooks),
             ("start", self.start_hooks),
@@ -152,19 +155,30 @@ class PluginRuntime:
         self.load(source, plugin)
 
     def load(self, source, plugin):
+        if Path(source).resolve() / plugin != self.layout.root or self.adapters.retired:
+            raise Unsupported("package load belongs to another generation")
+        self.adapters.server.is_load = True
+        self.import_profile(False)
+
+    def import_profile(self, dev_mode):
+        from sayu_compat import flush_loaded_service_settings
+
+        layout = self.layout
+        plugin = layout.owner
+        root = layout.root
         server = self.adapters.server
-        entries = server.load_plugin(plugin)
+        path = layout.resolve_plugin_path(plugin)
+        if path is not None and not layout.should_load_plugin(path, dev_mode):
+            flush_loaded_service_settings()
+            return
+        entries = server.load_plugin(plugin, dev_mode and path is not None and path.name.endswith("-dev"))
         if not isinstance(entries, list) or not entries:
             raise ImportError(f"missing package initializer for {plugin}")
-        root = Path(source) / plugin
         namespace = f"plugins.{plugin}"
         if namespace not in sys.modules and any(
             name.startswith(namespace + ".") for name, _, _ in entries
         ):
             package(namespace, root)
-        # load_gss marks the generation before executing plugin code. An
-        # initializer may itself call load_gss and must see the current load.
-        server.is_load = True
         for name, path, kind in entries:
             try:
                 server.cached_import(name, path, kind)
@@ -179,16 +193,15 @@ class PluginRuntime:
         info = read_meta_plugin_info(root)
         if info:
             server.bind_loaded_meta_plugin(info, entries)
-        from sayu_compat import flush_loaded_service_settings
-
         flush_loaded_service_settings()
 
     async def start(self, source, plugin):
         self.install(source, plugin)
         try:
             async with self.orm.startup():
-                self.load(source, plugin)
-                self.aps.remove_repeat_job()
+                from gsuid_core.gss import load_gss
+
+                await load_gss()
                 await self.orm.migrate()
                 await self.run_hooks("start_before", self.before_hooks)
                 self.scheduler.start()

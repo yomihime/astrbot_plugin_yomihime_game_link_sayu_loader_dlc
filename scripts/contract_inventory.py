@@ -485,6 +485,7 @@ def probes_by_symbol():
         "package_discovery_contract": [
             "gss.gss",
             "server.GsServer",
+            "server.GsServer.load_plugins",
             "server.GsServer.load_plugin",
             "server.GsServer.cached_import",
             "server.GsServer.bind_loaded_meta_plugin",
@@ -593,7 +594,7 @@ PROBE_LIMITS = {
     "profile_store": "Compared local service switches, priority, deferred writes and migration. Input aliasing and live routing updates differ.",
     "target": "Controlled target adapter and ordered frames. Real target authorization and receipts remain open.",
     "adapter_log": "Four native wire levels, connection replacement and native error behavior. The local adapter retains level counts only.",
-    "package_discovery": "Compared ordered entry declarations, singleton identity, circular imports, failure and retry. The infrastructure plugin probe checks the startup flag, API binding and rebind. A worker only manages its own profile.",
+    "package_discovery": "Compared ordered discovery, circular imports, failure and retry. The public load functions exercise startup flag timing, normal and development selection, and infrastructure provider rebind. Only the worker's pinned profile and provisioned dependencies participate.",
     "gss": "Compared sync and async connection callbacks, one-target send, a missing target and broadcast with two in-memory adapters. Disconnect retention differs. Live host adapter connections remain unverified.",
     "startup_order": "Compared the scheduler state in startup and shutdown hooks. The worker withholds ready until startup completes.",
     "binding_snapshot": "Compared committed UID reads while a second SQLite connection holds a write transaction, and after commit or rollback.",

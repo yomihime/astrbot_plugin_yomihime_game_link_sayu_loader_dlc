@@ -42,9 +42,6 @@ class _ServerRegistry:
             *(self.send(message, name) for name in tuple(self._sockets))
         )
 
-    async def load_plugins(self, dev_mode=False):
-        raise Unsupported("package lifecycle is managed by the host")
-
 
 class AdapterRegistry:
     """Only a host-owned connection can register a live transport; package code gets a view."""
@@ -87,10 +84,20 @@ def load_entry(name, path):
     return module
 
 
-def install_gss(package, server_module, *, layout=None):
+def install_gss(package, server_module, *, layout=None, import_profile=None):
+    from service_settings import _active_profile as profile, _grant
+
     declarations = {}
     modules = {}
     importing = set()
+
+    def require_load():
+        grant = _grant.get()
+        if (
+            registry.retired or import_profile is None or profile is None or not profile._active
+            or grant is None or not grant.writable or grant.profile is not profile
+        ):
+            raise Unsupported("loading this profile requires active lifecycle permissions")
 
     class GsServer(_ServerRegistry):
         _instance = None
@@ -102,6 +109,13 @@ def install_gss(package, server_module, *, layout=None):
             if cls._instance is None:
                 cls._instance = super().__new__(cls)
             return cls._instance
+
+        async def load_plugins(self, dev_mode=False):
+            require_load()
+            from gsuid_core.config import core_config
+
+            import_profile(dev_mode)
+            core_config.lazy_write_config()
 
         def load_plugin(self, plugin, dev_mode=False):
             if registry.retired or layout is None:
@@ -178,7 +192,12 @@ def install_gss(package, server_module, *, layout=None):
 
     async def load_gss(dev_mode=False):
         if not instance.is_load:
+            require_load()
+            from gsuid_core.aps import remove_repeat_job
+
+            instance.is_load = True
             await instance.load_plugins(dev_mode)
+            remove_repeat_job()
 
     server_module.GsServer = GsServer
     module = package("gsuid_core.gss")

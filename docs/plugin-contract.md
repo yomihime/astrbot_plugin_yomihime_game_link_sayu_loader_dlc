@@ -1,5 +1,15 @@
 # Sayu 插件契约基线
 
+## 通过公开入口加载当前插件
+
+候选 68 的 worker 在获得本 profile 的生命周期权限后调用 `load_gss()` 仍会收到 `Unsupported`。同一自有插件在 GsCore 0.12.2 可以通过该入口初始化。候选 69 的正式启动调用 `gsuid_core.gss.load_gss()`，由 `GsServer.load_plugins()` 发现并导入锁定源码、重新绑定基础设施 API，并写回当前 profile 的配置。宿主继续管理进程和定时器的启动与退役。
+
+分别在原生和冻结 worker 运行相同夹具。通过 `load_gss()` 导入时，初始化器读到 `is_load=True`；直接调用 `load_plugins()` 保留原标志。开发模式跳过普通插件，能在注销基础设施 API 后将其重新绑定到原模块。重复加载复用成功的模块，失败的入口可以重试。Loader 在缺少管理授权或代际退役后拒绝重新加载。启动钩子与调度器的先后顺序也经双端比较。测试仅覆盖当前 profile 已提供的依赖，跨 profile 依赖加载和以 `-dev` 结尾的安装目录仍待验。[同一插件的公开入口对照](../scripts/package_discovery_contract.py) · [启动顺序对照](../scripts/startup_order_contract.py)
+
+候选 69 归档 SHA-256 为 `2aa7bf6fb1c175bd88155cbb61eb641b6873e8a2f8526b25a74b53843e933def`，配套 Core 仍为 `2440344`。从这两份归档加载的原包再次通过三个账号对照：鸣潮体力续期、接收身份写回、重开和图像像素，原神 ticket 与星铁会话的交换、角色列表、当前用户隔离、已存会话查询及录入图像。可用完整的候选 68 和其锁定 worker 回退 DLC。契约清单现有 403 个具名符号关联行为样本，23,419 条仍待验；现场 WebChat 与新盲测仍待验收。
+
+同一对归档同时启用三个原包和 FF14，分别在星铁回包到达宿主前触发超时与停用。两次均只提交一次，业务送达为零，FF14 同期均收到 Copper Ore 并报告 `partial_success`。超时后立即发出的新请求也耗尽了 4.05 秒预算，待替换 worker 就绪后新请求成功送达。停用再启用后的新请求在 0.09 秒内送达，最终六个已启动的 worker 全部退出。
+
 ## Core 0.2.13 的接收身份与账号对照
 
 **代码回退限制。** 官方 Core 0.2.13（`2d644863`）与下述候选分别从各自的归档加载，用全新 SQLite 库依次打开。官方包首次建库为 schema 310，候选升级到 330，随后只换回官方包会在启动时收到 `MigrationChecksumError: applied migration is missing`。单独保留的升级前合成库可以被官方包重新打开，测试行仍在。这个试验验证了数据库初始化，现场整包回退仍待验收；在要求保留共享数据的实例上，不能凭原代码包承诺可回退。[双包回退对照](../scripts/core_schema_rollback_contract.py)

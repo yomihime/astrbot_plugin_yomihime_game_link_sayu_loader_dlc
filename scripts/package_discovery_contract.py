@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+from contextlib import nullcontext
+from contextvars import copy_context
 import hashlib
 import json
 from pathlib import Path
@@ -97,11 +99,17 @@ def observe_meta(side, worker, source):
         from gsuid_core.gss import gss, load_gss
 
         assert not gss.is_load
-        if side == "native":
-            runner.run(load_gss())
-        else:
-            with management_scope(writable=True):
-                runtime.load(source, name)
+        if side == "loader":
+            from port_errors import Unsupported
+
+            try:
+                runner.run(load_gss())
+            except Unsupported:
+                assert not gss.is_load
+            else:
+                raise AssertionError("unauthorized load changed the profile")
+        with management_scope(writable=True) if side == "loader" else nullcontext():
+            runner.run(load_gss(), context=copy_context())
         primary, api = entries = gss.load_plugin(name)
         loading_at_import = gss.cached_import(*primary).loading_at_import
         assert loading_at_import and gss.is_load
@@ -120,6 +128,10 @@ def observe_meta(side, worker, source):
             and sys.modules[name + ".api"] is provider
         )
         runner.run(load_gss())
+        assert meta_plugins.require(name) is provider
+        meta_plugins.unregister_meta_plugin(name)
+        with management_scope(writable=True) if side == "loader" else nullcontext():
+            runner.run(gss.load_plugins(dev_mode=True), context=copy_context())
         assert meta_plugins.require(name) is provider
         result = {
             "import_flag": loading_at_import,
@@ -152,11 +164,19 @@ def observe_meta(side, worker, source):
                 pass
             else:
                 raise AssertionError("retired generation rebound a provider")
+            with management_scope(writable=True):
+                for load in (gss.load_plugins, load_gss):
+                    try:
+                        runner.run(load(), context=copy_context())
+                    except Unsupported:
+                        assert not gss.is_load
+                    else:
+                        raise AssertionError("retired generation accepted a load")
         return result
 
 
 def observe_imports(side, worker, source):
-    loop = asyncio.new_event_loop() if side == "loader" else None
+    loop = asyncio.new_event_loop()
     try:
         sys.addaudithook(offline)
         name = "ImportProbe"
@@ -172,9 +192,16 @@ def observe_imports(side, worker, source):
             runtime.install(source, name)
         else:
             sys.path.insert(0, str(Path.cwd()))
+            from gsuid_core import server
+
+            server.BUILDIN_PLUGIN_PATH = Path.cwd() / "empty-builtins"
+            server.BUILDIN_PLUGIN_PATH.mkdir()
         from gsuid_core.server import GsServer
         from gsuid_core.gss import gss
 
+        with management_scope(writable=True) if side == "loader" else nullcontext():
+            loop.run_until_complete(gss.load_plugins(dev_mode=True))
+        assert not gss.is_load and not Path("executions").exists()
         assert type(gss) is GsServer and GsServer() is gss
         assert GsServer.bot_connect_def is gss.bot_connect_def
         assert (
@@ -184,11 +211,10 @@ def observe_imports(side, worker, source):
         declarations = gss.load_plugin(name)
         assert declarations == gss.load_plugin(source / name)
         primary, peer = declarations
-        if side == "native":
-            gss._import_module_list(declarations)
-        else:
-            with management_scope(writable=True):
-                runtime.load(source, name)
+        with management_scope(writable=True) if side == "loader" else nullcontext():
+            loop.run_until_complete(gss.load_plugins())
+        assert not gss.is_load
+        if side == "loader":
             assert runtime.modules == {primary[0]: None, peer[0]: "ValueError"}
 
         initial = sys.modules.pop(primary[0])
@@ -238,8 +264,7 @@ def observe_imports(side, worker, source):
             "class": [GsServer.__module__, GsServer.__qualname__],
         }
     finally:
-        if loop is not None:
-            loop.close()
+        loop.close()
 
 
 def observe(side, worker, locks, source):
