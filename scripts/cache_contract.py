@@ -17,7 +17,138 @@ import build_local  # noqa: E402
 from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
 
 
-async def exercise(mode, archive, legacy):
+async def selection(mode, scope, reopen):
+    from gsuid_core.utils.api.mys_api import mys_api
+    from gsuid_core.utils.database.models import GsCache, GsUser
+
+    uid, other_uid = "101", "102"
+    identifiers = {
+        None: "none",
+        "fixture-primary": "primary",
+        "fixture-secondary": "secondary",
+    }
+    selected = GsUser.get_random_cookie
+    report = {}
+    with scope():
+        if not reopen:
+            for value in ("fixture-primary", "fixture-secondary"):
+                await GsUser.full_insert_data(
+                    user_id="one",
+                    bot_id="fixture",
+                    uid=uid,
+                    region="cn_gf01",
+                    cookie=value,
+                )
+            report["valid_precedes_condition"] = identifiers[
+                await selected(uid, GsCache, {"unknown": "x"})
+            ]
+            assert report["valid_precedes_condition"] == "primary"
+            await GsUser.mark_invalid("fixture-primary", "expired")
+            assert await GsCache.select_cache_cookie(uid, "gs") is None
+            report["empty_condition"] = identifiers[await selected(uid)]
+            report["public_api"] = identifiers[
+                await mys_api.get_ck(uid, "RANDOM", "gs")
+            ]
+            report["owner_api"] = identifiers[await mys_api.get_ck(uid, "OWNER", "gs")]
+            assert (
+                report["empty_condition"],
+                report["public_api"],
+                report["owner_api"],
+            ) == ("secondary", "secondary", "primary")
+            try:
+                await selected(uid, condition={"absent_field": "x"})
+            except AttributeError:
+                report["unknown_field"] = "AttributeError"
+            else:
+                raise AssertionError("invalid selection field succeeded")
+            report["wrong_region"] = identifiers[
+                await selected(uid, condition={"region": "missing"})
+            ]
+            assert report["wrong_region"] == "none"
+            value = await selected(
+                uid, GsCache, {"region": "cn_gf01", "unused": "ignored"}, "gs"
+            )
+            assert (
+                value == "fixture-secondary"
+                and await GsCache.select_cache_cookie(uid, "gs") == value
+            )
+            await GsUser.mark_invalid(value, "expired")
+        report["cached_before_filter"] = identifiers[
+            await selected(uid, GsCache, {"unknown": "ignored"}, "gs")
+        ]
+        assert report["cached_before_filter"] == "secondary"
+        assert await selected(uid) is None
+        if reopen:
+            await GsUser.update_data_by_xx(
+                {"cookie": "fixture-secondary"}, cookie="fixture-secondary-new"
+            )
+            if mode == "native":
+                assert await selected(uid, GsCache) == "fixture-secondary"
+                stale_result = "previous_session"
+            else:
+                from port_errors import Unsupported
+
+                try:
+                    await selected(uid, GsCache)
+                except Unsupported:
+                    stale_result = "denied"
+                else:
+                    raise AssertionError(
+                        "returned a cache entry with no matching account"
+                    )
+            await GsCache.refresh_cache(uid)
+            await GsUser.full_insert_data(
+                user_id="one",
+                bot_id="fixture",
+                uid=other_uid,
+                region="cn_gf01",
+                cookie="fixture-other-role",
+            )
+            assert (
+                await selected(uid, condition={"region": "cn_gf01"})
+                == "fixture-other-role"
+            )
+            if mode == "loader":
+                from port_errors import Unsupported
+
+                try:
+                    await selected(uid, GsCache, {"region": "cn_gf01"})
+                except Unsupported:
+                    assert await GsCache.select_cache_cookie(uid, "gs") is None
+                    cross_role = "denied_empty_cache"
+                else:
+                    raise AssertionError("session cached for a role it does not own")
+            else:
+                assert (
+                    await selected(uid, GsCache, {"region": "cn_gf01"})
+                    == "fixture-other-role"
+                )
+                assert (
+                    await GsCache.select_cache_cookie(uid, "gs") == "fixture-other-role"
+                )
+                cross_role = "saved_other_role_session"
+            report["scope_differences"] = {
+                "stale_entry": stale_result,
+                "cross_role": cross_role,
+            }
+        if mode == "loader":
+            with scope("other", "fixture"):
+                assert await selected(uid, GsCache) is None
+            with scope("one", "other"):
+                assert await selected(uid) is None
+            from port_errors import Unsupported
+
+            for cache_model in (None, GsCache):
+                try:
+                    await asyncio.create_task(selected(uid, cache_model))
+                except Unsupported:
+                    pass
+                else:
+                    raise AssertionError("child task inherited session access")
+    return report
+
+
+async def exercise(mode, archive, legacy, selection_phase=None):
     sys.addaudithook(offline)
     work = Path.cwd()
     if mode == "native":
@@ -41,7 +172,7 @@ async def exercise(mode, archive, legacy):
 
         data = work / "private"
         source = work / "plugins"
-        source.mkdir()
+        source.mkdir(exist_ok=True)
         install("Fixture", "gs", data, source_root=source)
         runtime = PluginRuntime(data)
         runtime.install(source, "Fixture")
@@ -54,6 +185,15 @@ async def exercise(mode, archive, legacy):
             return binding_scope(actor, adapter, private, account_records=account)
 
     from gsuid_core.utils.database.models import GsCache, GsUser
+
+    if selection_phase:
+        try:
+            return await selection(mode, scope, selection_phase == "reopen")
+        finally:
+            if mode == "loader":
+                await runtime.stop()
+            else:
+                await base_models.engine.dispose()
 
     uid, sr = "100000007", "100000017"
     first, second = "synthetic-first", "synthetic-second"
@@ -245,10 +385,12 @@ def main():
     parser.add_argument("--child", choices=("native", "loader"))
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--expect-legacy", action="store_true", help="Require the old Loader maintenance refusal")
+    parser.add_argument("--selection-only", action="store_true", help="compare session selection, cache and reopen")
+    parser.add_argument("--selection-phase", choices=("write", "reopen"), help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, required=True)
     opts = parser.parse_args()
     if opts.child:
-        report = asyncio.run(exercise(opts.child, opts.worker, opts.expect_legacy))
+        report = asyncio.run(exercise(opts.child, opts.worker, opts.expect_legacy, opts.selection_phase))
     else:
         reference = opts.reference.resolve()
         with tempfile.TemporaryDirectory() as dirname:
@@ -272,26 +414,40 @@ def main():
                 ("loader", opts.loader_python.resolve()),
             ):
                 out = temp / (mode + ".json")
-                subprocess.run(
-                    [
-                        str(exe),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        str(Path(__file__).resolve()),
-                        "--child",
-                        mode,
-                        *(["--expect-legacy"] if opts.expect_legacy else []),
-                        "--worker",
-                        str(archive),
-                        "--output",
-                        str(out),
-                    ],
-                    check=True,
-                    cwd=temp / mode,
-                    timeout=120,
-                )
-                report[mode] = json.loads(out.read_bytes())
+                command = [
+                    str(exe),
+                    "-IB",
+                    "-X",
+                    "utf8",
+                    str(Path(__file__).resolve()),
+                    "--child",
+                    mode,
+                    *(["--expect-legacy"] if opts.expect_legacy else []),
+                    "--worker",
+                    str(archive),
+                    "--output",
+                    str(out),
+                ]
+                if opts.selection_only:
+                    phases = {}
+                    for phase in ("write", "reopen"):
+                        subprocess.run(
+                            command + ["--selection-phase", phase],
+                            cwd=temp / mode,
+                            check=True,
+                            timeout=120,
+                        )
+                        phases[phase] = json.loads(out.read_bytes())
+                    report[mode] = phases
+                else:
+                    subprocess.run(command, cwd=temp / mode, check=True, timeout=120)
+                    report[mode] = json.loads(out.read_bytes())
+            if opts.selection_only:
+                report["scope_differences"] = {
+                    mode: report[mode]["reopen"].pop("scope_differences")
+                    for mode in ("native", "loader")
+                }
+                assert report["native"] == report["loader"]
     opts.output.write_text(json.dumps(report, indent=2), encoding="utf8")
 
 

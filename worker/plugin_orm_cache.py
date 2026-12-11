@@ -13,8 +13,11 @@ _MAINTENANCE = {"delete_all_cache", "delete_error_cache"}
 
 def check_cache_call(model, function):
     from plugin_account_models import GsCache
+    from plugin_account_cookie import _cached_cookie
     from plugin_orm_models import Cache
 
+    if model is GsCache and function is _cached_cookie.__wrapped__:
+        return "select_role_cookie"
     name = getattr(function, "__name__", None)
     if (
         model is not GsCache
@@ -54,6 +57,10 @@ async def guard_maintenance(driver, access):
 def maintenance_permits(access, action, table, column, database, trigger):
     if not access.maintaining_cache or database != "main" or trigger:
         return False
+    if access.cache_operation == "select_role_cookie":
+        if (table or "").lower() == "gsuser":
+            return action == sqlite3.SQLITE_READ
+        return table == access.account[0] and action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_INSERT)
     if table == access.account[0]:
         return action == sqlite3.SQLITE_DELETE or (action == sqlite3.SQLITE_READ and column == "cookie")
     if (table or "").lower() != "gsuser":
@@ -64,7 +71,7 @@ def maintenance_permits(access, action, table, column, database, trigger):
             or (action == sqlite3.SQLITE_UPDATE and column == "status"))
 
 
-async def verify_cookie(access, session, cookie, roles):
+async def require_owner_cookie(owner, session, cookie, roles):
     from plugin_account_models import GsUser
 
     if (
@@ -78,8 +85,8 @@ async def verify_cookie(access, session, cookie, roles):
     query = (
         select(GsUser.id)
         .where(
-            GsUser.user_id.collate("BINARY") == access.origin.actor,
-            GsUser.bot_id.collate("BINARY") == access.origin.adapter,
+            GsUser.user_id.collate("BINARY") == owner.actor,
+            GsUser.bot_id.collate("BINARY") == owner.adapter,
             GsUser.cookie.collate("BINARY") == cookie,
             *(
                 getattr(GsUser, key).collate("BINARY") == value
@@ -88,15 +95,18 @@ async def verify_cookie(access, session, cookie, roles):
         )
         .limit(1)
     )
+    if await session.scalar(query) is None:
+        raise Unsupported("credential cache requires an existing owner account")
+
+
+async def verify_cookie(access, session, cookie, roles):
     # Only this fixed, parameterized ownership check can read GsUser in the
     # same SQLite transaction. The native cache method still sees one table.
     access.checking_cache_owner = True
     try:
-        found = (await session.execute(query)).scalar_one_or_none()
+        await require_owner_cookie(access.origin, session, cookie, roles)
     finally:
         access.checking_cache_owner = False
-    if found is None:
-        raise Unsupported("credential cache requires an existing owner account")
 
 
 async def call_cache(access, function, model, session, values, args, kwargs):
@@ -104,10 +114,12 @@ async def call_cache(access, function, model, session, values, args, kwargs):
         from plugin_account_models import GsUser
         from plugin_orm_models import User
 
-        if values["user"] is not GsUser:
+        if access.cache_operation != "select_role_cookie" and values["user"] is not GsUser:
             raise Unsupported("account cache maintenance requires the fixed private user model")
         access.maintaining_cache = True
         try:
+            if access.cache_operation == "select_role_cookie":
+                return await function(model, session, *args, **kwargs)
             if access.cache_operation == "delete_error_cache":
                 # The public GsUser enumeration facade requires a profile-wide
                 # administrator grant. Bind the two pinned model operations

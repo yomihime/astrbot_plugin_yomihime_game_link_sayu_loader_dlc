@@ -1,0 +1,104 @@
+"""Select a stored session in the active owner's account database."""
+
+from sqlalchemy import func, insert, or_, select
+
+from plugin_bindings import _current
+from plugin_orm import with_read_session, with_session
+from plugin_orm_cache import require_owner_cookie
+from port_errors import Unsupported
+
+
+async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_name=None):
+    from plugin_account_models import GsCache, GsUser
+    from plugin_mys import _owns_task
+
+    owner = _current.get()
+    if (
+        cls is not GsUser
+        or not owner
+        or not owner.active
+        or not owner.account_records
+        or not _owns_task(owner)
+    ):
+        raise Unsupported(
+            "session selection requires the current private account owner"
+        )
+    if condition is not None and type(condition) is not dict:
+        raise TypeError("expected a condition mapping")
+    # Freeze the selector before waiting for a connection or write lease.
+    first = next(iter(condition.items()), None) if condition else None
+    if cache_model is None:
+        return await _read_cookie(cls, uid, game_name, first)
+    if cache_model is not GsCache:
+        raise Unsupported("session selection requires the registered credential cache")
+    return await _cached_cookie(GsCache, uid, game_name, first)
+
+
+@with_read_session
+async def _read_cookie(user, session, uid, game_name, first):
+    return await _select_cookie(session, user, uid, game_name, first)
+
+
+@with_session
+async def _cached_cookie(cache, session, uid, game_name, first):
+    from plugin_account_models import GsUser
+
+    return await _select_cookie(session, GsUser, uid, game_name, first, cache)
+
+
+async def _select_cookie(session, user, uid, game_name, first, cache=None):
+    owner = _current.get()
+    if type(uid) not in (int, str) or not str(uid).strip():
+        raise ValueError("account queries require a role ID")
+    if game_name is not None and type(game_name) is not str:
+        raise ValueError("expected a game name")
+    if first is not None and (
+        type(first) is not tuple
+        or len(first) != 2
+        or type(first[0]) is not str
+        or type(first[1]) not in (str, bytes, int, float, bool, type(None))
+    ):
+        raise Unsupported("session selection requires a scalar account condition")
+    col_name = user.get_gameid_name(game_name)
+    role = user.__table__.c[col_name]
+    owned = (
+        user.user_id.collate("BINARY") == owner.actor,
+        user.bot_id.collate("BINARY") == owner.adapter,
+    )
+    matched = (*owned, role.collate("BINARY") == uid)
+    row = (
+        await session.execute(select(user.cookie, user.status).where(*matched).limit(1))
+    ).first()
+    if row is None:
+        return None
+    if not row.status:
+        return row.cookie
+
+    if cache is not None:
+        cache_role = getattr(cache, cache.get_gameid_name(game_name))
+        cached = await session.scalar(
+            select(cache.cookie).where(cache_role.collate("BINARY") == uid).limit(1)
+        )
+        if cached is not None:
+            await require_owner_cookie(owner, session, cached, {col_name: uid})
+            return cached
+
+    query = select(user.cookie).where(*owned, user.cookie != "")
+    if first:
+        key, value = first
+        column = user.__table__.columns.get(key)
+        if column is None:
+            raise AttributeError(f"unknown account column {key!r}")
+        # The native query uses only the first condition and shuffles its results.
+        query = query.where(
+            column == value, or_(user.status.is_(None), user.status == "")
+        ).order_by(func.random())
+    else:
+        query = query.where(user.status.is_(None))
+    selected = await session.scalar(query.limit(1))
+    if selected is not None and cache is not None:
+        await require_owner_cookie(owner, session, selected, {col_name: uid})
+        await session.execute(
+            insert(cache.__table__).values(cookie=selected, **{col_name: uid})
+        )
+    return selected

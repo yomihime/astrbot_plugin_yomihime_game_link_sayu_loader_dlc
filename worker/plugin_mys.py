@@ -9,7 +9,6 @@ from importlib import import_module
 import json
 from pathlib import Path
 import random
-from random import choice
 import string
 import sys
 import time
@@ -256,34 +255,13 @@ class BaseMysApi:
         models = _owner_models()
         if models is not None:
             uid = await self.get_uid(uid, game_name)
-            row = await models.GsUser.select_data_by_uid(uid, game_name)
-            if row is None:
-                return None
-            if mode == "OWNER" or not row.status:
-                return row.cookie
-            # A fallback is only for a known role in this actor/adapter database.
-            # Never consult the global cache or administrator inventory.
-            owner = plugin_bindings._current.get()
-            rows = await models.GsUser.select_data_list(owner.actor, owner.adapter)
+            if mode == "OWNER":
+                return await models.GsUser.get_user_cookie_by_uid(uid, game_name)
+            condition = None
             if game_name in ("gs", "sr") or (game_name == "zzz" and len(uid) >= 10):
-                region = self.get_server_id(uid, game_name)
                 column = "region" if game_name == "gs" else f"{game_name}_region"
-                eligible = [
-                    item.cookie
-                    for item in rows or ()
-                    if not item.status
-                    and item.cookie
-                    and getattr(item, column) == region
-                ]
-                return choice(eligible) if eligible else None
-            return next(
-                (
-                    item.cookie
-                    for item in rows or ()
-                    if item.status is None and item.cookie
-                ),
-                None,
-            )
+                condition = {column: self.get_server_id(uid, game_name)}
+            return await models.GsUser.get_random_cookie(uid, condition=condition, game_name=game_name)
         return await GsUser.get_user_cookie_by_uid(uid, game_name)
 
     async def get_stoken(self, uid, game_name=None):

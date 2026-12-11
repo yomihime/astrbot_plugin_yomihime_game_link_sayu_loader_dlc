@@ -1041,6 +1041,7 @@ def install_orm(package, data_root, plugin):
     global _runtime
     import plugin_orm_models as native
     from plugin_account_models import GsCache, GsPush, GsUser, GsUID
+    from plugin_account_cookie import get_random_cookie
     from plugin_core_user import CoreUser
 
     class Subscribe(native.BaseModel, table=True):
@@ -1106,6 +1107,7 @@ def install_orm(package, data_root, plugin):
     for model in (GsUser, GsUID, GsCache, GsPush):
         model.__module__ = models.__name__
         setattr(models, model.__name__, model)
+    GsUser.get_random_cookie = classmethod(get_random_cookie)
     models.Subscribe = Subscribe
     models.CoreUser = CoreUser
     return _runtime
