@@ -8,6 +8,8 @@ Loader 68 使用下节同一归档。独立 Core 接收身份候选 `2440344` �
 
 鸣潮另一次对照从空库开始，在测试适配器的当前事件提供同一接收标识。两端的原版 `ww体力` 首次续期后均写入一条体力为 47、接收标识正确的数据库记录。重开时，在第二次发出指令前均能读到这一行；查询后仍各有同一行，两次图像均与原生逐像素相同。复验时在 SDK 运行和 compare 两步加 `--check-receiver`，对图像同时指定 `--equal-pixels`。[原版体力回调对照](../scripts/waves_stamina_expiry_contract.py)
 
+契约清单的 JSON 行在 `behavior_samples` 中列出该符号的每项对照及其适用范围。例如，`GsServer.cached_import` 同时保留原生启动与失败后重新导入的证据。与前一版逐行核对 23,822 条声明，四个符号各补回一条曾被后续条目覆盖的证据链接。具名抽样仍为 402 项，重载签名保持独立待验。[清单生成器](../scripts/contract_inventory.py)
+
 ## 配套 Core 更新后的取消、恢复与账号回归
 
 本轮冻结组合为 Loader 68（`0f380e4d696ccb1e93ca75d091f349311684a88403093a4c174c31fb0362537f`）和 Core `a74c2dd`。Core 0.2.13 配套包从 `85e16325` 更新后，356 个归档条目中只有 `BUILD.json` 和对应的清单摘要变化。SDK 安装测试以及前台容量、排队超时、入场前复核权限三项分派测试通过。[Core 配套提交](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/a74c2ddc8ad32c8404819a0080aa134900a6afbd)

@@ -8,10 +8,24 @@ from pathlib import Path
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from contract_inventory import contract_record, explicit_exports, proof_index, symbols
+from contract_inventory import contract_record, explicit_exports, probes_by_symbol, proof_index, symbols
 
 
 class ContractInventoryTests(unittest.TestCase):
+    def test_shared_symbol_keeps_each_probe_and_its_own_limits(self):
+        symbol = "gsuid_core.server.GsServer.cached_import"
+        paths = probes_by_symbol()[symbol]
+        self.assertEqual(paths, [
+            "scripts/native_contract.py",
+            "scripts/package_discovery_contract.py",
+        ])
+        node = ast.parse("def cached_import(): pass").body[0]
+        record = contract_record(symbol, "function", node, paths)
+        self.assertEqual(record["behavior_probe"], proof_index()[symbol])
+        self.assertEqual([row["probe"] for row in record["behavior_samples"]], paths)
+        self.assertEqual(len({row["scope_and_gap"] for row in record["behavior_samples"]}), 2)
+        self.assertEqual(contract_record(symbol, "overload", node, paths)["behavior_samples"], [])
+
     def test_implementation_evidence_does_not_verify_each_overload(self):
         source = """
 @overload

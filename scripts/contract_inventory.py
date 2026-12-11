@@ -121,7 +121,7 @@ def explicit_exports(tree):
     return None
 
 
-def proof_index():
+def probes_by_symbol():
     # An entry names the probe that exercises part of a symbol's surface.
     # It never promotes untested arguments or inherited APIs to verified status.
     probes = {
@@ -523,11 +523,16 @@ def proof_index():
             )
         ],
     }
-    return {
-        "gsuid_core." + symbol: "scripts/" + script + ".py"
-        for script, names in probes.items()
-        for symbol in names
-    }
+    index = defaultdict(list)
+    for script, names in probes.items():
+        for symbol in dict.fromkeys(names):
+            index["gsuid_core." + symbol].append("scripts/" + script + ".py")
+    return dict(index)
+
+
+def proof_index():
+    """Keep the single-probe lookup used by existing inventory consumers."""
+    return {name: paths[-1] for name, paths in probes_by_symbol().items()}
 
 
 # These are the observed limits of each probe, not blanket claims about a module.
@@ -603,9 +608,15 @@ PROBE_LIMITS = {
 
 
 def contract_record(symbol, kind, node, probe):
+    paths = [probe] if isinstance(probe, str) else (probe or [])
     if kind == "overload":
-        probe = None
+        paths = []
+    probe = paths[-1] if paths else None
     record = {"symbol": symbol, "kind": kind, "behavior_probe": probe}
+    record["behavior_samples"] = [
+        {"probe": path, "scope_and_gap": PROBE_LIMITS[Path(path).stem.removesuffix("_contract")]}
+        for path in paths
+    ]
     definition = symbol
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         definition += "(" + ast.unparse(node.args) + ")"
@@ -633,7 +644,7 @@ def contract_record(symbol, kind, node, probe):
         )
     else:
         record["loader_status"] = "sampled"
-        record["scope_and_gap"] = PROBE_LIMITS[Path(probe).stem.removesuffix("_contract")]
+        record["scope_and_gap"] = record["behavior_samples"][-1]["scope_and_gap"]
     return record
 
 
@@ -657,7 +668,7 @@ def main():
         parser.error("--worker and --worker-sha256 must be used together with --observe-loader")
     sources = files(args.reference)
     uses = consumers()
-    proofs = proof_index()
+    proofs = probes_by_symbol()
     referenced = set(uses) | set(proofs)
     # Include the containing class when a probe exercises a nested private method.
     referenced.update(name.rpartition(".")[0] for name in tuple(referenced))
@@ -698,7 +709,7 @@ def main():
                 rel.as_posix(),
                 line,
                 ",".join(sorted(uses[symbol])),
-                proofs.get(symbol, "unverified") if kind != "overload" else "unverified",
+                proofs[symbol][-1] if kind != "overload" and symbol in proofs else "unverified",
                 sep="\t",
             )
     if args.observe_loader:
