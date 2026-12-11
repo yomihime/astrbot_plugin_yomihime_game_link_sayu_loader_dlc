@@ -9,6 +9,8 @@ import warnings
 from collections import defaultdict
 from pathlib import Path
 
+from mys_schema_assets import model_samples
+
 REFERENCE = "96cd7353be3100ff982bccc33e554961837c778e"
 SOURCE_INDEX = "c538fa380d3b5ed12afc013be0e6218d1f75e47eb33d19c3fab87b229b487ff0"
 ROOT = Path(__file__).resolve().parents[1]
@@ -278,6 +280,7 @@ def probes_by_symbol():
             )),
         ],
         "mys_models_contract": [
+            *model_samples(),
             "utils.api.mys.models", "utils.api.mys.api",
             "utils.api.mys.api.ApiEndpoint.__str__", "utils.api.mys.api.ApiEndpoint.has_cn",
             "utils.api.mys.api.ApiEndpoint.has_os",
@@ -286,6 +289,16 @@ def probes_by_symbol():
                 for stmt in parse(ROOT / "worker/plugin_mys_schema/api.py").body
                 if isinstance(stmt, ast.Assign)
                 for name in stmt.targets if isinstance(name, ast.Name) and name.id.isupper()
+            ),
+        ],
+        "mys_request_types_contract": [
+            "utils.api.mys.base_request.GsUID", "utils.api.mys.base_request.GsUser",
+            *(
+                "utils.api.mys." + module + "." + (item.asname or item.name)
+                for module in ("base_request", "account_request", "request")
+                for node in parse(ROOT / "worker/plugin_mys_schema" / (module + ".py")).body
+                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module in ("api", "models")
+                for item in node.names
             ),
         ],
         "subscribe_contract": ["subscribe.GsCoreSubscribe"],
@@ -576,6 +589,7 @@ PROBE_LIMITS = {
     "upstream_account": "Original chat callback on synthetic inputs and isolated storage. External session issuance and signed game reads remain unavailable on the Loader.",
     "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
     "mys_models": "Compared pinned model definitions and public endpoint values and regions. A declaration does not authorize network access.",
+    "mys_request_types": "Checked identity of the public request-module imports against their canonical types and endpoints. A plugin used the mapped account classes and request alias in a controlled private game-record GET.",
     "hakush": "Compared all 25 TypedDict models and four public readers in each sealed profile against GsCore. Checked method, URL, user agent, dictionary and non-dictionary results, and malformed JSON. Host detail requests are limited to IDs in the pinned public catalog. Live provider availability and arbitrary private requests remain unverified.",
     "subscribe": "Compared role-scoped records. End-to-end scheduled external delivery requires a target grant.",
     "help": "Compared required help fields, duplicate registration, owner cleanup, rendering and cached output. Host projection has separate size and legibility limits.",

@@ -72,6 +72,11 @@ class PluginRuntime:
         install_cache(package)
         install_backup(package, self.data, plugin)
         self.orm = install_orm(package, self.data, plugin)
+        # Publish the mapped account classes after this generation installs its ORM.
+        from gsuid_core.utils.api.mys import base_request
+        from gsuid_core.utils.database.models import GsUID, GsUser
+
+        base_request.GsUID, base_request.GsUser = GsUID, GsUser
         install_record_tasks(self.orm)
         self.enumeration = install_enumeration(sys.modules["gsuid_core.utils.database.models"])
         install_subscribe(package, self.orm)

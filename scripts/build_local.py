@@ -18,6 +18,7 @@ from help_assets import verified_help
 from hakush_assets import verified_hakush
 from locale_assets import verified_locales
 from orm_assets import verified_orm_models
+from mys_schema_assets import MODEL_DIR, schema_files
 from snapshot import file_digest, pinned_snapshot, zip_entry
 from sign_assets import verified_sign, verified_source
 from scheduler_assets import verified_scheduler
@@ -60,7 +61,7 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
     files = {
         path.relative_to(worker).as_posix(): path.read_bytes()
         for path in worker.rglob("*.py")
-        if path.stem not in probe_modules
+        if path.stem not in probe_modules and not path.is_relative_to(MODEL_DIR)
     }
     # The public endpoint table is part of the native plugin API. Verify the
     # pinned source and normalize checkout line endings before sealing the pyz.
@@ -68,6 +69,8 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
     if digest(endpoint_source) != MYS_API_SHA256:
         raise ValueError("pinned native endpoint declarations differ")
     files[MYS_API_PATH] = endpoint_source
+    for name, raw in schema_files(MODEL_DIR).items():
+        files["plugin_mys_schema/models/" + name] = raw
     # Only pinned declarative defaults are executed when publishing the built-in
     # config objects. Normalize checkout line endings as for the endpoint table.
     templates = sorted(name for name in files if name.startswith("plugin_setting_templates/"))

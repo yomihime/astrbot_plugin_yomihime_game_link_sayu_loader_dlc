@@ -14,25 +14,13 @@ import typing
 from unittest.mock import patch
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mys_schema_assets import SCHEMA, model_samples, schema_files
 from native_contract import REFERENCE_COMMIT, ROOT
 
 
 PREFIX = "gsuid_core.utils.api.mys"
-SCHEMA = "c2f982ed824d5b4660743e9963c8683401b23c1bd9ed9b4fce702af414f9d6e7"
 ENDPOINT_SHA256 = "d3c3d0544f18da993eedae0182aea4e9476024d929831558f0f6223cb2cc9887"
-
-
-def schema_files(directory):
-    files = {
-        p.name: p.read_bytes().replace(b"\r\n", b"\n")
-        for p in sorted(directory.glob("*.py"))
-    }
-    manifest = "".join(
-        f"{name} {hashlib.sha256(raw).hexdigest()}\n" for name, raw in files.items()
-    )
-    if hashlib.sha256(manifest.encode()).hexdigest() != SCHEMA:
-        raise ValueError(f"native model tree checksum mismatch in {directory}")
-    return files
 
 
 def add_namespace(name):
@@ -56,8 +44,9 @@ def inspect_models(modules):
             if typing.is_typeddict(model) and model.__module__ == source.__name__:
                 # TypedDict is a callable in plugin code. Required/optional fields
                 # describe its static contract; at runtime it constructs a dict.
-                first = next(iter(model.__annotations__), "fixture_field")
-                specimen = model({first: "fixture-value"})
+                values = {field: index for index, field in enumerate(model.__annotations__)}
+                specimen = model(**values)
+                assert type(specimen) is dict and specimen == values
                 output[module + "." + name] = {
                     "class": model.__name__,
                     "empty_value": model(),
@@ -188,6 +177,11 @@ def check(reference, *, worker=None, worker_sha256=None):
             raise AssertionError("TypedDict metadata or package export mismatch")
         assert endpoints[0] == endpoints[1]
     fields, exports = outputs[0]
+    observed = {name for name, _, _ in exports}
+    for name, row in fields.items():
+        observed.add(name)
+        observed.update(f"{name}.{field}" for field, _ in row["fields"])
+    assert set(model_samples()) <= {"utils.api.mys.models." + name for name in observed}
     return {
         "reference": REFERENCE_COMMIT,
         "frozen_worker_sha256": worker_sha256,

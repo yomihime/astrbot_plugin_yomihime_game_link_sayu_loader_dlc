@@ -1030,17 +1030,12 @@ def install_mys(package):
     endpoints = import_module(prefix + ".api")
     api.api = endpoints
     ENDPOINTS.update({name: getattr(endpoints, name) for name in ENDPOINTS})
-    base = package(prefix + ".base_request")
+    api.base_request = base = import_module(prefix + ".base_request")
     BaseMysApi.__module__ = base.__name__
-    base.BaseMysApi = BaseMysApi
-    base.RECOGNIZE_SERVER = SERVER
-    base.SR_SERVER, base.ZZZ_SERVER = SR_SERVER, ZZZ_SERVER
-    account = package(prefix + ".account_request")
+    api.account_request = account = import_module(prefix + ".account_request")
     AccountMysApi.__module__ = account.__name__
-    account.AccountMysApi = AccountMysApi
-    request = package(prefix + ".request")
+    api.request = request = import_module(prefix + ".request")
     MysApi.__module__ = request.__name__
-    request.MysApi = MysApi
     signing = package(prefix + ".tools")
     signing.mys_version = BaseMysApi.mysVersion
     signing.random_hex, signing.random_text, signing.md5 = random_hex, random_text, md5
