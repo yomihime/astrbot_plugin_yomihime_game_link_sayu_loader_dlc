@@ -43,7 +43,10 @@ class Factory:
                             ref = await services.accounts.status(context)
                             await services.accounts.revoke(context, ref)
                         else:
-                            return await actual.invoke(context, parameters)
+                            result = await actual.invoke(context, parameters)
+                            if state.observe_result is not None:
+                                await state.observe_result(services, context, result)
+                            return result
                         return CapabilityResult(
                             "fixture-login",
                             ResultStatus.SUCCESS,

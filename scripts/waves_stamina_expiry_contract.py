@@ -438,6 +438,20 @@ def run_sdk():
     class Scenario(RoleList):
         worker_script = __file__
 
+        async def observe_result(self, services, context, result):
+            from yomihime_game_link_sdk import CacheVisibility
+
+            self.images = {}
+            if result.document is None:
+                return
+            for block in result.document.ordered_blocks:
+                if block.kind == "image":
+                    assert block.visibility.value == "private"
+                    scope = await services.scopes.bind(context)
+                    self.images[block.asset_id] = await scope.resources.read(
+                        block.asset_id, visibility=CacheVisibility.USER
+                    )
+
         def player_policy(self, owner):
             pol = super().player_policy(owner)
             changes = {"session_path": SESSION}
@@ -512,15 +526,12 @@ def run_sdk():
                 for block in out.document.ordered_blocks if out.document else ():
                     if block.kind == "image":
                         assert block.visibility.value == "private"
-                        (path,) = (root / "files").rglob(block.asset_id)
-                        images.append(image_info(path.read_bytes()))
+                        content = self.images.pop(block.asset_id)
+                        images.append(image_info(content))
                         if os.getenv("STAMINA_IMAGES"):
                             assert images[-1]["format"] == "PNG"
-                            shutil.copyfile(
-                                path,
-                                Path(os.environ["STAMINA_IMAGES"])
-                                / ("sdk-" + stage + ".png"),
-                            )
+                            target = Path(os.environ["STAMINA_IMAGES"]) / ("sdk-" + stage + ".png")
+                            target.write_bytes(content)
                 facts[stage] = dict(
                     paths=[r["path"] for r in peer.requests[offset:]],
                     blocks=[b.kind for b in out.document.ordered_blocks]

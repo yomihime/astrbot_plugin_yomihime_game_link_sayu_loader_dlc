@@ -183,6 +183,7 @@ async def check(args, root, scenario=None):
     state = ModuleType("sayu_player_fixture_state")
     state.capability = getattr(scenario,"capability","account")
     state.key = args.profile
+    state.observe_result = getattr(scenario, "observe_result", None)
     state.identities = {}
     sys.modules[state.__name__] = state
     binding = loader.WORKERS[state.key]

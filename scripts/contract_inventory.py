@@ -237,6 +237,7 @@ def proof_index():
         ],
         "cache_contract": [
             "utils.database.models.GsCache",
+            "utils.database.base_models.User.get_random_cookie",
             *(
                 "utils.database.base_models.Cache." + name
                 for name in (
@@ -513,7 +514,7 @@ PROBE_LIMITS = {
     "layout": "Pinned ordinary and meta-plugin layouts; cross-profile imports require a host grant.",
     "message": "Compared wire models and message segments; delivery acknowledgments depend on the adapter.",
     "orm": "Compared private SQLite models and sessions. Ordered UID lists and role switching were exercised on the pinned WavesBind model, including legacy lists and empty selections. Owner data stays partitioned by actor and adapter.",
-    "cache": "Compared owner-private GsUser/GsCache reads, writes, role refresh and cache maintenance. The same operation across owners requires separate authority.",
+    "cache": "Compared owner-private GsUser/GsCache reads, writes, role refresh and maintenance. With --selection-only, the fixed GsUser selects valid, expired and cached sessions across reopen. A stale or cross-role cache entry is refused. Custom models and cross-owner selection are outside this comparison.",
     "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
     "image_tools": "Compared fixed drawing inputs, pixels and exceptions. Inputs and rendered surfaces are bounded.",
     "image_io": "Compared inline references, image types, encoder bytes, frames, cursor positions and errors. Remote and filesystem reads are outside this probe.",
