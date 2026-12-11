@@ -833,7 +833,68 @@ async def role_upsert_probe(mode, phase, model):
     return [*observed, local_roles]
 
 
-async def probe(mode, phase, worker, expect_batch_unavailable=False, role_updates=False, role_upserts=False, only_role_upserts=False):
+async def distinct_bindings(mode, phase, model):
+    from gsuid_core.utils.database import models
+    from sqlalchemy.engine import Row
+
+    groups = ((ACTOR, BOT), ("second-actor", BOT), (ACTOR, "second-adapter"))
+    fields = (("Zulu", ""), ("alpha", None), ("Zulu", "rail"))
+    snapshot = []
+    for (actor, adapter), (uid, rail) in zip(groups, fields, strict=True):
+        if mode == "loader":
+            from plugin_bindings import binding_scope
+
+            scope = binding_scope(actor, adapter, True, writable=True, account_records=True)
+        else:
+            scope = nullcontext()
+        with scope:
+            if phase == "write":
+                await model.full_insert_data(user_id=actor, bot_id=adapter, uid=uid, sr_uid=rail)
+            snapshot.append((await model.select_data(actor, adapter)).model_dump())
+
+    async def read():
+        result = {}
+        for key in ("id", "uid", "sr_uid", "bot_id", "group_id"):
+            column = getattr(model, key)
+            rows = await model.get_distinct_list(column)
+            for row in rows:
+                assert isinstance(row, Row) and len(row) == 1
+                assert list(row._mapping.keys()) == [key]
+                assert row[0] == getattr(row, key) == row._mapping[column]
+            result[key] = [row[0] for row in rows]
+        return result
+
+    if mode == "native":
+        return await read()
+
+    from plugin_enumeration import EnumerationUnavailable, install_enumeration
+
+    def inventory(table):
+        assert table == "bindings"
+        return list(reversed(snapshot))
+
+    authority = install_enumeration(models, admins={(ACTOR, BOT)}, read_rows=inventory)
+    with binding_scope(ACTOR, BOT, True, writable=True):
+        with authority.delivery():
+            result = await read()
+            try:
+                await model.get_distinct_list(models.GsUser.uid)
+            except EnumerationUnavailable:
+                pass
+            else:
+                raise AssertionError("binding grant accepted a column from an account table")
+            snapshot.clear()
+            assert await model.get_distinct_list(model.uid) == []
+        try:
+            await model.get_distinct_list(model.uid)
+        except EnumerationUnavailable:
+            pass
+        else:
+            raise AssertionError("binding inventory remained readable after the grant ended")
+    return result
+
+
+async def probe(mode, phase, worker, expect_batch_unavailable=False, role_updates=False, role_upserts=False, only_role_upserts=False, only_distinct=False):
     from native_contract import offline
 
     sys.addaudithook(offline)
@@ -864,6 +925,8 @@ async def probe(mode, phase, worker, expect_batch_unavailable=False, role_update
             await connection.run_sync(GsBind.__table__.create, checkfirst=True)
         scope = nullcontext()
     from gsuid_core.utils.database.models import GsBind
+    if only_distinct:
+        return {"distinct": await distinct_bindings(mode, phase, GsBind)}
     if only_role_upserts:
         return {"role_upsert": await role_upsert_probe(mode, phase, GsBind)}
     from gsuid_core.utils.database.api import get_uid
@@ -988,12 +1051,15 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--role-upserts", action="store_true", help="compare role-based binding inserts and updates")
     parser.add_argument("--only-role-upserts", action="store_true", help="run just the role upsert cases, including reopen")
+    parser.add_argument("--only-distinct", action="store_true", help="compare distinct binding columns and SQLAlchemy rows")
     parser.add_argument("--role-updates", action="store_true", help="compare updates addressed by game and role, including collisions across owners")
     parser.add_argument("--expect-batch-unavailable", action="store_true",
                         help="verify the historical worker rejects owner-scoped batch inserts")
     parser.add_argument("--mode", choices=["native", "loader"], help=argparse.SUPPRESS)
     parser.add_argument("--phase", choices=["write", "reopen"], help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.only_distinct and (args.only_role_upserts or args.role_updates or args.role_upserts or args.expect_batch_unavailable):
+        parser.error("--only-distinct cannot be combined with other binding checks")
     if args.only_role_upserts:
         if args.role_updates or args.expect_batch_unavailable:
             parser.error("--only-role-upserts cannot be combined with other binding checks")
@@ -1001,7 +1067,7 @@ def main():
     if args.expect_batch_unavailable and not args.worker:
         parser.error("historical comparison requires an explicit --worker")
     if args.mode:
-        result = asyncio.run(probe(args.mode, args.phase, args.worker, args.expect_batch_unavailable, args.role_updates, args.role_upserts, args.only_role_upserts))
+        result = asyncio.run(probe(args.mode, args.phase, args.worker, args.expect_batch_unavailable, args.role_updates, args.role_upserts, args.only_role_upserts, args.only_distinct))
     else:
         from native_contract import REFERENCE_COMMIT, copy_reference
 
@@ -1042,6 +1108,7 @@ def main():
                         *(["--role-updates"] if args.role_updates else []),
                         *(["--role-upserts"] if args.role_upserts else []),
                         *(["--only-role-upserts"] if args.only_role_upserts else []),
+                        *(["--only-distinct"] if args.only_distinct else []),
                     ]
                     env = {
                         k: v
@@ -1054,7 +1121,7 @@ def main():
                 result[mode] = phases
         # Native queries every adapter when bot_id is absent. Keep the measured
         # results for both engines while comparing explicit-adapter rows directly.
-        if not args.only_role_upserts:
+        if not args.only_role_upserts and not args.only_distinct:
             result["list_without_adapter"] = {
                 mode: [phase.pop("list_without_adapter") for phase in result[mode]]
                 for mode in ("native", "loader")

@@ -59,7 +59,7 @@ class ProfileInventory:
             lease.active = False
             _current.reset(token)
 
-    def rows(self, table, model):
+    def _authorized_records(self, table):
         owner = self._owner()
         lease = _current.get()
         if (
@@ -71,8 +71,11 @@ class ProfileInventory:
             raise EnumerationUnavailable(
                 "no active administrator grant for this profile"
             )
+        return self._read_rows(table)
+
+    def rows(self, table, model):
         result = []
-        for values in self._read_rows(table):
+        for values in self._authorized_records(table):
             if issubclass(model, plugin_bindings.GsBind):
                 row = model._from_storage(deepcopy(values))
             else:
@@ -90,11 +93,35 @@ def install_enumeration(models, *, admins=(), read_rows=None):
     """
     global _installed
     authority = ProfileInventory(admins, read_rows)
+    binding_model = models.GsBind
 
     class BindingQueries:
         @classmethod
         async def get_all_data(cls):
             return authority.rows("bindings", cls)
+
+        @classmethod
+        async def get_distinct_list(cls, column):
+            from sqlalchemy import create_engine, select
+            from sqlalchemy.orm import Session
+
+            if cls is not binding_model or not hasattr(cls, "__table__"):
+                raise EnumerationUnavailable("distinct bindings require the registered binding model")
+            table = binding_model.__table__
+            if not any(column is getattr(cls, field.key) for field in table.columns):
+                raise EnumerationUnavailable("expected a mapped column of the binding inventory")
+            rows = [dict(values) for values in authority._authorized_records("bindings")]
+            # Keep SQLite's DISTINCT and SQLAlchemy's Row mapping (including lookup
+            # by InstrumentedAttribute). Only the granted binding snapshot is input.
+            engine = create_engine("sqlite://")
+            try:
+                with Session(engine) as session:
+                    table.create(session.connection())
+                    if rows:
+                        session.execute(table.insert(), rows)
+                    return session.execute(select(column).distinct()).all()
+            finally:
+                engine.dispose()
 
         @classmethod
         async def get_group_all_uid(cls, group_id):

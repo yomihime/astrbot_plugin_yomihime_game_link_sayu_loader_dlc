@@ -1,4 +1,4 @@
-"""Compare a non-login credential delete amid colliding synthetic Waves identities."""
+"""Compare the original Waves credential delete for both stored login states."""
 
 import json
 from contextlib import closing
@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import upstream_account_contract as contract
 
 UID = "100000087"
+LOGIN_UID = str(int(UID) + 1)
 SEEDS = (("A", "onebot", 3), ("A", "onebot", 2), ("B", "onebot", 3), ("A", "other", 3))
 
 
@@ -19,7 +20,7 @@ def marker(actor, adapter, game):
     return f"nonlogin-fixture-{actor}-{adapter}-{game}"
 
 
-def committed(data):
+def committed(data, uid=UID):
     rows = set()
     for path in data.rglob("*"):
         if path.suffix not in (".sqlite3", ".db"):
@@ -28,9 +29,10 @@ def committed(data):
             if not db.execute("SELECT 1 FROM sqlite_master WHERE lower(name)='wavesuser'").fetchone():
                 continue
             for actor, adapter, game, token, login in db.execute(
-                "SELECT user_id,bot_id,game_id,cookie,is_login FROM wavesuser WHERE uid=?", (UID,)
+                "SELECT user_id,bot_id,game_id,cookie,is_login FROM wavesuser WHERE uid=?", (uid,)
             ):
-                assert not login and token == marker(actor, adapter, game)
+                assert bool(login) == (uid == LOGIN_UID and (actor, adapter, game) == SEEDS[0])
+                assert token == marker(actor, adapter, game)
                 assert (actor, adapter, game) not in rows
                 rows.add((actor, adapter, game))
     return sorted(rows)
@@ -67,18 +69,21 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
 
         model = next(m.WavesUser for name, m in sys.modules.items()
                      if name.endswith(".utils.database.models") and hasattr(m, "WavesUser"))
-        prepare = SV("Synthetic non-login row setup", area="DIRECT")
+        prepare = SV("Synthetic account row setup", area="DIRECT")
 
         @with_session
-        async def insert(cls, session, actor, adapter, game):
-            session.add(cls(user_id=actor, bot_id=adapter, uid=UID, game_id=game,
-                            cookie=marker(actor, adapter, game), is_login=False))
+        async def insert(cls, session, actor, adapter, uid, game):
+            session.add(cls(user_id=actor, bot_id=adapter, uid=uid, game_id=game,
+                            cookie=marker(actor, adapter, game),
+                            is_login=uid == LOGIN_UID and (actor, adapter, game) == SEEDS[0]))
 
-        @prepare.on_prefix("seednonlogin", prefix=False, block=True)
+        @prepare.on_prefix("seedaccount", prefix=False, block=True)
         async def seed(bot, ev):
-            game = int(ev.text.strip())
+            uid, game_text = ev.text.split()
+            game = int(game_text)
+            assert uid in (UID, LOGIN_UID)
             assert (ev.user_id, ev.bot_id, game) in SEEDS
-            await insert(model, ev.user_id, ev.bot_id, game)
+            await insert(model, ev.user_id, ev.bot_id, uid, game)
             await bot.send("seeded")
 
         assert any(name.endswith(".send_waves_del_ck_msg") for name in handlers)
@@ -91,9 +96,10 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
         for target, name in ((aiohttp.ClientSession, "_request"), (httpx.Client, "send"),
                              (httpx.AsyncClient, "send"), (httpx2.Client, "send"), (httpx2.AsyncClient, "send")):
             stack.enter_context(patch.object(target, name, unexpected))
-        for index, (actor, adapter, game) in enumerate(SEEDS):
-            parts = await send(actor, f"seednonlogin {game}", index, adapter)
-            assert parts == [{"text": "seeded"}], (mode, parts)
+        for offset, uid in enumerate((UID, LOGIN_UID)):
+            for index, (actor, adapter, game) in enumerate(SEEDS, offset * len(SEEDS)):
+                parts = await send(actor, f"seedaccount {uid} {game}", index, adapter)
+                assert parts == [{"text": "seeded"}], (mode, parts)
         expected = set(SEEDS)
         assert committed(work / "data") == sorted(expected)
         cases = []
@@ -108,8 +114,31 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
                 expected.remove((actor, adapter, 3))
             assert committed(work / "data") == sorted(expected)
             cases.append(dict(actor=actor, adapter=adapter, removed=success, text=reply, rows=sorted(expected)))
-        assert expected == {("A", "onebot", 2)} and not attempts
-    return dict(status="matched", cases=cases, http_attempts=attempts, lifecycle=lifecycle)
+        assert expected == {("A", "onebot", 2)}
+        assert committed(work / "data", LOGIN_UID) == sorted(SEEDS)
+        # The original login branch drops the actor and adapter predicates from
+        # its DELETE. Each Loader private database still belongs to one owner.
+        login_expected = set(SEEDS)
+        login_delete = []
+        for index, (actor, adapter, removes_row) in enumerate((
+            ("B", "other", False), ("A", "onebot", True), ("A", "onebot", False)
+        ), 20):
+            parts = await send(actor, "ww删除token " + LOGIN_UID, index, adapter)
+            reply = "".join(part["text"] for part in parts)
+            if removes_row:
+                assert "token删除成功!" in reply
+                if mode == "native":
+                    login_expected = {row for row in login_expected if row[2] != 3}
+                else:
+                    login_expected.remove(SEEDS[0])
+            else:
+                assert "不存在该特征码的token!" in reply
+            assert committed(work / "data", LOGIN_UID) == sorted(login_expected)
+            assert committed(work / "data") == sorted(expected)
+            login_delete.append(dict(text=reply, rows=sorted(login_expected)))
+        assert not attempts
+    return dict(status="matched", cases=cases, login_delete=login_delete,
+                http_attempts=attempts, lifecycle=lifecycle)
 
 
 def main():
@@ -119,7 +148,15 @@ def main():
         assert loader["worker_origin"] == "frozen" and loader["worker_sha256"]
         assert native["status"] == loader["status"] == "matched" and len(native["cases"]) == 5
         assert native["cases"] == loader["cases"] and native["http_attempts"] == loader["http_attempts"] == []
-        print("Five original delete callbacks matched including committed rows, response text, and zero HTTP.")
+        if "login_delete" not in native and "login_delete" not in loader:
+            print("Five non-login delete replies and committed rows matched; login rows were not sampled.")
+            return
+        left, right = native["login_delete"], loader["login_delete"]
+        assert len(left) == len(right) == 3 and left[0] == right[0]
+        assert [r["text"] for r in left] == [r["text"] for r in right]
+        assert [len(r["rows"]) for r in left] == [4, 1, 1]
+        assert [len(r["rows"]) for r in right] == [4, 3, 3]
+        print("Eight delete replies matched; the Loader preserved both other owners in the login case.")
         return
     contract.__file__ = __file__
     contract.child = child

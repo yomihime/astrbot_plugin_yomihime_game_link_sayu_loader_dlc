@@ -383,6 +383,7 @@ def proof_index():
         "binding_upsert_contract": ["utils.database.base_models.BaseIDModel.batch_insert_data_with_update"],
         "binding_contract": [
             "utils.database.models.GsBind",
+            "utils.database.base_models.BaseIDModel.get_distinct_list",
             "utils.database.base_models.Bind.insert_uid",
             "utils.database.base_models.Bind.bind_exists",
             "utils.database.base_models.Bind.get_bind_group",
@@ -557,7 +558,7 @@ PROBE_LIMITS = {
     "native": "Two generations of the same self-owned test plugin. Unexercised event shapes remain open.",
     "service": "Compared local service gates and priority. Cross-profile management requires host authorization.",
     "sv_routing": "Compared prefix resolution, registration snapshots, registry versions and authorized route settings across two generations. Shared cross-plugin dispatch is native-only.",
-    "binding": "Compared isolated UID lists, mutations, Cookie field selection, region precedence and local account-derived IDs. The inherited Bind methods were exercised on GsBind: UID insertion, an existing owner, and the first and full group list after write and reopen. Credential exchange and external authentication remain open.",
+    "binding": "Compared isolated UID lists, mutations, Cookie field selection, region precedence and local account-derived IDs. GsBind checks include insertion, group reads after reopen, and distinct mapped columns with an explicit profile inventory grant (--only-distinct). Other models and production inventory grants are outside the distinct comparison.",
     "binding_upsert": "Compared GsBind conflict targets, selected columns, chunk commits, cancellation and restart. Explicit IDs require an existing binding owned by the current user and adapter.",
     "config": "Compared profile-local configuration loading, types and persistence. Other managers require separate probes.",
     "config_manager": "Compared profile-local config sets, file operations and cache identity. Shared host ACL is separate.",
