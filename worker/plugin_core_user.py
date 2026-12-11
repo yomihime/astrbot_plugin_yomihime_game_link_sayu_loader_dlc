@@ -28,11 +28,9 @@ class CoreUser(BaseBotIDModel, table=True):
 
     @classmethod
     async def get_group_ids_for_user(cls, user_id, bot_id="", cap=50):
-        if not user_id:
+        if not user_id or cap <= 0:
             return []
         owner = require_owner(user_id, bot_id or None)
-        if cap <= 0:
-            return []
         return await cls._read_groups(user_id, owner.adapter, cap)
 
     @classmethod
@@ -95,12 +93,16 @@ class CoreUser(BaseBotIDModel, table=True):
         )
         if row is not None:
             return 1
-        require_owner(user_id, bot_id, writable=True)
-        return await cls._store_user(key, user_name, user_icon)
+        return await cls._insert_user_if_changed(bot_id, user_id, group_id, user_name, user_icon)
 
     @classmethod
     @with_session
-    async def _store_user(cls, session, key, user_name, user_icon):
+    async def _insert_user_if_changed(cls, session, bot_id, user_id, group_id, user_name, user_icon):
+        require_owner(user_id, bot_id, writable=True)
+        key = dict(bot_id=bot_id, user_id=user_id, group_id=group_id)
+        # Another delivery can finish updating this profile after the first read.
+        if await cls.base_select_data(**key, user_name=user_name, user_icon=user_icon) is not None:
+            return 1
         row = await cls.base_select_data(**key)
         fields = dict(
             user_name=user_name if user_name is not None else "1",

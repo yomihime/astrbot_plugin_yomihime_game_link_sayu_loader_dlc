@@ -92,6 +92,11 @@ def worker_archive(lock, *, offline=False, public_resources_only=False, snapshot
             files["catalog_index.py"] = index
     license_path = "licenses/gsuid_core-COPYING.txt"
     files.update(verified_hakush(LOCAL / "reference"))
+    files["plugin_utils/secret_mask.py"] = verified_source(
+        LOCAL / "reference",
+        "gsuid_core/utils/secret_mask.py",
+        "c774254ad66bafc4e28a1d0e3989855f28972984c7ccd4df7847631cc9992df2",
+    )
     files["plugin_ai_resources/resource.py"] = verified_source(
         LOCAL / "reference",
         "gsuid_core/ai_core/resource.py",

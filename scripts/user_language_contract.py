@@ -84,6 +84,46 @@ async def observe_call_bot(make_bot):
     }
 
 
+async def observe_profile_writes(model, actor, phase):
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    member = "profile-reader"
+    args = ("astrbot", member, "room")
+    writes = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        words = statement.upper().split()
+        if words[:3] == ["INSERT", "INTO", "COREUSER"] or words[:2] == ["UPDATE", "COREUSER"]:
+            writes.append(words[0])
+
+    event.listen(Engine, "before_cursor_execute", record)
+    try:
+        if phase == 1:
+            with actor(member, writable=True):
+                assert await model.insert_user(*args, "First", None) == 1
+                assert await model.insert_user(*args, "Second", "icon") == 1
+                # Enter the write-side check with the row already updated, just
+                # as when a second writer wins between the two lookups.
+                assert await model._insert_user_if_changed(*args, "Second", "icon") == 1
+            assert writes == ["INSERT", "UPDATE"], writes
+            async def concurrent_delivery():
+                with actor(member, writable=True):
+                    return await model.insert_user(args[0], member, "parallel", "Second", "icon")
+
+            assert await asyncio.gather(concurrent_delivery(), concurrent_delivery()) == [1, 1]
+            assert writes == ["INSERT", "UPDATE", "INSERT"], writes
+        with actor(member):
+            assert await model.insert_user(*args, "Second", "icon") == 1
+            rows = await model.select_rows(user_id=member, bot_id=args[0])
+            observed = sorted((row.group_id, row.user_name, row.user_icon) for row in rows)
+            assert observed == [("parallel", "Second", "icon"), ("room", "Second", "icon")]
+        assert writes == (["INSERT", "UPDATE", "INSERT"] if phase == 1 else [])
+        return {"writes": writes, "stored": observed}
+    finally:
+        event.remove(Engine, "before_cursor_execute", record)
+
+
 async def check(mode, phase, worker):
     sys.addaudithook(offline)
     native = mode == "native"
@@ -127,7 +167,7 @@ async def check(mode, phase, worker):
     def make_bot(name="actor", adapter="astrbot"):
         return Bot(None, Event(user_id=name, bot_id=adapter, user_type="direct"))
 
-    report = {}
+    report = {"profile": await observe_profile_writes(CoreUser, actor, phase)}
     member = "group-name-reader"
     if phase == 1:
         with actor(member, writable=True):
@@ -225,6 +265,7 @@ async def check(mode, phase, worker):
 
         with actor():
             assert await CoreUser.get_user_lang("actor") == "ja"
+            await reject("readonly_profile", CoreUser.insert_user("astrbot", "actor", "room1", "changed", None))
             await reject(
                 "readonly", CoreUser.set_user_lang("actor", "astrbot", "zh-cn")
             )
@@ -243,6 +284,7 @@ async def check(mode, phase, worker):
             await reject("detached_names", asyncio.create_task(CoreUser.get_names_by_ids([member])))
         with actor(member, private=False):
             await reject("public_groups", CoreUser.get_group_ids_for_user(member))
+            assert await CoreUser.get_group_ids_for_user(member, cap=0) == []
         with actor("actor", adapter="other"):
             assert await make_bot("actor", "other").get_lang() == "en"
         assert await fresh.get_lang() == "en"

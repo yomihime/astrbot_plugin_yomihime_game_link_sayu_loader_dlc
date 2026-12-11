@@ -101,6 +101,29 @@ def schema_cases():
     }
 
 
+def secret_mask_cases():
+    from gsuid_core.utils.secret_mask import (
+        is_secret_key_name, looks_masked, mask_mapping, mask_secret_value, unmask_against,
+    )
+
+    fields = {
+        " Api-Key ": {"title": "sample", "data": ["abcdef", "abc", "", None]},
+        "items": [{"secret": True, "data": "sample"}, {"label": "visible"}],
+    }
+    masked = mask_mapping(fields)
+    assert is_secret_key_name(" Api-Key ") and not is_secret_key_name("items")
+    assert masked[" Api-Key "]["data"] == ["ab****ef", "****", "", None]
+    assert masked["items"][0]["data"] == "sa****le"
+    assert masked["items"][1] == fields["items"][1]
+    assert mask_secret_value(7) == "****" and looks_masked(masked)
+    masked[" Api-Key "]["data"][1:] = ["changed", "appended"]
+    restored = unmask_against(masked, fields)
+    assert restored[" Api-Key "]["data"] == ["abcdef", "changed", "appended"]
+    assert fields[" Api-Key "]["data"] == ["abcdef", "abc", "", None]
+    assert unmask_against("****", None) == "****"
+    return {"edited": restored, "retained": looks_masked(restored)}
+
+
 def probe():
     from gsuid_core.data_store import get_res_path
     from gsuid_core.utils.plugins_config.gs_config import StringConfig
@@ -211,7 +234,8 @@ def main():
             install("probe", "cp", args.child / "data", source_root=args.child)
             grant = management_scope(writable=True)
         with grant:
-            report = {**probe(), "schema_cases": schema_cases(), "builtins": builtin_probe()}
+            report = {**probe(), "schema_cases": schema_cases(), "builtins": builtin_probe(),
+                      "secret_mask": secret_mask_cases()}
         if not args.reference:
             from port_errors import Unsupported
             from gsuid_core.utils.plugins_config.gs_config import all_config_list

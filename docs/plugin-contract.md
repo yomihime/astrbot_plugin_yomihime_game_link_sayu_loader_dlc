@@ -1,5 +1,19 @@
 # Sayu 插件契约基线
 
+## 用户资料并发写入与配置掩码
+
+候选 78 配套 YGL Core 0.2.13 主线 `2d64486` 上的 [Core Draft PR #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41)，验证提交为 `2440344`。原生对照继续使用 GsCore 0.12.2 的 `96cd7353`。DLC 冻结包 SHA-256 为 `87eead05714306e71d0cbf3c3b56b162d147173fd8cafe9240de9cf7f028d478`。本轮回退目标是候选 77 整包及该包绑定的 worker 和依赖。
+
+| 接口或场景 | 冻结包与原生对照结果 |
+| --- | --- |
+| `CoreUser.insert_user` | 新资料执行一次 INSERT，改名和头像执行一次 UPDATE。同一用户的两个并发调用向新群写入相同资料，均返回 1，只产生一次 INSERT。进入写事务时若另一调用已经完成相同更新，数据库没有额外 UPDATE。再次打开私库，两行内容一致，只读调用匹配已有资料时没有写入。 |
+| `CoreUser.get_group_ids_for_user` | 数量上限为零时直接返回空列表；查询实际群号仍要求当前用户授权。 |
+| `gsuid_core.utils.secret_mask` | 从固定参考源码按摘要打包五个纯函数。双端核对字段名识别、短值和嵌套列表掩码、配置字段标记、保留旧值、显式替换以及输入不被改写。旧候选在相同入口缺少该模块。 |
+
+原版 `ww体力` 在受控服务下完成过期续期、写回和重开读取，返回体力 47，1150×850 输出与原生逐像素相等。原神票据和星铁会话分别完成交换、角色卡投递和已存会话查询；两者重开后各读到一条所属用户记录，另一测试用户均为零。隔离 CoreRuntime 中三个游戏与 FF14 同时启用，完成停用、重启 worker 和后继投递。首次运行生命周期夹具时，未配置托管字体导致后继消息投递失败；同一冻结包接入回归夹具使用的托管字体后，超时和停用两条路径均成功投递。现场 WebChat、现场回退和真实账号联调仍未验证。
+
+接口清单包含 23,822 项声明，其中 414 项关联具名行为样本，23,408 项待验证。复现入口见[用户资料双端测试](../scripts/user_language_contract.py)、[配置双端测试](../scripts/config_contract.py)和[接口清单生成脚本](../scripts/contract_inventory.py)。
+
 ## Hakush 公开角色与武器资料
 
 候选 76 的三份 worker 均缺少 `gsuid_core.utils.api.hakush`。候选 77 从固定 GsCore 0.12.2 源码校验并打包了模型、端点和四个公开读取函数，保留原生字典解析与异常行为。HTTP 传输使用当前 YGL 根命令的匿名来源授权。三个 profile 的 `query` 和 `direct` 可读取两份列表；详情限于固定公开映射中的 120 个角色 ID 和 246 个武器 ID。宿主用自己的映射构造路径，来源固定为 `api.hakush.in`，禁用重定向。[封装入口](../scripts/hakush_assets.py) · [传输实现](../worker/plugin_hakush.py)

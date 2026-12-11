@@ -1109,7 +1109,7 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     install_logger(package("gsuid_core.logger"), core_config, source_root=_source)
     install_data_store(package("gsuid_core.data_store"), get_res_path)
     install_i18n(package("gsuid_core.i18n"), source_root=_source)
-    package("gsuid_core.utils")
+    package("gsuid_core.utils", Path(__file__).parent / "plugin_utils")
     install_qrlogin(package, _data_root)
     install_status(package)
     downloads = install_downloads(package, _data_root)

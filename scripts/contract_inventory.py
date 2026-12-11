@@ -360,6 +360,7 @@ def probes_by_symbol():
             "bot.Bot.t",
             "utils.database.models.CoreUser.get_user_lang",
             "utils.database.models.CoreUser.set_user_lang",
+            "utils.database.models.CoreUser.insert_user",
             "utils.database.models.CoreUser.get_group_ids_for_user",
             "utils.database.models.CoreUser.get_names_by_ids",
         ],
@@ -453,6 +454,10 @@ def probes_by_symbol():
             "utils.database.config_switch.set_database_value",
         ],
         "config_contract": [
+            *("utils.secret_mask." + name for name in (
+                "is_secret_key_name", "looks_masked", "mask_secret_value", "mask_mapping", "unmask_against",
+            )),
+        ] + [
             "utils.plugins_config.gs_config.StringConfig." + method
             for method in ("__init__", "get_config", "set_config", "get_raw_config")
         ] + [
