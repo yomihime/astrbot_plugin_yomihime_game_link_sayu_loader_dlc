@@ -12,6 +12,22 @@ from contract_inventory import contract_record, explicit_exports, proof_index, s
 
 
 class ContractInventoryTests(unittest.TestCase):
+    def test_implementation_evidence_does_not_verify_each_overload(self):
+        source = """
+@overload
+def image(data: bytes) -> bytes: ...
+@typing.overload
+def image(data: str) -> bytes: ...
+def image(data): return bytes(data)
+"""
+        rows = [
+            contract_record(name, kind, node, "scripts/message_contract.py")
+            for name, node, kind in symbols(ast.parse(source).body)
+        ]
+        self.assertEqual([row["kind"] for row in rows], ["overload", "overload", "FunctionDef"])
+        self.assertEqual([row["loader_status"] for row in rows], ["unverified", "unverified", "sampled"])
+        self.assertEqual([row["behavior_probe"] for row in rows[:2]], [None, None])
+
     def test_each_behavior_probe_has_a_runnable_path_and_scope(self):
         root = Path(__file__).resolve().parents[1]
         node = ast.parse("def sample(): pass").body[0]

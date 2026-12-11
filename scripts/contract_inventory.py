@@ -78,7 +78,13 @@ def symbols(body, prefix="", referenced=frozenset()):
                 prefix and node.name.startswith("__") and node.name.endswith("__")
             ):
                 name = prefix + node.name
-                yield name, node, type(node).__name__
+                kind = type(node).__name__
+                if any(
+                    ast.unparse(decorator) in {"overload", "typing.overload", "typing_extensions.overload"}
+                    for decorator in node.decorator_list
+                ):
+                    kind = "overload"
+                yield name, node, kind
                 if isinstance(node, ast.ClassDef):
                     yield from symbols(node.body, name + ".", referenced)
         elif isinstance(node, (ast.AnnAssign, ast.Assign)):
@@ -136,6 +142,8 @@ def proof_index():
             "meta_plugins.list_meta_plugins",
         ],
         "message_contract": [
+            "utils.image.convert.convert_img",
+            "utils.image.convert.convert_img_sync",
             "models.normalize_node_items",
             "models.format_node_preview",
             "models.Event",
@@ -275,6 +283,10 @@ def proof_index():
         "subscribe_contract": ["subscribe.GsCoreSubscribe"],
         "help_contract": [
             "help.model.PluginHelp",
+            "help.model.PluginSV",
+            "help.utils.register_help",
+            "help.utils.clean_plugin_help",
+            "help.utils.plugins_help",
             "help.draw_new_plugin_help.get_new_help",
             "help.draw_plugin_help.get_help",
             "utils.error_reply.draw_error_img",
@@ -471,6 +483,8 @@ def proof_index():
             )],
         ],
         "package_discovery_contract": [
+            "gss.gss",
+            "server.GsServer",
             "server.GsServer.load_plugin",
             "server.GsServer.cached_import",
             "server.GsServer.bind_loaded_meta_plugin",
@@ -478,6 +492,11 @@ def proof_index():
             "server.GsServer.resolve_plugin_path",
             "server.GsServer.load_dir_plugins",
             "server.should_load_plugin",
+        ],
+        "gss_contract": [
+            "server.GsServer.on_bot_connect",
+            "server.GsServer.send",
+            "server.GsServer.broadcast",
         ],
         "startup_order_contract": ["server.on_core_start_before", "server.core_start_before_execute"],
         "binding_snapshot_contract": ["utils.database.base_models.Bind.get_uid_by_game"],
@@ -517,7 +536,7 @@ PROBE_LIMITS = {
     "data_path": "Existing local files, directory creation, cwd-relative targets and reopen across two processes. Loader anchors returned paths to the profile and denies targets outside it.",
     "trigger": "Registered callbacks, ordering and match samples; adapter-specific triggers need a trusted event.",
     "layout": "Pinned ordinary and meta-plugin layouts; cross-profile imports require a host grant.",
-    "message": "Compared wire models and message segments; delivery acknowledgments depend on the adapter.",
+    "message": "Compared wire models, segments and image encoding at two configured JPEG qualities, including async thread-pool shutdown. Delivery acknowledgments depend on the adapter.",
     "orm": "Compared private SQLite models and sessions. Ordered UID lists and role switching were exercised on the pinned WavesBind model, including legacy lists and empty selections. Owner data stays partitioned by actor and adapter.",
     "cache": "Compared owner-private GsUser/GsCache reads, writes, role refresh and maintenance. With --selection-only, the fixed GsUser selects valid, expired and cached sessions across reopen. A stale or cross-role cache entry is refused. Custom models and cross-owner selection are outside this comparison.",
     "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
@@ -539,7 +558,7 @@ PROBE_LIMITS = {
     "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
     "mys_models": "Compared pinned model definitions and public endpoint values and regions. A declaration does not authorize network access.",
     "subscribe": "Compared role-scoped records. End-to-end scheduled external delivery requires a target grant.",
-    "help": "Compared help drawing and output bytes. Host projection has separate size and legibility limits.",
+    "help": "Compared required help fields, duplicate registration, owner cleanup, rendering and cached output. Host projection has separate size and legibility limits.",
     "scheduler": "Compared job registration and management. See scheduler_timing_contract.py for misfires and retirement.",
     "ai": "Disabled registry, resource directory layout, and seeded string helper samples. Enabled providers and live model calls remain open.",
     "app_life": "In-process ASGI and QR form behavior. Public HTTP exposure and real accounts remain open.",
@@ -569,7 +588,8 @@ PROBE_LIMITS = {
     "profile_store": "Compared local service switches, priority, deferred writes and migration. Input aliasing and live routing updates differ.",
     "target": "Controlled target adapter and ordered frames. Real target authorization and receipts remain open.",
     "adapter_log": "Four native wire levels, connection replacement and native error behavior. The local adapter retains level counts only.",
-    "package_discovery": "Resolved the current pinned package and compared ordered package names, paths and entry types. Other profiles are isolated.",
+    "package_discovery": "Compared ordered entry declarations, singleton identity, circular imports, failure and retry. The infrastructure plugin probe checks the startup flag, API binding and rebind. A worker only manages its own profile.",
+    "gss": "Compared sync and async connection callbacks, one-target send, a missing target and broadcast with two in-memory adapters. Disconnect retention differs. Live host adapter connections remain unverified.",
     "startup_order": "Compared the scheduler state in startup and shutdown hooks. The worker withholds ready until startup completes.",
     "binding_snapshot": "Compared committed UID reads while a second SQLite connection holds a write transaction, and after commit or rollback.",
     "mys_role_card_loader": "Compared account-level region requests and plugin subclass dispatch with a test identity and controlled service. Game-device authentication is a separate transport contract.",
@@ -583,6 +603,8 @@ PROBE_LIMITS = {
 
 
 def contract_record(symbol, kind, node, probe):
+    if kind == "overload":
+        probe = None
     record = {"symbol": symbol, "kind": kind, "behavior_probe": probe}
     definition = symbol
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -605,7 +627,10 @@ def contract_record(symbol, kind, node, probe):
             )
     if probe is None:
         record["loader_status"] = "unverified"
-        record["gap"] = "No symbol-level native comparison indexed."
+        record["gap"] = (
+            "This overload has no input-specific comparison indexed."
+            if kind == "overload" else "No symbol-level native comparison indexed."
+        )
     else:
         record["loader_status"] = "sampled"
         record["scope_and_gap"] = PROBE_LIMITS[Path(probe).stem.removesuffix("_contract")]
@@ -673,7 +698,7 @@ def main():
                 rel.as_posix(),
                 line,
                 ",".join(sorted(uses[symbol])),
-                proofs.get(symbol, "unverified"),
+                proofs.get(symbol, "unverified") if kind != "overload" else "unverified",
                 sep="\t",
             )
     if args.observe_loader:
