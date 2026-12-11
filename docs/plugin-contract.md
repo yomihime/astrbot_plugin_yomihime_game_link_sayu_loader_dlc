@@ -1,5 +1,11 @@
 # Sayu 插件契约基线
 
+## Core 0.2.13 的接收身份与账号对照
+
+Loader 68 使用下节同一归档。独立 Core 接收身份候选 `2440344` 基于 `a74c2dd`，归档 SHA-256 为 `7be70bb0c32e5f6fb2de2716b4f207b0a405f8c13efcc3175803440bf239f644`，SDK dev56 wheel 为 `4ac360a396e5cdb416a62baba0aeef3426b0abd99d6206f7c574948a18534cd2`。两种合成接收身份和缺省身份依次经过 Core 作用域、冻结 worker 与原版星铁回调，插件的 Event 和 Bot 均观察到预期值，三次别名查询均返回停云。另有 27 项 Core 上下文与宿主入口测试、24 项 SDK 安装与公开接口测试通过。[独立 Core 草稿](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) · [入口对照脚本](../scripts/command_receiver_contract.py)
+
+在这一配套提交上重新运行三个账号回调。鸣潮重新生成原生和 Loader 的过期及重开结果，两次请求序列、会话写回以及两张体力图的像素对照通过。原神 ticket 和星铁会话的录入、交换、角色列表、隔离读回、已存会话查询及录入图片分别通过固定原生对照。三项使用本机受控服务与测试身份。该组合的正式 WebChat 收件、现场回退及新盲测仍待验收。
+
 ## 配套 Core 更新后的取消、恢复与账号回归
 
 本轮冻结组合为 Loader 68（`0f380e4d696ccb1e93ca75d091f349311684a88403093a4c174c31fb0362537f`）和 Core `a74c2dd`。Core 0.2.13 配套包从 `85e16325` 更新后，356 个归档条目中只有 `BUILD.json` 和对应的清单摘要变化。SDK 安装测试以及前台容量、排队超时、入场前复核权限三项分派测试通过。[Core 配套提交](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/a74c2ddc8ad32c8404819a0080aa134900a6afbd)

@@ -1,8 +1,10 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
-对照基线为 GsCore 0.12.2 和 YGL Core 0.2.11。DLC 通过 `scopes.bind(ctx)` 确认当前命令，并在独立的插件数据库登记用户提交的 UID。私聊 `account` 命令也可以操作该用户的插件账号行。游戏服务的登录授权、全局账户清单及跨会话投递需要各自的权限。
+原生对照固定为 GsCore 0.12.2。Core 的账号候选已同步到 0.2.13，提交为 `a74c2dd`。DLC 通过 `scopes.bind(ctx)` 确认当前命令，并在独立的插件数据库登记用户提交的 UID。私聊 `account` 命令也可以操作该用户的插件账号行。游戏服务的登录授权、全局账户清单及跨会话投递需要各自的权限。[账号候选 #38](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/38)
 
-Core 的独立候选在现有分派入口为前台保留容量，统一处理排队、执行期限及取消，并将可信聊天入口观察到的单聊或群聊类型传给命令。DLC 的 `account` 命令要求明确的单聊类型。[YGL Core Draft PR #34](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/34)
+Core 在现有分派入口为前台保留容量，统一处理排队、执行期限及取消，并将可信聊天入口观察到的单聊或群聊类型传给命令。DLC 的 `account` 命令要求明确的单聊类型。
+
+在上述账号候选上，接收身份对照在创建根命令入口时因缺少 `HostIngress.bot_self_id` 失败。基于同一提交的独立 Core 候选 `2440344` 通过 dev56 公开该字段，只取当前适配器事件的接收标识。根命令入场时重验原事件，子调用、工具和定时任务均无该字段值。该接口无法枚举在线适配器或订阅其连接变化，后两项仍需独立宿主能力。[接收身份候选 #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41)
 
 | 原生插件能观察什么 | 现有宿主边界 | 建议增加的最小行为及验收 |
 | --- | --- | --- |
