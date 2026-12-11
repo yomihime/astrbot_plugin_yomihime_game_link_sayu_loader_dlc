@@ -1,9 +1,11 @@
 """Profile-scoped, read-only enumeration of an explicitly supplied account inventory."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+import json
+import sqlite3
 
 import plugin_bindings
 from plugin_mys import _owns_task
@@ -93,6 +95,22 @@ def install_enumeration(models, *, admins=(), read_rows=None):
         @classmethod
         async def get_all_data(cls):
             return authority.rows("bindings", cls)
+
+        @classmethod
+        async def get_group_all_uid(cls, group_id):
+            rows = authority.rows("bindings", cls)
+            # Native uses SQLite LIKE without escaping SQL wildcards and returns
+            # the first matching binding object, including its other game columns.
+            from sqlalchemy import bindparam, func, select
+            from sqlalchemy.dialects.sqlite import dialect
+
+            groups = func.json_each(bindparam("groups")).table_valued("key", "value")
+            query = select(groups.c.key).where(groups.c.value.contains(group_id)).limit(1)
+            statement = query.compile(dialect=dialect(paramstyle="named"))
+            with closing(sqlite3.connect(":memory:")) as db:
+                params = {**statement.params, "groups": json.dumps([r.group_id for r in rows])}
+                match = db.execute(str(statement), params).fetchone()
+            return rows[match[0]] if match is not None else None
 
         @classmethod
         async def get_all_uid_list_by_game(cls, bot_id, game_name=None):

@@ -511,20 +511,67 @@ class GsBind:
         return cls._update_matching(by, data, skip_empty=False)
 
     @classmethod
-    async def update_data_by_uid_without_bot_id(cls, uid, game_name=None, **data):
+    def _role_update_target(cls, uid, game_name, data):
         owner = _binding_write_owner(cls)
         if owner is None or type(uid) is not str or not uid:
-            raise NotImplementedError("binding updates require a private owner and a role identifier")
+            raise NotImplementedError(
+                "binding updates require a private owner and a role identifier"
+            )
         if "group_id" in data:
-            raise NotImplementedError("a role identifier does not authorize changing a group association")
+            raise NotImplementedError(
+                "a role identifier does not authorize changing a group association"
+            )
         column = cls.get_gameid_name(game_name)
         if column not in _COLUMNS:
             raise ValueError("not a stored game UID column")
+        return owner, column
+
+    @classmethod
+    async def update_data_by_uid_without_bot_id(cls, uid, game_name=None, **data):
+        owner, column = cls._role_update_target(uid, game_name, data)
         return cls._update_matching(
             {"user_id": owner.actor, "bot_id": owner.adapter, column: uid},
             data,
             skip_empty=False,
         )
+
+    @classmethod
+    async def update_data_by_uid(cls, uid, bot_id=None, game_name=None, **data):
+        owner, column = cls._role_update_target(uid, game_name, data)
+        if bot_id is not None and bot_id != owner.adapter:
+            raise NotImplementedError("binding update requires the current adapter")
+        if "user_id" in data and data["user_id"] != owner.actor:
+            raise NotImplementedError("binding update requires the current user")
+        explicit_user = "user_id" in data
+        data.pop("user_id", None)
+        key = (owner.actor, owner.adapter)
+        with _transaction(cls, *key, write=True, account=True) as db:
+            predicate, params = _where(key, {column: uid})
+            exists = any(
+                db.execute(
+                    f"SELECT 1 FROM {table} WHERE {predicate} LIMIT 1", params
+                ).fetchone()
+                for table in _tables(db)
+            )
+            if exists:
+                fields = _checked_fields(data)
+                if explicit_user:
+                    fields["user_id"] = owner.actor
+                _update_rows(db, key, fields, {column: uid})
+            else:
+                if not explicit_user or bot_id is None:
+                    raise NotImplementedError(
+                        "new binding requires the current user and adapter"
+                    )
+                if data.get("id") is None:
+                    data.pop("id", None)
+                # Native full_insert_data overwrites the selected game column with uid.
+                fields = _checked_fields({**data, column: uid})
+                primary = db.execute(
+                    "SELECT 1 FROM bindings WHERE user_id=? AND bot_id=?", key
+                ).fetchone()
+                _insert_row(db, key, fields, extra=bool(primary))
+        return 0
 
     @classmethod
     def _update_matching(cls, select_data, update_data, *, skip_empty):

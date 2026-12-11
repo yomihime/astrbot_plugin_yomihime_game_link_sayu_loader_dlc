@@ -24,6 +24,8 @@ class EnumerationTests(unittest.IsolatedAsyncioTestCase):
             public, disabled = install()
             with self.assertRaises(EnumerationUnavailable):
                 await public.GsBind.get_all_uid_list_by_game("adapter")
+            with self.assertRaises(EnumerationUnavailable):
+                await public.GsBind.get_group_all_uid("%")
             with self.assertRaises(EnumerationUnavailable), disabled.delivery():
                 self.fail("production acquired an unconfigured grant")
         source = Mock(side_effect=AssertionError("read before authorization"))
@@ -44,6 +46,8 @@ class EnumerationTests(unittest.IsolatedAsyncioTestCase):
                     self.fail("foreign role was granted inventory access")
                 with self.assertRaises(EnumerationUnavailable):
                     await models.GsUser.get_all_cookie()
+                with self.assertRaises(EnumerationUnavailable):
+                    await models.GsBind.get_group_all_uid("")
         source.assert_not_called()
 
     async def test_scope_expiry_copy_and_profile_change(self):

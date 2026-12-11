@@ -10,6 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
 
 
@@ -20,6 +21,13 @@ SAMPLES = [
     ("bindings", "get_all_uid_list_by_game", ("adapter", "sr")),
     ("bindings", "get_all_uid_list_by_game", ("absent",)),
     ("bindings", "get_all_uid_list_by_game", ("adapter", "unknown")),
+    ("bindings", "get_group_all_uid", ("ROOM",)),
+    ("bindings", "get_group_all_uid", ("room_2",)),
+    ("bindings", "get_group_all_uid", ("%",)),
+    ("bindings", "get_group_all_uid", ("",)),
+    ("bindings", "get_group_all_uid", ("é",)),
+    ("bindings", "get_group_all_uid", ("missing",)),
+    ("bindings", "get_group_all_uid", (None,)),
     ("users", "get_all_data", ()),
     ("users", "get_all_user", ()),
     ("users", "get_all_user", (False,)),
@@ -36,13 +44,19 @@ SAMPLES = [
 ]
 
 
-async def observe(pair):
+async def observe(pair, samples):
+    from sqlalchemy.exc import ArgumentError
+
     result = []
-    for table, method, args in SAMPLES:
+    for table, method, args in samples:
         model = pair[table]
         try:
-            items = await getattr(model, method)(*args)
-        except (ValueError, AttributeError) as exc:
+            value = await getattr(model, method)(*args)
+            if method == "get_group_all_uid":
+                items = [] if value is None else [value]
+            else:
+                items = value
+        except (ValueError, AttributeError, ArgumentError) as exc:
             result.append(
                 {
                     "table": table,
@@ -76,7 +90,7 @@ async def observe(pair):
     return result
 
 
-async def compare():
+async def compare(samples):
     sys.addaudithook(offline)
     from gsuid_core.utils.database import base_models as db
 
@@ -96,8 +110,8 @@ async def compare():
             uid="first_second",
             sr_uid="rail",
         ),
-        GsBind(id=2, user_id="sample-two", bot_id="adapter", uid="first"),
-        GsBind(id=3, user_id="sample-one", bot_id="other", uid="third"),
+        GsBind(id=2, user_id="sample-two", bot_id="adapter", uid="first", group_id="RoomA2_É"),
+        GsBind(id=3, user_id="sample-one", bot_id="other", uid="third", group_id="RoomB2_é"),
         GsBind(id=4, user_id="sample-empty", bot_id="adapter"),
     ]
     users = [
@@ -149,7 +163,7 @@ async def compare():
         "bindings": [r.model_dump() for r in bindings],
         "users": [r.model_dump() for r in users],
     }
-    native = await observe({"bindings": GsBind, "users": GsUser})
+    native = await observe({"bindings": GsBind, "users": GsUser}, samples)
     await db.engine.dispose()
     models = SimpleNamespace(GsBind=BindingPort, GsUser=AccountPort)
     authority = install_enumeration(
@@ -161,7 +175,7 @@ async def compare():
         binding_scope("admin", "test-adapter", True, writable=True),
         authority.delivery(),
     ):
-        loader = await observe({"bindings": models.GsBind, "users": models.GsUser})
+        loader = await observe({"bindings": models.GsBind, "users": models.GsUser}, samples)
     if native != loader:
         raise AssertionError(
             [(a, b) for a, b in zip(native, loader, strict=True) if a != b]
@@ -172,6 +186,7 @@ async def compare():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--method", choices=sorted({method for _, method, _ in SAMPLES}))
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf8")
     sys.stderr.reconfigure(encoding="utf8")
@@ -180,7 +195,7 @@ if __name__ == "__main__":
         copy_reference(ROOT / ".sayu-local/reference", work)
         sys.path[:0] = [str(work), str(ROOT / "worker")]
         try:
-            cases = asyncio.run(compare())
+            cases = asyncio.run(compare([s for s in SAMPLES if not args.method or s[1] == args.method]))
         finally:
             logging.shutdown()
             sys.excepthook = sys.__excepthook__

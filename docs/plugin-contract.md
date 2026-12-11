@@ -1,5 +1,21 @@
 # Sayu 插件契约基线
 
+## 按角色新增或更新绑定
+
+配套 Core 为 `3c0238a4d87a1615edf4aee313da50a7709e1a2f`，冻结 DLC 59 的 SHA-256 为 `f881be4a02ed827cf1cdb7f7d8b24c4b4a827d20ebaa3e9d080d6f68076ca5f5`。在三款 worker 上用同一组输入对照 GsCore 0.12.2 的 `GsBind.update_data_by_uid`。已存在的角色一次更新当前用户、当前适配器下的全部匹配行。新增要求显式给出这两个身份，并以角色选择参数为准。两端正常操作都返回 0。匹配已有记录但没有要更新的字段时，两端都抛出 `OperationalError`。新进程读取的三行角色数据和顺序相同。[定向运行参数 `--only-role-upserts`](../scripts/binding_contract.py)
+
+| 输入条件 | GsCore 0.12.2 | Loader |
+| --- | --- | --- |
+| 其他用户也有同一角色 | 指定适配器仍会更新该适配器上的其他用户 | 仅更新当前用户 |
+| 仅在同一用户的另一个适配器中存在角色，显式指定当前身份 | 返回 0，当前适配器仍为零行 | 返回 0，当前适配器新增一行，原适配器的值保持原样 |
+| 需要新增但缺少用户或适配器 | 数据库抛出 `IntegrityError` | 拒绝缺少身份的写入，抛出 `NotImplementedError` |
+
+三个 profile 分别使用两个进程同时对同一新角色写入不同字段，第三个进程均读回一行和两个字段。用同一份隔离数据依次打开候选 59、58、59，三个 profile 的角色行均可读。这些结果来自本地进程，候选 59 的 WebChat 收件待验。
+
+### 管理员按群查询绑定
+
+在候选 59 之后的源码中，`GsBind.get_group_all_uid` 从获准读取的本 profile 清单中返回第一条匹配的绑定对象，无匹配返回 `None`。查询使用 SQLite 的 `LIKE` 语义。七个源码对照样本覆盖 ASCII 大小写、非 ASCII 字符、两种通配符、空串、未命中与空值异常。测试使用独立的管理员授权和合成清单。正式宿主仍缺少提供这份清单的授权接口，普通投递会被拒绝。[定向运行参数 `--method get_group_all_uid`](../scripts/account_enumeration_contract.py)
+
 ## 候选 58 按游戏角色更新绑定
 
 冻结 DLC 的 SHA-256 为 `e7ff79e0f1e158662456a15eba367a2c4489ca9761c1b4639c2d56815238dffd`，配套 Core 为 `3c0238a4d87a1615edf4aee313da50a7709e1a2f`。原包可通过 `GsBind.update_data_by_uid_without_bot_id(uid, game_name, **data)` 更新当前用户在当前适配器上的绑定。Loader 按游戏选取 UID 列，在同一事务中更新所有匹配行；无匹配时返回 0，空的更新字段会引发 SQLite 的 `OperationalError`。调用须持有当前投递的账号记录权限。仅凭角色编号不能修改所属用户或群关联。

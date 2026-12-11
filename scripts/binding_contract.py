@@ -670,23 +670,29 @@ async def binding_storage_probe(runtime, model):
     assert (await model.select_data(ACTOR, BOT)).model_dump() == snapshot
 
 
+def role_scope(mode, actor, adapter):
+    if mode == "native":
+        return nullcontext()
+    from plugin_bindings import binding_scope
+
+    return binding_scope(actor, adapter, True, account_records=True)
+
+
 async def role_update_probe(mode, phase, model):
     from sqlalchemy.exc import OperationalError
-
-    def scope(actor, adapter):
-        if mode == "native":
-            return nullcontext()
-        from plugin_bindings import binding_scope
-        return binding_scope(actor, adapter, True, account_records=True)
 
     owners = [("role-owner", "x"), ("role-other", "x"), ("role-owner", "y")]
     if phase == "write":
         for actor, adapter in owners:
-            with scope(actor, adapter):
-                await model.full_insert_data(user_id=actor, bot_id=adapter, uid="301", sr_uid="401")
+            with role_scope(mode, actor, adapter):
+                await model.full_insert_data(
+                    user_id=actor, bot_id=adapter, uid="301", sr_uid="401"
+                )
         actor, adapter = owners[0]
-        with scope(actor, adapter):
-            await model.full_insert_data(user_id=actor, bot_id=adapter, uid="302", sr_uid="401")
+        with role_scope(mode, actor, adapter):
+            await model.full_insert_data(
+                user_id=actor, bot_id=adapter, uid="302", sr_uid="401"
+            )
             update = model.update_data_by_uid_without_bot_id
             assert await update("401", "sr", zzz_uid="501") == 0
             assert await update("301", "gs", wd_uid="601") == 0
@@ -706,11 +712,13 @@ async def role_update_probe(mode, phase, model):
                     await denied(update(role, "sr", sr_uid="unscoped"))
                 with binding_scope(actor, adapter, True, uid_write=True):
                     await denied(update("401", "sr", sr_uid="unscoped"))
-                await denied(asyncio.create_task(update("401", "sr", sr_uid="unscoped")))
+                await denied(
+                    asyncio.create_task(update("401", "sr", sr_uid="unscoped"))
+                )
 
     observations = []
     for position, (actor, adapter) in enumerate(owners):
-        with scope(actor, adapter):
+        with role_scope(mode, actor, adapter):
             rows = await model.select_data_list(actor, adapter)
             observed = [(r.uid, r.zzz_uid, r.wd_uid, r.bb_uid) for r in rows]
             if position == 0:
@@ -724,7 +732,108 @@ async def role_update_probe(mode, phase, model):
     return observations
 
 
-async def probe(mode, phase, worker, expect_batch_unavailable=False, role_updates=False):
+async def role_upsert_probe(mode, phase, model):
+    from sqlalchemy.exc import IntegrityError, OperationalError
+
+    actor, adapter = "upsert-owner", "platform"
+    upsert = model.update_data_by_uid
+    # Use a separate owner pair so this case cannot seed the ordinary match tests.
+    collision_actor = "adapter-only-owner"
+    if phase == "write":
+        with role_scope(mode, collision_actor, "other-platform"):
+            await model.full_insert_data(user_id=collision_actor, bot_id="other-platform", sr_uid="adapter-only")
+        with role_scope(mode, collision_actor, adapter):
+            assert await upsert("adapter-only", adapter, "sr", user_id=collision_actor, bb_uid="written") == 0
+    with role_scope(mode, collision_actor, adapter):
+        local = await model.select_data_list(collision_actor, adapter)
+        local_roles = [(r.sr_uid, r.bb_uid) for r in local or ()]
+        assert local_roles == ([] if mode == "native" else [("adapter-only", "written")])
+    with role_scope(mode, collision_actor, "other-platform"):
+        foreign = await model.select_data_list(collision_actor, "other-platform")
+        assert [(r.sr_uid, r.bb_uid) for r in foreign] == [("adapter-only", None)]
+    if phase == "write":
+        with role_scope(mode, actor, adapter):
+            # Missing role inserts. On insert the selector takes precedence over
+            # a conflicting value supplied for the same game column.
+            assert (
+                await upsert(
+                    "701",
+                    adapter,
+                    "sr",
+                    user_id=actor,
+                    sr_uid="ignored",
+                    id=None,
+                )
+                == 0
+            )
+            assert await model.update_data_by_xx(
+                {"user_id": actor, "bot_id": adapter, "sr_uid": "701"}, uid="801"
+            ) == 0
+            assert await upsert("802", adapter, "gs", user_id=actor, sr_uid="702") == 0
+            assert await upsert("701", adapter, "sr", user_id=actor) == 0
+            assert await upsert("801", None, "gs", zzz_uid="901") == 0
+            await model.full_insert_data(
+                user_id=actor, bot_id=adapter, uid="803", sr_uid="701"
+            )
+        for who, bot in (("upsert-other", adapter), (actor, "platform-two")):
+            with role_scope(mode, who, bot):
+                await model.full_insert_data(
+                    user_id=who, bot_id=bot, uid="804", sr_uid="701"
+                )
+        with role_scope(mode, actor, adapter):
+            assert await upsert("701", adapter, "sr", bb_uid="matched-adapter") == 0
+            assert await upsert("701", game_name="sr", wd_uid="no-adapter") == 0
+            try:
+                await upsert("701", adapter, "sr")
+            except OperationalError:
+                pass
+            else:
+                raise AssertionError("matched role with empty SET must fail")
+            for opts in ({"bot_id": adapter}, {"user_id": actor}):
+                try:
+                    await upsert("missing", game_name="sr", **opts)
+                except IntegrityError if mode == "native" else NotImplementedError:
+                    pass
+                else:
+                    raise AssertionError(
+                        "insert without both identity fields succeeded"
+                    )
+            if mode == "loader":
+                await denied(upsert("701", "platform-two", "sr", wd_uid="denied"))
+                await denied(upsert("701", adapter, "sr", user_id="upsert-other"))
+                await denied(upsert("701", adapter, "sr", group_id="another-group"))
+                await denied(
+                    asyncio.create_task(upsert("701", adapter, "sr", zzz_uid="denied"))
+                )
+    observed = []
+    for i, (who, bot) in enumerate(
+        ((actor, adapter), ("upsert-other", adapter), (actor, "platform-two"))
+    ):
+        with role_scope(mode, who, bot):
+            rows = await model.select_data_list(who, bot)
+            values = [(r.uid, r.sr_uid, r.zzz_uid, r.bb_uid, r.wd_uid) for r in rows]
+            if i == 0:
+                expected = [
+                    ("801", "701", "901", "matched-adapter", "no-adapter"),
+                    ("802", "702", None, None, None),
+                    ("803", "701", None, "matched-adapter", "no-adapter"),
+                ]
+            else:
+                expected = [
+                    (
+                        "804",
+                        "701",
+                        None,
+                        "matched-adapter" if mode == "native" and i == 1 else None,
+                        "no-adapter" if mode == "native" else None,
+                    )
+                ]
+            assert values == expected, (i, mode, phase)
+            observed.append(values)
+    return [*observed, local_roles]
+
+
+async def probe(mode, phase, worker, expect_batch_unavailable=False, role_updates=False, role_upserts=False, only_role_upserts=False):
     from native_contract import offline
 
     sys.addaudithook(offline)
@@ -755,6 +864,8 @@ async def probe(mode, phase, worker, expect_batch_unavailable=False, role_update
             await connection.run_sync(GsBind.__table__.create, checkfirst=True)
         scope = nullcontext()
     from gsuid_core.utils.database.models import GsBind
+    if only_role_upserts:
+        return {"role_upsert": await role_upsert_probe(mode, phase, GsBind)}
     from gsuid_core.utils.database.api import get_uid
     from gsuid_core.utils.cookie_manager.add_ck import get_all_bind_uid
 
@@ -863,6 +974,8 @@ async def probe(mode, phase, worker, expect_batch_unavailable=False, role_update
     result["filtered_update"] = await filtered_update_probe(mode, phase, GsBind)
     if role_updates:
         result["role_update"] = await role_update_probe(mode, phase, GsBind)
+    if role_upserts:
+        result["role_upsert"] = await role_upsert_probe(mode, phase, GsBind)
     result["batch"] = await batch_probe(mode, phase, GsBind, expect_batch_unavailable)
     return result
 
@@ -873,16 +986,22 @@ def main():
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--role-upserts", action="store_true", help="compare role-based binding inserts and updates")
+    parser.add_argument("--only-role-upserts", action="store_true", help="run just the role upsert cases, including reopen")
     parser.add_argument("--role-updates", action="store_true", help="compare updates addressed by game and role, including collisions across owners")
     parser.add_argument("--expect-batch-unavailable", action="store_true",
                         help="verify the historical worker rejects owner-scoped batch inserts")
     parser.add_argument("--mode", choices=["native", "loader"], help=argparse.SUPPRESS)
     parser.add_argument("--phase", choices=["write", "reopen"], help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.only_role_upserts:
+        if args.role_updates or args.expect_batch_unavailable:
+            parser.error("--only-role-upserts cannot be combined with other binding checks")
+        args.role_upserts = True
     if args.expect_batch_unavailable and not args.worker:
         parser.error("historical comparison requires an explicit --worker")
     if args.mode:
-        result = asyncio.run(probe(args.mode, args.phase, args.worker, args.expect_batch_unavailable, args.role_updates))
+        result = asyncio.run(probe(args.mode, args.phase, args.worker, args.expect_batch_unavailable, args.role_updates, args.role_upserts, args.only_role_upserts))
     else:
         from native_contract import REFERENCE_COMMIT, copy_reference
 
@@ -921,6 +1040,8 @@ def main():
                         str(log),
                         *(["--expect-batch-unavailable"] if args.expect_batch_unavailable else []),
                         *(["--role-updates"] if args.role_updates else []),
+                        *(["--role-upserts"] if args.role_upserts else []),
+                        *(["--only-role-upserts"] if args.only_role_upserts else []),
                     ]
                     env = {
                         k: v
@@ -933,21 +1054,23 @@ def main():
                 result[mode] = phases
         # Native queries every adapter when bot_id is absent. Keep the measured
         # results for both engines while comparing explicit-adapter rows directly.
-        result["list_without_adapter"] = {
-            mode: [phase.pop("list_without_adapter") for phase in result[mode]]
-            for mode in ("native", "loader")
-        }
+        if not args.only_role_upserts:
+            result["list_without_adapter"] = {
+                mode: [phase.pop("list_without_adapter") for phase in result[mode]]
+                for mode in ("native", "loader")
+            }
         if args.expect_batch_unavailable:
             result["historical_batch"] = {
                 mode: [phase.pop("batch") for phase in result[mode]] for mode in ("native", "loader")
             }
-        if args.role_updates:
-            result["role_update_other_owners"] = {
-                mode: [phase["role_update"][1:] for phase in result[mode]] for mode in ("native", "loader")
-            }
-            for mode in ("native", "loader"):
-                for phase in result[mode]:
-                    phase["role_update"] = phase["role_update"][0]
+        for enabled, label in ((args.role_updates, "role_update"), (args.role_upserts, "role_upsert")):
+            if enabled:
+                result[label + "_other_owners"] = {
+                    mode: [phase[label][1:] for phase in result[mode]] for mode in ("native", "loader")
+                }
+                for mode in ("native", "loader"):
+                    for phase in result[mode]:
+                        phase[label] = phase[label][0]
         if result["native"] != result["loader"]:
             raise AssertionError(result)
         result["owner_denials_verified"] = True
