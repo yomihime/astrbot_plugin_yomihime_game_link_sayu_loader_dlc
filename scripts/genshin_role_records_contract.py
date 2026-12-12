@@ -124,7 +124,8 @@ def native_main():
 
     ordinary = session.reply
 
-    def reply(method, url, headers, key, calls, *, params=None):
+    def reply(method, url, headers, key, calls, *, params=None, body=None):
+        assert body is None
         response = ordinary(method, url, headers, key, calls, params=params)
         parsed = urlsplit(str(url))
         name = next((key for key in COMMANDS if parsed.path == role_path(key)), None)

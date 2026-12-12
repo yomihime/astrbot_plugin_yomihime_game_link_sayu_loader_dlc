@@ -269,9 +269,14 @@ async def check(args, root, scenario=None):
         if getattr(scenario, "additional", ()) and scenario.allowed:
             from ygl_test_subject.services.player_source import PlayerRoleResource
 
+            from ygl_test_subject.services.player_source import PlayerRoleBody
+
             policy_options["additional_roles"] = tuple(
-                PlayerRoleResource(case.role_path, case.role_query(region))
-                for case in scenario.additional
+                PlayerRoleResource(
+                    case.role_path, case.role_query(region),
+                    PlayerRoleBody(next(iter(case.role_json), None))
+                    if getattr(case, "role_json", None) is not None else None,
+                ) for case in scenario.additional
             )
         if getattr(scenario, "role_json", None) is not None:
             from ygl_test_subject.services.player_source import PlayerRoleBody
@@ -337,7 +342,7 @@ async def check(args, root, scenario=None):
             if path == card_path
             else {"role_id": UID, "server": region, **dict(getattr(record, "role_arguments", ()))}
         )
-        if path == role_path and getattr(scenario, "role_json", None) is not None:
+        if path == getattr(record, "role_path", role_path) and getattr(record, "role_json", None) is not None:
             expected = {}
         assert path in (card_path, getattr(record, "role_path", role_path)) and query == expected
         if "body" in enrollment_reply:

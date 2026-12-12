@@ -385,11 +385,14 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
             patch.object(mys, "_owner_models", return_value=SimpleNamespace(GsUser=users)),
             patch("player_http.read_account", request),
         ):
-            users.select_data_by_uid.side_effect = [row("invalid"), row(profile)]
+            users.select_data_by_uid.side_effect = [row("invalid")] + [row(profile)] * 4
             with self.assertRaises(IndexError):
                 await read()
             with self.assertRaises(Unsupported):
                 await read({"x-rpc-device_id": "foreign", "x-rpc-device_fp": "fp"})
+            for untrusted in ({"Cookie": "other"}, {"cookie": "other"}, {"DS": "untrusted"}):
+                with self.assertRaises(Unsupported):
+                    await read(untrusted)
             request.assert_not_awaited()
             users.select_data_by_uid.side_effect = [row(profile), row(None), row(profile), row(profile)]
             self.assertEqual(await read(), -51)

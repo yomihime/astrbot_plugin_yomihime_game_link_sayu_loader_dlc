@@ -368,3 +368,42 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "missing application comparison"):
                 await self.reader.reply(frame)
         self.fetch.assert_not_called()
+
+    async def test_domestic_records_reject_foreign_context_or_altered_schema(self):
+        proof = secrets.token_hex(32)
+        base = {
+            "role_id": self.frame["role_id"], "account_id": "1",
+            "invocation": self.nonce, "seq": 1,
+            "credential_sha256": self.frame["credential_sha256"],
+        }
+        self.reader.module = "sayusr"
+        fields = {"isPrev": "true", "need_all": "true", "schedule_type": "2"}
+        for name in ("challenge", "challenge_story", "challenge_boss", "challenge_peak"):
+            fields["schedule_type"] = "3" if name == "challenge_peak" else "2"
+            frame = dict(base, player_get=f"sayu_sr_{name}_cn", region="prod_gf_cn", arguments=fields)
+            with self.assertRaisesRegex(ValueError, "missing application comparison"):
+                await self.reader.reply(frame)
+            for changes in (
+                {"region": "prod_official_usa"}, {"arguments": dict(fields, isPrev="false")},
+                {"arguments": dict(fields, isprev="true")}, {"arguments": dict(fields, server="other")},
+                {"arguments": dict(fields, schedule_type="2" if name == "challenge_peak" else "3")},
+                {"role_json": {}},
+            ):
+                with self.assertRaises(ValueError):
+                    await self.reader.reply({**frame, "application_sha256": proof, **changes})
+        self.reader.module = "sayugs"
+        for name in ("detail", "list"):
+            frame = dict(
+                base, player_get=f"sayu_gs_char_{name}_cn", region="cn_gf01",
+                role_json={"character_ids": [7, 42, 7]},
+            )
+            with self.assertRaisesRegex(ValueError, "missing application comparison"):
+                await self.reader.reply(frame)
+            for changes in (
+                {"role_json": {}}, {"role_json": {"character_ids": [True]}},
+                {"role_json": {"character_ids": [7], "role_id": "2"}},
+                {"region": "os_usa"}, {"arguments": {"page": "1"}},
+            ):
+                with self.assertRaises(ValueError):
+                    await self.reader.reply({**frame, "application_sha256": proof, **changes})
+        self.fetch.assert_not_called()

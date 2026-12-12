@@ -528,12 +528,21 @@ class BaseMysApi:
         account = _account(uid, game_name)
         proof = (header or {}).get("DS")
         if not account and type(proof) is _IssuerProofIntent and proof.query is not None:
+            from player_sources import DOMESTIC_RECORDS, ROLE_JSON, resolve_route
+
             target = (base_url or "") + url
             game = game_name or "gs"
+            module = ROLE_MODULES.get(game)
+            route = resolve_route(module, target)
+            overseas = self.check_os(uid, game) if uid else False
+            domestic_get = (
+                not overseas and route is not None
+                and (module, route[0]) in DOMESTIC_RECORDS and route[0] not in ROLE_JSON
+            )
             if (
                 not proof.current() or not uid or method != "GET" or data is not None
                 or use_proxy or not header.get("Cookie")
-                or READ_ROUTES.get(target) != (game, self.check_os(uid, game))
+                or (not domestic_get and READ_ROUTES.get(target) != (game, overseas))
                 or proof.query != "&".join(f"{key}={value}" for key, value in params.items())
             ):
                 raise NotImplementedError("player proof requires a matching authorized GET")
@@ -633,8 +642,15 @@ class BaseMysApi:
         if not is_os:
             # Native endpoint_request merges the caller's application profile
             # into the defaults, then fills device metadata from the role row.
-            # The host supplies the credential and proof for the verified GET.
+            # The host supplies the credential and proof for the verified read.
             application = {**self._HEADER, **(header or {})}
+            if "Cookie" in application and application.pop("Cookie") != row.cookie:
+                raise Unsupported("role cookie differs from the selected session")
+            if "DS" in application:
+                proof = application.pop("DS")
+                if (type(proof) is not _IssuerProofIntent or not proof.current()
+                        or proof.query != "&".join(f"{k}={v}" for k, v in params.items())):
+                    raise Unsupported("role arguments differ from the requested proof")
             if any(
                 type(key) is not str or key.lower() in ("ds", "cookie")
                 for key in application
@@ -722,13 +738,14 @@ class BaseMysApi:
             return -51
         if stored is not None:
             from player_http import has_player_lease
-            from player_sources import APPLICATION_RECORDS, ROLE_JSON, resolve_route
+            from player_sources import APPLICATION_RECORDS, DOMESTIC_RECORDS, ROLE_JSON, resolve_route
 
             module = ROLE_MODULES.get(game)
             route = resolve_route(module, url)
             json_read = route is not None and route[0] in ROLE_JSON
             application_read = route is not None and (module, route[0]) in APPLICATION_RECORDS
-            if json_read or application_read:
+            domestic = route is not None and (module, route[0]) in DOMESTIC_RECORDS
+            if json_read or application_read or domestic:
                 if not has_player_lease() or stored.field != "cookie" or ds_mode != "auto":
                     raise NotImplementedError("verified role read required")
                 if json_read:
@@ -740,7 +757,7 @@ class BaseMysApi:
                         raise NotImplementedError("unsupported role JSON request")
                 elif (
                     method != "GET" or data is not None or type(params) is not dict
-                    or not header or ds_q is not None or ds_body is not None
+                    or (application_read and not header) or ds_q is not None or ds_body is not None
                 ):
                     raise NotImplementedError("unsupported application record request")
                 return await self._read_stored_role(

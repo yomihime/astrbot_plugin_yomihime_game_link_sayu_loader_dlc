@@ -11,8 +11,9 @@ COOKIE = "TEST-ONLY-ACCOUNT-FIXTURE"
 
 
 @contextmanager
-def handler_trace(calls):
+def handler_trace(calls, extra=()):
     names = {
+        *extra,
         "send_qrcode_login",
         "send_add_ck_msg",
         "send_link_uid_msg",
@@ -83,7 +84,7 @@ def install_test_issuer(key):
         await bot.send("synthetic record inserted")
 
 
-def reply(method, url, headers, key, calls, *, params=None):
+def reply(method, url, headers, key, calls, *, params=None, body=None):
     target = urlsplit(str(url))
     if target.hostname not in (
         "bbs-api-os.hoyolab.com",

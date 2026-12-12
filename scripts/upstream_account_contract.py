@@ -569,7 +569,10 @@ async def child(
         data = kwargs.get("data") or {}
         headers = kwargs.get("headers", {})
         if include_core_login:
-            payload = mys_session.reply(method, url, headers, key, http_details, params=kwargs.get("params"))
+            payload = mys_session.reply(
+                method, url, headers, key, http_details,
+                params=kwargs.get("params"), body=kwargs.get("json"),
+            )
             return Response(
                 payload
                 if payload is not None

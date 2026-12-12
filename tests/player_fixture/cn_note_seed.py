@@ -1,5 +1,7 @@
 """Synthetic existing mainland player record, inserted through the public ORM."""
 
+import json
+
 from gsuid_core.sv import SV
 from gsuid_core.utils.api.mys.api import ApiEndpoint
 from gsuid_core.utils.api.mys_api import mys_api
@@ -51,3 +53,17 @@ async def headerless_account_query(bot, ev):
     )
     result = await mys_api.simple_mys_req(note, PRIMARY_ROLE, game_name="sr")
     await bot.send("confirmed stamina " + str(result["data"]["current_stamina"]))
+
+
+@service.on_prefix("fixturecnapi", prefix=False, block=True)
+async def read_record(bot, ev):
+    method, *args = {
+        "detail": (mys_api.get_character_detail, [42, 7, 42]),
+        "characters": (mys_api.get_character, [42, 7]),
+        "calendar": (mys_api.get_calendar_data,),
+        "achievement": (mys_api.get_achievement_info,),
+        "season": (mys_api.get_season_post_data,),
+        "abyss": (mys_api.get_spiral_abyss_info, "2"),
+    }[ev.text.strip()]
+    result = await method(PRIMARY_ROLE, *args)
+    await bot.send("value=" + json.dumps(result, separators=(",", ":")))

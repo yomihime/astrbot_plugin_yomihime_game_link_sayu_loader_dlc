@@ -87,7 +87,7 @@ async def native_handler(libraries, game, kind, values):
     messages = commands(game, kind, values)
     selected = values["issued_session"] if kind == "ticket" else values["session"]
 
-    def publisher(method, url, headers, key, details, *, params=None):
+    def publisher(method, url, headers, key, details, *, params=None, body=None):
         from gsuid_core.utils.api.mys.api import (
             DEVICE_LOGIN,
             GET_COOKIE_TOKEN,
@@ -483,6 +483,7 @@ def main():
     ):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--core-commit", required=True)
+    delivery.add_core_archive_options(parser)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=tuple(GAMES), required=True)
     parser.add_argument("--kind", choices=("ticket", "session"), required=True)
@@ -498,6 +499,7 @@ def main():
         root = Path(tmp).resolve()
         report = asyncio.run(delivery.check(args, root, Domestic(args, root)))
     report["core"] = head
+    report["core_archive_sha256"] = args.core_archive_sha256
     args.output.write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8"
     )

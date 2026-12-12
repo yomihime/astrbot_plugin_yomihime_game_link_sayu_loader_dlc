@@ -10,6 +10,7 @@ import runpy
 import shutil
 import sqlite3
 from contextlib import closing
+from functools import partial
 import sys
 import tempfile
 from urllib.parse import urlsplit
@@ -19,6 +20,7 @@ import mys_package_session_fixture as session
 from fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE, PRIMARY_ROLE
 from mys_role_card_contract import application_constants
 from mys_multi_exchange_contract import document_lines
+from mys_cn_records import original_records, public_records
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/player_fixture/cn_note_seed.py"
@@ -46,10 +48,12 @@ def application(key, custom=False):
     return headers
 
 
-def check_headers(headers, key, custom):
+def check_headers(headers, key, custom, *, post=False):
     expected = {k.lower(): v for k, v in application(key, custom).items()}
     expected.update({"x-rpc-device_id": NOTE_DEVICE, "x-rpc-device_fp": NOTE_FP})
     transport = {"accept", "host", "connection", "accept-encoding", "content-length"}
+    if post:
+        transport.add("content-type")
     lower = {k.lower(): v for k, v in headers.items()}
     assert set(lower) - transport == set(expected) | {"ds", "cookie"}
     assert all(lower[name] == value for name, value in expected.items())
@@ -60,11 +64,32 @@ def check_headers(headers, key, custom):
     assert cookies["account_id"].value == session.ACCOUNT
 
 
-def native_transport(method, url, headers, key, calls, *, params=None):
+def records(key):
+    if key == "genshin":
+        yield from public_records()
+    yield from original_records(key)
+
+
+def native_transport(method, url, headers, key, calls, *, params=None, body=None):
     remote = urlsplit(str(url))
     _, _, region, path = GAMES[key]
-    if remote.hostname != HOST or remote.path != path:
+    if remote.hostname != HOST:
+        calls.append({"unexpected_origin": True})
         return None
+    if remote.path != path:
+        record = next(
+            (r for case in records(key) for r in (case, *case.followups) if r.role_path == remote.path),
+            None,
+        )
+        if record is None:
+            calls.append({"unexpected_resource": True})
+            return None
+        query = {k: str(v) for k, v in (params or {}).items()}
+        observed = dict(method=method, path=remote.path, query=query, body=body)
+        assert observed == record.observation(region)
+        check_headers(headers, key, False, post=method == "POST")
+        calls.append(observed)
+        return record.response
     custom = "ExampleModel" in headers.get("User-Agent", "")
     check_headers(headers, key, custom)
     assert method == "GET" and params == {"role_id": UID, "server": region}
@@ -79,6 +104,7 @@ class Scenario:
     use_upstream = False
     overseas = False
     custom = False
+    allowed = True
 
     def __init__(self, receipt, key):
         self.key = key
@@ -86,6 +112,12 @@ class Scenario:
         self.payload = session.account_response(self.role_path, key)
         self.query = {"role_id": UID, "server": self.region}
         rows = {case["case"]: case for case in receipt["cases"]}
+        self.records = tuple(records(key))
+        self.expected = {
+            record.name: record.expected_text(rows[record.name], self.region)
+            for record in self.records
+        }
+        self.matched = []
         assert rows["update_profile"]["parts"] == [{"text": "synthetic profile updated"}]
         assert not rows["other_status"]["http_details"]
         for name in ("status", "custom_status"):
@@ -103,6 +135,24 @@ class Scenario:
         self.unbound = "".join(p["text"] for p in rows["other_status"]["parts"])
         assert ("185/300" if key == "starrail" else "174/200") in self.text
         assert "还没有绑定过uid" in self.unbound
+        for record in original_records(key):
+            other = rows["other_" + record.name]
+            assert other["executed_handlers"] == rows[record.name]["executed_handlers"]
+            assert not other["external_http"] and not other["http_details"]
+            assert "".join(p.get("text", "") for p in other["parts"]) == self.unbound
+
+    @property
+    def current_records(self):
+        if self.custom:
+            return ()
+        return tuple(
+            record for record in self.records
+            if (record.handler != "read_record") == self.use_upstream
+        )
+
+    @property
+    def additional(self):
+        return tuple(r for case in self.current_records for r in (case, *case.followups))
 
     def delivery_options(self):
         from ygl_test_subject.services.player_delivery import PlayerApplicationHeaders
@@ -114,6 +164,8 @@ class Scenario:
         from aiohttp import web
 
         self.verified = 0
+        self.resource_paths = []
+        extra = {r.role_path: r for r in self.additional}
 
         @web.middleware
         async def inspect(request, handler):
@@ -121,6 +173,15 @@ class Scenario:
                 assert request.method == "GET" and dict(request.query) == self.query
                 check_headers(request.headers, self.key, self.custom)
                 self.verified += 1
+            elif request.path in extra:
+                record = extra[request.path]
+                observed = dict(
+                    method=request.method, path=request.path, query=dict(request.query),
+                    body=await request.json() if request.method == "POST" else None,
+                )
+                assert observed == record.observation(self.region)
+                check_headers(request.headers, self.key, False, post=request.method == "POST")
+                self.resource_paths.append(request.path)
             return await handler(request)
 
         app.middlewares.append(inspect)
@@ -153,6 +214,23 @@ class Scenario:
         )]
         return key
 
+    async def compare_records(self, command, peer):
+        for record in self.current_records:
+            peer.role_arguments = record.role_arguments
+            peer.role_json = record.role_json
+            before = len(peer.receipts)
+            result = await command(record.command)
+            assert result.status.value == "success", (record.name, result.status.value)
+            text = "\n".join(document_lines(result.document, require_text=True))
+            assert text == self.expected[record.name], record.name
+            assert [r[:2] for r in peer.receipts[before:]] == [
+                (stage, r.role_path)
+                for r in (record, *record.followups) for stage in ("material", "resource")
+            ], record.name
+            self.matched.append(record.name)
+        assert self.resource_paths == [r.role_path for r in self.additional]
+        peer.role_arguments, peer.role_json = (), None
+
     async def observe(self, command, peer, binding, digest):
         def text(result):
             return "\n".join(document_lines(result.document, require_text=True))
@@ -184,6 +262,7 @@ class Scenario:
             self.headerless_reads = sum(r[0] == "resource" for r in right)
             assert all(r[1] == self.role_path and dict(r[2]) == self.query for r in right)
             self.owner = self.confirm_stored_row(state)
+            await self.compare_records(command, peer)
             assert (await command("fixture-revoke")).status.value == "success"
             before = len(peer.receipts)
             assert (await command("fixturecnnotedefault")).status.value == "error"
@@ -203,13 +282,21 @@ class Scenario:
         result = await command(query)
         assert result.status.value == "success" and text(result) == self.text
         assert self.verified == 1 and [r[0] for r in peer.receipts[before:]] == ["material", "resource"]
+        await self.compare_records(command, peer)
         before = len(peer.receipts)
         assert text(await command(query, "bob")) == self.unbound
+        for record in self.current_records:
+            assert text(await command(record.command, "bob")) == self.unbound, record.name
         assert (await command("fixture-revoke")).status.value == "success"
         assert (await command(query)).status.value == "error"
+        for record in self.current_records:
+            assert (await command(record.command)).status.value == "error", record.name
         assert self.owner == self.confirm_stored_row(state)
         assert len(peer.receipts) == before
+        assert self.matched == [r.name for r in self.records]
         return dict(package=digest, worker=binding[2], snapshot=binding[4], custom_profile=self.custom,
+                    matched_default_records=list(self.matched) if not self.custom else [],
+                    original_record_paths=list(self.resource_paths),
                     original_note="matched", original_tls_reads=self.verified, wrong_device_reads=0,
                     generations=["independent_seed_plugin", "original_unmodified_package"],
                     owner_persisted=True, fresh_login_both_generations=True,
@@ -230,7 +317,13 @@ def main():
 
         def scenarios(key, stored):
             cases = standard(key, stored)
+            additional = tuple(records(key))
+            session.handler_trace = partial(
+                session.handler_trace, extra={r.handler for r in additional}
+            )
             return cases + [
+                *((r.name, "A", r.command) for r in additional),
+                *(("other_" + r.name, "B", r.command) for r in original_records(key)),
                 ("update_profile", "A", "fixturemysprofile"),
                 ("custom_status", "A", GAMES[key][0] + "当前状态"),
             ]

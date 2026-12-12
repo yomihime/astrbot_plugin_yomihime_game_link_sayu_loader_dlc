@@ -32,8 +32,31 @@ APPLICATION_RECORDS = {
     ("sayusr", "sayu_sr_challenge_os"): "/game_record/hkrpg/api/challenge",
     ("sayusr", "sayu_sr_rogue_tourn_os"): "/game_record/hkrpg/api/rogue_tourn",
 }
+_CHALLENGE_NAMES = ("challenge", "challenge_story", "challenge_boss", "challenge_peak")
+CN_CHALLENGES = frozenset(f"sayu_sr_{name}_cn" for name in _CHALLENGE_NAMES)
+DOMESTIC_RECORDS = {
+    ("sayugs", "sayu_gs_index_cn"): "/game_record/app/genshin/api/index",
+    ("sayugs", "sayu_gs_gcg_info_cn"): "/game_record/app/genshin/api/gcg/basicInfo",
+    ("sayugs", "sayu_gs_gcg_deck_cn"): "/game_record/app/genshin/api/gcg/deckList",
+    ("sayugs", "sayu_gs_combat_cn"): "/game_record/app/genshin/api/role_combat",
+    ("sayugs", "sayu_gs_abyss_cn"): "/game_record/app/genshin/api/spiralAbyss",
+    ("sayugs", "sayu_gs_season_cn"): "/game_record/genshin/wapi/query_tool",
+    ("sayugs", "sayu_gs_char_detail_cn"): "/game_record/app/genshin/api/character/detail",
+    ("sayugs", "sayu_gs_char_list_cn"): "/game_record/app/genshin/api/character/list",
+    ("sayugs", "sayu_gs_calendar_cn"): "/game_record/app/genshin/api/act_calendar",
+    ("sayugs", "sayu_gs_achievement_cn"): "/game_record/app/genshin/api/achievement",
+    ("sayusr", "sayu_sr_basic_cn"): "/game_record/app/hkrpg/api/role/basicInfo",
+    **{
+        ("sayusr", f"sayu_sr_{name}_cn"): f"/game_record/app/hkrpg/api/{name}"
+        for name in (
+            "index", *_CHALLENGE_NAMES,
+            "rogue", "rogue_locust", "rogue_tourn", "grid_fight",
+        )
+    },
+}
 REQUIRED_APPLICATION_READS = frozenset({
     *APPLICATION_RECORDS,
+    *DOMESTIC_RECORDS,
     ("sayusr", "sayu_sr_note_cn"),
     ("sayugs", "sayu_gs_note_cn"),
 })
@@ -60,6 +83,10 @@ OVERSEAS_ENROLLED_RECORDS = {
     }
 }
 ROLE_JSON = {
+    "sayu_gs_char_detail_cn": "character_ids",
+    "sayu_gs_char_list_cn": "character_ids",
+    "sayu_gs_calendar_cn": None,
+    "sayu_gs_achievement_cn": None,
     "sayu_gs_char_detail_os": "character_ids",
     "sayu_gs_char_list_os": None,
     "sayu_gs_calendar_os": None,
@@ -102,6 +129,8 @@ for module, resources in OVERSEAS_ENROLLED_RECORDS.items():
 
 for key, path in APPLICATION_RECORDS.items():
     ROUTES[key] = (HOSTS["os"], path, "os", "role")
+for key, path in DOMESTIC_RECORDS.items():
+    ROUTES[key] = (HOSTS["cn"], path, "cn", "role")
 
 
 def resolve_route(module, url):
@@ -116,20 +145,36 @@ def role_arguments(resource, fields):
     """Normalize extra GET arguments at both ends of the worker channel."""
     if type(fields) is not dict:
         raise ValueError("invalid role query")
-    if resource in ("sayu_gs_combat_os", "sayu_gs_app_combat_os"):
+    if resource in ("sayu_gs_combat_os", "sayu_gs_app_combat_os", "sayu_gs_combat_cn"):
         if set(fields) <= {"need_detail", "active"} and fields.get("need_detail") is True:
             pairs = (("need_detail", "true"),)
             if "active" not in fields:
                 return pairs
             if type(fields["active"]) is int and fields["active"] in (1, 2):
                 return pairs + (("active", str(fields["active"])),)
-    elif resource in ("sayu_gs_abyss_os", "sayu_sr_challenge_os"):
-        required = {"need_all": "true"} if resource == "sayu_sr_challenge_os" else {}
-        if fields.get("schedule_type") in ("1", "2"):
+    elif resource == "sayu_sr_rogue_locust_cn":
+        if fields == {"need_detail": "true"}:
+            return (("need_detail", "true"),)
+    elif resource in CN_CHALLENGES or resource in (
+        "sayu_gs_abyss_os", "sayu_gs_abyss_cn", "sayu_sr_challenge_os", "sayu_sr_rogue_cn",
+    ):
+        required = {}
+        if resource in CN_CHALLENGES:
+            required = {"isPrev": "true", "need_all": "true"}
+        elif resource == "sayu_sr_challenge_os":
+            required = {"need_all": "true"}
+        elif resource == "sayu_sr_rogue_cn":
+            required = {"need_detail": "true"}
+        periods = ("1", "2")
+        if resource == "sayu_sr_rogue_cn":
+            periods = ("3",)
+        elif resource == "sayu_sr_challenge_peak_cn":
+            periods = ("1", "3")
+        if fields.get("schedule_type") in periods:
             expected = {**required, "schedule_type": fields["schedule_type"]}
             if fields == expected:
                 return tuple(expected.items())
-    elif resource == "sayu_gs_season_os":
+    elif resource in ("sayu_gs_season_os", "sayu_gs_season_cn"):
         keys = ("year", "month", "day")
         if set(fields) == set(keys) and all(
             type(v) is str and re.fullmatch("[1-9][0-9]{0,3}", v) for v in fields.values()
