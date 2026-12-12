@@ -286,6 +286,35 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.body, b'{"character_ids":[3,"007",3]}')
         self.assertEqual(self.fetch.await_args.kwargs["expected"].role_id, frame["role_id"])
 
+    async def test_fixed_session_query_cannot_select_another_game_or_role(self):
+        self.reader.module = "sayugs"
+        frame = {
+            "player_get": "sayu_gs_widget_cn",
+            "role_id": self.frame["role_id"],
+            "account_id": "1",
+            "region": "cn_gf01",
+            "invocation": self.nonce,
+            "seq": 1,
+            "application_sha256": secrets.token_hex(32),
+            "credential_sha256": self.frame["credential_sha256"],
+        }
+        for fields in (
+            {}, {"game_id": "2"}, {"game_id": 2.0}, {"game_id": 6},
+            {"game_id": 2, "role_id": "2"}, {"game_id": 2, "uid": "1"},
+        ):
+            with self.assertRaises(ValueError):
+                await self.reader.reply({**frame, "arguments": fields})
+        self.fetch.assert_not_called()
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200, headers={"Content-Type": "application/json"},
+            final_url="https://api-takumi-record.mihoyo.com/game_record/genshin/aapi/widget/v2",
+            body=b"{}",
+        )
+        result = await self.reader.reply({**frame, "arguments": {"game_id": 2}})
+        self.assertIn("body", result)
+        self.assertEqual(self.fetch.await_args.args[0].query, (("game_id", "2"),))
+        self.assertEqual(self.fetch.await_args.kwargs["expected"].role_id, frame["role_id"])
+
     async def test_role_query_validates_dates_and_rejects_identity_injection(self):
         self.reader.module = "sayugs"
         frame = {

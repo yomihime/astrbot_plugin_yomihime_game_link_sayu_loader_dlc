@@ -1,5 +1,20 @@
 # Sayu 插件契约基线
 
+## 固定参数的会话读取
+
+候选 99 的 DLC SHA-256 为 `e5e0c88a50e815bd2c66db314b0c43a0785acba8b624f815238adbc0cb456f00`。配套 [Core #41 的 ec1e49c](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/ec1e49c4df74a813473c383b02e08e4f4b77a85a) 包 SHA-256 为 `219720f34056556f6b7ace8ef9896671db4219616a4de765761b7ae1879e90bc`，含主线 `2d64486`。回退时一起恢复候选 98、其完整 worker 和 Core `73cae3f`，按旧策略重新授权。
+
+[对照脚本](../scripts/mys_domestic_enrollment_contract.py) 使用隔离目录和本地受控服务。原神两种录入均由原版处理器完成。重开后用 `--mode accepted --web` 在两端加载[同一个自有测试插件](../tests/player_fixture/session_widget.py)，验证以下调用。
+
+| 调用 | 两种录入在两端的结果 |
+| --- | --- |
+| `get_widget_resin_data` | 返回字典，当前树脂 174，上限 200 |
+| `get_stoken` 和 `get_web_ds_token(True)` 交给 `_mys_request` | 受控服务拒绝，返回整数 -100 |
+
+原生序列化前的 `game_id` 是整数 2。首次对照误用字符串断言，修正测试后重跑两组。实际 GET 只带 `game_id=2`。这两次调用验证接口和授权边界，未测独立签名字符串或真实服务。
+
+本对冻结包还复验了下节的四组 `--mode accepted --refresh` 和四组设备拒绝。八张 800 × 260 图片及数据库行对照一致。四组刷新拒绝、另行授权后的成功写回、重开状态全文均与原生一致。设备策略关闭和登录结果未知时，手动重试均未重复提交设备操作。海外原神 ticket、星铁会话和鸣潮过期续期也通过定向复验。
+
 ## 本地账号辅助方法和配套回归
 
 候选 98 的 DLC SHA-256 为 `d028e85f57b124a66c494ab5da7ca25e8cf7fcbdd7923b18684804969b743887`，沿用下节的 Core `73cae3f`。三个冻结 worker 分别与 GsCore 0.12.2 [对照](../scripts/mys_account_contract.py)了本地设备 ID、种子、标识和型号方法。比对了 UUID 格式和时间范围、相同随机状态下的结果及调用后的随机状态、错误参数、子类覆盖，以及角色区服判断。每份 worker 的 17 项账号查询和 7 条角色查找路径通过。生成的本地值不授予设备权限。

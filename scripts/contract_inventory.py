@@ -592,6 +592,8 @@ def probes_by_symbol():
             "utils.api.mys.account_request.AccountMysApi.get_all_token_by_stoken_os",
         ],
         "mys_domestic_enrollment_contract": [
+            "utils.api.mys.request.MysApi.get_widget_resin_data",
+            "utils.api.mys.tools.get_web_ds_token",
             "utils.api.mys.base_request.BaseMysApi.ck_in_new_device",
             "utils.api.mys.base_request.BaseMysApi._mys_request",
             "utils.api.mys.tools.get_ds_token",
@@ -641,6 +643,7 @@ PROBE_LIMITS = {
     "mys_domestic_enrollment": (
         "Original private intake after a confirmed session exchange and role card. "
         "Compares account writes, image pixels, and reopened reads including queryless session GET. "
+        "A separate plugin compares typed and direct session reads with a fixed game parameter. "
         "The refresh probe uses the actor's stored session with separately granted exchanges. "
         "Only an invocation-local proof intent is supported. Standalone proof strings are unavailable. "
         "Pre-cookie device setup, existing custom profiles and real device login are outside this probe."

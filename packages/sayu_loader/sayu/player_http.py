@@ -237,7 +237,7 @@ class PlayerReads:
                 body = json.dumps(fields, separators=(",", ":")).encode("ascii")
             elif "role_json" in frame:
                 raise ValueError("unexpected player JSON")
-            elif kind == "role":
+            elif kind in ("role", "session"):
                 query = role_arguments(source, frame.get("arguments", {}))
             if "arguments" in frame and not query:
                 raise ValueError("unexpected player query")

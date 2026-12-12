@@ -9,7 +9,9 @@ from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
+import runpy
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -33,6 +35,10 @@ TABLES = ("gsuid", "gsuser", "gscache")
 EMPTY = dict.fromkeys(TABLES, 0)
 CARD = "/game_record/card/wapi/getGameRecordCard"
 SESSION_PATH = "/game_record/app/hkrpg/aapi/widget"
+WEB_PATH = "/game_record/genshin/aapi/widget/v2"
+WEB_PLUGIN = (
+    Path(__file__).resolve().parents[1] / "tests/player_fixture/session_widget.py"
+)
 GAMES = {"genshin": ("gs", 2, "cn_gf01"), "starrail": ("sr", 6, "prod_gf_cn")}
 
 
@@ -65,6 +71,18 @@ def session_headers():
         }
     )
     return headers
+
+
+def web_headers():
+    from mys_role_card_contract import application_constants
+
+    return {**application_constants(False), "x-rpc-channel": "miyousheluodi"}
+
+
+def web_response(index):
+    if index == 1:
+        return {"retcode": 0, "data": {"current_resin": 174, "max_resin": 200}}
+    return {"retcode": -100, "message": "controlled refusal"}
 
 
 def session_response():
@@ -138,6 +156,10 @@ async def native_handler(libraries, game, kind, values):
     accepted = values.get("mode") == "accepted"
     if values.get("reopen"):
         messages = [("status", "A", GAMES[game][0] + "当前状态")]
+        if values.get("web"):
+            messages += [
+                (kind, "A", "fixturesession" + kind) for kind in ("typed", "direct")
+            ]
     elif values.get("refresh"):
         messages = [("refresh", "A", "core刷新CK")]
     selected = values["issued_session"] if kind == "ticket" else values["session"]
@@ -153,6 +175,21 @@ async def native_handler(libraries, game, kind, values):
         )
 
         path = urlsplit(str(url))._replace(query="").geturl()
+        if path == "https://api-takumi-record.mihoyo.com" + WEB_PATH:
+            # The native hook is before aiohttp serializes the integer.
+            assert (
+                method == "GET"
+                and params == {"game_id": 2}
+                and type(params["game_id"]) is int
+            )
+            lower = {name.lower(): value for name, value in headers.items()}
+            assert (
+                lower["cookie"] == f"stuid={ACCOUNT};stoken={selected}" and lower["ds"]
+            )
+            assert all(lower[k.lower()] == v for k, v in web_headers().items())
+            assert "x-rpc-device_id" not in lower and "x-rpc-device_fp" not in lower
+            observations.append(["session", "GET"])
+            return web_response(len(observations) - 1)
         session_read = game == "starrail"
         resource = SESSION_PATH if session_read else note_path(game)
         if path == "https://api-takumi-record.mihoyo.com" + resource:
@@ -288,20 +325,34 @@ async def native_handler(libraries, game, kind, values):
             return part
 
         stack.enter_context(patch.object(upstream, "compact", observe_part))
-        stack.enter_context(
-            patch.object(upstream.mys_session, "scenarios", lambda *a, **kw: messages)
-        )
+
+        def scenarios(*a, **kw):
+            if values.get("web") and values.get("reopen"):
+                runpy.run_path(str(WEB_PLUGIN))
+            return messages
+
+        stack.enter_context(patch.object(upstream.mys_session, "scenarios", scenarios))
         stack.enter_context(patch.object(upstream.mys_session, "reply", publisher))
         stack.enter_context(patch.object(upstream.mys_session, "handler_trace", trace))
         result = await upstream.child(
             game, "native", Path.cwd(), libraries, stack, lifecycle, True
         )
-    intake = result["cases"][-1]
+    intake = result["cases"][0 if values.get("reopen") else -1]
     assert "error" not in intake and lifecycle["scheduler_stopped"]
     if values.get("reopen"):
-        assert observations == [["note", "accepted"]]
+        web = []
+        if values.get("web"):
+            web = [
+                json.loads("".join(p["text"] for p in r["parts"]))
+                for r in result["cases"][1:]
+            ]
+            assert web == [web_response(1)["data"], -100]
+        assert observations == [["note", "accepted"]] + [["session", "GET"]] * len(web)
         assert any(h.endswith(".send_daily_info") for h in intake["executed_handlers"])
-        return {"text": status_text(game, "".join(p["text"] for p in intake["parts"]))}
+        return {
+            "text": status_text(game, "".join(p["text"] for p in intake["parts"])),
+            "web": web,
+        }
     if values.get("refresh"):
         assert any(
             h.endswith(".send_refresh_ck_msg") for h in intake["executed_handlers"]
@@ -498,6 +549,9 @@ class Domestic:
         self.calls = []
         self.wrong_session = False
         self.refreshing = False
+        self.web = False
+        self.web_calls = 0
+        self.values["web"] = args.web
         self.refuse_refresh = False
         self.metadata = dict(
             fingerprint=secrets.token_hex(7)[:13],
@@ -522,6 +576,18 @@ class Domestic:
                     )
                     self.images[block.asset_id] = pixel_signature(content)
 
+    def test_plugin(self, generation):
+        if not self.web:
+            return generation / "source"
+        target = generation / "fixture-source" / "GenshinUID"
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(WEB_PLUGIN, target / "__init__.py")
+        shutil.copyfile(
+            Path(__file__).with_name("fixture_role_ids.py"),
+            target / "fixture_role_ids.py",
+        )
+        return target.parent
+
     def player_policy(self, owner):
         from ygl_test_subject.services.player_delivery import (
             PlayerApplicationHeaders,
@@ -530,6 +596,7 @@ class Domestic:
         from mys_cn_note_contract import application
         from ygl_test_subject.services.player_source import (
             PlayerReadPolicy,
+            PlayerQueryField,
             PlayerRoleQuery,
             PlayerRoleResource,
         )
@@ -546,6 +613,22 @@ class Domestic:
                     session_fields=("stuid", "stoken"),
                     session_headers=PlayerApplicationHeaders(
                         tuple(session_headers().items()), issuer_device=True
+                    ),
+                ),
+            )
+        if self.args.web:
+            additional = (
+                PlayerRoleResource(
+                    WEB_PATH,
+                    PlayerRoleQuery(
+                        "role_id",
+                        "server",
+                        (region,),
+                        (PlayerQueryField("game_id", ("2",)),),
+                    ),
+                    session_fields=("stuid", "stoken"),
+                    session_headers=PlayerApplicationHeaders(
+                        tuple(web_headers().items())
                     ),
                 ),
             )
@@ -605,7 +688,7 @@ class Domestic:
 
         def sign_session(claims):
             if (
-                self.args.profile == "starrail"
+                (self.args.profile == "starrail" or self.args.web)
                 and self.calls[-1] == "cookie"
                 and not self.refuse_refresh
             ):
@@ -614,12 +697,13 @@ class Domestic:
         issuer.receipt_mutator = sign_session
 
         def material(target):
-            if target["path"] == SESSION_PATH:
+            if target["path"] in (SESSION_PATH, WEB_PATH):
                 assert (
                     target["account"] == ACCOUNT
                     and target["credential_sha256"] == session_digest
                 )
-                assert target["query"] == [] and target["method"] == "GET"
+                expected = [["game_id", "2"]] if target["path"] == WEB_PATH else []
+                assert target["query"] == expected and target["method"] == "GET"
                 token = secrets.token_hex(24) if self.wrong_session else self.session
                 return {"stuid": ACCOUNT, "stoken": token}, secrets.token_urlsafe(24)
             assert target["account"] == ACCOUNT and target["credential_sha256"] == sha(
@@ -631,6 +715,10 @@ class Domestic:
             }, secrets.token_urlsafe(24)
 
         def response(path, query):
+            if path == WEB_PATH:
+                assert self.web and query == {"game_id": "2"}
+                self.web_calls += 1
+                return web_response(self.web_calls)
             if path == SESSION_PATH:
                 assert self.args.mode == "accepted" and not query
                 return session_response()
@@ -852,6 +940,33 @@ class Domestic:
                 calls,
             )
             note_hash = None
+        web = []
+        if self.args.web:
+            await enable(False)
+            self.web = True
+            await enable(True)
+            for method in ("typed", "direct"):
+                before = len(self.peer.receipts)
+                response = await command("fixturesession" + method)
+                observed = [r[0] for r in self.peer.receipts[before:]]
+                assert response.status.value == "success" and observed == [
+                    "material",
+                    "resource",
+                ], (
+                    method,
+                    response.status.value,
+                    getattr(response.error, "code", None),
+                    observed,
+                )
+                web.append(
+                    json.loads(
+                        "".join(document_lines(response.document, require_text=True))
+                    )
+                )
+            assert self.web_calls == 2
+            await enable(False)
+            self.web = False
+            await enable(True)
         before = len(self.peer.receipts)
         # Exercise authorization with a bound role. Unbound users would exit
         # the native handler at the UID hint, before requesting a credential.
@@ -879,6 +994,7 @@ class Domestic:
         )
         if accepted:
             assert original["reopened"]["text"] == note_hash
+            assert original["reopened"]["web"] == web
         if refresh:
             assert all(
                 original["refresh"][key] == value for key, value in refresh.items()
@@ -899,6 +1015,7 @@ class Domestic:
             "kind": self.args.kind,
             "mode": self.args.mode,
             "status_after_restart": note_hash,
+            "session_methods": web,
             "owner_refresh": refresh,
             "owner_refresh_refusal": refusal,
             "status_calls": calls,
@@ -959,7 +1076,10 @@ def main():
         default="denied",
     )
     parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--web", action="store_true")
     args = parser.parse_args()
+    if args.web and (args.mode != "accepted" or args.profile != "genshin"):
+        parser.error("web session probe requires a confirmed Genshin enrollment")
     if args.refresh and args.mode != "accepted":
         parser.error("a confirmed first enrollment is required for refresh")
     args.core = args.core.resolve()

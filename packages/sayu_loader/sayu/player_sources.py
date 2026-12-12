@@ -56,7 +56,9 @@ DOMESTIC_RECORDS = {
 }
 SESSION_RECORDS = {
     ("sayusr", "sayu_sr_widget_cn"): "/game_record/app/hkrpg/aapi/widget",
+    ("sayugs", "sayu_gs_widget_cn"): "/game_record/genshin/aapi/widget/v2",
 }
+WEB_SESSION_ARGUMENTS = {"sayu_gs_widget_cn": (("game_id", 2),)}
 REQUIRED_APPLICATION_READS = frozenset({
     *SESSION_RECORDS,
     *APPLICATION_RECORDS,
@@ -151,6 +153,13 @@ def role_arguments(resource, fields):
     """Normalize extra GET arguments at both ends of the worker channel."""
     if type(fields) is not dict:
         raise ValueError("invalid role query")
+    if resource in WEB_SESSION_ARGUMENTS:
+        required = WEB_SESSION_ARGUMENTS[resource]
+        if len(fields) != len(required) or any(
+            type(fields.get(k)) is not type(v) or fields[k] != v for k, v in required
+        ):
+            raise ValueError("unregistered session arguments")
+        return tuple((k, str(v)) for k, v in required)
     if resource in ("sayu_gs_combat_os", "sayu_gs_app_combat_os", "sayu_gs_combat_cn"):
         if set(fields) <= {"need_detail", "active"} and fields.get("need_detail") is True:
             pairs = (("need_detail", "true"),)

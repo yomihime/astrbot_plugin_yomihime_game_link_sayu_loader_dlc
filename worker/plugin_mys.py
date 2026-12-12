@@ -445,6 +445,16 @@ class BaseMysApi(DeviceExchangeMethods):
         if not credential or (cookie is not None and cookie != credential):
             return -51
         url = endpoint.get(self.check_os(uid, game))
+        if stored and cookie_type == "stoken" and ds_mode == "web":
+            if method != "GET" or data is not None or self.check_os(uid, game):
+                raise NotImplementedError("unsupported session request")
+            application = {**self._HEADER, "Cookie": credential, **(header or {})}
+            if "DS" in application or application["Cookie"] != credential:
+                raise NotImplementedError("unverified session material")
+            application["DS"] = _web_proof_intent(True)
+            return await self._read_stored_session(
+                url, application, game, application["DS"], params, selected_uid=uid
+            )
         owner = plugin_bindings._current.get()
         with _lease(owner, game, account):
             return await self._send_owner(
@@ -544,11 +554,11 @@ class BaseMysApi(DeviceExchangeMethods):
         uid = (params or {}).get("role_id") or (params or {}).get("uid")
         account = _account(uid, game_name)
         proof = (header or {}).get("DS")
-        if type(proof) is _IssuerProofIntent and proof.query == "":
-            if method != "GET" or data is not None or params or use_proxy:
-                raise NotImplementedError("session proof requires an empty GET")
+        if type(proof) is _WebProofIntent or type(proof) is _IssuerProofIntent and proof.query == "":
+            if method != "GET" or data is not None or use_proxy:
+                raise NotImplementedError("session proof requires an approved GET")
             return await self._read_stored_session(
-                (base_url or "") + url, header, game_name or "gs", proof
+                (base_url or "") + url, header, game_name or "gs", proof, params
             )
         if not account and type(proof) is _IssuerProofIntent and proof.query is not None:
             from player_sources import DOMESTIC_RECORDS, ROLE_JSON, resolve_route
@@ -593,10 +603,10 @@ class BaseMysApi(DeviceExchangeMethods):
             time_out,
         )
 
-    async def _read_stored_session(self, url, header, game, proof):
-        """A queryless GET still requires one exact, enrolled owner role."""
+    async def _read_stored_session(self, url, header, game, proof, params, *, selected_uid=None):
+        """Session requests still require one exact, enrolled owner role."""
         from player_http import MissingPlayerAuthority, read_account
-        from player_sources import resolve_route
+        from player_sources import resolve_route, role_arguments, WEB_SESSION_ARGUMENTS
 
         models = _owner_models()
         route = resolve_route(ROLE_MODULES.get(game), url)
@@ -610,6 +620,14 @@ class BaseMysApi(DeviceExchangeMethods):
             or len({k.lower() for k in application}) != len(application)
         ):
             raise MissingPlayerAuthority()
+        web = route[0] in WEB_SESSION_ARGUMENTS
+        params = {} if params is None else params
+        if web != (type(proof) is _WebProofIntent):
+            raise MissingPlayerAuthority()
+        try:
+            role_arguments(route[0], params)
+        except ValueError:
+            raise MissingPlayerAuthority() from None
         users = models.GsUser
         column = users.get_gameid_name(game)
         territory = "region" if game == "gs" else game + "_region"
@@ -624,8 +642,10 @@ class BaseMysApi(DeviceExchangeMethods):
 
         original = await selected()
         _, account_id, role, region, device_id, fp, _ = original
-        if (not device_id or not fp or application.get("x-rpc-device_id") != device_id
-                or application.get("x-rpc-device_fp") != fp or not proof.current()):
+        if not proof.current() or selected_uid is not None and selected_uid != role:
+            raise MissingPlayerAuthority()
+        if not web and (not device_id or not fp or application.get("x-rpc-device_id") != device_id
+                        or application.get("x-rpc-device_fp") != fp):
             raise MissingPlayerAuthority()
         encoded = json.dumps(
             ["ds", sorted((k.lower(), v) for k, v in application.items())],
@@ -633,7 +653,7 @@ class BaseMysApi(DeviceExchangeMethods):
         ).encode("ascii")
         # Role and region are verified against the grant, never added to the URL.
         raw = await read_account(
-            url, {"role_id": role, "server": region}, account_id, credential,
+            url, {"role_id": role, "server": region, **params}, account_id, credential,
             application_sha256=hashlib.sha256(encoded).hexdigest(),
         )
         if await selected() != original or not proof.current():
@@ -1199,7 +1219,7 @@ def install_mys(package):
     # Package modules import these eagerly, even for tasks that never sign.
     # Only a complete, owner-bound request can receive host authorization.
     signing.get_ds_token = _query_proof_intent
-    signing.get_web_ds_token = _unbound_signature
+    signing.get_web_ds_token = _web_proof_intent
     signing.generate_os_ds = _overseas_proof_intent
     legacy = package("gsuid_core.utils.api.mys_api")
     from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
@@ -1243,6 +1263,19 @@ class _IssuerProofIntent:
         from port_errors import Unsupported
 
         raise Unsupported("standalone account signatures require a trusted issuer")
+
+
+class _WebProofIntent(_IssuerProofIntent):
+    __slots__ = ()
+
+
+def _web_proof_intent(web=False):
+    owner = plugin_bindings._current.get()
+    if web is True and owner is not None:
+        intent = _WebProofIntent(owner)
+        if intent.current():
+            return intent
+    return _unbound_signature()
 
 
 def _query_proof_intent(q="", b=None, salt_id="25"):
