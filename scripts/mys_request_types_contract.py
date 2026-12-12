@@ -4,6 +4,7 @@ import argparse
 import ast
 import asyncio
 from contextlib import ExitStack
+from datetime import datetime
 import hashlib
 from importlib import import_module
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mys_account_contract import Capture, COOKIE, DEVICE, FP, UID
@@ -35,6 +37,18 @@ def declared_imports(reference):
     return imports
 
 
+def check_record_methods(reference, worker):
+    def methods(source):
+        cls = next(node for node in ast.parse(source).body if isinstance(node, ast.ClassDef) and node.name == "MysApi")
+        return {method.name: ast.dump(method) for method in cls.body if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+    native = methods((reference / "gsuid_core/utils/api/mys/request.py").read_bytes())
+    with ZipFile(worker) as archive:
+        port = methods(archive.read("plugin_mys_schema/request.py"))
+    assert port and all(native.get(name) == body for name, body in port.items())
+    return sorted(port)
+
+
 async def plugin_local_record():
     from gsuid_core.utils.api.mys.request import MysApi, PLAYER_ABYSS_INFO, PLAYER_INFO
 
@@ -49,6 +63,8 @@ async def plugin_local_record():
     plugin = LocalRecord()
     assert await plugin.get_info(UID) == 1
     assert await plugin.get_spiral_abyss_info(UID, "2") == 2
+    assert await plugin.get_character_list(UID, "OWNER") == -51
+    assert await plugin.get_character(UID, [42]) == -51
     return calls
 
 
@@ -78,6 +94,54 @@ async def plugin_query(capture):
     assert request["owner_cookie"] and request["method"] == "GET"
     assert request["query"] == {"role_id": UID, "server": "cn_gf01"}
     return {"record": note, "request": request}
+
+
+async def game_records(capture):
+    from gsuid_core.utils.api.mys import MysApi
+    from gsuid_core.utils.api.mys import request
+    from gsuid_core.utils.api.mys_api import mys_api
+
+    assert MysApi is request.MysApi and isinstance(mys_api, MysApi)
+    calls_before = len(capture.calls)
+    raw = {"list": [{"base": {"id": 1, "image": "card"}, "relics": [2]}, {"id": 3}]}
+    flat = mys_api._normalize_character_list(raw)
+    assert flat["list"][0]["card_image"] == "card" and flat["list"][1] == {"id": 3}
+    assert await mys_api.get_batch_compute_info(UID, []) == -200
+    capture.payload = {"retcode": 0, "data": {"rounds": [1, 2]}}
+    result = await mys_api.get_poetry_abyss_data(UID, 2)
+    assert result == capture.payload["data"]
+    assert await mys_api.get_poetry_abyss_data(UID, 2) == result
+    capture.payload = {"retcode": 0, "data": {"days": 90}}
+    with patch.object(request, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2024, 5, 1, 12)
+        season = await mys_api.get_season_post_data(UID)
+    assert season == capture.payload["data"]
+    wire = capture.calls[calls_before:]
+    assert len(wire) == 2 and all(r["method"] == "GET" and r["owner_cookie"] for r in wire)
+    assert {k: wire[1]["query"][k] for k in ("year", "month", "day")} == {
+        "year": "2024", "month": "2", "day": "1",
+    }
+    return {"character": flat, "combat": result, "season": season, "requests": wire}
+
+
+async def check_unavailable_transport(capture):
+    from gsuid_core.utils.api.mys import MysApi, request
+    from plugin_mys import Account, account_scope
+
+    client = MysApi()
+    before = len(capture.calls)
+    with account_scope("gs", Account(UID, COOKIE)):
+        for operation in (
+            client.get_poetry_abyss_data(UID),
+            client.endpoint_request(request.SEASON_POST, UID, ds_mode="none"),
+            client.get_character_detail(UID, [42]),
+        ):
+            try:
+                await operation
+            except NotImplementedError:
+                continue
+            raise AssertionError("unavailable record transport reported a result")
+    assert len(capture.calls) == before
 
 
 async def child(mode, reference, worker):
@@ -126,7 +190,11 @@ async def child(mode, reference, worker):
                     assert getattr(module, alias) is getattr(import_module(PREFIX + source), original), (name, alias)
             if mode == "native":
                 local_calls = await plugin_local_record()
-            return {"imports": imports, "local_record": local_calls, **await plugin_query(capture)}
+            report = {"imports": imports, "local_record": local_calls, **await plugin_query(capture),
+                      "game_records": await game_records(capture)}
+            if mode == "loader":
+                await check_unavailable_transport(capture)
+            return report
         finally:
             if mode == "native":
                 await db.engine.dispose()
@@ -146,6 +214,7 @@ def main():
     else:
         if not args.loader_python:
             parser.error("--loader-python is required for the paired comparison")
+        record_methods = check_record_methods(reference, worker)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             native = root / "native"
@@ -159,6 +228,7 @@ def main():
                 reports[mode] = json.loads(output.read_bytes())
             assert reports["native"] == reports["loader"]
             report = {"reference": REFERENCE_COMMIT, "worker": hashlib.sha256(worker.read_bytes()).hexdigest(),
+                      "native_record_methods": record_methods,
                       **reports}
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
 

@@ -71,10 +71,12 @@ PUBLIC_BBS_READ_ROUTES = {
     "BBS_DETAIL": BBS_URL + "/post/api/getPostFull",
     "BBS_COLLECTION": BBS_URL + "/post/wapi/getPostFullInCollection",
 }
+SIGNED_RECORDS = (endpoint_schema.POETRY_ABYSS, endpoint_schema.SEASON_POST)
+SIGNED_RECORD_URLS = {url for endpoint in SIGNED_RECORDS for url in (endpoint.cn, endpoint.os)}
 READ_ROUTES = {
     url: (game, is_os)
     for game, endpoints in (
-        ("gs", ENDPOINTS.values()),
+        ("gs", (*ENDPOINTS.values(), *SIGNED_RECORDS)),
         (
             "sr",
             [
@@ -669,6 +671,8 @@ class BaseMysApi:
             return -51
         if method != "GET" or data or url not in READ_ROUTES:
             raise NotImplementedError("unsupported account record endpoint")
+        if url in SIGNED_RECORD_URLS and ds_mode == "none":
+            raise NotImplementedError("this game record requires an authorized signed read")
         if READ_ROUTES[url] != (game, self.check_os(account.uid, game)):
             return -51
         params = dict(params or {})
@@ -978,11 +982,6 @@ class MysApi(AccountMysApi):
         return await self._record("GCG_DECK", uid)
 
 
-class _MysApi(MysApi):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-
 def random_hex(length):
     result = format(random.randint(0, 16**length), "X")
     if len(result) < length:
@@ -1023,7 +1022,6 @@ def install_mys(package):
         "MihoyoConstellation",
     ):
         setattr(api, name, getattr(models, name))
-    api.MysApi = MysApi
     api.__all__ = ["models", "request"]
     # Publishing an endpoint describes its URL. Request admission stays in
     # _send_owner and does not use this public namespace as an allowlist.
@@ -1035,7 +1033,7 @@ def install_mys(package):
     api.account_request = account = import_module(prefix + ".account_request")
     AccountMysApi.__module__ = account.__name__
     api.request = request = import_module(prefix + ".request")
-    MysApi.__module__ = request.__name__
+    api.MysApi = request.MysApi
     signing = package(prefix + ".tools")
     signing.mys_version = BaseMysApi.mysVersion
     signing.random_hex, signing.random_text, signing.md5 = random_hex, random_text, md5
@@ -1046,9 +1044,9 @@ def install_mys(package):
     legacy = package("gsuid_core.utils.api.mys_api")
     from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
 
-    legacy.MysApi = MysApi
-    _MysApi.__module__ = legacy.__name__
-    legacy._MysApi = _MysApi
+    legacy.MysApi = request.MysApi
+    request._MysApi.__module__ = legacy.__name__
+    legacy._MysApi = request._MysApi
     legacy.gsconfig = legacy.core_plugins_config = core_plugins_config
     legacy.mys_api = legacy._MysApi()
     sys.modules["gsuid_core.utils.database.models"].GsUser = GsUser

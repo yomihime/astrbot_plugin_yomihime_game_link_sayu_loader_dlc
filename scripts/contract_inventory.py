@@ -300,6 +300,10 @@ def probes_by_symbol():
         ],
         "mys_request_types_contract": [
             "utils.api.mys.base_request.GsUID", "utils.api.mys.base_request.GsUser",
+            *("utils.api.mys.request.MysApi." + name for name in (
+                "get_poetry_abyss_data", "get_season_post_data", "get_character",
+                "get_character_list", "_normalize_character_list", "get_batch_compute_info",
+            )),
             *(
                 "utils.api.mys." + module + "." + (item.asname or item.name)
                 for module in ("base_request", "account_request", "request")

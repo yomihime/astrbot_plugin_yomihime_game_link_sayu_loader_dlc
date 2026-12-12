@@ -1,5 +1,11 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 角色战绩的附加查询参数
+
+候选 83 对照中，幻想真境剧诗 GET 携带角色、区服、`need_detail` 和可选的 `active`，旅行者札记 GET 另带年、月、日。现有玩家读取端口根据宿主已核实的角色和区服生成查询串。仅登记新的资源路径无法传递这些附加参数。[受控请求对照](../scripts/mys_request_types_contract.py) · [Core 的参数生成](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/2440344c1ae02ce1c07c0c79479fd4c199e24cf2/services/player_delivery.py#L171)
+
+可在资源声明中增加具名查询字段及其类型，区分随资源固定的值与每次请求的输入。Core 根据声明校验附加字段，再与宿主解析的角色、区服合并，用同一份参数授权和发送。需用受控服务验证布尔值序列化、可选期数、省略值、日期边界、未声明字段拒绝，以及取消后的投递次数。此能力需在 Core 独立交付。
+
 ### 已有账号缺少设备字段时的外部签发
 
 GsCore 0.12.2 的 `BaseMysApi.get_user_fp` 在角色行的 `fp` 为 SQL NULL 时向外部服务申请值并写回。配套 Core 的玩家读取接口可核对既有应用资料与设备字段，其输出契约没有独立签发后的设备字段。候选 79 在该分支发出明确错误。[原生读取器](https://github.com/Genshin-bots/gsuid_core/blob/96cd7353be3100ff982bccc33e554961837c778e/gsuid_core/utils/api/mys/base_request.py#L149) · [Core 应用资料](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/2440344c1ae02ce1c07c0c79479fd4c199e24cf2/services/player_delivery.py)
