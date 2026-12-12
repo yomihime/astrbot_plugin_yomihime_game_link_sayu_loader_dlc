@@ -27,6 +27,8 @@ from mys_multi_exchange_contract import document_lines
 from player_delivery_contract import ROOT, add_core_archive_options, check
 
 SEED = ROOT / "tests/player_fixture/cn_note_seed.py"
+OWNER_CASES = ("first", "repeat", "refused", "recovered")
+REFUSAL = -777
 GAMES = {
     "genshin": ("gs", "GenshinUID", "cn_gf01", "os_usa"),
     "starrail": ("sr", "StarRailUID", "prod_gf_cn", "prod_official_usa"),
@@ -94,6 +96,8 @@ class Ledger:
 
     def response(self):
         self.reads += 1
+        if OWNER_CASES[self.reads - 1] == "refused":
+            return {"retcode": REFUSAL, "data": None}
         current = self.reads + 101
         if self.key == "starrail":
             day = dict(current_hcoin=current, current_rails_pass=7, last_hcoin=81, last_rails_pass=3)
@@ -215,16 +219,20 @@ class Ledger:
         assert (await command("fixture-revoke")).status.value == "success"
         self.wrong_role = False
         await login()
-        for name in ("first", "repeat"):
+        for index, name in enumerate(OWNER_CASES, 1):
             await compare(name)
-        assert len(self.identifiers) == (2 if self.request_id else 0)
+            assert self.reads == index
+            assert [r[0] for r in self.peer.receipts] == ["material", "resource"] * index
+        assert len(self.identifiers) == (len(OWNER_CASES) if self.request_id else 0)
         await compare("other", "bob")
+        assert len(self.peer.receipts) == 2 * len(OWNER_CASES)
         assert (await command("fixture-revoke")).status.value == "success"
         assert (await command(self.command)).status.value == "error"
-        assert self.reads == 2 and [r[0] for r in self.peer.receipts] == ["material", "resource"] * 2
+        assert self.reads == len(OWNER_CASES) and len(self.peer.receipts) == 2 * self.reads
         return dict(package=digest, worker=binding[2], snapshot=binding[4], profile=self.key,
                     overseas=self.overseas, resource=self.role_path, owner_reads=self.reads,
                     fresh_request_ids=len(self.identifiers), matched=True, rendered_exact=True,
+                    refusal=REFUSAL, recovered=True,
                     other_disposition="sent" if self.texts["other"] else "no_output",
                     wrong_role_reads=0, other_reads=0, revoked_reads=0)
 
@@ -239,7 +247,7 @@ def native_main():
         session.handler_trace = partial(session.handler_trace, extra=("send_monthly_data",))
         return [
             ("bind", "A", case.bind), ("seed", "A", case.seed),
-            ("first", "A", case.command), ("repeat", "A", case.command),
+            *((name, "A", case.command) for name in OWNER_CASES),
             ("other", "B", case.command),
         ]
 
@@ -263,7 +271,7 @@ def main():
     rows = {r["case"]: r for r in json.loads(raw)["cases"]}
     case = Ledger(args.profile, rows["first"]["http_details"][0]["overseas"])
     case.texts = {}
-    for index, name in enumerate(("first", "repeat", "other"), 1):
+    for index, name in enumerate((*OWNER_CASES, "other"), 1):
         row = rows[name]
         assert not row["external_http"]
         assert row["executed_handlers"] == [
@@ -275,8 +283,15 @@ def main():
             assert request["path"] == case.role_path and request["query"] == case.query
         else:
             assert not row["http_details"]
-        case.texts[name] = "".join(b["text"] for b in row["parts"] if "text" in b)
+        if name == "other" and case.key == "genshin":
+            assert row["parts"] == []
+            case.texts[name] = ""
+        else:
+            (part,) = row["parts"]
+            assert part["text"]
+            case.texts[name] = part["text"]
     assert "102" in case.texts["first"] and "103" in case.texts["repeat"]
+    assert str(REFUSAL) in case.texts["refused"] and "105" in case.texts["recovered"]
     assert case.texts["first"] != case.texts["repeat"]
     args.source = case.source
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
