@@ -603,6 +603,9 @@ def probes_by_symbol():
             "buildin_plugins.core_command.user_login.send_refresh_ck_msg",
         ],
         "mys_domestic_enrollment_contract": [
+            "utils.database.models.GsUID.get_main_uid",
+            "utils.api.mys.base_request.BaseMysApi.get_stoken",
+            "utils.api.mys.base_request.BaseMysApi.endpoint_request",
             "utils.api.mys.account_request.AccountMysApi.get_stoken_by_login_ticket",
             "utils.api.mys.base_request.BaseMysApi.get_user_fp",
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken",
@@ -663,6 +666,7 @@ PROBE_LIMITS = {
         "Original private intake after a confirmed session exchange and role card. "
         "Compares account writes, image pixels, and reopened reads including queryless session GET. "
         "A separate plugin compares typed and direct session reads with a fixed game parameter. "
+        "Mapped roles distinguish role reads from reads authorized for the session holder. "
         "The refresh probe uses the actor's stored session with separately granted exchanges. "
         "The v2 probe includes direct sessions and ticket results with an alias supplied on intake. "
         "Only an invocation-local proof intent is supported. Standalone proof strings are unavailable. "

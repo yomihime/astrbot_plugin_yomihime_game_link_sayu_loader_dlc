@@ -1,5 +1,21 @@
 # Sayu 插件契约基线
 
+## 按副角色查找已存会话
+
+候选 107 的 DLC SHA-256 为 `9d549761935ae015267ed426404a7fc1bcc9d86f4654ed7f5d5c95951280effa`，配套 [Core #41 的 0a5c108](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/0a5c1081c6d028c79b9ecfcce3db9c30cd9bec6e) 包 SHA-256 为 `6092e5c94e5d02e96e732a9afccc14f60156fc3029846b07023297e82bf1029c`。可整套恢复候选 106 和对应 worker，Core 不变。
+
+原生 `endpoint_request` 调用 `get_stoken(uid, game_name)`，按游戏解析账号名下的主角色。Loader 现在为已登记的 Web 会话 GET 保留这项选择。在请求前后核对唯一会话行、主角色、区服及副角色映射。只把登记的固定参数发给资源服务。之前获得的副角色战绩授权不能用于主角色名下的会话。
+
+原生 GsCore 0.12.2 与隔离 CoreRuntime 的六组定向对照使用同一对冻结包和受控服务。原神及星铁各三组，录入图片 800 × 260 均逐像素一致，重开后 `gs当前状态` 及 `sr当前状态` 全文匹配。
+
+| 场景 | 结果 |
+| --- | --- |
+| [国内多角色](../scripts/mys_domestic_enrollment_contract.py)使用 `--kind ticket --v2 --mode accepted --mapped-role --refresh`，原神另加 `--web` | 原版刷新按绑定角色精确查库，分别返回刷新零个、跳过一个，没有交换。原神另用[同一测试插件](../tests/player_fixture/session_widget.py)调用 `get_widget_resin_data` 和显式指定游戏的 `get_stoken` 加 `_mys_request`。仅有副角色授权时两次均被宿主拒绝，无凭据或资源请求。另行授权会话持有者后，两端依次得到树脂 174/200 和整数 -100，GET 都只有 `game_id=2` |
+| 国内单角色票据录入及刷新 | 原神已有指纹，星铁缺指纹。比对刷新拒绝、重新授权后的成功写回、重开的账号及查询。原神同时复核小组件的默认会话选择 |
+| [海外多角色](../scripts/mys_multi_exchange_contract.py)使用 `--kind session --v2 --mapped-role --refresh --expired-first --check-stored-rejection --check-intake-image` | 复验下节跨区服读取、过期首行、三组错误授权、精确角色刷新、外部拒绝及恢复。请求途中解除映射的两次迟到结果均未交付 |
+
+验证范围为隔离账号接口。未接入真实账号、厂商登录或现场 AstrBot。没有证明所有未带角色参数的低层请求都能回溯最初的绑定，直接提交会话的请求按该会话本身及所属角色核验。
+
 ## 主角色取凭据、副角色查状态
 
 候选 106 的 DLC SHA-256 为 `a8d257c860def4994114299ac465a6858aa485451a91db27a9d0a94d4d9193c0`。配套 Core 为下节的 `0a5c108`。原版 `core添加` 收到同游戏的三条角色记录，最后一条成为主角色，第二条写到 `GsUID.uid_1`。两端都实际检查该索引、账号表的主角色及区服，并用第二条角色绑定发起人的聊天身份。没有改动原生从零开始构建索引的行为。

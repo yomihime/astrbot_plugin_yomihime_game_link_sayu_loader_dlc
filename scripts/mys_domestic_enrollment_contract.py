@@ -148,6 +148,10 @@ def commands(game, kind, values):
     ]
 
 
+def widget_methods(values):
+    return ("typed", "mapped" if "main_role" in values else "direct")
+
+
 def databases(files):
     for path in files:
         if path.suffix not in (".sqlite3", ".db"):
@@ -183,8 +187,10 @@ async def native_handler(libraries, game, kind, values):
         messages = [("status", "A", GAMES[game][0] + "当前状态")]
         if values.get("web"):
             messages += [
-                (kind, "A", "fixturesession" + kind) for kind in ("typed", "direct")
+                (method, "A", "fixturesession" + method) for method in widget_methods(values)
             ]
+        if values.get("mapped_refresh"):
+            messages.append(("mapped_refresh", "A", "core刷新CK"))
     elif values.get("refresh"):
         messages = [("refresh", "A", "core刷新CK")]
         if values.get("refuse_refresh") and values.get("stored_profile"):
@@ -390,9 +396,16 @@ async def native_handler(libraries, game, kind, values):
         if values.get("web"):
             web = [
                 json.loads("".join(p["text"] for p in r["parts"]))
-                for r in result["cases"][1:]
+                for r in result["cases"][1:3]
             ]
             assert web == [web_response(1)["data"], -100]
+        mapped_refresh = None
+        if values.get("mapped_refresh"):
+            case = result["cases"][-1]
+            assert any(h.endswith(".send_refresh_ck_msg") for h in case["executed_handlers"])
+            summary = "".join(p["text"] for p in case["parts"])
+            assert "成功刷新CK0个！跳过1个!" in summary
+            mapped_refresh = sha(summary)
         expected_reads = [["note", "accepted"]] + [["session", "GET"]] * len(web)
         if lazy_fp:
             expected_reads.insert(0, ["device-registration", "accepted"])
@@ -406,6 +419,7 @@ async def native_handler(libraries, game, kind, values):
         return {
             "text": status_text(game, "".join(p["text"] for p in intake["parts"])),
             "web": web,
+            "mapped_refresh": mapped_refresh,
             "http": observations,
         }
     if values.get("refresh"):
@@ -622,6 +636,7 @@ class Domestic:
             self.values.update(
                 first_role=OTHER_ROLE, main_role=SECOND_BINDING_ROLE,
                 main_region=GAMES[args.profile][2],
+                mapped_refresh=args.refresh,
             )
         if args.v2:
             self.values["mid"] = secrets.token_hex(10)
@@ -882,7 +897,7 @@ class Domestic:
             # Session requests contain no role query. Their grant follows
             # the stored session holder, while a role GET names its target.
             role=(self.values.get("main_role", PRIMARY_ROLE)
-                  if self.args.profile == "starrail" else PRIMARY_ROLE),
+                  if self.args.profile == "starrail" or self.web else PRIMARY_ROLE),
             region=GAMES[self.args.profile][2],
         )
         peer.codes[code][1]["exchange_inputs"] = {
@@ -893,6 +908,8 @@ class Domestic:
         }
         if self.seeded:
             peer.codes[code][1]["device_profile"] = self.profile_claim()
+        if self.web and self.args.mapped_role:
+            peer.codes[code][1]["session_sha256"] = sha(self.session_header)
         return code
 
     def profile_claim(self):
@@ -1033,7 +1050,7 @@ class Domestic:
         native_inputs = dict(self.values)
         refresh = None
         refusal = None
-        if self.args.refresh:
+        if self.args.refresh and not self.args.mapped_role:
             from mys_multi_exchange_contract import document_lines
 
             # New issuer authority permits one new exchange. The handler gets
@@ -1163,7 +1180,14 @@ class Domestic:
             await enable(False)
             self.web = True
             await enable(True)
-            for method in ("typed", "direct"):
+            if self.args.mapped_role:
+                before = len(self.peer.receipts)
+                for method in widget_methods(self.values):
+                    assert (await command("fixturesession" + method)).status.value == "error"
+                assert len(self.peer.receipts) == before
+                assert (await command("fixture-revoke")).status.value == "success"
+                await login()
+            for method in widget_methods(self.values):
                 before = len(self.peer.receipts)
                 response = await command("fixturesession" + method)
                 observed = [r[0] for r in self.peer.receipts[before:]]
@@ -1185,6 +1209,13 @@ class Domestic:
             await enable(False)
             self.web = False
             await enable(True)
+        mapped_refresh = None
+        if self.values.get("mapped_refresh"):
+            before = len(self.peer.receipts)
+            response = await command("core刷新CK")
+            assert response.status.value == "success" and len(self.peer.receipts) == before
+            mapped_refresh = sha("\n".join(document_lines(response.document, require_text=True)))
+            self.verify_owner()
         before = len(self.peer.receipts)
         # Exercise authorization with a bound role. Unbound users would exit
         # the native handler at the UID hint, before requesting a credential.
@@ -1213,6 +1244,7 @@ class Domestic:
         if accepted:
             assert original["reopened"]["text"] == note_hash
             assert original["reopened"]["web"] == web
+            assert original["reopened"]["mapped_refresh"] == mapped_refresh
         if refresh:
             assert all(
                 original["refresh"][key] == value for key, value in refresh.items()
@@ -1234,6 +1266,8 @@ class Domestic:
             "mode": self.args.mode,
             "stored_profile": self.args.stored_profile,
             "mapped_role": self.args.mapped_role,
+            "mapped_refresh_skipped_without_exchange": mapped_refresh is not None,
+            "wrong_widget_grant_blocked": self.args.mapped_role and self.args.web,
             "status_after_restart": note_hash,
             "session_methods": web,
             "owner_refresh": refresh,
@@ -1311,6 +1345,8 @@ def main():
         parser.error("interleaving requires an existing fingerprint")
     if args.stored_profile and not args.refresh:
         parser.error("stored profiles require refresh")
+    if args.mapped_role and args.stored_profile:
+        parser.error("stored device refresh needs a directly bound account row")
     if args.web and (args.mode != "accepted" or args.profile != "genshin"):
         parser.error("web session probe requires a confirmed Genshin enrollment")
     if args.refresh and args.mode != "accepted":

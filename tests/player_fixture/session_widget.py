@@ -25,8 +25,17 @@ async def session_typed(bot, ev):
 
 @service.on_fullmatch("fixturesessiondirect", prefix=False, block=True)
 async def session_direct(bot, ev):
+    await send_session(bot, await mys_api.get_stoken(PRIMARY_ROLE))
+
+
+@service.on_fullmatch("fixturesessionmapped", prefix=False, block=True)
+async def session_mapped(bot, ev):
+    await send_session(bot, await mys_api.get_stoken(PRIMARY_ROLE, "gs"))
+
+
+async def send_session(bot, credential):
     header = deepcopy(mys_api._HEADER)
-    header["Cookie"] = await mys_api.get_stoken(PRIMARY_ROLE)
+    header["Cookie"] = credential
     header["DS"] = get_web_ds_token(True)
     header["x-rpc-channel"] = "miyousheluodi"
     value = await mys_api._mys_request(

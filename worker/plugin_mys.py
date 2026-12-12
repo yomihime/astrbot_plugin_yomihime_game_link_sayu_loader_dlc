@@ -418,10 +418,11 @@ class BaseMysApi(DeviceExchangeMethods):
                 from player_sources import digits
 
                 # GsUID chooses the credential, never the target of the grant.
-                # Only the host's signed role channel may carry a mapped read.
+                # Only the host's signed role or session channel may read it.
                 if (
                     game not in ROLE_MODULES or not digits(uid) or not digits(canonical)
-                    or cookie_type != "cookie" or ds_mode != "auto" or not has_player_lease()
+                    or (cookie_type, ds_mode) not in (("cookie", "auto"), ("stoken", "web"))
+                    or not has_player_lease()
                     or self.check_os(canonical, game) != self.check_os(uid, game)
                 ):
                     raise NotImplementedError("mapped role requires a verified same-territory read")
@@ -472,7 +473,7 @@ class BaseMysApi(DeviceExchangeMethods):
                 raise NotImplementedError("unverified session material")
             application["DS"] = _web_proof_intent(True)
             return await self._read_stored_session(
-                url, application, game, application["DS"], params, selected_uid=uid
+                url, application, game, application["DS"], params, selection=(stored, account)
             )
         owner = plugin_bindings._current.get()
         with _lease(owner, game, account):
@@ -622,7 +623,7 @@ class BaseMysApi(DeviceExchangeMethods):
             time_out,
         )
 
-    async def _read_stored_session(self, url, header, game, proof, params, *, selected_uid=None):
+    async def _read_stored_session(self, url, header, game, proof, params, *, selection=None):
         """Session requests still require one exact, enrolled owner role."""
         from player_http import MissingPlayerAuthority, read_account
         from player_sources import resolve_route, role_arguments, WEB_SESSION_ARGUMENTS
@@ -656,12 +657,28 @@ class BaseMysApi(DeviceExchangeMethods):
             if not rows or len(rows) != 1:
                 raise MissingPlayerAuthority()
             row = rows[0]
+            if selection is not None:
+                stored, account = selection
+                # The widget has no role parameter. Authorize the session
+                # holder and revalidate the typed caller's role selection.
+                holder = stored.main_uid or account.uid
+                if row.id != stored.row_id or getattr(row, column) != holder:
+                    raise MissingPlayerAuthority()
+                if stored.main_uid is not None:
+                    current = await stored.current_row(users, account, game)
+                    if (
+                        current is None or current.id != row.id or current.mys_id != row.mys_id
+                        or current.stoken != credential or getattr(current, column) != holder
+                        or getattr(current, territory) != getattr(row, territory)
+                        or getattr(row, territory) != self.get_server_id(holder, game)
+                    ):
+                        raise MissingPlayerAuthority()
             return (row.id, row.mys_id, getattr(row, column), getattr(row, territory),
                     row.device_id, row.fp, row.device_info)
 
         original = await selected()
         _, account_id, role, region, device_id, fp, _ = original
-        if not proof.current() or selected_uid is not None and selected_uid != role:
+        if not proof.current():
             raise MissingPlayerAuthority()
         if not web and (not device_id or not fp or application.get("x-rpc-device_id") != device_id
                         or application.get("x-rpc-device_fp") != fp):
