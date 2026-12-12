@@ -185,6 +185,8 @@ async def native_handler(libraries, game, kind, values):
     accepted = values.get("mode") == "accepted"
     if values.get("reopen"):
         messages = [("status", "A", GAMES[game][0] + "当前状态")]
+        if values.get("clear_before_read"):
+            messages.insert(0, ("profile", "A", "fixtureprofile missing"))
         if values.get("web"):
             messages += [
                 (method, "A", "fixturesession" + method) for method in widget_methods(values)
@@ -228,7 +230,7 @@ async def native_handler(libraries, game, kind, values):
             assert all(lower[k.lower()] == v for k, v in web_headers().items())
             assert "x-rpc-device_id" not in lower and "x-rpc-device_fp" not in lower
             observations.append(["session", "GET"])
-            return web_response(len(observations) - 1)
+            return web_response(observations.count(["session", "GET"]))
         session_read = game == "starrail"
         resource = SESSION_PATH if session_read else note_path(game)
         if path == "https://api-takumi-record.mihoyo.com" + resource:
@@ -387,6 +389,9 @@ async def native_handler(libraries, game, kind, values):
         result = await upstream.child(
             game, "native", Path.cwd(), libraries, stack, lifecycle, True
         )
+    if values.get("reopen") and values.get("clear_before_read"):
+        profile = result["cases"].pop(0)
+        assert [p.get("text") for p in profile["parts"]] == ["profile stored"]
     intake = result["cases"][0 if values.get("reopen") else -1]
     assert "error" not in intake and lifecycle["scheduler_stopped"]
     if "main_role" in values:
@@ -475,7 +480,7 @@ async def native_handler(libraries, game, kind, values):
                             f"account_id={ACCOUNT};cookie_token={values['cookie']}",
                             expected_session,
                             devices[0][1],
-                            None if lazy_fp else devices[0][0],
+                            None if lazy_fp and not values.get("clear_before_read") else devices[0][0],
                             NOTE_PROFILE if values.get("stored_profile") else None,
                             ACCOUNT,
                         ),
@@ -649,7 +654,8 @@ class Domestic:
         self.web_calls = 0
         self.values["web"] = args.web
         self.values["stored_profile"] = args.stored_profile
-        if args.stored_profile == "missing" and args.profile == "starrail":
+        self.values["clear_before_read"] = args.clear_before_read
+        if args.clear_before_read or (args.stored_profile == "missing" and args.profile == "starrail"):
             # The original refresh updates by the default role column. A
             # secondary-only account first persists its fingerprint on use.
             self.values["read_fp"] = secrets.token_hex(7)[:13]
@@ -817,8 +823,9 @@ class Domestic:
 
         issuer.receipt_mutator = sign_session
 
-        async def change_profile_before_save_returns():
-            if self.seeded and self.calls[-1] == "device_save":
+        async def change_profile_before_response():
+            stage = "device_initialize" if self.args.change_during_initialize else "device_save"
+            if self.seeded and self.calls[-1] == stage:
                 # An independent writer changes the isolated test account while
                 # the worker is waiting for a confirmed external save.
                 assert not self.interleaved
@@ -831,8 +838,8 @@ class Domestic:
                         assert changed.rowcount == 1
                 self.interleaved = True
 
-        if self.args.change_profile:
-            issuer.before_response = change_profile_before_save_returns
+        if self.args.change_profile or self.args.change_during_initialize:
+            issuer.before_response = change_profile_before_response
 
         def material(target):
             if target["path"] in (SESSION_PATH, WEB_PATH):
@@ -963,7 +970,7 @@ class Domestic:
         )
         return db_path, who, adapter
 
-    def verify_owner(self, *, pending=False, previous=None):
+    def verify_owner(self, *, pending=False, previous=None, absent_fp=False):
         db, who, adapter = self.owner_db()
         device_id, cookie = previous or (self.metadata["device_id"], self.serialized)
         role = "uid" if self.args.profile == "genshin" else "sr_uid"
@@ -975,7 +982,7 @@ class Domestic:
                     adapter,
                     self.values.get("main_role", PRIMARY_ROLE),
                     ACCOUNT,
-                    None if pending and self.args.stored_profile == "missing" else self.current_fp,
+                    None if absent_fp or (pending and self.args.stored_profile == "missing") else self.current_fp,
                     device_id,
                     cookie,
                     self.session_header,
@@ -987,6 +994,20 @@ class Domestic:
             check_role_index([db], self.args.profile, self.values)
 
     async def check_restart(self, command, enable, login, binding, digest):
+        async def set_profile(value):
+            from mys_multi_exchange_contract import document_lines
+
+            await enable(False)
+            self.seeding = True
+            await enable(True)
+            result = await command("fixtureprofile " + value)
+            assert result.status.value == "success"
+            assert document_lines(result.document, require_text=True) == ["profile stored"]
+            await enable(False)
+            self.seeding = False
+            self.seeded = True
+            await enable(True)
+
         snapshots = []
         steps = []
         for label, _, text in commands(self.args.profile, self.args.kind, self.values):
@@ -1057,16 +1078,7 @@ class Domestic:
             # no token input and must resolve the session from the owner DB.
             assert (await command("fixture-revoke")).status.value == "success"
             if self.args.stored_profile:
-                await enable(False)
-                self.seeding = True
-                await enable(True)
-                result = await command("fixtureprofile " + self.args.stored_profile)
-                assert result.status.value == "success"
-                assert document_lines(result.document, require_text=True) == ["profile stored"]
-                await enable(False)
-                self.seeding = False
-                self.seeded = True
-                await enable(True)
+                await set_profile(self.args.stored_profile)
                 self.verify_owner(pending=True)
             self.refreshing = True
             self.refuse_refresh = True
@@ -1127,14 +1139,18 @@ class Domestic:
             summary = "\n".join(document_lines(reply.document, require_text=True))
             assert "成功刷新CK1个" in summary
             assert [[r[0], r[1]] for r in self.peer.receipts[before:]] == wire
-            self.verify_owner(pending="read_fp" in self.values)
+            pending = "read_fp" in self.values and not self.args.clear_before_read
+            self.verify_owner(pending=pending)
             await enable(False)
             await enable(True)
-            self.verify_owner(pending="read_fp" in self.values)
+            self.verify_owner(pending=pending)
             refresh = dict(
                 text=sha(summary),
                 tables=[counts((self.profile / "orm").glob("*.sqlite3"))],
             )
+        if self.args.clear_before_read:
+            await set_profile("missing")
+            self.verify_owner(pending=True)
         before = len(self.peer.receipts)
         query = GAMES[self.args.profile][0] + "当前状态"
         if accepted and self.args.profile == "starrail":
@@ -1151,6 +1167,25 @@ class Domestic:
             self.wrong_session = False
             before = len(self.peer.receipts)
         note = await command(query)
+        if self.args.clear_before_read:
+            expected.append("device_initialize")
+            assert self.calls == expected
+            if self.args.change_during_initialize:
+                assert self.interleaved and note.status.value == "error"
+                assert len(self.peer.receipts) == before
+                await enable(False)
+                await enable(True)
+                self.verify_owner(absent_fp=True)
+                return dict(
+                    package=digest, worker=binding[2], upstream=binding[4],
+                    stale_initialization_rejected=True, resource_reads=0,
+                    new_profile_preserved_after_restart=True, exchange=self.calls,
+                    native_comparison=False,
+                )
+            self.verify_owner()
+            await enable(False)
+            await enable(True)
+            self.verify_owner()
         calls = [r[0] for r in self.peer.receipts[before:]]
         resource = (
             SESSION_PATH
@@ -1265,6 +1300,7 @@ class Domestic:
             "kind": self.args.kind,
             "mode": self.args.mode,
             "stored_profile": self.args.stored_profile,
+            "clear_before_read": self.args.clear_before_read,
             "mapped_role": self.args.mapped_role,
             "mapped_refresh_skipped_without_exchange": mapped_refresh is not None,
             "wrong_widget_grant_blocked": self.args.mapped_role and self.args.web,
@@ -1340,7 +1376,15 @@ def main():
                         help="Set owner profile before refresh, with a stored or absent fingerprint.")
     parser.add_argument("--change-profile", action="store_true",
                         help="Loader only. Change the test row while a save is in flight.")
+    parser.add_argument("--clear-before-read", action="store_true",
+                        help="Clear the refreshed profile fingerprint before the first record read.")
+    parser.add_argument("--change-during-initialize", action="store_true",
+                        help="Loader only. Replace the profile before the initialization reply.")
     args = parser.parse_args()
+    if args.clear_before_read and (args.profile != "genshin" or args.stored_profile != "missing"):
+        parser.error("clearing before a role read requires Genshin and a missing initial fingerprint")
+    if args.change_during_initialize and not args.clear_before_read:
+        parser.error("initialization race requires --clear-before-read")
     if args.change_profile and args.stored_profile != "existing":
         parser.error("interleaving requires an existing fingerprint")
     if args.stored_profile and not args.refresh:

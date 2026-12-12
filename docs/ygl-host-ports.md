@@ -70,7 +70,7 @@ Loader 在发行方返回后，进入私有写事务重新查询本人会话及�
 
 GsCore 0.12.2 的 `BaseMysApi.get_user_fp` 在角色行的 `fp` 为 SQL NULL 时向外部服务申请值并写回。配套 Core 的玩家读取接口可核对既有应用资料与设备字段，其输出契约没有独立签发后的设备字段。候选 79 在该分支发出明确错误。[原生读取器](https://github.com/Genshin-bots/gsuid_core/blob/96cd7353be3100ff982bccc33e554961837c778e/gsuid_core/utils/api/mys/base_request.py#L149) · [Core 应用资料](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/2440344c1ae02ce1c07c0c79479fd4c199e24cf2/services/player_delivery.py)
 
-如需支持独立签发，建议沿用现有玩家会话和发行方授权，让受控服务返回指定设备字段及对应账号。Loader 收到结果后需在写事务内复核所属用户、适配器、角色与原记录，确保换绑期间的结果不会覆盖新记录。此项设计尚待 Core 独立实现与双端验收。
+后续 [Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 增加了已存设备的单独初始化授权。候选 109 在补全国内角色请求头前先核对来源和参数，使用现有会话、设备、资料与角色派生的请求摘要。只有签发结果对应原设备且私有账号行没有变化才写回。发起资源请求前再次核对角色映射、会话和设备。这个授权限于已有设备资料的账号，不包含首次录入前的独立设备签发或替换会话。
 
 ### 匿名来源的 HTTP 错误正文
 

@@ -787,6 +787,29 @@ class BaseMysApi(DeviceExchangeMethods):
             ):
                 raise Unsupported("unsupported domestic application profile")
             if "x-rpc-device_id" not in application or "x-rpc-device_fp" not in application:
+                if row.fp is None:
+                    from player_http import read_target
+                    from plugin_account_intake import initialize_user_fingerprint
+
+                    # Like the native low-level request, initialize only when
+                    # filling device headers. Validate the read before consuming
+                    # a separate, profile-bound issuer grant.
+                    read_target(url, params, row.mys_id, account.cookie)
+                    if stored.selection is not None or not authorized():
+                        raise Unsupported("device initialization requires the selected owner")
+                    async with asyncio.timeout(5):
+                        fingerprint = await initialize_user_fingerprint(
+                            users, row, credential_uid, game
+                        )
+                    current = await stored.current_row(users, account, game)
+                    if (
+                        not authorized() or not matches(current)
+                        or current.fp != fingerprint
+                        or any(getattr(current, key) != getattr(row, key)
+                               for key in ("mys_id", "stoken", "device_id", "device_info"))
+                    ):
+                        raise Unsupported("role or device changed during initialization")
+                    row = current
                 application["x-rpc-device_id"] = row.device_id
                 application["x-rpc-device_fp"] = row.fp
             if row.device_info is not None:

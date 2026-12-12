@@ -68,9 +68,10 @@ def player_scope(module, nonce, write, actor, adapter):
         _current.reset(token)
 
 
-async def read_account(url, query, account_id, cookie, *, application_sha256=None):
+def read_target(url, query, account_id, cookie):
+    """Validate the exact source and arguments before any dependent issuer operation."""
     from plugin_account_intake import require_account_owner
-    from player_sources import APPLICATION_READS, REQUIRED_APPLICATION_READS, role_parameters
+    from player_sources import role_parameters
 
     lease = _current.get()
     if (
@@ -110,6 +111,14 @@ async def read_account(url, query, account_id, cookie, *, application_sha256=Non
             raise MissingPlayerAuthority() from None
     if not matches(module, source, account_id, role, region):
         raise MissingPlayerAuthority()
+    return lease, source, role, region, fields
+
+
+async def read_account(url, query, account_id, cookie, *, application_sha256=None):
+    from player_sources import APPLICATION_READS, REQUIRED_APPLICATION_READS
+
+    lease, source, role, region, fields = read_target(url, query, account_id, cookie)
+    module = lease.module
     if (module, source) in REQUIRED_APPLICATION_READS and application_sha256 is None:
         raise MissingPlayerAuthority()
     if application_sha256 is not None:

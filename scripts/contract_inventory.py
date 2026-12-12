@@ -609,6 +609,7 @@ def probes_by_symbol():
         ],
         "mys_domestic_enrollment_contract": [
             "utils.database.models.GsUID.get_main_uid",
+            "utils.api.mys.request.MysApi.get_daily_data",
             "utils.api.mys.base_request.BaseMysApi.get_stoken",
             "utils.api.mys.base_request.BaseMysApi.endpoint_request",
             "utils.api.mys.account_request.AccountMysApi.get_stoken_by_login_ticket",
@@ -675,7 +676,8 @@ PROBE_LIMITS = {
         "The refresh probe uses the actor's stored session with separately granted exchanges. "
         "The v2 probe includes direct sessions and ticket results with an alias supplied on intake. "
         "Only an invocation-local proof intent is supported. Standalone proof strings are unavailable. "
-        "Stored profiles cover retained or absent fingerprints, including initialization on first use. "
+        "Stored profiles cover retained or absent fingerprints, including initialization on "
+        "a first session or role read and rejection of an in-flight profile replacement. "
         "Pre-cookie device setup and real device login are outside this probe."
     ),
     "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
