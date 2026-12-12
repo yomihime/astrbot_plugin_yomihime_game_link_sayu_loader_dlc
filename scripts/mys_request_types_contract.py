@@ -35,6 +35,23 @@ def declared_imports(reference):
     return imports
 
 
+async def plugin_local_record():
+    from gsuid_core.utils.api.mys.request import MysApi, PLAYER_ABYSS_INFO, PLAYER_INFO
+
+    calls = []
+
+    class LocalRecord(MysApi):
+        async def simple_mys_req(self, endpoint, uid, *args, cookie=None, game_name=None):
+            assert endpoint is PLAYER_INFO or endpoint is PLAYER_ABYSS_INFO
+            calls.append([uid, list(args), cookie, game_name])
+            return {"data": len(calls)}
+
+    plugin = LocalRecord()
+    assert await plugin.get_info(UID) == 1
+    assert await plugin.get_spiral_abyss_info(UID, "2") == 2
+    return calls
+
+
 async def plugin_query(capture):
     from gsuid_core.utils.api.mys.account_request import CookieTokenInfo
     from gsuid_core.utils.api.mys.base_request import ApiEndpoint, GsUID, GsUser
@@ -94,6 +111,7 @@ async def child(mode, reference, worker):
             with management_scope(writable=True):
                 async with runtime.orm.startup():
                     await runtime.orm.migrate()
+            local_calls = await plugin_local_record()
             stack.enter_context(binding_scope("reader", "adapter", True, writable=True, account_records=True))
             account = Account(UID, COOKIE, lambda *args: {"DS": "fixture"}, device_id=DEVICE, fp=FP)
             stack.enter_context(account_scope("gs", account))
@@ -106,7 +124,9 @@ async def child(mode, reference, worker):
                 module = import_module(PREFIX + name)
                 for alias, (source, original) in names.items():
                     assert getattr(module, alias) is getattr(import_module(PREFIX + source), original), (name, alias)
-            return {"imports": imports, **await plugin_query(capture)}
+            if mode == "native":
+                local_calls = await plugin_local_record()
+            return {"imports": imports, "local_record": local_calls, **await plugin_query(capture)}
         finally:
             if mode == "native":
                 await db.engine.dispose()

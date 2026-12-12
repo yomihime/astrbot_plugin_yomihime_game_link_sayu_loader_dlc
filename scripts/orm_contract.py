@@ -667,6 +667,24 @@ async def independent_preferences(orm):
         }
 
 
+async def profile_directory():
+    from gsuid_core.utils.database.models import CoreGroup, CoreTag
+
+    inserted = [await CoreGroup.insert_group("adapter", key) for key in ("first", "first", "second", "1")]
+    await CoreGroup.full_insert_data(bot_id="adapter", group_id="first", group_name="renamed")
+    before = await CoreGroup.get_distinct_group_count()
+    cleaned = await CoreGroup.clean_repeat_group()
+    groups = sorted(await CoreGroup.get_all_group_list())
+    tag = await CoreTag.insert_tag("GROUP", "first")
+    rows = await CoreTag.select_rows(tag_type="GROUP", tag_id="first")
+    try:
+        deletion = await CoreTag.delete_tag("GROUP", "first", rows[0].tag_name)
+    except AttributeError:
+        # The pinned implementation passes the unknown column 'uid' to delete_row.
+        deletion = "AttributeError"
+    return [inserted, before, cleaned, groups, tag, [r.tag_name for r in rows], deletion]
+
+
 async def child(kind, source, worker):
     sys.addaudithook(offline)
     work = Path.cwd()
@@ -682,6 +700,7 @@ async def child(kind, source, worker):
         await startup.trans_adapter()
         await models._waves_auto_migrate()
         return {
+            "directory": await profile_directory(),
             "observations": await business(models, base),
             "preferences": await presentation(models),
             "numeric_uids": await bind_lifecycle(models.WavesBind),
@@ -712,12 +731,18 @@ async def child(kind, source, worker):
             first = await orm.migrate()
             await models._waves_auto_migrate()
             if kind == "loader":
+                directory = await profile_directory()
                 assert (
                     await models.WavesBind.insert_waves_uid(
                         "startup-seed", "adapter", "9393"
                     )
                     == 0
                 )
+            elif kind == "reload":
+                from gsuid_core.utils.database.models import CoreGroup, CoreTag
+
+                assert sorted(await CoreGroup.get_all_group_list()) == ["first", "second"]
+                assert len(await CoreTag.select_rows(tag_type="GROUP", tag_id="first")) == 1
     from gsuid_core.utils.database import base_models as base
 
     def actor(
@@ -810,6 +835,15 @@ async def child(kind, source, worker):
             "migration": first,
         }
     with actor(writable=True):
+        from gsuid_core.utils.database.models import CoreGroup, CoreTag
+
+        for operation in (CoreGroup.get_all_group(), CoreTag.insert_tag("DIRECT", "actor")):
+            try:
+                await operation
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("owner accessed the profile directory")
         assert await models.WavesBind.get_binds_by_uid("9393") == []
         observed = await business(models, base)
 
@@ -1020,6 +1054,7 @@ async def child(kind, source, worker):
     with actor():
         assert await models.WavesBind.get_uid_by_game("actor", "adapter") == "1205"
     return {
+        "directory": directory,
         "observations": observed,
         "preferences": preferences,
         "numeric_uids": numeric_uids,
@@ -1109,7 +1144,7 @@ def main():
     if not args.child:
         if any(
             report["native"][k] != report["loader"][k]
-            for k in ("observations", "preferences", "numeric_uids", "legacy_uid_selection", "account_rows")
+            for k in ("directory", "observations", "preferences", "numeric_uids", "legacy_uid_selection", "account_rows")
         ):
             raise SystemExit("native/loader model results differ")
         if (

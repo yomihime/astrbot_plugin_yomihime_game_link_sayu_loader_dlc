@@ -939,10 +939,10 @@ class MysApi(AccountMysApi):
     async def _cached_record(self, name, uid, ck, params=None):
         account = _account(uid, "gs")
         args = () if params is None else (params,)
-        if account is None and _owner_models() is not None:
-            return await self._record(name, uid, *args, cookie=ck)
         if not account or (ck is not None and ck != account.cookie):
-            return -51
+            # Only this lease may use its cached result. Dispatch cache misses
+            # through the plugin override; endpoint_request checks transport access.
+            return await self._record(name, uid, *args, cookie=ck)
         cache = _current_account.get().cache
         key = (name, ck is not None, tuple((params or {}).items()))
         cached = cache.get(key)

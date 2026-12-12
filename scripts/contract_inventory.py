@@ -193,6 +193,13 @@ def probes_by_symbol():
             "utils.database.base_models.User.mark_invalid",
         ],
         "orm_contract": [
+            "utils.database.models.CoreGroup.insert_group",
+            "utils.database.models.CoreGroup.clean_repeat_group",
+            "utils.database.models.CoreGroup.get_all_group",
+            "utils.database.models.CoreGroup.get_all_group_list",
+            "utils.database.models.CoreGroup.get_distinct_group_count",
+            "utils.database.models.CoreTag.insert_tag",
+            "utils.database.models.CoreTag.delete_tag",
             "utils.database.base_models.Bind",
             "utils.database.base_models.Bind.get_uid_list_by_game",
             "utils.database.base_models.Bind.switch_uid_by_game",

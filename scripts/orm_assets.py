@@ -96,9 +96,9 @@ def verified_orm_models(reference=None):
     declarations = [
         ast.get_source_segment(accounts, cls)
         for cls in ast.parse(accounts).body
-        if isinstance(cls, ast.ClassDef) and cls.name in ("GsUser", "GsUID", "GsCache", "GsPush")
+        if isinstance(cls, ast.ClassDef) and cls.name in ("GsUser", "GsUID", "GsCache", "GsPush", "CoreTag", "CoreGroup")
     ]
-    if len(declarations) != 4:
+    if len(declarations) != 6:
         raise ValueError("missing native account declarations")
     # Reuse the native field definitions, without mapping another SQL table.
     binding = next(
@@ -122,9 +122,13 @@ def verified_orm_models(reference=None):
     )
     account_models = (
         '"""Pinned gsuid_core account declarations. GPL-3.0, see licenses/gsuid_core-COPYING.txt."""\n'
-        "from typing import Optional\nfrom sqlmodel import SQLModel, Field, select, update, or_\n"
+        "from typing import List, Optional, Sequence, Type\n"
+        "from sqlmodel import SQLModel, Field, col, delete, select, update, or_\n"
+        "from sqlalchemy import Index, UniqueConstraint, distinct, func\n"
         "from sqlalchemy.ext.asyncio import AsyncSession\n"
-        "from plugin_orm import with_session\nfrom plugin_orm_models import BaseIDModel, Cache, Push, User\n\n"
+        "from gsuid_core.i18n import t\nfrom gsuid_core.logger import logger\n"
+        "from plugin_orm import with_read_session, with_session\n"
+        "from plugin_orm_models import BaseBotIDModel, BaseIDModel, Cache, Push, User\n\n"
         + bind_fields
         + "\n\n"
         + "\n\n".join(declarations)

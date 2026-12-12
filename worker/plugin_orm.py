@@ -481,6 +481,8 @@ class PluginORM:
             return Access(
                 self, self.path("schema.sqlite3"), not read_only, True, grant, task
             )
+        if model is not None and getattr(model, "__tablename__", "").casefold() in {"coregroup", "coretag"}:
+            raise Unsupported("profile directory requires plugin lifecycle permissions")
         borrowed = owner.task is not task
         touch = None
         derived = None
@@ -744,7 +746,9 @@ class PluginORM:
                     access.preference, action, first, second, database, trigger
                 )
             if action in _DML or action == sqlite3.SQLITE_READ:
-                if access.cache_operation:
+                if not access.startup and (first or "").casefold() in {"coregroup", "coretag"}:
+                    allowed = False
+                elif access.cache_operation:
                     allowed = maintenance_permits(access, action, first, second, database, trigger)
                 elif access.derived is not None:
                     allowed = access.derived.permits(action, first, second, database, trigger)
@@ -905,7 +909,9 @@ class PluginORM:
         bind = sys.modules["gsuid_core.utils.database.base_models"].Bind
         user = sys.modules["gsuid_core.utils.database.base_models"].User
         cache = sys.modules["gsuid_core.utils.database.base_models"].Cache
-        tables = {models.Subscribe.__table__, models.CoreUser.__table__, models.GsPush.__table__}
+        tables = {model.__table__ for model in (
+            models.Subscribe, models.CoreUser, models.GsPush, models.CoreGroup, models.CoreTag
+        )}
         todo = list(SQLModel.__subclasses__())
         seen = set()
         mapped_names = set()
@@ -1086,7 +1092,7 @@ class PluginORM:
 def install_orm(package, data_root, plugin):
     global _runtime
     import plugin_orm_models as native
-    from plugin_account_models import GsCache, GsPush, GsUser, GsUID
+    from plugin_account_models import CoreGroup, CoreTag, GsCache, GsPush, GsUser, GsUID
     from plugin_account_cookie import get_random_cookie
     from plugin_core_user import CoreUser
 
@@ -1154,7 +1160,7 @@ def install_orm(package, data_root, plugin):
     base.get_simple_schema_info = reflect_schema(native.get_simple_schema_info)
     package("gsuid_core.utils.database.startup").exec_list = _runtime.migrations
     models = sys.modules["gsuid_core.utils.database.models"]
-    for model in (GsUser, GsUID, GsCache, GsPush):
+    for model in (GsUser, GsUID, GsCache, GsPush, CoreGroup, CoreTag):
         model.__module__ = models.__name__
         setattr(models, model.__name__, model)
     GsUser.get_random_cookie = classmethod(get_random_cookie)
