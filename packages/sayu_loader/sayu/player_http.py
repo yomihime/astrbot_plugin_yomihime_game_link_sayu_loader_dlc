@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 import time
 from email.message import Message
 import re
@@ -13,6 +14,8 @@ from .player_sources import (
     SOURCES,
     matches,
     role_arguments,
+    role_body,
+    ROLE_JSON,
     FORM_HOST,
     FORM_PATH,
     FORM_SOURCE,
@@ -135,6 +138,7 @@ class PlayerReads:
 
     async def reply(self, frame):
         query = ()
+        body = None
         session = "role_session" in frame
         record = "owner_form" in frame
         form = "player_form" in frame or session or record
@@ -158,6 +162,8 @@ class PlayerReads:
             keys.update((operation, "account_id", "role_id", "region"))
             if "arguments" in frame:
                 keys.add("arguments")
+            if "role_json" in frame:
+                keys.add("role_json")
             if "application_sha256" in frame:
                 keys.add("application_sha256")
         if set(frame) != keys:
@@ -215,7 +221,12 @@ class PlayerReads:
             if not matches(self.module, source, account, role, region):
                 raise ValueError("unapproved player read")
             host, path, territory, kind = ROUTES[self.module, source]
-            if kind == "role":
+            if source in ROLE_JSON:
+                fields = role_body(source, frame.get("role_json"))
+                body = json.dumps(fields, separators=(",", ":")).encode("ascii")
+            elif "role_json" in frame:
+                raise ValueError("unexpected player JSON")
+            elif kind == "role":
                 query = role_arguments(source, frame.get("arguments", {}))
             if "arguments" in frame and not query:
                 raise ValueError("unexpected player query")
@@ -251,7 +262,10 @@ class PlayerReads:
             self.pending_sessions.add(target)
         try:
             pending = fetch(
-                ygl.HttpRequest(source_id, path, "POST" if form else "GET", query=query),
+                ygl.HttpRequest(
+                    source_id, path, "POST" if form or body is not None else "GET",
+                    query=query, body=body,
+                ),
                 expected=expectation(credential_sha256=digest, **compare),
             )
         except TypeError:
@@ -301,8 +315,6 @@ class PlayerReads:
         if session:
             # A later explicit call may renew again after a complete reply.
             # Malformed bodies may cause the native client to retry decoding.
-            import json
-
             try:
                 envelope = json.loads(response.body.decode("utf8"))
             except (ValueError, RecursionError):

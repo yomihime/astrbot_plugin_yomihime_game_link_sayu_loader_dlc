@@ -1,5 +1,11 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 受限的角色 JSON 读取
+
+角色详情需要在 JSON 正文传递有序 ID 列表，角色列表、日历、成就的正文只需要角色和区服。原有的表单 POST 与角色 GET 都无法表达这些条件。[Core 草稿 #41 的 4c410bf](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/4c410bf681c440b0afaceb31c4687c0e1d84aab6) 增加了 `PlayerRoleBody`，复用 SDK 的 `HttpRequest.body`。策略绑定方法、路径、字段名和数量上限。宿主拒绝重复键、未声明字段和身份覆盖，从授权身份补入角色与区服，把完整 JSON 交给签发方确认后再发出请求。DLC 限制角色列表参数为至多 128 个数字 ID。
+
+候选 87 在本机对照了四个 POST 和下节日期 GET 的正向与拒绝路径。实际部署仍需配置对应来源和可信签发方。未声明的 JSON 结构、任意 POST 和带请求体的 GET 均未开放。
+
 ### 角色战绩的附加查询参数
 
 候选 83 对照中，幻想真境剧诗 GET 携带角色、区服、`need_detail` 和可选的 `active`，旅行者札记 GET 另带年、月、日。现有玩家读取端口根据宿主已核实的角色和区服生成查询串。仅登记新的资源路径无法传递这些附加参数。[受控请求对照](../scripts/mys_request_types_contract.py) · [Core 的参数生成](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/2440344c1ae02ce1c07c0c79479fd4c199e24cf2/services/player_delivery.py#L171)

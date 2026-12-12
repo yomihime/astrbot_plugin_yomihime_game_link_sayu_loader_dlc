@@ -353,6 +353,12 @@ def probes_by_symbol():
         ],
         "shutdown_event_contract": ["shutdown.shutdown_event", "app_life.lifespan"],
         "sign_contract": ["utils.sign.sign.sign_in"],
+        "player_json_contract": [
+            "utils.api.mys.request.MysApi." + name for name in (
+                "get_character_detail", "get_character_list", "get_calendar_data",
+                "get_achievement_info", "get_season_post_data",
+            )
+        ],
         "genshin_role_records_contract": [
             "utils.api.mys.request.MysApi.get_info",
             "utils.api.mys.request.MysApi.get_gcg_info",
@@ -600,6 +606,7 @@ PROBE_LIMITS = {
     "upstream_account": "Original chat callback on synthetic inputs and isolated storage. External session issuance and signed game reads remain unavailable on the Loader.",
     "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
     "mys_models": "Compared pinned model definitions and public endpoint values and regions. A declaration does not authorize network access.",
+    "player_json": "The same plugin used a synthetic overseas owner on GsCore SQLite and through a packaged Core grant. Compared four role JSON reads and a dated GET. Other users and revoked grants made no resource calls on Loader. No live issuer or domestic account.",
     "mys_request_types": "Checked identity of the public request-module imports against their canonical types and endpoints. A plugin used the mapped account classes and request alias in a controlled private game-record GET.",
     "hakush": "Compared all 25 TypedDict models and four public readers in each sealed profile against GsCore. Checked method, URL, user agent, dictionary and non-dictionary results, and malformed JSON. Host detail requests are limited to IDs in the pinned public catalog. Live provider availability and arbitrary private requests remain unverified.",
     "subscribe": "Compared role-scoped records. End-to-end scheduled external delivery requires a target grant.",

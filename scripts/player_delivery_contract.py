@@ -265,6 +265,11 @@ async def check(args, root, scenario=None):
     if hasattr(scenario, "player_policy"):
         policy = scenario.player_policy(owner)
     else:
+        policy_options = {}
+        if getattr(scenario, "role_json", None) is not None:
+            from ygl_test_subject.services.player_source import PlayerRoleBody
+
+            policy_options["role_body"] = PlayerRoleBody(next(iter(scenario.role_json), None))
         policy = PlayerReadPolicy(
             owner,
             args.source,
@@ -277,6 +282,7 @@ async def check(args, root, scenario=None):
                 card_path, cookie_names=("account_id", "cookie_token"), proof_header="DS",
                 **(scenario.delivery_options() if hasattr(scenario, "delivery_options") else {}),
             ),
+            **policy_options,
         )
     cookie = f"account_id={ACCOUNT};cookie_token={COOKIE}"
     native = json.loads(args.native.read_bytes())
@@ -320,6 +326,8 @@ async def check(args, root, scenario=None):
             if path == card_path
             else {"role_id": UID, "server": region, **dict(getattr(scenario, "role_arguments", ()))}
         )
+        if path == role_path and getattr(scenario, "role_json", None) is not None:
+            expected = {}
         assert path in (card_path, role_path) and query == expected
         if "body" in enrollment_reply:
             assert path == card_path

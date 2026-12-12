@@ -692,6 +692,21 @@ class BaseMysApi:
 
         if not credential or not authorized():
             return -51
+        if method == "POST" and stored is not None:
+            from player_http import has_player_lease
+            from player_sources import ROLE_JSON, resolve_route
+
+            route = resolve_route("sayugs", url) if game == "gs" else None
+            if (
+                route is None or route[0] not in ROLE_JSON or not has_player_lease()
+                or stored.field != "cookie" or header or params or type(data) is not dict
+                or ds_mode != "auto" or ds_q not in (None, "")
+                or (ds_body is not None and json.dumps(ds_body, sort_keys=True) != json.dumps(data, sort_keys=True))
+            ):
+                raise NotImplementedError("unsupported role JSON request")
+            return await self._read_stored_role(
+                account, game, url, data, header, stored, authorized
+            )
         if method != "GET" or data or url not in READ_ROUTES:
             raise NotImplementedError("unsupported account record endpoint")
         if url in SIGNED_RECORD_URLS and ds_mode == "none":

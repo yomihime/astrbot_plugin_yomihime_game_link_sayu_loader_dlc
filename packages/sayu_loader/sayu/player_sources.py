@@ -42,8 +42,36 @@ OVERSEAS_ENROLLED_RECORDS = {
         "sayu_gs_app_combat_os": "/game_record/app/genshin/api/role_combat",
         "sayu_gs_abyss_os": "/game_record/genshin/api/spiralAbyss",
         "sayu_gs_season_os": "/game_record/genshin/wapi/query_tool",
+        "sayu_gs_char_detail_os": "/game_record/genshin/api/character/detail",
+        "sayu_gs_char_list_os": "/game_record/genshin/api/character/list",
+        "sayu_gs_calendar_os": "/game_record/genshin/api/act_calendar",
+        "sayu_gs_achievement_os": "/game_record/genshin/api/achievement",
     }
 }
+ROLE_JSON = {
+    "sayu_gs_char_detail_os": "character_ids",
+    "sayu_gs_char_list_os": None,
+    "sayu_gs_calendar_os": None,
+    "sayu_gs_achievement_os": None,
+}
+
+
+def role_body(resource, fields):
+    """Return only the input fields permitted alongside the issuer's role."""
+    key = ROLE_JSON[resource]
+    if type(fields) is not dict or set(fields) != ({key} if key else set()):
+        raise ValueError("unexpected player JSON fields")
+    if key is None:
+        return {}
+    ids = fields[key]
+    if type(ids) is not list or len(ids) > 128 or not all(
+        (type(value) is int and 0 <= value <= 2**53 - 1) or digits(value)
+        for value in ids
+    ):
+        raise ValueError("invalid role identifier list")
+    return {key: list(ids)}
+
+
 for module, resources in ROLE_RESOURCES.items():
     for territory, host in HOSTS.items():
         prefix = "/game_record/app/" if territory == "cn" else "/game_record/"

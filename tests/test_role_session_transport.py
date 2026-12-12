@@ -36,8 +36,8 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         loader = adapter(None)
         self.sdk = loader.ygl
         loader.ygl.PlayerReadExpectation = SimpleNamespace
-        loader.ygl.HttpRequest = lambda source, path, method, query=(): SimpleNamespace(
-            source_id=source, path=path, method=method, query=query
+        loader.ygl.HttpRequest = lambda source, path, method, query=(), body=None: SimpleNamespace(
+            source_id=source, path=path, method=method, query=query, body=body
         )
         self.fetch = AsyncMock()
         self.nonce = secrets.token_hex(16)
@@ -209,6 +209,40 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
                 await self.reader.reply({**frame, "seq": self.reader.sequence + 1, **override})
         self.assertEqual(exchange.await_count, calls)
         scalar.assert_not_awaited()
+
+    async def test_role_json_post_only_carries_the_declared_identifier_list(self):
+        self.reader.module = "sayugs"
+        frame = {
+            "player_get": "sayu_gs_char_detail_os",
+            "role_id": self.frame["role_id"],
+            "account_id": "1",
+            "region": "os_usa",
+            "invocation": self.nonce,
+            "seq": 1,
+            "credential_sha256": self.frame["credential_sha256"],
+        }
+        ids = {"character_ids": [3, "007", 3]}
+        for extra in (
+            {}, {"role_json": {}}, {"role_json": {**ids, "role_id": "2"}},
+            {"role_json": {"character_ids": [True]}},
+            {"role_json": {"character_ids": [1] * 129}},
+            {"role_json": ids, "arguments": {"page": "1"}},
+            {"role_json": ids, "player_get": "sayu_gs_index_os"},
+        ):
+            with self.assertRaises(ValueError):
+                await self.reader.reply({**frame, **extra})
+        self.fetch.assert_not_called()
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200, headers={"Content-Type": "application/json"},
+            final_url="https://bbs-api-os.hoyolab.com/game_record/genshin/api/character/detail",
+            body=b"{}",
+        )
+        result = await self.reader.reply({**frame, "role_json": ids})
+        self.assertIn("body", result)
+        request = self.fetch.await_args.args[0]
+        self.assertEqual((request.method, request.query), ("POST", ()))
+        self.assertEqual(request.body, b'{"character_ids":[3,"007",3]}')
+        self.assertEqual(self.fetch.await_args.kwargs["expected"].role_id, frame["role_id"])
 
     async def test_role_query_validates_dates_and_rejects_identity_injection(self):
         self.reader.module = "sayugs"

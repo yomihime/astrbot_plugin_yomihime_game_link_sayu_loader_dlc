@@ -1,5 +1,21 @@
 # Sayu 插件契约基线
 
+## 已存会话的角色 JSON 查询和日期参数
+
+候选 87 的 DLC SHA-256 为 `91aa482e0425914a28694a48871da52305babce25bc3b2d04f5270d6b6286dc3`，配套 [Core #41 的 4c410bf](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/4c410bf681c440b0afaceb31c4687c0e1d84aab6) 包 SHA-256 为 `9a806a1fab79ab0116339e2d159d4305c139766d7257a4ff1f1d93078f5ca051`。Core 已包含主线 `2d64486`。回退使用下节的候选 85、对应 worker 和 Core `ab0a626`。两种读取策略的授权范围不同，旧 GET 授权不能用于 JSON POST。
+
+[同一份测试插件](../tests/player_fixture/game_records.py) 在原生 GsCore 0.12.2 和冻结包中用合成身份写入海外会话，再调用公开的 MysApi。原生端替换外部 HTTP 响应，Loader 端通过 Core 的私聊命令入口、授权签发和本机 TLS 资源服务运行。[对照脚本](../scripts/player_json_contract.py) 核对角色、区服、应用及设备信息、参数和返回结构。五项各发生一次本人资源读取，换用户或撤权后各为零。
+
+| 接口 | 已核对的请求与结果 |
+| --- | --- |
+| `get_character_detail` | POST 保留角色 ID 的顺序及重复项，返回详情列表 |
+| `get_character_list` | OWNER 模式 POST，保留嵌套的角色资料 |
+| `get_calendar_data` | POST 只含已核实的角色和区服，返回活动数据 |
+| `get_achievement_info` | POST 只含已核实的角色和区服，返回成就列表 |
+| `get_season_post_data` | GET 传递 90 天前的年月日，返回查询数据 |
+
+首次角色详情对照暴露了 Loader 构造请求体前的局部变量遮蔽，已修正并重建候选。相同包还复验了下节原版 `gs上期剧诗`，匹配授权的文本与原生一致，仅授权体力时没有剧诗请求。上述五项属于公共方法的对照，未覆盖上游直接拼装的无签名请求、国内设备签发、真实服务或现场 WebChat。
+
 ## 通过 Core 授权的原版剧诗查询
 
 候选 85 的 DLC SHA-256 为 `e149f80526f045cde9c7cb488a0e37cd133c6b08ec6c0f0d8af898072a38a3d8`。配套 Core 为 [草稿 #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `ab0a626`，包 SHA-256 为 `ddf8d9f4de50b74665622208336207308f2ba4106217d45bc214f2af77b10b36`。可用候选 83、对应 worker 和 Core `2440344` 恢复上一对归档。

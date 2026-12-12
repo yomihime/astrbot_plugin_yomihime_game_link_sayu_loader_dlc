@@ -11,7 +11,7 @@ import json
 import re
 import sys
 
-from player_sources import MAX_BODY, matches, resolve_route, role_arguments
+from player_sources import MAX_BODY, ROLE_JSON, matches, resolve_route, role_arguments, role_body
 from port_errors import Unsupported
 
 
@@ -101,7 +101,9 @@ async def read_account(url, query, account_id, cookie, *, application_sha256=Non
         role, region = query["role_id"], query["server"]
         extra = {k: v for k, v in query.items() if k not in ("role_id", "server")}
         try:
-            if role_arguments(source, extra):
+            if source in ROLE_JSON:
+                fields["role_json"] = role_body(source, extra)
+            elif role_arguments(source, extra):
                 fields["arguments"] = extra
         except ValueError:
             raise MissingPlayerAuthority() from None
