@@ -1,6 +1,7 @@
 """Private, invocation-scoped dispatch for native account intake services."""
 
 import asyncio
+import hashlib
 from importlib import import_module
 import json
 from pathlib import Path
@@ -110,12 +111,52 @@ class AccountExchangeMethods:
         return value
 
 
+def _device_selector(selector, info, fingerprint):
+    if type(info) is not str or len(info) > 1024:
+        raise IssuerUnavailable()
+    if len(info.split("/")) < 2:
+        # Native device_login_and_save reads the brand and model before I/O.
+        raise IndexError("list index out of range")
+    if fingerprint is not None and (
+        type(fingerprint) is not str or not re.fullmatch("[A-Za-z0-9_-]{8,64}", fingerprint)
+    ):
+        raise IssuerUnavailable()
+    profile = json.dumps([info, fingerprint], ensure_ascii=True, separators=(",", ":"))
+    session_digest = hashlib.sha256(selector.encode("ascii")).hexdigest()
+    profile_digest = hashlib.sha256(profile.encode("ascii")).hexdigest()
+    return f"device-profile-v1:{session_digest}:{profile_digest}"
+
+
+async def initialize_user_fingerprint(users, row, uid, game_name):
+    """Resolve a missing stored fingerprint using a separately approved operation."""
+    from plugin_account_devices import device_snapshot, finish_fingerprint
+
+    if not row.stoken or not row.device_info or not row.device_id or not row.mys_id:
+        raise IssuerUnavailable()
+    region = getattr(row, "region" if game_name in ("gs", None) else game_name + "_region", None)
+    if not region:
+        raise IssuerUnavailable()
+    original = device_snapshot(row)
+    _, selector = _session_credential("", row.mys_id, row.stoken)
+    profile = _device_selector(selector, row.device_info, None)
+    request = json.dumps(
+        ["device-initialize-v1", hashlib.sha256(profile.encode("ascii")).hexdigest(),
+         str(uid), region, row.device_id],
+        ensure_ascii=True, separators=(",", ":"),
+    )
+    code, metadata = await _private_reference("device_initialize", row.mys_id, request, False)
+    if code or metadata[1] != row.device_id:
+        raise IssuerUnavailable()
+    return await finish_fingerprint(users, uid, game_name, original, metadata[0])
+
+
 class DeviceExchangeMethods:
     __slots__ = ()
 
     async def ck_in_new_device(self, uid, app_cookie=None, game_name=None):
         from player_http import PlayerExchangeUnknown
         from player_sources import DEVICE_STAGES
+        from plugin_account_devices import device_snapshot, finish_enrollment
         from plugin_mys import _owner_models, _require_role
 
         models = _owner_models()
@@ -133,24 +174,28 @@ class DeviceExchangeMethods:
         account_id = match[1]
         _, selector = _session_credential("", account_id, app_cookie)
         stored = await users.base_select_data(stoken=app_cookie)
+        row = await users.select_data_by_uid(uid, game_name)
+        if any(record is not None and record.mys_id != account_id for record in (stored, row)):
+            raise IssuerUnavailable()
+        source, role = device_snapshot(stored), device_snapshot(row)
+        stages = DEVICE_STAGES
+        fingerprint = None
         if stored and stored.device_info:
-            raise Unsupported("existing device profiles require issuer verification")
+            fingerprint = stored.fp
+            selector = _device_selector(selector, stored.device_info, fingerprint)
+            if fingerprint is not None:
+                stages = DEVICE_STAGES[1:]
         metadata = None
-        for kind in DEVICE_STAGES:
+        for kind in stages:
             # The reference returns metadata even for completed refusals.
             # An absent receipt or a changed identity must abort before writing.
             _, current = await _private_reference(kind, account_id, selector, False)
-            if metadata is not None and metadata != current:
+            if (metadata is not None and metadata != current) or (
+                fingerprint is not None and current[0] != fingerprint
+            ):
                 raise PlayerExchangeUnknown()
             metadata = current
-        row = await users.select_data_by_uid(uid, game_name)
-        if row is not None:
-            if row.mys_id != account_id:
-                raise IssuerUnavailable()
-            await users.update_data_by_xx(
-                {users.get_gameid_name(game_name): uid, "mys_id": account_id},
-                fp=metadata[0], device_id=metadata[1],
-            )
+        await finish_enrollment(users, uid, game_name, app_cookie, source, role, metadata)
         return metadata
 
 

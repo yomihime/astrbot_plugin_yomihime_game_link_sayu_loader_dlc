@@ -600,6 +600,7 @@ def probes_by_symbol():
             "buildin_plugins.core_command.user_login.send_refresh_ck_msg",
         ],
         "mys_domestic_enrollment_contract": [
+            "utils.api.mys.base_request.BaseMysApi.get_user_fp",
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken",
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken_cn",
             "buildin_plugins.core_command.user_login.send_add_ck_msg",
@@ -660,7 +661,8 @@ PROBE_LIMITS = {
         "The refresh probe uses the actor's stored session with separately granted exchanges. "
         "The v2 probe includes the account alias in the exchange and stored session checks. "
         "Only an invocation-local proof intent is supported. Standalone proof strings are unavailable. "
-        "Pre-cookie device setup, existing custom profiles and real device login are outside this probe."
+        "Stored profiles cover retained or absent fingerprints, including initialization on first use. "
+        "Pre-cookie device setup and real device login are outside this probe."
     ),
     "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
     "player_delivery": "Original handlers with a private CoreRuntime grant, SQLite and a cooperating loopback issuer. The live scheduler host has no such player issuer. Standalone overseas Star Rail signing remains unavailable.",

@@ -17,6 +17,25 @@ sys.modules.setdefault("player_sources", player_sources)
 
 
 class MysAccountTest(unittest.IsolatedAsyncioTestCase):
+    def test_device_selector_binds_session_profile_and_existing_fingerprint(self):
+        from plugin_account_intake import IssuerUnavailable, _device_selector
+
+        info = "Fixture/ExampleModel/ExampleOS/Build.Sample"
+        fingerprint = "fixture-fp"
+        requests = [
+            ("session", info, fingerprint),
+            ("other", info, fingerprint),
+            ("session", info + "2", fingerprint),
+            ("session", info, "other-fp"),
+            ("session", info, None),
+        ]
+        self.assertEqual(len({_device_selector(*r) for r in requests}), len(requests))
+        with self.assertRaises(IndexError):
+            _device_selector("session", "invalid", fingerprint)
+        for value in ("", "a" * 65, "mixed field", True):
+            with self.assertRaises(IssuerUnavailable):
+                _device_selector("session", info, value)
+
     def setUp(self):
         self.uid = "100000001"
         self.authorize = Mock(return_value={"DS": "issuer-fixture"})

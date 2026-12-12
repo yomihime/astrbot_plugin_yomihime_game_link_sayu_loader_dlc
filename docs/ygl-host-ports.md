@@ -1,5 +1,15 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 已有设备资料与延迟初始化
+
+同一会话可对应不同设备资料。仅凭会话摘要无法确认允许复用哪个指纹，也不能区分注册和首次查询时的独立初始化。[Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `179c63e` 和 `d53f8cd` 复用 SDK dev57 的 `exchange_player_device`。策略变更参与授权范围计算。旧策略不自动授予新能力，调度入口不变。
+
+* 同时启用 `device_enrollment` 和 `stored_device_profiles`。签名的 `device_profile.session_sha256` 必须匹配唯一允许的 Cookie 交换输入摘要。`profile_sha256` 对数组 `[device_info, fp]` 求摘要。`fingerprint_sha256` 绑定已有指纹，此时只执行登录、保存。指纹为 null 时该摘要也为 null，先执行注册。
+* 设备操作的 `input_sha256` 对 ASCII 字符串 `device-profile-v1:<session_sha256>:<profile_sha256>` 求摘要。Cookie 操作仍使用原会话摘要。所有摘要均为小写十六进制 SHA-256，数组使用无空格、非 ASCII 字符转义的 JSON。
+* 仅缺指纹且前三个阶段均成功时，另行启用 `initialize_stored_fingerprint` 并签发 `device_profile.initialize_sha256`，才能调用 `initialize`。该摘要的输入为数组 `["device-initialize-v1", input_sha256, str(uid), region, device_id]`。发行方保留历史回执，在 `initialization` 中返回同一设备的新资料。资源读取仍独立授权。
+
+Loader 在发行方返回后，进入私有写事务重新查询本人会话及角色行，逐列核对请求前的快照。独立初始化只更新仍缺指纹且未变化的原行。授权、回执或数据不匹配时中止，不切换到其他设备路径。
+
 ### 带别名的会话输入
 
 现有授权已支持为交换输入登记 SHA-256。原版处理器将输入规范化后，只有 `stuid`、`stoken` 两项的传统形式沿用令牌摘要。使用 `stoken_v2` 字段名或带 `mid` 时，发行方必须单独登记完整请求头值的摘要。字段按 `stuid`、`stoken` 或 `stoken_v2`、可选的 `mid` 排列，分号间不插空格。省略、替换或追加字段不会沿用原授权。宿主仍按用户、来源和账号核对交换输入，后续设备操作使用同一个摘要。资源读取另行授权。无需更改 Core 或调度入口。

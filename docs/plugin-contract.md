@@ -1,5 +1,22 @@
 # Sayu 插件契约基线
 
+## 已存设备与首次查询时的指纹写回
+
+候选 102 的 DLC SHA-256 为 `02131e585fd3eccbc61d8741e850b5369d2f0ec4516c3d645f102632fd08ddce`。配套 [Core #41 的 d53f8cd](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/d53f8cd544dc37da61a6a11b30b9797726aa3937) 包 SHA-256 为 `7655f9ce10146fe5620bbe8a7aec8a62adf3863d36930502ed3b509b7060cf88`，包含主线 `2d64486`。回退时配对恢复下节的候选 100、完整 worker 与 Core `ec1e49c`，在独立测试目录按旧策略重新授权。未替换共享实例。
+
+[境内录入对照](../scripts/mys_domestic_enrollment_contract.py)使用 GsCore 0.12.2、锁定的原版插件、隔离 CoreRuntime 和本地受控服务。五组均使用 `--mode accepted --refresh`。两端通过同一[测试插件](../tests/player_fixture/stored_device.py)写入已有设备资料，对照原版 `core刷新CK` 拒绝和成功后的回复、账号字段、角色索引行数及重开后的状态全文。无资料组省略该插件。五张录入图片均为 800 × 260，像素与原生一致。
+
+| 样本 | 刷新时的设备操作与后续查询 |
+| --- | --- |
+| 原神、星铁各一组 `--kind session --v2 --stored-profile existing` | 复用已存指纹，登录、保存。重开后分别读取 `gs当前状态`、`sr当前状态` |
+| 原神 `--kind ticket --stored-profile missing` | 注册、登录、保存。刷新完成时已写回指纹 |
+| 星铁 `--kind session --v2 --stored-profile missing` | 注册、登录、保存。刷新后指纹仍为空，首次查询另取指纹并持久化 |
+| 星铁 `--kind ticket` | 无自定义设备资料，仍按注册、登录、保存的顺序处理 |
+
+候选 101 最初假设两种角色都会在刷新后立即保存指纹。原生对照发现，仅绑定星铁角色的样本此时数据库列仍为 NULL，原版首次查询另发一次请求。候选 102 按[独立授权](ygl-host-ports.md#已有设备资料与延迟初始化)处理该请求。Loader 侧先故意提供错误会话，确认指纹已写入、资源读取被拒绝，重开并提供正确会话后不重复初始化。
+
+另两组只验证宿主约束。原神已有指纹组加 `--change-profile`，在保存回执返回前由独立连接修改设备资料，处理器报告错误，重开后旧凭据和并发写入均保留。星铁 v2 录入使用 `--mode unknown`，设备登录结果未知后再次请求没有重发设备操作。上述两项不计入原生对照。未对照 Cookie 交换前的设备准备、无绑定角色的独立初始化、真实登录或厂商签名服务。
+
 ## 带账号别名的 v2 会话
 
 候选 100 的 DLC SHA-256 为 `0b62190ec5077d721126e5bf10ed2ae4a49365b248693a0646df594f1e543e2b`，配套下节冻结的 Core `ec1e49c`。GsCore 0.12.2 的私聊录入处理器会把 v2 会话及其账号别名 `mid` 一起传给交换方法。原先的 Loader 仅接受两项字段，导致已获授权的完整会话在抵达发行方前就被拒绝。现在国内、海外交换及国内设备操作共用同一输入校验，授权规则见[宿主接口说明](ygl-host-ports.md#带别名的会话输入)。

@@ -3,6 +3,37 @@
 from sqlalchemy import and_, select, update
 
 from plugin_orm import with_session
+from port_errors import Unsupported
+
+
+def device_snapshot(row):
+    if row is None:
+        return None
+    # Compare every role and region, including secondary game columns.
+    return tuple(getattr(row, column.key) for column in row.__table__.columns)
+
+
+@with_session
+async def finish_enrollment(users, session, uid, game_name, credential, source, role, metadata):
+    """Recheck both selections under the private write lease after issuer I/O."""
+    stored = await users.base_select_data(stoken=credential)
+    row = await users.select_data_by_uid(uid, game_name)
+    if device_snapshot(stored) != source or device_snapshot(row) != role:
+        raise Unsupported("account changed during device enrollment")
+    if row is not None:
+        await users.update_data_by_xx(
+            {users.get_gameid_name(game_name): uid, "mys_id": row.mys_id},
+            fp=metadata[0], device_id=metadata[1],
+        )
+
+
+@with_session
+async def finish_fingerprint(users, session, uid, game_name, original, fingerprint):
+    row = await users.select_data_by_uid(uid, game_name)
+    if row is None or row.fp is not None or device_snapshot(row) != original:
+        raise Unsupported("stored device changed during initialization")
+    await users.update_data_by_xx({"id": row.id}, fp=fingerprint)
+    return fingerprint
 
 
 @with_session

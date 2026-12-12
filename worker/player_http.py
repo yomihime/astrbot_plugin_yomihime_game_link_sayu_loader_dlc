@@ -162,14 +162,14 @@ async def read_form(module, source, choice, digest, deadline_ns):
 
 async def exchange_player_reference(kind, account_id, value, *, territory="os", account_tokens=False):
     from plugin_account_intake import require_account_owner
-    from player_sources import MODULES, SOURCES, REFERENCE_KINDS, DEVICE_STAGES, digits
+    from player_sources import MODULES, SOURCES, REFERENCE_KINDS, DEVICE_OPERATIONS, digits
 
     lease = _current.get()
     if (
         not has_player_lease()
         or lease.module not in MODULES.values()
         or type(kind) is not str
-        or (territory != "cn" if kind in DEVICE_STAGES else kind not in REFERENCE_KINDS)
+        or (territory != "cn" if kind in DEVICE_OPERATIONS else kind not in REFERENCE_KINDS)
         or type(territory) is not str
         or territory not in SOURCES
         or (account_tokens and (territory, kind) != ("os", "cookie"))
@@ -320,9 +320,9 @@ async def _locked_exchange(lease, source, frame):
                 raise MissingPlayerAuthority()
             raise unconfirmed()
         if exchange:
-            from player_sources import DEVICE_STAGES, valid_device_result, valid_account_tokens, valid_exchange_result
+            from player_sources import DEVICE_OPERATIONS, valid_device_result, valid_account_tokens, valid_exchange_result
 
-            if frame["kind"] in DEVICE_STAGES:
+            if frame["kind"] in DEVICE_OPERATIONS:
                 if set(reply) != {"source", "invocation", "seq", "code", "metadata"} or not valid_device_result(
                     reply["code"], reply["metadata"]
                 ):

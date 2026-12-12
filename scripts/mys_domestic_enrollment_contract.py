@@ -23,7 +23,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixture_role_ids import PRIMARY_ROLE
+from fixture_role_ids import NOTE_PROFILE, PRIMARY_ROLE
 from image_contract_fixture import pixel_signature, set_image_quality
 from mys_native_enrollment import read_frame, write_frame
 from mys_package_session_fixture import ACCOUNT
@@ -39,6 +39,7 @@ WEB_PATH = "/game_record/genshin/aapi/widget/v2"
 WEB_PLUGIN = (
     Path(__file__).resolve().parents[1] / "tests/player_fixture/session_widget.py"
 )
+PROFILE_PLUGIN = WEB_PLUGIN.with_name("stored_device.py")
 GAMES = {"genshin": ("gs", 2, "cn_gf01"), "starrail": ("sr", 6, "prod_gf_cn")}
 
 
@@ -165,12 +166,15 @@ async def native_handler(libraries, game, kind, values):
             ]
     elif values.get("refresh"):
         messages = [("refresh", "A", "core刷新CK")]
+        if values.get("refuse_refresh") and values.get("stored_profile"):
+            messages.insert(0, ("profile", "A", "fixtureprofile " + values["stored_profile"]))
     selected = values["issued_session"] if kind == "ticket" else values["session"]
 
     alias = {"mid": values["mid"]} if "mid" in values else {}
     expected_session = f"stuid={ACCOUNT};stoken={selected}"
     if alias:
         expected_session += ";mid=" + alias["mid"]
+    lazy_fp = values.get("read_fp")
 
     def publisher(method, url, headers, key, details, *, params=None, body=None):
         from gsuid_core.utils.api.mys.api import (
@@ -203,13 +207,15 @@ async def native_handler(libraries, game, kind, values):
         if path == "https://api-takumi-record.mihoyo.com" + resource:
             lower = {name.lower(): value for name, value in headers.items()}
             assert values["reopen"] and method == "GET"
-            assert lower["ds"] and lower["x-rpc-device_fp"] == values["fingerprint"]
+            assert lower["ds"] and lower["x-rpc-device_fp"] == (lazy_fp or values["fingerprint"])
             if session_read:
                 assert not params and not urlsplit(str(url)).query
                 assert lower["cookie"] == expected_session
                 assert all(lower[k.lower()] == v for k, v in session_headers().items())
             else:
                 assert params == {"role_id": PRIMARY_ROLE, "server": GAMES[game][2]}
+                if values.get("stored_profile"):
+                    assert "ExampleModel" in lower["user-agent"]
                 assert (
                     lower["cookie"]
                     == f"account_id={ACCOUNT};cookie_token={values['cookie']}"
@@ -235,14 +241,19 @@ async def native_handler(libraries, game, kind, values):
                 assert method == "POST"
                 if category in ("device-login", "device-save"):
                     assert headers["Cookie"] == expected_session
+                    if values.get("refresh") and values.get("stored_profile"):
+                        assert headers["x-rpc-device_model"] == "ExampleModel"
+                        assert headers["x-rpc-device_name"] == "Fixture ExampleModel"
+                        assert headers["x-rpc-device_fp"] == values["fingerprint"]
                     devices.append(
                         (headers["x-rpc-device_fp"], headers["x-rpc-device_id"])
                     )
                 if accepted:
                     observations.append([category, "accepted"])
+                    fp = lazy_fp if values.get("reopen") and lazy_fp else values["fingerprint"]
                     return {
                         "retcode": 0,
-                        "data": {"code": 200, "device_fp": values["fingerprint"]},
+                        "data": {"code": 200, "device_fp": fp},
                     }
                 observations.append([category, "denied"])
                 return {"retcode": -1, "message": "unavailable"}
@@ -337,6 +348,8 @@ async def native_handler(libraries, game, kind, values):
         stack.enter_context(patch.object(upstream, "compact", observe_part))
 
         def scenarios(*a, **kw):
+            if messages[0][0] == "profile":
+                runpy.run_path(str(PROFILE_PLUGIN))
             if values.get("web") and values.get("reopen"):
                 runpy.run_path(str(WEB_PLUGIN))
             return messages
@@ -357,13 +370,26 @@ async def native_handler(libraries, game, kind, values):
                 for r in result["cases"][1:]
             ]
             assert web == [web_response(1)["data"], -100]
-        assert observations == [["note", "accepted"]] + [["session", "GET"]] * len(web)
+        expected_reads = [["note", "accepted"]] + [["session", "GET"]] * len(web)
+        if lazy_fp:
+            expected_reads.insert(0, ["device-registration", "accepted"])
+            assert any(
+                db.execute("SELECT fp FROM gsuser").fetchall() == [(lazy_fp,)]
+                for db, tables in databases((Path.cwd() / "data").rglob("*"))
+                if "gsuser" in tables
+            )
+        assert observations == expected_reads
         assert any(h.endswith(".send_daily_info") for h in intake["executed_handlers"])
         return {
             "text": status_text(game, "".join(p["text"] for p in intake["parts"])),
             "web": web,
+            "http": observations,
         }
     if values.get("refresh"):
+        if messages[0][0] == "profile":
+            part, = result["cases"][0]["parts"]
+            assert part["text"] == "profile stored"
+            assert snapshots.pop(0) == dict(EMPTY, gsuser=1, gsuid=1)
         assert any(
             h.endswith(".send_refresh_ck_msg") for h in intake["executed_handlers"]
         )
@@ -377,36 +403,48 @@ async def native_handler(libraries, game, kind, values):
                 for db, tables in databases((Path.cwd() / "data").rglob("*"))
                 if "gsuser" in tables
                 for result in db.execute(
-                    "SELECT cookie=?, stoken=? FROM gsuser WHERE mys_id=?",
+                    "SELECT cookie=?, stoken=?, fp IS ?, device_info IS ? FROM gsuser WHERE mys_id=?",
                     (
                         f"account_id={ACCOUNT};cookie_token={values['cookie']}",
                         expected_session,
+                        None if values.get("stored_profile") == "missing" else values["fingerprint"],
+                        NOTE_PROFILE if values.get("stored_profile") else None,
                         ACCOUNT,
                     ),
                 )
             ]
-            assert rows == [(1, 1)]
+            assert rows == [(1, 1, 1, 1)]
             return {"text": sha(text), "tables": snapshots, "http": observations}
         assert "成功刷新CK1个" in text
         assert len(device_results) == 1 and devices == [device_results[0][:2]] * 2
         assert ["cookie", "accepted"] in observations
         assert ["role-card", "accepted"] in observations
+        # The native cookie request may independently initialize an account
+        # fingerprint. Enrollment starts only after successful role lookup.
+        start = observations.index(["role-card", "accepted"]) + 1
+        stages = [name for name, _ in observations[start:]]
+        expected = ["device-login", "device-save"]
+        if values.get("stored_profile") != "existing":
+            expected.insert(0, "device-registration")
+        assert stages == expected
         assert snapshots == [dict(EMPTY, gsuser=1, gsuid=2)]
         matches = []
         for db, tables in databases((Path.cwd() / "data").rglob("*")):
             if "gsuser" in tables:
                 matches.extend(
                     db.execute(
-                        "SELECT cookie=?, stoken=?, device_id=? FROM gsuser WHERE mys_id=?",
+                        "SELECT cookie=?, stoken=?, device_id=?, fp IS ?, device_info IS ? FROM gsuser WHERE mys_id=?",
                         (
                             f"account_id={ACCOUNT};cookie_token={values['cookie']}",
                             expected_session,
                             devices[0][1],
+                            None if lazy_fp else devices[0][0],
+                            NOTE_PROFILE if values.get("stored_profile") else None,
                             ACCOUNT,
                         ),
                     )
                 )
-        assert matches == [(1, 1, 1)]
+        assert matches == [(1, 1, 1, 1, 1)]
         return {"text": sha(text), "tables": snapshots, "http": observations}
     assert any(
         name.endswith(".send_add_ck_msg") for name in intake["executed_handlers"]
@@ -565,6 +603,14 @@ class Domestic:
         self.web = False
         self.web_calls = 0
         self.values["web"] = args.web
+        self.values["stored_profile"] = args.stored_profile
+        if args.stored_profile == "missing" and args.profile == "starrail":
+            # The original refresh updates by the default role column. A
+            # secondary-only account first persists its fingerprint on use.
+            self.values["read_fp"] = secrets.token_hex(7)[:13]
+        self.seeding = False
+        self.seeded = False
+        self.interleaved = False
         self.refuse_refresh = False
         self.metadata = dict(
             fingerprint=secrets.token_hex(7)[:13],
@@ -590,11 +636,12 @@ class Domestic:
                     self.images[block.asset_id] = pixel_signature(content)
 
     def test_plugin(self, generation):
-        if not self.web:
+        if not (self.web or self.seeding):
             return generation / "source"
-        target = generation / "fixture-source" / "GenshinUID"
+        plugin = "GenshinUID" if self.args.profile == "genshin" else "StarRailUID"
+        target = generation / "fixture-source" / plugin
         target.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(WEB_PLUGIN, target / "__init__.py")
+        shutil.copyfile(PROFILE_PLUGIN if self.seeding else WEB_PLUGIN, target / "__init__.py")
         shutil.copyfile(
             Path(__file__).with_name("fixture_role_ids.py"),
             target / "fixture_role_ids.py",
@@ -615,7 +662,7 @@ class Domestic:
         )
 
         region = GAMES[self.args.profile][2]
-        headers = application(self.args.profile)
+        headers = application(self.args.profile, custom=bool(self.args.stored_profile))
         role = PlayerRoleQuery("role_id", "server", (region,))
         additional = ()
         fields = ("stuid", "stoken", "mid") if self.args.v2 else ("stuid", "stoken")
@@ -662,6 +709,8 @@ class Domestic:
                 ),
                 exchange_path="/private-exchange",
                 device_enrollment=self.args.mode != "disabled",
+                stored_device_profiles=bool(self.args.stored_profile),
+                initialize_stored_fingerprint="read_fp" in self.values,
             ),
             additional_roles=additional,
         )
@@ -674,13 +723,25 @@ class Domestic:
             grants = {k: list(v) for k, v in claims["exchange_inputs"].items()}
             self.calls.append(kind)
             if kind.startswith("device_"):
-                assert selector == sha(self.selector) and selector in grants["cookie"]
+                session = sha(self.selector)
+                assert session in grants["cookie"]
+                if self.seeded:
+                    assert claims["device_profile"] == self.profile_claim()
+                    if kind == "device_initialize":
+                        assert selector == self.profile_claim()["initialize_sha256"]
+                    else:
+                        assert selector == sha("device-profile-v1:" + session + ":" + self.profile_claim()["profile_sha256"])
+                else:
+                    assert selector == session
                 assert claims["sub"] == ACCOUNT and claims["credential_sha256"] == sha(
                     self.serialized
                 )
                 if self.args.mode == "unknown" and kind == "device_login":
                     issuer.unconfirmed = True
                 code = 0 if self.args.mode == "accepted" else -1
+                if kind == "device_initialize":
+                    assert self.calls[-2] == "device_save"
+                    return code, dict(self.metadata, fingerprint=self.values["read_fp"]), grants, claims["credential_sha256"]
                 return code, self.metadata, grants, claims["credential_sha256"]
             assert selector in grants[kind]
             if kind == "session":
@@ -709,6 +770,23 @@ class Domestic:
                 claims["session_sha256"] = session_digest
 
         issuer.receipt_mutator = sign_session
+
+        async def change_profile_before_save_returns():
+            if self.seeded and self.calls[-1] == "device_save":
+                # An independent writer changes the isolated test account while
+                # the worker is waiting for a confirmed external save.
+                assert not self.interleaved
+                with closing(sqlite3.connect(self.owner_db()[0].as_uri() + "?mode=rw", uri=True)) as db:
+                    with db:
+                        changed = db.execute(
+                            "UPDATE gsuser SET device_info=? WHERE mys_id=? AND device_info=?",
+                            (NOTE_PROFILE + "2", ACCOUNT, NOTE_PROFILE),
+                        )
+                        assert changed.rowcount == 1
+                self.interleaved = True
+
+        if self.args.change_profile:
+            issuer.before_response = change_profile_before_save_returns
 
         def material(target):
             if target["path"] in (SESSION_PATH, WEB_PATH):
@@ -762,7 +840,7 @@ class Domestic:
                 return None
             return {
                 "id": self.metadata["device_id"],
-                "fp": self.metadata["fingerprint"],
+                "fp": self.current_fp,
             }
 
         peer.device_for_account = device
@@ -779,7 +857,32 @@ class Domestic:
                 sha(self.selector if self.refreshing or self.args.v2 else self.values["session"])
             ],
         }
+        if self.seeded:
+            peer.codes[code][1]["device_profile"] = self.profile_claim()
         return code
+
+    def profile_claim(self):
+        fp = self.values["fingerprint"] if self.args.stored_profile == "existing" else None
+        profile = json.dumps([NOTE_PROFILE, fp], ensure_ascii=True, separators=(",", ":"))
+        claims = {
+            "session_sha256": sha(self.selector),
+            "profile_sha256": sha(profile),
+            "fingerprint_sha256": sha(fp) if fp else None,
+        }
+        if "read_fp" in self.values:
+            profile_input = sha("device-profile-v1:" + sha(self.selector) + ":" + sha(profile))
+            claims["initialize_sha256"] = sha(json.dumps(
+                ["device-initialize-v1", profile_input, PRIMARY_ROLE,
+                 GAMES[self.args.profile][2], self.metadata["device_id"]],
+                separators=(",", ":"),
+            ))
+        return claims
+
+    @property
+    def current_fp(self):
+        if "device_initialize" in self.calls:
+            return self.values["read_fp"]
+        return self.metadata["fingerprint"]
 
     @property
     def session(self):
@@ -798,31 +901,37 @@ class Domestic:
     def selector(self):
         return self.session_header if self.args.v2 else self.session
 
-    def verify_owner(self):
+    def owner_db(self):
         state = sys.modules["sayu_player_fixture_state"]
         (identity,) = [v for k, v in state.identities.items() if k.endswith(":alice")]
         who, adapter = identity["actor_id"], identity["adapter_id"]
-        db = (
+        db_path = (
             self.profile
             / "orm"
             / (sha(json.dumps([adapter, who], ensure_ascii=True)) + ".sqlite3")
         )
+        return db_path, who, adapter
+
+    def verify_owner(self, *, pending=False, previous=None):
+        db, who, adapter = self.owner_db()
+        device_id, cookie = previous or (self.metadata["device_id"], self.serialized)
         role = "uid" if self.args.profile == "genshin" else "sr_uid"
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
             rows = conn.execute(
-                f"SELECT user_id=?, bot_id=?, {role}=?, mys_id=?, fp=?, device_id=?, cookie=?, stoken=? FROM gsuser",
+                f"SELECT user_id=?, bot_id=?, {role}=?, mys_id=?, fp IS ?, device_id=?, cookie=?, stoken=?, device_info IS ? FROM gsuser",
                 (
                     who,
                     adapter,
                     PRIMARY_ROLE,
                     ACCOUNT,
-                    self.metadata["fingerprint"],
-                    self.metadata["device_id"],
-                    self.serialized,
+                    None if pending and self.args.stored_profile == "missing" else self.current_fp,
+                    device_id,
+                    cookie,
                     self.session_header,
+                    NOTE_PROFILE + "2" if self.interleaved else NOTE_PROFILE if self.seeded else None,
                 ),
             ).fetchall()
-        assert rows == [(1,) * 8]
+        assert rows == [(1,) * 9]
 
     async def check_restart(self, command, enable, login, binding, digest):
         snapshots = []
@@ -891,6 +1000,18 @@ class Domestic:
             # New issuer authority permits one new exchange. The handler gets
             # no token input and must resolve the session from the owner DB.
             assert (await command("fixture-revoke")).status.value == "success"
+            if self.args.stored_profile:
+                await enable(False)
+                self.seeding = True
+                await enable(True)
+                result = await command("fixtureprofile " + self.args.stored_profile)
+                assert result.status.value == "success"
+                assert document_lines(result.document, require_text=True) == ["profile stored"]
+                await enable(False)
+                self.seeding = False
+                self.seeded = True
+                await enable(True)
+                self.verify_owner(pending=True)
             self.refreshing = True
             self.refuse_refresh = True
             await login()
@@ -900,13 +1021,14 @@ class Domestic:
             assert reply.status.value == "success" and self.calls == expected
             summary = "\n".join(document_lines(reply.document, require_text=True))
             assert "成功刷新CK0个" in summary and len(self.peer.receipts) == before
-            self.verify_owner()
+            self.verify_owner(pending=True)
             refusal = dict(
                 text=sha(summary),
                 tables=[counts((self.profile / "orm").glob("*.sqlite3"))],
             )
             assert (await command("fixture-revoke")).status.value == "success"
             self.refuse_refresh = False
+            previous = (self.metadata["device_id"], self.serialized)
             native_inputs["renewal"] = self.values["cookie"] = (
                 "yglc1_" + secrets.token_hex(32)
             )
@@ -921,9 +1043,26 @@ class Domestic:
             await login()
             before = len(self.peer.receipts)
             reply = await command("core刷新CK")
-            expected.extend(
-                ["cookie", "device_register", "device_login", "device_save"]
-            )
+            expected.append("cookie")
+            if self.args.stored_profile != "existing":
+                expected.append("device_register")
+            expected.extend(["device_login", "device_save"])
+            if self.args.change_profile:
+                assert self.interleaved and reply.status.value == "error"
+                assert self.calls == expected
+                self.verify_owner(previous=previous)
+                await enable(False)
+                await enable(True)
+                self.verify_owner(previous=previous)
+                tables = counts([self.owner_db()[0]])
+                assert tables == dict(gsuid=2, gsuser=1, gscache=0)
+                return dict(
+                    package=digest, worker=binding[2], upstream=binding[4],
+                    profile=self.args.profile, stored_profile=self.args.stored_profile,
+                    profile_changed_before_response=True, old_credentials_retained=True,
+                    new_profile_preserved_after_restart=True, tables=tables,
+                    exchange=self.calls, native_comparison=False,
+                )
             assert reply.status.value == "success" and self.calls == expected, (
                 reply.status.value,
                 getattr(reply.error, "code", None),
@@ -932,10 +1071,10 @@ class Domestic:
             summary = "\n".join(document_lines(reply.document, require_text=True))
             assert "成功刷新CK1个" in summary
             assert [[r[0], r[1]] for r in self.peer.receipts[before:]] == wire
-            self.verify_owner()
+            self.verify_owner(pending="read_fp" in self.values)
             await enable(False)
             await enable(True)
-            self.verify_owner()
+            self.verify_owner(pending="read_fp" in self.values)
             refresh = dict(
                 text=sha(summary),
                 tables=[counts((self.profile / "orm").glob("*.sqlite3"))],
@@ -945,6 +1084,13 @@ class Domestic:
         if accepted and self.args.profile == "starrail":
             self.wrong_session = True
             assert (await command(query)).status.value == "error"
+            if "read_fp" in self.values:
+                expected.append("device_initialize")
+                assert self.calls == expected
+                self.verify_owner()
+                await enable(False)
+                await enable(True)
+                self.verify_owner()
             assert [r[0] for r in self.peer.receipts[before:]] == ["material"]
             self.wrong_session = False
             before = len(self.peer.receipts)
@@ -1047,6 +1193,7 @@ class Domestic:
             "profile": self.args.profile,
             "kind": self.args.kind,
             "mode": self.args.mode,
+            "stored_profile": self.args.stored_profile,
             "status_after_restart": note_hash,
             "session_methods": web,
             "owner_refresh": refresh,
@@ -1112,7 +1259,15 @@ def main():
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--web", action="store_true")
     parser.add_argument("--v2", action="store_true", help="Use an alias-bound v2 session.")
+    parser.add_argument("--stored-profile", choices=("existing", "missing"),
+                        help="Set owner profile before refresh, with a stored or absent fingerprint.")
+    parser.add_argument("--change-profile", action="store_true",
+                        help="Loader only. Change the test row while a save is in flight.")
     args = parser.parse_args()
+    if args.change_profile and args.stored_profile != "existing":
+        parser.error("interleaving requires an existing fingerprint")
+    if args.stored_profile and not args.refresh:
+        parser.error("stored profiles require refresh")
     if args.v2 and args.kind != "session":
         parser.error("v2 input requires a direct session")
     if args.web and (args.mode != "accepted" or args.profile != "genshin"):

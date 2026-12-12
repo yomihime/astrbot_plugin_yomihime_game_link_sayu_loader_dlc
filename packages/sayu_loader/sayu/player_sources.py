@@ -207,6 +207,7 @@ def digits(value):
 
 REFERENCE_KINDS = {"session": "ygls1_", "cookie": "yglc1_"}
 DEVICE_STAGES = ("device_register", "device_login", "device_save")
+DEVICE_OPERATIONS = (*DEVICE_STAGES, "device_initialize")
 
 
 def valid_device_result(code, metadata):

@@ -331,7 +331,9 @@ class BaseMysApi(DeviceExchangeMethods):
             return await users.get_user_attr_by_uid(uid, "fp", game_name)
         row = await users.select_data_by_uid(uid, game_name)
         if row is not None and row.fp is None:
-            raise NotImplementedError("account device fingerprint issuer unavailable")
+            from plugin_account_intake import initialize_user_fingerprint
+
+            return await initialize_user_fingerprint(users, row, uid, game_name)
         return row.fp if row is not None else None
 
     async def get_user_device_id(self, uid, game_name=None):

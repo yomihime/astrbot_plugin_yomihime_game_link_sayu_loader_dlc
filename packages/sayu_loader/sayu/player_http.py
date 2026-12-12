@@ -28,7 +28,7 @@ from .player_sources import (
     APPLICATION_READS,
     MODULES,
     REFERENCE_KINDS,
-    DEVICE_STAGES,
+    DEVICE_OPERATIONS,
     valid_device_result,
     digits,
     valid_account_tokens,
@@ -63,7 +63,7 @@ class PlayerReads:
     async def _exchange_reference(self, frame, source, digest, seq):
         kind, account = frame["kind"], frame["account_id"]
         fields = "projection" in frame
-        device = kind in DEVICE_STAGES
+        device = kind in DEVICE_OPERATIONS
         if (
             self.module not in MODULES.values()
             or source not in SOURCES.values()
