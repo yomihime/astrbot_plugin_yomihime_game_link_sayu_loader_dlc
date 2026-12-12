@@ -266,6 +266,13 @@ async def check(args, root, scenario=None):
         policy = scenario.player_policy(owner)
     else:
         policy_options = {}
+        if getattr(scenario, "additional", ()) and scenario.allowed:
+            from ygl_test_subject.services.player_source import PlayerRoleResource
+
+            policy_options["additional_roles"] = tuple(
+                PlayerRoleResource(case.role_path, case.role_query(region))
+                for case in scenario.additional
+            )
         if getattr(scenario, "role_json", None) is not None:
             from ygl_test_subject.services.player_source import PlayerRoleBody
 
@@ -321,19 +328,23 @@ async def check(args, root, scenario=None):
     enrollment_reply = {}
 
     def game_response(path, query):
+        record = next(
+            (case for case in getattr(scenario, "additional", ()) if case.role_path == path),
+            scenario,
+        )
         expected = (
             {"uid": ACCOUNT}
             if path == card_path
-            else {"role_id": UID, "server": region, **dict(getattr(scenario, "role_arguments", ()))}
+            else {"role_id": UID, "server": region, **dict(getattr(record, "role_arguments", ()))}
         )
         if path == role_path and getattr(scenario, "role_json", None) is not None:
             expected = {}
-        assert path in (card_path, role_path) and query == expected
+        assert path in (card_path, getattr(record, "role_path", role_path)) and query == expected
         if "body" in enrollment_reply:
             assert path == card_path
             return enrollment_reply["body"]
-        if hasattr(scenario, "resource_body"):
-            return scenario.resource_body(path)
+        if hasattr(record, "resource_body"):
+            return record.resource_body(path)
         return (
             scenario.payload
             if scenario is not None

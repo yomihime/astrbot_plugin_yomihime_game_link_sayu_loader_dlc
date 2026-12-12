@@ -1,5 +1,13 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 同一来源的多条角色读取路径
+
+星铁原版查询在同一会话内读取不同战绩。配套 Core `4c410bf` 按模块和来源唯一登记策略，每份策略只有一个角色资源。分别替换策略可验证单条路径，但旧授权不能覆盖下一条查询。
+
+[独立 Core #41 的 5bab810](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/5bab81087330db28bf6f60e1266f689091e47e37) 可在同一策略的 `additional_roles` 内声明额外的 `PlayerRoleResource`。这些资源使用同一已核实角色、区服范围和设备策略。各路径单独校验 GET 参数或 JSON POST 正文，策略摘要包含完整声明。旧授权不会自动扩大。来源、权限、签发和撤权仍由 Core 核验，DLC 继续调用同一 SDK 读取接口。
+
+本机已验证单次录入后连续读取三条星铁战绩，并在 Core 的受控入口交替请求声明的 GET 与 JSON POST。未配置发行方、声明中没有目标路径或当前用户缺少相应授权时均无法读取。不同应用资料仍需单独的授权策略。
+
 ### 命令来源的私聊类型
 
 0.2.13 正式包能在入站辨别群聊与私聊，但未向命令的 `InvocationView` 传递 `conversation_kind`。即使是私有投递，也不能据此推断原消息来自私聊。无此字段时，Loader 会在向 worker 发送账号操作前拒绝执行。[命令入口](../packages/sayu_loader/sayu/module.py) · [身份拒绝测试](../tests/test_module_worker_recovery.py)

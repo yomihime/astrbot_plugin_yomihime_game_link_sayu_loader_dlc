@@ -172,9 +172,13 @@ def native_main():
 class Scenario:
     account, token, overseas = TEST_ACCOUNT, session.COOKIE, True
 
-    def __init__(self, name, allowed, native):
+    def __init__(self, name, allowed, native, together=False):
         self.name = name
         self.allowed = allowed
+        self.additional = (
+            tuple(Scenario(key, allowed, native) for key in SR_COMMANDS if key != name)
+            if together else ()
+        )
         note = SR_PREFIX + "note" if name in SR_COMMANDS else PREFIX + "dailyNote"
         self.role_path = role_path(name) if allowed else note
         entries = {row["case"]: row for row in native["cases"]}
@@ -279,10 +283,11 @@ class Scenario:
         expected = {k.lower(): v for k, v in record_headers(self.name).items()}
         expected.update({"x-rpc-device_id": device["id"], "x-rpc-device_fp": device["fp"]})
         self.verified_requests = 0
+        role_paths = {case.role_path for case in (self, *self.additional)}
 
         @web.middleware
         async def inspect_request(request, handler):
-            if request.path == self.role_path:
+            if request.path in role_paths:
                 assert self.allowed and request.method == "GET"
                 transport = {"host", "connection", "accept", "accept-encoding", "content-length"}
                 names = {key.lower() for key in request.headers} - transport
@@ -294,16 +299,31 @@ class Scenario:
 
         app.middlewares.append(inspect_request)
 
-    async def observe(self, command, peer, binding, digest):
-        def text(result):
-            return "\n".join(document_lines(result.document, require_text=True))
+    async def read(self, command, peer):
+        peer.role_arguments = self.role_arguments
+        before = len(peer.receipts)
+        result = await command(COMMANDS[self.name][0])
+        assert self.token not in repr(result)
+        sent = peer.receipts[before:]
+        if self.allowed:
+            assert result.status.value == "success" and self.native_text == text(result)
+            assert [r[:2] for r in sent] == [
+                ("material", self.role_path),
+                ("resource", self.role_path),
+            ]
+            assert all(dict(r[2]) == role_params(self.name) for r in sent)
+            account, path, _ = peer.application_receipts[-1]
+            assert (account, path) == (self.account, self.role_path)
+        else:
+            assert result.status.value == "error" and not sent
+        return len(sent) // 2
 
+    async def observe(self, command, peer, binding, digest):
         def device_for_account(subject):
             assert subject == self.account
             return account_test_device(subject)
 
         peer.device_for_account = device_for_account
-        peer.role_arguments = self.role_arguments
         prefix = "sr" if self.name in SR_COMMANDS else "gs"
         assert (await command(f"{prefix}绑定UID {session.UID}")).status.value == "success"
         cookie = f"account_id={self.account};cookie_token={self.token}"
@@ -316,21 +336,8 @@ class Scenario:
             ("material", CARD),
             ("resource", CARD),
         ]
-        before = len(peer.receipts)
-        result = await command(COMMANDS[self.name][0])
-        assert self.token not in repr(result)
-        sent = peer.receipts[before:]
-        if self.allowed:
-            assert result.status.value == "success" and self.native_text in text(result)
-            assert [r[:2] for r in sent] == [
-                ("material", self.role_path),
-                ("resource", self.role_path),
-            ]
-            assert all(dict(r[2]) == role_params(self.name) for r in sent)
-            account, path, _ = peer.application_receipts[-1]
-            assert (account, path) == (self.account, self.role_path)
-        else:
-            assert result.status.value == "error" and not sent
+        cases = (self, *self.additional)
+        reads = [await case.read(command, peer) for case in cases]
         repeat = None
         if self.allowed and self.name == "index":
             before = len(peer.receipts)
@@ -348,12 +355,14 @@ class Scenario:
                 "reason": "A new private invocation revalidates current publisher authorization.",
             }
         before = len(peer.receipts)
-        other = await command(COMMANDS[self.name][0], "bob")
-        assert other.status.value == "success" and self.unbound in text(other)
+        for case in cases:
+            other = await command(COMMANDS[case.name][0], "bob")
+            assert other.status.value == "success" and case.unbound == text(other)
         assert (await command("fixture-revoke")).status.value == "success"
-        assert (await command(COMMANDS[self.name][0])).status.value == "error"
+        for case in cases:
+            assert (await command(COMMANDS[case.name][0])).status.value == "error"
         assert len(peer.receipts) == before
-        assert self.verified_requests == int(self.allowed) + int(repeat is not None)
+        assert self.verified_requests == sum(reads) + int(repeat is not None)
         return {
             "package": digest,
             "snapshot": binding[4],
@@ -364,13 +373,18 @@ class Scenario:
             "owner_matched_native_text": self.allowed,
             "role_grant": "matching" if self.allowed else "note_only",
             "enrollment_reads": 1,
-            "owner_role_reads": len(sent) // 2,
+            "owner_role_reads": sum(reads),
+            "per_record_reads": {case.name: count for case, count in zip(cases, reads)},
             "other_owner_reads": 0,
             "revoked_reads": 0,
             "verified_reader_application_profile": self.allowed,
             "native_get_matched_role_and_application_headers": True,
             "repeat": repeat,
         }
+
+
+def text(result):
+    return "\n".join(document_lines(result.document, require_text=True))
 
 
 def main():
@@ -382,12 +396,15 @@ def main():
     parser.add_argument("--core-commit")
     add_core_archive_options(parser)
     parser.add_argument("--record", choices=COMMANDS)
+    parser.add_argument("--together", action="store_true", help="Use one enrollment for all Star Rail records")
     parser.add_argument("--grant", choices=("matching", "note_only"))
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.together and args.record not in SR_COMMANDS:
+        parser.error("--together requires a Star Rail --record as the primary path")
     args.profile, args.source = profile(args.record), "sayu_player_os"
     selected = [args.record] if args.record else [n for n in COMMANDS if profile(n) == args.profile]
     raw = args.native.read_bytes()
@@ -417,7 +434,7 @@ def main():
             with tempfile.TemporaryDirectory(dir=ROOT) as folder:
                 records.append(
                     asyncio.run(
-                        check(args, Path(folder), Scenario(name, allowed, native))
+                        check(args, Path(folder), Scenario(name, allowed, native, args.together))
                     )
                 )
     args.output.write_text(
