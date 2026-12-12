@@ -16,7 +16,7 @@ import traceback
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from audit_package_init import guard_files
+from audit_package_init import guard_files, route_manifest
 from environments import selected
 from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
 
@@ -167,6 +167,7 @@ async def child(package, libraries):
         for mapping in service.TL.values()
         for trigger in mapping.values()
     ]
+    report["package_manifest"] = route_manifest(triggers)
     report["native_registered"] = {
         "services": len(SL.lst),
         "services_with_routes": len({id(service) for service, _ in triggers}),
@@ -328,8 +329,13 @@ def compare_receipts(native_file, loader_file):
             for field in ("snapshot_sha256", "requirements_sha256")
         ):
             raise ValueError(f"{key}: mixed archive or profile requirements")
-        if first["process_result"] != 0 or "modules" not in second:
+        if (
+            first["process_result"] != 0 or second.get("process_result", 0) != 0
+            or "modules" not in second or "registered" not in second
+        ):
             raise ValueError(f"{key}: incomplete observation")
+        if any(not isinstance(side.get("package_manifest"), list) for side in (first, second)):
+            raise ValueError(f"{key}: re-record both package route manifests")
         entries = {entry["name"]: entry for entry in first["entries"]}
         product_errors = {
             entry["name"]: entry for entry in second.get("import_errors", [])
@@ -366,6 +372,15 @@ def compare_receipts(native_file, loader_file):
                 row["same_failure"] = row["loader_error"] in row["native_errors"]
             modules.append(row)
         totals = first["native_registered"]
+        native_manifest = first["package_manifest"]
+        loader_manifest = second["package_manifest"]
+        registered = second["registered"]
+        if (
+            len(native_manifest) != totals["expanded_triggers"]
+            or len(loader_manifest) != second["package_routes"]["triggers"]
+            or len(loader_manifest) + second["account_routes"]["triggers"] != registered["triggers"]
+        ):
+            raise ValueError(f"{key}: inconsistent trigger counts")
         result[key] = {
             "snapshot_sha256": first["snapshot_sha256"],
             "requirements_sha256": first["requirements_sha256"],
@@ -383,15 +398,15 @@ def compare_receipts(native_file, loader_file):
             "native_routes": {
                 "services": totals["services_with_routes"],
                 "handlers": totals["handlers"],
-                "triggers": totals["triggers_before_prefix_expansion"],
+                "triggers": totals["expanded_triggers"],
             },
-            "loader_routes": second.get(
-                "registered", second.get("partial_registrations", {})
-            ),
+            "loader_routes": second["package_routes"],
+            "loader_account_routes": second["account_routes"],
+            "same_package_manifest": native_manifest == loader_manifest,
             "native_startup": first["stages"],
             "loader_lifecycle": second["status"],
             "loader_log_counts": second.get("log_counts", {}),
-            "scope": "Route totals and module outcomes are independent measurements. Lifecycle errors have different reporting boundaries. Neither process contacted a live endpoint or adapter.",
+            "scope": "Expanded game routes exclude separate account services. Registration order and lifecycle errors are not compared. Neither process contacted a live endpoint or adapter.",
         }
     if not result:
         raise ValueError("no profile shared by these receipts")
@@ -417,9 +432,11 @@ if __name__ == "__main__":
         report = compare_receipts(args.compare_native, args.compare_loader)
         args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
         for key, row in report.items():
-            print(key, "same import outcomes:", row["same_import_outcomes"])
+            print(key, "same import outcomes:", row["same_import_outcomes"],
+                  "same package routes:", row["same_package_manifest"])
         if any(
             not row["same_import_outcomes"]
+            or not row["same_package_manifest"]
             or row["native_routes"] != row["loader_routes"]
             for row in report.values()
         ):

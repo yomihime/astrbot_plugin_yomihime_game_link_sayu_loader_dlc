@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 from collections import Counter, deque
@@ -20,6 +21,44 @@ from urllib.request import url2pathname
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".sayu-local"
+
+
+def route_manifest(triggers):
+    """Compare expanded registrations as a multiset, independent of import order."""
+    rows = []
+    for service, trigger in triggers:
+        callback = inspect.unwrap(trigger.func)
+        rows.append({
+            "service": service.name,
+            "handler": callback.__module__ + "." + callback.__qualname__,
+            "priority": service.priority,
+            "permission": service.pm,
+            "area": service.area,
+            "mode": trigger.type,
+            "keyword": trigger.keyword,
+            "prefix": trigger.prefix,
+            "block": trigger.block,
+            "to_me": trigger.to_me,
+            "aside": trigger.aside,
+        })
+    return sorted(rows, key=lambda row: json.dumps(row, sort_keys=True))
+
+
+def registration_audit(compat):
+    # The native runner imports just the game. The worker also hosts private
+    # account services, registered separately from the game package.
+    def counts(routes):
+        return {
+            "services": len({id(route.sv) for route in routes}),
+            "handlers": len({inspect.unwrap(route.func) for route in routes}),
+            "triggers": len(routes),
+        }
+
+    return {
+        "package_routes": counts(compat._routes),
+        "account_routes": counts(compat._account_routes),
+        "package_manifest": route_manifest((r.sv, r) for r in compat._routes),
+    }
 
 
 def guard_files(source, roots, *, networking_guarded=False):
@@ -194,6 +233,7 @@ async def inspect_package(package, prefix, writable_source, lifecycle=False):
             row["migration_result"] = runtime.orm.report
     if import_errors and row["status"] in ("imported", "started_and_stopped"):
         row["status"] += "_with_module_errors"
+    row.update(registration_audit(sayu_compat))
     row["modules"] = runtime.modules
     row["import_errors"] = import_errors
     row["failed_hook_phases"] = runtime.hook_errors
