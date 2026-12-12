@@ -574,6 +574,27 @@ class BaseMysApi(DeviceExchangeMethods):
         uid = (params or {}).get("role_id") or (params or {}).get("uid")
         account = _account(uid, game_name)
         proof = (header or {}).get("DS")
+        if isinstance(proof, _IssuerProofIntent) and proof.query is None:
+            from player_sources import LEDGER_ROUTES, resolve_route, role_parameters
+
+            game = game_name or "gs"
+            module = ROLE_MODULES.get(game)
+            target = (base_url or "") + url
+            route = resolve_route(module, target)
+            if route and (module, route[0]) in LEDGER_ROUTES:
+                role = (params or {}).get(role_parameters(route[0])[0])
+                if (
+                    type(role) is not str or not role.isascii() or not role.isdigit()
+                    or method != "GET" or data is not None or not proof.current()
+                    or use_proxy is not self.check_os(role, game) or not header.get("Cookie")
+                ):
+                    raise NotImplementedError("invalid authorized role request")
+                # Native sets use_proxy on overseas reads, but sends the
+                # resolved URL directly. Core controls the actual transport.
+                return await self.endpoint_request(
+                    ApiEndpoint(target, target), role, params=params, header=header,
+                    cookie=header["Cookie"], game_name=game,
+                )
         if type(proof) is _WebProofIntent or type(proof) is _IssuerProofIntent and proof.query == "":
             if method != "GET" or data is not None or use_proxy:
                 raise NotImplementedError("session proof requires an approved GET")
@@ -737,14 +758,17 @@ class BaseMysApi(DeviceExchangeMethods):
 
     async def _read_stored_role(self, account, game, url, params, header, stored, authorized):
         from player_http import read_account
-        from player_sources import OVERSEAS_ENROLLED_RECORDS, resolve_route, role_parameters
+        from player_sources import (
+            LEDGER_ROUTES, OVERSEAS_ENROLLED_RECORDS, REQUEST_ID_READS,
+            resolve_route, role_parameters,
+        )
         from port_errors import Unsupported
 
         is_os = self.check_os(account.uid, game)
         module = ROLE_MODULES.get(game)
         territory = "os" if is_os else "cn"
         route = resolve_route(module, url)
-        if route is None or route[1][2:] != (territory, "role"):
+        if route is None or route[1][3] != "role" or route[1][2] not in (territory, "both"):
             raise NotImplementedError("account request authorization unavailable")
         enrolled_record = route[0] in OVERSEAS_ENROLLED_RECORDS.get(module, {})
         region = self.get_server_id(account.uid, game)
@@ -769,7 +793,23 @@ class BaseMysApi(DeviceExchangeMethods):
             return -51
         application_sha256 = None
         application = None
-        if not is_os:
+        request_id = REQUEST_ID_READS.get(route[0])
+        if (module, route[0]) in LEDGER_ROUTES:
+            application = dict(header or {})
+            proof = application.pop("DS", None)
+            expected = _IssuerProofIntent if is_os else _WebProofIntent
+            if (
+                type(proof) is not expected or proof.query is not None or not proof.current()
+                or application.pop("Cookie", None) != row.cookie
+                or any(type(k) is not str or k.lower() in ("cookie", "ds") for k in application)
+            ):
+                raise Unsupported("ledger proof differs from the enrolled role")
+            if request_id:
+                if type(application.pop(request_id, None)) is not _RequestIdentifier:
+                    raise Unsupported("expected a host-issued request identifier")
+            elif row.device_info is not None and stored.main_uid is None:
+                application["User-Agent"] = self._device_user_agent(row.device_info)
+        elif not is_os:
             # Native endpoint_request merges the caller's application profile
             # into the defaults, then fills device metadata from the role row.
             # The host supplies the credential and proof for the verified read.
@@ -828,17 +868,20 @@ class BaseMysApi(DeviceExchangeMethods):
                 application.setdefault("x-rpc-device_id", row.device_id)
                 application.setdefault("x-rpc-device_fp", row.fp)
         if application is not None:
-            if (not row.device_id or not row.fp or application.get("x-rpc-device_id") != row.device_id
-                    or application.get("x-rpc-device_fp") != row.fp
-                    or not all(type(k) is str and type(v) is str for k, v in application.items())
-                    or len({key.lower() for key in application}) != len(application)):
+            if not request_id and (
+                not row.device_id or not row.fp or application.get("x-rpc-device_id") != row.device_id
+                or application.get("x-rpc-device_fp") != row.fp
+            ):
                 raise Unsupported("the player source requires the enrolled device")
+            if (not all(type(k) is str and type(v) is str for k, v in application.items())
+                    or len({key.lower() for key in application}) != len(application)):
+                raise Unsupported("invalid application headers")
             # Only compare the request with the host's independently authorized
             # header profile. No caller-supplied headers go onto the wire.
-            encoded = json.dumps(
-                ["ds", sorted((k.lower(), v) for k, v in application.items())],
-                ensure_ascii=True, separators=(",", ":"),
-            ).encode("ascii")
+            comparison = ["ds", sorted((k.lower(), v) for k, v in application.items())]
+            if request_id:
+                comparison.append(["request-id-v1", request_id.lower()])
+            encoded = json.dumps(comparison, ensure_ascii=True, separators=(",", ":")).encode("ascii")
             application_sha256 = hashlib.sha256(encoded).hexdigest()
         if enrolled_record and (
             row.device_info or row.device_id != self.get_overseas_device_id(row.mys_id)
@@ -894,13 +937,16 @@ class BaseMysApi(DeviceExchangeMethods):
         if stored is not None:
             from player_http import has_player_lease
             from player_sources import (
-                APPLICATION_RECORDS, CALCULATOR_SOURCES, DOMESTIC_RECORDS, ROLE_JSON, resolve_route,
+                APPLICATION_RECORDS, CALCULATOR_SOURCES, DOMESTIC_RECORDS, LEDGER_ROUTES,
+                ROLE_JSON, resolve_route,
             )
 
             module = ROLE_MODULES.get(game)
             route = resolve_route(module, url)
             json_read = route is not None and route[0] in ROLE_JSON
-            application_read = route is not None and (module, route[0]) in APPLICATION_RECORDS
+            application_read = route is not None and (
+                (module, route[0]) in APPLICATION_RECORDS or (module, route[0]) in LEDGER_ROUTES
+            )
             domestic = route is not None and (module, route[0]) in DOMESTIC_RECORDS
             calculator = route is not None and route[0] in CALCULATOR_SOURCES
             if json_read or application_read or domestic or calculator:
@@ -1138,24 +1184,8 @@ class AccountMysApi(AccountExchangeMethods, BaseMysApi):
     """Account operations provided to public MysApi subclasses."""
 
 
-class MysApi(AccountMysApi):
+class BBSMysApi(AccountMysApi):
     _authorize_public_bbs = None
-
-    async def _read_role_card(self, mys_id, cookie, is_os):
-        from gsuid_core.utils.api.mys.api import MIHOYO_BBS_PLAYER_INFO
-        if not cookie:
-            cookie = await self.get_ck(mys_id, "OWNER")
-        return await _role_card_response(MIHOYO_BBS_PLAYER_INFO.get(is_os), {"uid": mys_id}, cookie)
-
-    async def get_mihoyo_bbs_info(self, mys_id, cookie=None, is_os=False):
-        from gsuid_core.utils.api.mys.api import MIHOYO_BBS_PLAYER_INFO
-
-        if not cookie:
-            cookie = await self.get_ck(mys_id, "OWNER")
-        result = await self.simple_mys_req_by_region(
-            MIHOYO_BBS_PLAYER_INFO, is_os, {"uid": mys_id}, cookie=cookie, game_name="account"
-        )
-        return result["data"]["list"] if isinstance(result, dict) else result
 
     async def _public_bbs(self, name, params):
         if not self._authorize_public_bbs:
@@ -1180,6 +1210,24 @@ class MysApi(AccountMysApi):
                 return result["data"]["posts"]
             return -500
         return result
+
+
+class MysApi(BBSMysApi):
+    async def _read_role_card(self, mys_id, cookie, is_os):
+        from gsuid_core.utils.api.mys.api import MIHOYO_BBS_PLAYER_INFO
+        if not cookie:
+            cookie = await self.get_ck(mys_id, "OWNER")
+        return await _role_card_response(MIHOYO_BBS_PLAYER_INFO.get(is_os), {"uid": mys_id}, cookie)
+
+    async def get_mihoyo_bbs_info(self, mys_id, cookie=None, is_os=False):
+        from gsuid_core.utils.api.mys.api import MIHOYO_BBS_PLAYER_INFO
+
+        if not cookie:
+            cookie = await self.get_ck(mys_id, "OWNER")
+        result = await self.simple_mys_req_by_region(
+            MIHOYO_BBS_PLAYER_INFO, is_os, {"uid": mys_id}, cookie=cookie, game_name="account"
+        )
+        return result["data"]["list"] if isinstance(result, dict) else result
 
     async def _record(self, name, uid, *args, **kwargs):
         result = await self.simple_mys_req(
@@ -1227,6 +1275,10 @@ class MysApi(AccountMysApi):
 
     async def get_gcg_deck(self, uid):
         return await self._record("GCG_DECK", uid)
+
+
+class _RequestIdentifier(str):
+    """Per-request identifier intent. Core creates the actual value for the issuer."""
 
 
 def random_hex(length):
@@ -1279,8 +1331,6 @@ def install_mys(package):
     BaseMysApi.__module__ = base.__name__
     api.account_request = account = import_module(prefix + ".account_request")
     AccountMysApi.__module__ = account.__name__
-    api.request = request = import_module(prefix + ".request")
-    api.MysApi = request.MysApi
     signing = package(prefix + ".tools")
     signing.mys_version = BaseMysApi.mysVersion
     signing.random_hex, signing.random_text, signing.md5 = random_hex, random_text, md5
@@ -1289,6 +1339,11 @@ def install_mys(package):
     signing.get_ds_token = _query_proof_intent
     signing.get_web_ds_token = _web_proof_intent
     signing.generate_os_ds = _overseas_proof_intent
+    api.bbs_request = bbs = import_module(prefix + ".bbs_request")
+    BBSMysApi.__module__ = bbs.__name__
+    api.sign_request = import_module(prefix + ".sign_request")
+    api.request = request = import_module(prefix + ".request")
+    api.MysApi = request.MysApi
     legacy = package("gsuid_core.utils.api.mys_api")
     from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
 

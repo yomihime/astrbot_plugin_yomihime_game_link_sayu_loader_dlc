@@ -454,22 +454,23 @@ def text_blocks(parts, subject):
         or any((ord(c) < 32 and c != "\n") or c in "\u2028\u2029" for c in joined)
     ):
         raise UnsupportedProjection("text exceeds the host display limits")
-    if len(lines) <= 32 and all(line.strip() for line in lines):
-        return tuple(ygl.TextBlock(line) for line in lines)
     blocks = []
     start = 0
     while start < len(lines):
+        if len(blocks) >= 32:
+            raise UnsupportedProjection("text exceeds the host block limit")
         if not lines[start].strip():
-            raise UnsupportedProjection(
-                "blank line cannot be represented as a block heading"
-            )
+            if lines[start].strip(" "):
+                raise UnsupportedProjection("unsupported spacing characters")
+            blocks.append(ygl.TextBlock(lines[start], required=False))
+            start += 1
+            continue
+        if len(lines) - start <= 32 - len(blocks) and all(
+            line.strip() for line in lines[start:]
+        ):
+            blocks.extend(ygl.TextBlock(line) for line in lines[start:])
+            break
         end = min(start + 51, len(lines))
-        # The first line is a table heading. Keep the next nonempty heading
-        # within reach without using an empty or fabricated heading.
-        while end < len(lines) and end > start and not lines[end].strip():
-            end -= 1
-        if end == start or len(blocks) >= 32:
-            raise UnsupportedProjection("text cannot fit the host table limits")
         blocks.append(
             ygl.TableBlock(
                 (lines[start],), tuple((line,) for line in lines[start + 1 : end])

@@ -330,6 +330,39 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.source_id, "sayu_calc_cn")
         self.assertEqual(request.body, b'{"items":["007",1,1]}')
 
+    async def test_shared_ledger_origin_still_checks_subject_region_and_month(self):
+        self.reader.module = "sayusr"
+        frame = {
+            "player_get": "sayu_sr_ledger", "account_id": "1",
+            "role_id": self.frame["role_id"], "region": "prod_gf_cn",
+            "credential_sha256": self.frame["credential_sha256"],
+            "invocation": self.nonce, "seq": 1, "arguments": {"month": 3},
+        }
+        with self.assertRaises(ValueError):
+            await self.reader.reply(frame)
+        frame["application_sha256"] = "b" * 64
+        for month in (None, 0, True, "3", 13):
+            with self.assertRaises(ValueError):
+                await self.reader.reply(dict(frame, arguments={"month": month}))
+        for change in (
+            {"region": "os_usa"}, {"player_get": "sayu_gs_ledger_cn"},
+            {"arguments": {"month": 3, "uid": "2"}}, {"request_id": "a" * 32},
+        ):
+            with self.assertRaises(ValueError):
+                await self.reader.reply(dict(frame, **change))
+        self.fetch.assert_not_called()
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200, headers={"Content-Type": "application/json"},
+            final_url="https://api-takumi.mihoyo.com/event/srledger/month_info",
+            body=b"{}",
+        )
+        for seq, region in enumerate(("prod_gf_cn", "prod_official_usa"), 1):
+            self.assertIn("body", await self.reader.reply(dict(frame, seq=seq, region=region)))
+            request = self.fetch.await_args.args[0]
+            self.assertEqual(request.source_id, "sayu_sr_ledger")
+            self.assertEqual(request.query, (("month", "3"),))
+            self.assertEqual(self.fetch.await_args.kwargs["expected"].region, region)
+
     async def test_fixed_session_query_cannot_select_another_game_or_role(self):
         self.reader.module = "sayugs"
         frame = {

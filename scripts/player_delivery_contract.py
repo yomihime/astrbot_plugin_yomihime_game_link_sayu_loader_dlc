@@ -414,8 +414,8 @@ async def check(args, root, scenario=None):
             secret_root=root / "secrets",
             secret_codec=AESGCMSecretCodec(SimpleNamespace(get_key=lambda: key)),
             http_transport=transport,
-            renderer=_Renderer(),
-            message_port=_MessagePort(),
+            renderer=scenario.renderer() if hasattr(scenario, "renderer") else _Renderer(),
+            message_port=getattr(scenario, "message_port", _MessagePort()),
             source_health=source_health,
             display_limits=sdk.DisplayLimits(2, 4096),
             admin_context_validator=lambda *_: False,
@@ -469,6 +469,8 @@ async def check(args, root, scenario=None):
             outcome = await core.invoke_command(
                 owner, capability, {"text": text}, ingress=ingress.make(event)
             )
+            if hasattr(scenario, "observe_route"):
+                scenario.observe_route(outcome)
             return outcome.result
 
         async def login(source_id=None):

@@ -19,7 +19,29 @@ CALCULATOR_SOURCES = {
     f"sayu_gs_{name}_{region}": f"sayu_calc_{region}"
     for region in CALCULATOR_HOSTS for name in CALCULATOR_PATHS
 }
-ROUTES = {}
+# Some publisher APIs share a resource origin across territories. The role
+# region still comes from a matching owner grant, independently of the host.
+LEDGER_ROUTES = {
+    ("sayugs", "sayu_gs_ledger_cn"): (
+        "hk4e-api.mihoyo.com", "/event/ys_ledger/monthInfo", "cn", "role",
+    ),
+    ("sayugs", "sayu_gs_ledger_os"): (
+        "sg-hk4e-api.hoyolab.com", "/event/ysledgeros/month_info", "os", "role",
+    ),
+    ("sayusr", "sayu_sr_ledger"): (
+        "api-takumi.mihoyo.com", "/event/srledger/month_info", "both", "role",
+    ),
+}
+REQUEST_ID_READS = {"sayu_gs_ledger_cn": "x-rpc-device_id"}
+LEDGER_ARGUMENTS = {
+    "sayu_gs_ledger_cn": (
+        ("act_id", "e202009291139501"), ("month", "0"),
+        ("bbs_presentation_style", "fullscreen"), ("bbs_auth_required", "true"),
+        ("utm_source", "bbs"), ("utm_medium", "mys"), ("utm_campaign", "icon"),
+    ),
+    "sayu_gs_ledger_os": (("act_id", "e202009291139501"), ("month", "0")),
+}
+ROUTES = dict(LEDGER_ROUTES)
 REGIONS = {
     ("sayugs", "cn"): {"cn_gf01", "cn_qd01"},
     ("sayugs", "os"): {"os_usa", "os_euro", "os_asia", "os_cht"},
@@ -70,6 +92,7 @@ SESSION_RECORDS = {
 }
 WEB_SESSION_ARGUMENTS = {"sayu_gs_widget_cn": (("game_id", 2),)}
 REQUIRED_APPLICATION_READS = frozenset({
+    *LEDGER_ROUTES,
     *SESSION_RECORDS,
     *APPLICATION_RECORDS,
     *DOMESTIC_RECORDS,
@@ -115,7 +138,9 @@ ROLE_JSON = {
 
 
 def role_parameters(resource):
-    if resource in CALCULATOR_SOURCES:
+    if resource == "sayu_gs_ledger_cn":
+        return "bind_uid", "bind_region"
+    if resource in CALCULATOR_SOURCES or resource in ("sayu_gs_ledger_os", "sayu_sr_ledger"):
         return "uid", "region"
     return "role_id", "server"
 
@@ -220,12 +245,17 @@ def role_arguments(resource, fields):
     """Normalize extra GET arguments at both ends of the worker channel."""
     if type(fields) is not dict:
         raise ValueError("invalid role query")
-    if resource in WEB_SESSION_ARGUMENTS:
-        required = WEB_SESSION_ARGUMENTS[resource]
+    if resource == "sayu_sr_ledger":
+        month = fields.get("month")
+        if set(fields) != {"month"} or type(month) is not int or not 1 <= month <= 12:
+            raise ValueError("invalid ledger month")
+        return (("month", str(month)),)
+    if resource in WEB_SESSION_ARGUMENTS or resource in LEDGER_ARGUMENTS:
+        required = WEB_SESSION_ARGUMENTS.get(resource) or LEDGER_ARGUMENTS[resource]
         if len(fields) != len(required) or any(
             type(fields.get(k)) is not type(v) or fields[k] != v for k, v in required
         ):
-            raise ValueError("unregistered session arguments")
+            raise ValueError("unregistered resource arguments")
         return tuple((k, str(v)) for k, v in required)
     if resource in ("sayu_gs_calculate_cn", "sayu_gs_calculate_os"):
         if set(fields) == {"avatar_id"} and _uint(fields["avatar_id"]):
@@ -338,8 +368,9 @@ def matches(module, source, account_id, role_id, region):
         return False
     if spec[3] == "account":
         return role_id is None and region is None
-    return (
-        digits(role_id) and type(region) is str and region in REGIONS[module, spec[2]]
+    territories = ("cn", "os") if spec[2] == "both" else (spec[2],)
+    return digits(role_id) and type(region) is str and any(
+        region in REGIONS[module, territory] for territory in territories
     )
 # Publisher-approved account role discovery, available only through the host's
 # separate, credential-aware fixed-form capability.

@@ -86,6 +86,7 @@ class SilentCallbackTests(IsolatedAsyncioTestCase):
             await self.invoke("qabsent")
         with self.assertRaisesRegex(ValueError, "callback failed"):
             await self.invoke("qerror")
-        for text in ("qempty", "qcaught", "qdata"):
+        self.assertIs(await self.invoke("qdata"), host.HANDLED_NO_OUTPUT)
+        for text in ("qempty", "qcaught"):
             with self.assertRaises(host.UnsupportedMessage):
                 await self.invoke(text)

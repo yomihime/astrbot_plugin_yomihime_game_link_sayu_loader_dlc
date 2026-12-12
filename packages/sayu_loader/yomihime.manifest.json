@@ -78,7 +78,8 @@
           "privacy_floor": "owner",
           "required_sources": [
             "sayu_player_cn",
-            "sayu_player_os"
+            "sayu_player_os",
+            "sayu_sr_ledger"
           ]
         }
       ],
@@ -126,6 +127,12 @@
         {
           "source_id": "sayu_player_os",
           "host": "bbs-api-os.hoyolab.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_sr_ledger",
+          "host": "api-takumi.mihoyo.com",
           "authorization_only": true,
           "max_redirects": 0
         }
@@ -204,7 +211,9 @@
             "sayu_player_cn",
             "sayu_player_os",
             "sayu_calc_cn",
-            "sayu_calc_os"
+            "sayu_calc_os",
+            "sayu_gs_ledger_cn",
+            "sayu_gs_ledger_os"
           ]
         }
       ],
@@ -264,6 +273,18 @@
         {
           "source_id": "sayu_calc_os",
           "host": "sg-public-api.hoyolab.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_gs_ledger_cn",
+          "host": "hk4e-api.mihoyo.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_gs_ledger_os",
+          "host": "sg-hk4e-api.hoyolab.com",
           "authorization_only": true,
           "max_redirects": 0
         },

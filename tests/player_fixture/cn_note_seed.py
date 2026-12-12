@@ -18,13 +18,22 @@ service = SV("CN note fixture", area="DIRECT")
 
 @service.on_fullmatch("fixturemyswrite", prefix=False, block=True)
 async def insert_through_public_model(bot, ev):
+    await seed_role(bot, ev, PRIMARY_ROLE)
+
+
+@service.on_prefix("fixtureledgerrole", prefix=False, block=True)
+async def ledger_role(bot, ev):
+    await seed_role(bot, ev, ev.text.strip())
+
+
+async def seed_role(bot, ev, uid):
     await GsUser.insert_data(
         user_id=ev.user_id,
         bot_id=ev.bot_id,
-        uid=PRIMARY_ROLE,
-        region="cn_gf01",
-        sr_uid=PRIMARY_ROLE,
-        sr_region="prod_gf_cn",
+        uid=uid,
+        region=mys_api.get_server_id(uid, "gs"),
+        sr_uid=uid,
+        sr_region=mys_api.get_server_id(uid, "sr"),
         mys_id="700000077",
         cookie="account_id=700000077;cookie_token=TEST-ONLY-ACCOUNT-FIXTURE",
         device_id=NOTE_DEVICE,

@@ -1264,7 +1264,7 @@ async def dispatch_event(incoming, *, mapped):
     parts = []
     bytes_used = text_used = part_count = 0
     first_error = None
-    clean_return = True
+    delivery_attempted = False
     for route in (*listeners, *commands):
         event = deepcopy(incoming)
         if route.type == "meta":
@@ -1277,9 +1277,10 @@ async def dispatch_event(incoming, *, mapped):
         bot.part_count = part_count
         bot.text_size, bot.image_size = text_used, bytes_used
         try:
-            result = await route.func(bot, event)
-            if result is not None or bot.delivery_attempted:
-                clean_return = False
+            # Native command_with_aside awaits the callback for its effects.
+            # A returned object alone is never an outbound chat message.
+            await route.func(bot, event)
+            delivery_attempted |= bot.delivery_attempted
         except (UnsupportedMessage, Unsupported, ImportError, NotImplementedError):
             raise
         except Exception as exc:
@@ -1295,7 +1296,7 @@ async def dispatch_event(incoming, *, mapped):
             raise first_error
         if not commands:
             raise NoMatch
-        if clean_return:
+        if not delivery_attempted:
             return HANDLED_NO_OUTPUT
         raise UnsupportedMessage("handler produced no deliverable content")
     return parts

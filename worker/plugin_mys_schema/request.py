@@ -9,19 +9,20 @@ from typing import Dict, List, Literal, Optional, Union, cast
 
 from plugin_mys import MysApi as _RecordBase
 from plugin_mys_cache import cache_decorator as gs_cache
-from .api import (
+from .sign_request import SignMysApi
+from .api import (  # noqa: F401 - upstream also exposes these names to plugins
     ACHI, COMPUTE, BS_INDEX, GCG_DECK, GCG_INFO, DAILY_NOTE, CHAR_DETAIL, PLAYER_INFO,
     SEASON_POST, ACT_CALENDAR, POETRY_ABYSS, WIDGET_RESIN, GET_GACHA_LOG, CALCULATE_INFO,
     HARD_CHALLENGE, PLAYER_ABYSS_INFO, PLAYER_DETAIL_INFO, PLAYER_CHARACTER_LIST, MIHOYO_BBS_PLAYER_INFO,
 )
-from .models import (
+from .models import (  # noqa: F401 - upstream also exposes these names to plugins
     BsIndex, GcgInfo, MysGame, GachaLog, AbyssData, Character, IndexData, ComputeData,
     GcgDeckInfo, WidgetResin, CalendarData, CalculateInfo, DailyNoteData, CharDetailData,
     SeasonPostData, AchievementData, PoetryAbyssDatas, HardChallengeData,
 )
 
 
-class MysApi(_RecordBase):
+class MysApi(SignMysApi, _RecordBase):
     @gs_cache(3600)
     async def get_achievement_info(self, uid: str) -> Union[List[AchievementData], int]:
         server_id = self.get_server_id(uid, "gs")

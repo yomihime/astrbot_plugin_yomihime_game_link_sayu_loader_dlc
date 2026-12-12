@@ -13,6 +13,7 @@ from .player_sources import (
     ROUTES,
     SOURCES,
     CALCULATOR_SOURCES,
+    LEDGER_ROUTES,
     matches,
     role_arguments,
     role_body,
@@ -242,7 +243,10 @@ class PlayerReads:
                 query = role_arguments(source, frame.get("arguments", {}))
             if "arguments" in frame and not query:
                 raise ValueError("unexpected player query")
-            source_id = CALCULATOR_SOURCES.get(source, SOURCES[territory])
+            if (self.module, source) in LEDGER_ROUTES:
+                source_id = source
+            else:
+                source_id = CALCULATOR_SOURCES.get(source, SOURCES[territory])
             compare = {"account_id": account, "role_id": role, "region": region}
             if (self.module, source) in REQUIRED_APPLICATION_READS and "application_sha256" not in frame:
                 raise ValueError("missing application comparison")

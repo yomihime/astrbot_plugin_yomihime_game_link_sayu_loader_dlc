@@ -21,7 +21,7 @@ from native_contract import REFERENCE_COMMIT, copy_reference, offline
 
 
 PREFIX = "gsuid_core.utils.api.mys."
-MODULES = ("base_request", "account_request", "request")
+MODULES = ("base_request", "account_request", "bbs_request", "sign_request", "request")
 
 
 def declared_imports(reference):
@@ -99,9 +99,15 @@ async def plugin_query(capture):
 async def game_records(capture):
     from gsuid_core.utils.api.mys import MysApi
     from gsuid_core.utils.api.mys import request
+    from gsuid_core.utils.api.mys.bbs_request import BBSMysApi
+    from gsuid_core.utils.api.mys.sign_request import SignMysApi, MONTHLY_AWARD, MonthlyAward
+    from gsuid_core.utils.api.mys import api, models
     from gsuid_core.utils.api.mys_api import mys_api
 
     assert MysApi is request.MysApi and isinstance(mys_api, MysApi)
+    assert issubclass(MysApi, SignMysApi) and issubclass(SignMysApi, BBSMysApi)
+    assert request.SignMysApi is SignMysApi and SignMysApi.get_award is MysApi.get_award
+    assert MONTHLY_AWARD is api.MONTHLY_AWARD and MonthlyAward is models.MonthlyAward
     calls_before = len(capture.calls)
     raw = {"list": [{"base": {"id": 1, "image": "card"}, "relics": [2]}, {"id": 3}]}
     flat = mys_api._normalize_character_list(raw)
