@@ -10,7 +10,7 @@ from port_errors import Unsupported
 
 def _private_owner(model):
     from plugin_orm import _runtime
-    from plugin_mys import _owns_task
+    from plugin_mys import _can_read_records
 
     owner = _current.get()
     if (
@@ -18,7 +18,7 @@ def _private_owner(model):
         or not owner
         or not owner.active
         or not owner.account_records
-        or not _owns_task(owner)
+        or not _can_read_records(owner)
     ):
         raise Unsupported(
             "session selection requires the current private account owner"

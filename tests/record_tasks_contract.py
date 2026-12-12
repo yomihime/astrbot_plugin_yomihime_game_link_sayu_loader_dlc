@@ -154,6 +154,86 @@ async def check(worker, folder):
     class BranchFailure(Exception):
         pass
 
+    async def role_reads():
+        import base64
+        import json
+        from queue import Queue
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import player_http as channel
+        from gsuid_core.utils.database.models import GsUID
+        from plugin_mys import _overseas_proof_intent
+
+        origin = "https://bbs-api-os.hoyolab.com"
+        note = origin + "/game_record/genshin/api/dailyNote"
+        card = origin + "/game_record/card/wapi/getGameRecordCard"
+        query = {"role_id": "600000001", "server": "os_usa"}
+        requests, replies = [], Queue()
+        started = asyncio.Event()
+        drained, queued = asyncio.Event(), asyncio.Event()
+        late = []
+
+        def respond(frame):
+            body = base64.b64encode(str(frame["seq"]).encode()).decode()
+            replies.put(json.dumps(dict(invocation=frame["invocation"], source=frame["player_get"],
+                                        seq=frame["seq"], body=body)).encode() + b"\n")
+
+        def send(frame):
+            requests.append(frame)
+            if len(requests) == 3:
+                started.set()
+            else:
+                respond(frame)
+
+        def read():
+            return channel.read_account(note, query, "42", "synthetic")
+
+        async def nested():
+            assert not channel.has_player_lease() and channel.has_role_read_lease()
+            assert not parent_proof.current()
+            uid = query["role_id"]
+            assert await GsUID.get_main_uid(uid, "gs") == uid
+            assert await GsUID.uid_exist(uid, "gs") is None
+            proof = _overseas_proof_intent()
+            assert proof.current()
+            await denied(channel.read_account(card, {"uid": "42"}, "42", "synthetic"))
+            await denied(channel.exchange_player_reference("session", "42", "synthetic"))
+            await asyncio.create_task(denied(read()))
+            (result,) = await asyncio.gather(read())
+            assert proof.current()
+            return result, proof
+
+        async def pending(done):
+            try:
+                late.append(await denied(read()))
+            finally:
+                done.set()
+
+        async def fail():
+            await started.wait()
+            raise BranchFailure
+
+        stream = SimpleNamespace(buffer=SimpleNamespace(readline=lambda _: replies.get(timeout=5)))
+        with patch.object(sys, "stdin", stream), channel.player_scope("sayugs", "0" * 32, send, actor, adapter):
+            parent_proof = _overseas_proof_intent()
+            first, second = await asyncio.gather(nested(), nested())
+            # Independent SQLite reads can finish in either order.
+            assert sorted((first[0], second[0])) == [b"1", b"2"]
+            assert parent_proof.current() and not first[1].current() and not second[1].current()
+            assert await asyncio.shield(asyncio.gather(denied(read()))) == ["denied"]
+            try:
+                await asyncio.gather(pending(drained), pending(queued), fail())
+            except BranchFailure:
+                respond(requests[-1])
+            else:
+                raise AssertionError("sibling did not interrupt the join")
+            await drained.wait()
+            await queued.wait()
+            assert late == ["denied", "denied"]
+            assert await read() == b"4"
+            assert [r["seq"] for r in requests] == [1, 2, 3, 4]
+
     async def normal():
         entered = []
         both = asyncio.Event()
@@ -297,10 +377,13 @@ async def check(worker, folder):
         await asyncio.gather(persist())
 
     async def cancel_future():
+        from player_http import has_role_read_lease
+
         entered = asyncio.Event()
         checked = asyncio.Event()
 
         async def child():
+            assert has_role_read_lease()
             entered.set()
             try:
                 await asyncio.Future()
@@ -308,6 +391,7 @@ async def check(worker, folder):
                 task = asyncio.current_task()
                 while task.cancelling():
                     task.uncancel()
+                assert not has_role_read_lease()
                 assert await denied(lookup()) == "denied"
                 assert await denied(save("cancelled-join", 1)) == "denied"
                 checked.set()
@@ -334,14 +418,19 @@ async def check(worker, folder):
     continue_old = asyncio.Event()
 
     async def stale():
+        from player_http import has_role_read_lease
+
         async def suspended():
             assert await lookup() == "local-fixture"
+            assert has_role_read_lease()
             old_started.set()
             await stopped.wait()
+            assert not has_role_read_lease()
             assert await denied(lookup()) == "denied"
             assert await denied(save("stopped-before-replacement", 1)) == "denied"
             checked_stop.set()
             await continue_old.wait()
+            assert not has_role_read_lease()
             return await denied(save("old-generation", 1))
 
         assert await asyncio.gather(suspended()) == ["denied"]
@@ -351,6 +440,7 @@ async def check(worker, folder):
         assert await asyncio.gather(save("new-generation", 55)) == [55]
 
     handlers = {
+        "role_reads": role_reads,
         "normal": normal, "no_admission": no_admission, "matched_reads": matched_reads, "error": on_error,
         "cancel": on_cancel, "cancel_future": cancel_future, "stale": stale, "fresh": fresh, "no_owner": no_owner,
     }
@@ -365,13 +455,16 @@ async def check(worker, folder):
 
     async def deliver(case):
         with binding_scope(actor, adapter, True, account_records=case != "no_owner"):
-            return await dispatch(f"record-task {case}", actor_id=actor, adapter_id=adapter,
-                                  conversation_kind="direct")
+            from player_http import player_scope
+
+            with player_scope("sayugs", "1" * 32, None, actor, adapter):
+                return await dispatch(f"record-task {case}", actor_id=actor, adapter_id=adapter,
+                                      conversation_kind="direct")
 
     async def sent(case):
         assert await deliver(case) == [{"text": f"observed {case}"}]
 
-    for case in ("normal", "no_admission", "matched_reads", "error", "no_owner", "cancel_future"):
+    for case in ("normal", "role_reads", "no_admission", "matched_reads", "error", "no_owner", "cancel_future"):
         await asyncio.wait_for(sent(case), timeout=12)
     expected = [
         ("alpha", 11, actor, adapter), ("beta", 22, actor, adapter),

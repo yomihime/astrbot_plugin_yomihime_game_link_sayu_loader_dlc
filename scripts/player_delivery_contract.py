@@ -407,6 +407,21 @@ async def check(args, root, scenario=None):
         transport = AioHttpTransport()
         stack.push_async_callback(transport.close)
         key = secrets.token_bytes(32)
+        context = cards = None
+        port = getattr(scenario, "message_port", _MessagePort())
+        if getattr(scenario, "command_images", False):
+            from tests.host.test_astrbot_runtime import _Context, _MessageChain
+            from ygl_test_subject.adapters.astrbot.message_port import AstrBotMessagePort
+            from ygl_test_subject.presentation.command_card import CommandCardRenderer
+            from ygl_test_subject.yomihime_game_link_sdk.contexts import InvocationOrigin
+
+            context = _Context()
+            scenario.deliveries = context.calls
+            cards = CommandCardRenderer()
+            port = AstrBotMessagePort(
+                context, image_factory=bytes, plain_factory=str, chain_factory=_MessageChain,
+                command_current=lambda value: core.accepting and ingress.validate(InvocationOrigin.COMMAND, value),
+            )
         core = CoreRuntime(
             database=root / "db.sqlite",
             extension_root=root / "extensions",
@@ -415,7 +430,8 @@ async def check(args, root, scenario=None):
             secret_codec=AESGCMSecretCodec(SimpleNamespace(get_key=lambda: key)),
             http_transport=transport,
             renderer=scenario.renderer() if hasattr(scenario, "renderer") else _Renderer(),
-            message_port=getattr(scenario, "message_port", _MessagePort()),
+            message_port=port,
+            command_card_renderer=cards,
             source_health=source_health,
             display_limits=sdk.DisplayLimits(2, 4096),
             admin_context_validator=lambda *_: False,
@@ -462,7 +478,7 @@ async def check(args, root, scenario=None):
         async def command(
             text, who="alice", *, capability=state.capability, bot_self_id=None
         ):
-            event = _Event("FriendMessage", message="/ygl " + route + " " + capability)
+            event = _Event("FriendMessage", context=context, message="/ygl " + route + " " + capability)
             event.sender = event.conversation = who
             if bot_self_id is not None:
                 event.get_self_id = lambda: bot_self_id

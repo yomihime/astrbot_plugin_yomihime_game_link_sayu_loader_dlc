@@ -1,5 +1,23 @@
 # Sayu 插件契约基线
 
+## 候选 115 的并发角色查询与私有图片
+
+配套 Core #41 的 `8fde11ee53f1f6862bed8776dec75fda533e11f6`。Core 包 SHA-256 为 `9a934bbd2677d8f7dc29a7f267736fa6113aeb450a6374ce6c1633c38789cece`，DLC 包 SHA-256 为 `b7aa5936bd36cafe22de7911fd0224277ad9169ad8a0882dfb6c7da4f232e7c4`。原生端使用 GsCore 0.12.2 的 `96cd7353`，两端都加载 GenshinUID 6.4.0 的原包。
+
+原版 `gs每日` 直接等待 `asyncio.gather` 绘制每个角色。候选 113 在子任务里查不到账号，两次资源请求都未发生。候选 114 允许受管读取后，原生 `GsUID.get_main_uid` 在同一会话委托 `_get_main_uid` 时仍被拒绝。候选 115 为 `get_main_uid` 与 `uid_exist` 登记原版内部查询函数，复用同一只读会话，并在返回前重新校验所属任务和代次。
+
+[便笺对照](../scripts/genshin_resin_contract.py) 使用同一海外合成角色、公开资料样本与两个独立的受控来源。原生参数为 `--mode native --profile genshin --mys-session`。配套运行需提供 `--profile genshin`、原生结果 `--native`、两份冻结包及其摘要和 Core 提交。两端均逐次核对角色、区服、应用和设备请求头、凭据与证明。每条指令先读便笺，再读活动状态。
+
+| 活动服务响应 | 原版行为 | 700 × 1300 图片 RGB SHA-256 前缀 |
+| --- | --- | --- |
+| 未签到 | 显示未签到 | `4e5b7c1bd7bd` |
+| 已签到 | 停用再启用后显示已签到 | `2356fc1e2f7e` |
+| 拒绝并返回 `-777` | 显示未知状态，保留便笺数据 | `bff7b44b1f1b` |
+
+每次均收到一条私有图片链。原生结果、SDK 私有资源与 Core 的 `AstrBotMessagePort` 在测试事件投递的 PNG 全部 RGB 像素一致。另一位用户只收到原版无绑定提示，两个来源均无额外请求。测试使用 Core 的命令卡片渲染和发送前校验，替代外部服务、消息组件和收件事件。未执行签到、真实登录或现场 WebChat。另在该包复验了原神、星铁海外活动状态与异常恢复。
+
+首次图片对照中，原生进程继承 Windows 的 PATH，额外加载 FriBidi，文字位置与隔离 worker 有差异。两端按 worker 的隔离查找路径运行后对齐，未调整字体、业务图片或像素比较精度。回退使用候选 113 的完整包和 worker，DLC 提交 `9ec43af`，Core 不变。
+
 ## 候选 113 的活动状态与奖励列表
 
 配套 [Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `8fde11ee53f1f6862bed8776dec75fda533e11f6`，SDK 仍为 `0.1.0a25.dev58`。DLC 包 SHA-256 为 `339403fa2fc04853f41aa7173655ea761375e06cae9ae2fc1b9bc7a9dd33013b`，Core 包 SHA-256 为 `9a934bbd2677d8f7dc29a7f267736fa6113aeb450a6374ce6c1633c38789cece`。
@@ -855,7 +873,9 @@ DLC 归档 SHA-256 为 `75ca29f23a1dd4afe0e1750b2d5aaf8c8c7f8a83e72fbff04b6bc53f
 
 对继承原生模型接口的附属记录，Loader 可以运行插件自己的“先查询，再新增或更新首行”方法。该方法须提供当前用户、适配器、角色及要保存的映射字段。SQLAlchemy 查询、所选实例、SQLite 实际语句和绑定值均参与校验。插件继续决定字段值和返回值。每个用户和适配器有独立数据库，因此自增主键只在对应库内有意义。[异名模型的可执行合约](../tests/owner_record_write_contract.py)
 
-在 CPython worker 中，账号回调直接等待原生 `asyncio.gather` 时，受管子协程可在该次等待期间访问授权的本地记录。嵌套等待逐层检查。使用默认任务工厂、尚未启动的协程及有效投递身份是这项能力的前提。取消、停用、换代或任一上层等待结束后，后续数据库操作会被拒绝。插件仍可观察原生的结果顺序、异常和取消行为。凭据投递与玩家 HTTP 另行核验原投递任务。[真实 SQLite 和并发对照](../tests/record_tasks_contract.py)
+在 CPython worker 中，账号回调直接等待原生 `asyncio.gather` 时，受管子协程可在该次等待期间访问授权的本地记录。嵌套等待逐层检查。使用默认任务工厂、尚未启动的协程及有效投递身份是这项能力的前提。取消、停用、换代或任一上层等待结束后，后续数据库操作会被拒绝。插件仍可观察原生的结果顺序、异常和取消行为。[真实 SQLite 和并发对照](../tests/record_tasks_contract.py)
+
+候选 115 同时允许这些子协程访问已授权的固定角色 GET。调用、取得发送锁和读取响应后都核验身份与等待链。签名意图及单次账号对象绑定创建任务。并发请求共用本次投递的串行通道，等待期间失权的请求不能写出，已发出的响应会被读完并丢弃。账号发现、凭据交换、设备初始化、会话来源及 JSON POST 没有获得这项子任务权限。
 
 从空库复验鸣潮时，向 `scripts/waves_binding_cleanup_contract.py` 传入 `--require-native-creation`，可在两端分别创建、更新及清理原包的体力记录。对照核验业务列、各库的物理行身份、其他主体的数据及重开后的结果。另一个用例从聊天中的 `ww体力` 进入，分别记录外部请求、原版 handler 的错误和数据库变化。[记录创建与清理](../scripts/waves_binding_cleanup_contract.py) · [原版聊天处理器对照](../scripts/waves_stamina_handler_contract.py)
 

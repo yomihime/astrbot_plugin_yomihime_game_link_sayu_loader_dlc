@@ -55,6 +55,15 @@ def has_player_lease():
         return False
 
 
+def has_role_read_lease():
+    """A directly awaited record task may also read a fixed role resource."""
+    try:
+        session_owner(_current.get())
+    except (MissingPlayerAuthority, RuntimeError):
+        return False
+    return True
+
+
 @contextmanager
 def player_scope(module, nonce, write, actor, adapter):
     if type(nonce) is not str or not re.fullmatch("[0-9a-f]{32}", nonce):
@@ -70,27 +79,24 @@ def player_scope(module, nonce, write, actor, adapter):
 
 def read_target(url, query, account_id, cookie):
     """Validate the exact source and arguments before any dependent issuer operation."""
-    from plugin_account_intake import require_account_owner
     from player_sources import role_parameters
 
     lease = _current.get()
     if (
-        not has_player_lease()
+        not has_role_read_lease()
         or type(cookie) is not str
         or not cookie
         or type(query) is not dict
         or type(url) is not str
     ):
         raise MissingPlayerAuthority()
-    try:
-        require_account_owner(lease.adapter, lease.actor)
-    except Unsupported:
-        raise MissingPlayerAuthority() from None
     module = lease.module
     route = resolve_route(module, url)
     if route is None:
         raise MissingPlayerAuthority()
     source, (_, _, _, kind) = route
+    if not has_player_lease() and (kind != "role" or source in ROLE_JSON):
+        raise MissingPlayerAuthority()
     fields = {}
     if kind == "account":
         if query != {"uid": account_id}:
@@ -275,12 +281,24 @@ async def _owner_form(operation, role, region, digest, deadline_ns, fields):
 
 
 async def _exchange(lease, source, frame):
+    from player_sources import ROUTES
+
+    spec = ROUTES.get((lease.module, source))
+    role_get = (
+        frame.get("player_get") == source and spec is not None
+        and spec[3] == "role" and source not in ROLE_JSON
+    )
     async with lease.io_lock:
-        if "role_session" in frame or "owner_form" in frame:
+        if role_get or "role_session" in frame or "owner_form" in frame:
             session_owner(lease)
         elif not has_player_lease():
             raise MissingPlayerAuthority()
-        return await _locked_exchange(lease, source, frame)
+        result = await _locked_exchange(lease, source, frame)
+        if role_get:
+            # The parent may have resumed after another branch failed, or
+            # the generation may have retired while we drained the reply.
+            session_owner(lease)
+        return result
 
 
 def _receipt_object(pairs):

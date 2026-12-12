@@ -117,6 +117,7 @@ class _Grant:
     account: Account
     active: bool = True
     cache: dict = field(default_factory=dict)
+    task: object = field(default_factory=asyncio.current_task)
 
 
 def _owns_task(owner):
@@ -124,6 +125,22 @@ def _owns_task(owner):
         return owner.task is not None and owner.task is asyncio.current_task()
     except RuntimeError:
         return False
+
+
+def _can_read_records(owner):
+    if _owns_task(owner):
+        return True
+    from player_http import has_role_read_lease
+
+    return has_role_read_lease()
+
+
+def _require_root_operation():
+    from player_http import MissingPlayerAuthority
+
+    owner = plugin_bindings._current.get()
+    if owner is None or not owner.active or not _owns_task(owner):
+        raise MissingPlayerAuthority()
 
 
 @contextmanager
@@ -156,7 +173,8 @@ def _account(uid, game):
         or not owner
         or not owner.active
         or not (owner.writable or owner.account_records)
-        or not _owns_task(owner)
+        or not _owns_task(current)
+        or not _can_read_records(owner)
         or not current.active
         or current.owner is not owner
         or current.game != (game or "gs")
@@ -168,7 +186,7 @@ def _account(uid, game):
 
 def _owner_models():
     owner = plugin_bindings._current.get()
-    if owner and owner.active and owner.account_records and _owns_task(owner):
+    if owner and owner.active and owner.account_records and _can_read_records(owner):
         return sys.modules["gsuid_core.utils.database.models"]
     return None
 
@@ -341,6 +359,7 @@ class BaseMysApi(DeviceExchangeMethods):
         if row is not None and row.fp is None:
             from plugin_account_intake import initialize_user_fingerprint
 
+            _require_root_operation()
             return await initialize_user_fingerprint(users, row, uid, game_name)
         return row.fp if row is not None else None
 
@@ -356,6 +375,7 @@ class BaseMysApi(DeviceExchangeMethods):
                 return row.device_id
             from plugin_account_devices import initialize_device
 
+            _require_root_operation()
             return await initialize_device(
                 users, canonical, game_name, self.get_device_id()
             )
@@ -414,7 +434,7 @@ class BaseMysApi(DeviceExchangeMethods):
             _require_role(canonical)
             main_uid = None
             if canonical != uid:
-                from player_http import has_player_lease
+                from player_http import has_player_lease, has_role_read_lease
                 from player_sources import digits
 
                 # GsUID chooses the credential, never the target of the grant.
@@ -422,11 +442,13 @@ class BaseMysApi(DeviceExchangeMethods):
                 if (
                     game not in ROLE_MODULES or not digits(uid) or not digits(canonical)
                     or (cookie_type, ds_mode) not in (("cookie", "auto"), ("stoken", "web"))
-                    or not has_player_lease()
+                    or not (has_role_read_lease() if cookie_type == "cookie" else has_player_lease())
                     or self.check_os(canonical, game) != self.check_os(uid, game)
                 ):
                     raise NotImplementedError("mapped role requires a verified same-territory read")
                 main_uid = canonical
+            if method != "GET" or data is not None or cookie_type != "cookie" or ds_mode != "auto":
+                _require_root_operation()
             row = await models.GsUser.select_data_by_uid(canonical, game)
             if row is None:
                 return -51
@@ -857,6 +879,7 @@ class BaseMysApi(DeviceExchangeMethods):
                     # filling device headers. Validate the read before consuming
                     # a separate, profile-bound issuer grant.
                     read_target(url, params, row.mys_id, account.cookie)
+                    _require_root_operation()
                     if stored.selection is not None or not authorized():
                         raise Unsupported("device initialization requires the selected owner")
                     async with asyncio.timeout(5):
@@ -959,7 +982,7 @@ class BaseMysApi(DeviceExchangeMethods):
         if not credential or not authorized():
             return -51
         if stored is not None:
-            from player_http import has_player_lease
+            from player_http import has_player_lease, has_role_read_lease
             from player_sources import (
                 APPLICATION_RECORDS, CALCULATOR_SOURCES, DIRECT_ROLE_GETS, DOMESTIC_RECORDS,
                 ROLE_JSON, resolve_route,
@@ -974,7 +997,8 @@ class BaseMysApi(DeviceExchangeMethods):
             domestic = route is not None and (module, route[0]) in DOMESTIC_RECORDS
             calculator = route is not None and route[0] in CALCULATOR_SOURCES
             if json_read or application_read or domestic or calculator:
-                if not has_player_lease() or stored.field != "cookie" or ds_mode != "auto":
+                permitted = has_player_lease() if json_read else has_role_read_lease()
+                if not permitted or stored.field != "cookie" or ds_mode != "auto":
                     raise NotImplementedError("verified role read required")
                 if json_read:
                     if (
@@ -1016,9 +1040,9 @@ class BaseMysApi(DeviceExchangeMethods):
             headers["User-Agent"] = self._device_user_agent(account.device_info)
         if ds_mode != "none" or (header and any(key.lower() == "ds" for key in header)):
             if not account.authorize:
-                from player_http import has_player_lease
+                from player_http import has_role_read_lease
 
-                if has_player_lease() and stored and stored.field == "cookie":
+                if has_role_read_lease() and stored and stored.field == "cookie":
                     if ds_mode == "auto" and ds_q is None and ds_body is None:
                         return await self._read_stored_role(
                             account, game, url, params, header, stored, authorized
@@ -1398,17 +1422,22 @@ def _unbound_signature(*args, **kwargs):
 class _IssuerProofIntent:
     """Copyable intent used only to request a proof on an authorized full GET."""
 
-    __slots__ = ("owner", "query")
+    __slots__ = ("owner", "query", "task")
 
     def __init__(self, owner, query=None):
         self.owner = owner
         self.query = query
+        try:
+            self.task = asyncio.current_task()
+        except RuntimeError:
+            self.task = None
 
     def current(self):
-        from player_http import has_player_lease
+        from player_http import has_player_lease, has_role_read_lease
 
         return (self.owner is plugin_bindings._current.get() and self.owner.active
-                and self.owner.account_records and _owns_task(self.owner) and has_player_lease())
+                and self.owner.account_records and _owns_task(self)
+                and (has_player_lease() if isinstance(self, _WebProofIntent) else has_role_read_lease()))
 
     def __deepcopy__(self, memo):
         return self

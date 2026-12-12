@@ -1004,7 +1004,7 @@ def compare_waves_policies(native, frozen, offline):
     }
 
 
-def main():
+def main(*, inherit_path=True):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=LOCK, required=True)
     parser.add_argument(
@@ -1171,6 +1171,8 @@ def main():
                 for k, v in os.environ.items()
                 if k.upper() in ("SYSTEMROOT", "WINDIR", "LANG", "PATH")
             }
+            if not inherit_path:
+                env.pop("PATH", None)
             if args.mode == "native" and os.name == "nt":
                 for name in ("PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"):
                     value = os.environ.get(name)

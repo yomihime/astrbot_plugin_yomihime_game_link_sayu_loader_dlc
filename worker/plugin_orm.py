@@ -119,6 +119,7 @@ class Access:
     touch: AccountTouch | None = None
     derived: DerivedWrite | None = None
     issuance: object | None = None
+    nested_read: object | None = None
 
     def live(self):
         if self.revoked or self.root is not _runtime:
@@ -220,6 +221,18 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False):
 
     @wraps(function)
     async def wrapper(self, *args, **kwargs):
+        bound = _bound.get()
+        if bound is not None and bound[1].nested_read is function:
+            # A pinned native selector delegates to a second decorated method
+            # inside the budget task. Reuse its read-only, owner-checked session
+            # without admitting the task to any other model or operation.
+            session, previous = bound
+            previous.check()
+            if previous.writable or self is not _runtime.index_model:
+                raise Unsupported("invalid nested account selector")
+            result = await function(self, session, *args, **kwargs)
+            previous.check()
+            return result
         if function is _runtime.native_cookie_selector and self in _runtime.credential_users:
             from plugin_account_cookie import get_random_cookie, registered_cache
 
@@ -245,7 +258,6 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False):
             for key, parameter in signature.parameters.items():
                 if parameter.kind == parameter.VAR_KEYWORD:
                     _validate_values(access.origin, values.get(key, {}))
-        bound = _bound.get()
         if bound is not None:
             session, previous = bound
             previous.check()
@@ -417,6 +429,8 @@ class PluginORM:
         self.default_cookie_users = set()
         self.native_cookie_selector = None
         self.native_user_reads = ()
+        self.index_model = None
+        self.index_reads = {}
 
     def path(self, name):
         path = self.root / name
@@ -599,6 +613,7 @@ class PluginORM:
             self, path, write, False, owner, task, preference, binding, account, cache,
             role=role, cleanup=cleanup, record=record, touch=touch, derived=derived, issuance=issuance,
             cache_operation=cache_operation, cache_user=cache_user, cache_sources=cache_sources,
+            nested_read=self.index_reads.get(function) if borrowed and model is self.index_model else None,
         )
 
     def owner_files(self):
@@ -1125,6 +1140,11 @@ def install_orm(package, data_root, plugin):
     gate = import_module("gsuid_core.utils.database.write_gate")
     _runtime = PluginORM(data_root, plugin, gate.sqlite_write_gate)
     _runtime.native_cookie_selector = native.User.get_random_cookie.__func__.__wrapped__
+    _runtime.index_model = GsUID
+    _runtime.index_reads = {
+        method.__func__.__wrapped__: GsUID._get_main_uid.__func__.__wrapped__
+        for method in (GsUID.get_main_uid, GsUID.uid_exist)
+    }
     _runtime.native_user_reads = (
         native.User.get_all_user.__func__.__wrapped__, native.User.select_data_by_uid.__func__.__wrapped__,
     )
