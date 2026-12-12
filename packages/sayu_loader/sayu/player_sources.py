@@ -27,7 +27,13 @@ ROLE_RESOURCES = {
 }
 # These signed requests select an enrolled application/device profile in
 # addition to the role and cookie. Other routes cannot submit this comparison.
+APPLICATION_RECORDS = {
+    ("sayusr", "sayu_sr_index_os"): "/game_record/hkrpg/api/index",
+    ("sayusr", "sayu_sr_challenge_os"): "/game_record/hkrpg/api/challenge",
+    ("sayusr", "sayu_sr_rogue_tourn_os"): "/game_record/hkrpg/api/rogue_tourn",
+}
 APPLICATION_READS = frozenset({
+    *APPLICATION_RECORDS,
     ("sayusr", "sayu_sr_note_os"),
     ("sayugs", "sayu_gs_app_combat_os"),
 })
@@ -89,6 +95,9 @@ for module, resources in OVERSEAS_ENROLLED_RECORDS.items():
     for resource, path in resources.items():
         ROUTES[module, resource] = (HOSTS["os"], path, "os", "role")
 
+for key, path in APPLICATION_RECORDS.items():
+    ROUTES[key] = (HOSTS["os"], path, "os", "role")
+
 
 def resolve_route(module, url):
     for (owner, resource), spec in ROUTES.items():
@@ -109,9 +118,12 @@ def role_arguments(resource, fields):
                 return pairs
             if type(fields["active"]) is int and fields["active"] in (1, 2):
                 return pairs + (("active", str(fields["active"])),)
-    elif resource == "sayu_gs_abyss_os":
-        if set(fields) == {"schedule_type"} and fields["schedule_type"] in ("1", "2"):
-            return (("schedule_type", fields["schedule_type"]),)
+    elif resource in ("sayu_gs_abyss_os", "sayu_sr_challenge_os"):
+        required = {"need_all": "true"} if resource == "sayu_sr_challenge_os" else {}
+        if fields.get("schedule_type") in ("1", "2"):
+            expected = {**required, "schedule_type": fields["schedule_type"]}
+            if fields == expected:
+                return tuple(expected.items())
     elif resource == "sayu_gs_season_os":
         keys = ("year", "month", "day")
         if set(fields) == set(keys) and all(

@@ -91,6 +91,7 @@ READ_ROUTES = {
     for is_os, url in ((False, endpoint.cn), (True, endpoint.os))
 }
 READ_ROUTES[APP_RECORD_OS] = ("gs", True)
+ROLE_MODULES = {"gs": "sayugs", "sr": "sayusr"}
 
 
 @dataclass(repr=False)
@@ -595,7 +596,7 @@ class BaseMysApi:
         from port_errors import Unsupported
 
         is_os = self.check_os(account.uid, game)
-        module = {"gs": "sayugs", "sr": "sayusr"}.get(game)
+        module = ROLE_MODULES.get(game)
         territory = "os" if is_os else "cn"
         route = resolve_route(module, url)
         if route is None or route[1][2:] != (territory, "role"):
@@ -692,21 +693,32 @@ class BaseMysApi:
 
         if not credential or not authorized():
             return -51
-        if method == "POST" and stored is not None:
+        if stored is not None:
             from player_http import has_player_lease
-            from player_sources import ROLE_JSON, resolve_route
+            from player_sources import APPLICATION_RECORDS, ROLE_JSON, resolve_route
 
-            route = resolve_route("sayugs", url) if game == "gs" else None
-            if (
-                route is None or route[0] not in ROLE_JSON or not has_player_lease()
-                or stored.field != "cookie" or header or params or type(data) is not dict
-                or ds_mode != "auto" or ds_q not in (None, "")
-                or (ds_body is not None and json.dumps(ds_body, sort_keys=True) != json.dumps(data, sort_keys=True))
-            ):
-                raise NotImplementedError("unsupported role JSON request")
-            return await self._read_stored_role(
-                account, game, url, data, header, stored, authorized
-            )
+            module = ROLE_MODULES.get(game)
+            route = resolve_route(module, url)
+            json_read = route is not None and route[0] in ROLE_JSON
+            application_read = route is not None and (module, route[0]) in APPLICATION_RECORDS
+            if json_read or application_read:
+                if not has_player_lease() or stored.field != "cookie" or ds_mode != "auto":
+                    raise NotImplementedError("verified role read required")
+                if json_read:
+                    if (
+                        method != "POST" or header or params or type(data) is not dict
+                        or ds_q not in (None, "")
+                        or (ds_body is not None and json.dumps(ds_body, sort_keys=True) != json.dumps(data, sort_keys=True))
+                    ):
+                        raise NotImplementedError("unsupported role JSON request")
+                elif (
+                    method != "GET" or data is not None or type(params) is not dict
+                    or not header or ds_q is not None or ds_body is not None
+                ):
+                    raise NotImplementedError("unsupported application record request")
+                return await self._read_stored_role(
+                    account, game, url, data if json_read else params, header, stored, authorized
+                )
         if method != "GET" or data or url not in READ_ROUTES:
             raise NotImplementedError("unsupported account record endpoint")
         if url in SIGNED_RECORD_URLS and ds_mode == "none":

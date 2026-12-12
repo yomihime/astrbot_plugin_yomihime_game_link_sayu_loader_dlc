@@ -376,7 +376,10 @@ async def check(args, root, scenario=None):
         stack.enter_context(patch.object(asyncio, "create_subprocess_exec", guarded))
         peer = await stack.enter_async_context(
             scenario.external_peer(policy) if hasattr(scenario,"external_peer")
-            else player_peer(policy, reply=game_response, material=material)
+            else player_peer(
+                policy, reply=game_response, material=material,
+                configure_app=getattr(scenario, "configure_app", None),
+            )
         )
         # Every configured source still goes through Core's own issuer validation.
         approved_peers = getattr(scenario, "approved_peers", (peer,))

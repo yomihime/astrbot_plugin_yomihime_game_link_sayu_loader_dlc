@@ -272,6 +272,48 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("body", result)
         self.assertEqual(self.fetch.await_args.args[0].query, tuple(date_fields.items()))
 
+    async def test_application_records_require_a_profile_and_exact_query(self):
+        self.reader.module = "sayusr"
+        frame = {
+            "role_id": self.frame["role_id"],
+            "account_id": "1",
+            "region": "prod_official_usa",
+            "invocation": self.nonce,
+            "seq": 1,
+            "credential_sha256": self.frame["credential_sha256"],
+        }
+        proof = secrets.token_hex(32)
+        fields = {"need_all": "true", "schedule_type": "2"}
+        challenge = dict(frame, player_get="sayu_sr_challenge_os", application_sha256=proof)
+        for resource in ("index", "rogue_tourn", "challenge"):
+            query = {"arguments": fields} if resource == "challenge" else {}
+            read = dict(frame, player_get=f"sayu_sr_{resource}_os", **query)
+            for extra in ({}, {"application_sha256": ""}, {"application_sha256": proof, "region": "os_usa"}):
+                with self.assertRaises(ValueError):
+                    await self.reader.reply({**read, **extra})
+            read["application_sha256"] = proof
+            invalid = (
+                {}, {"schedule_type": "2"}, dict(fields, need_all=True),
+                dict(fields, schedule_type=2), dict(fields, schedule_type="3"),
+                dict(fields, role_id="2"), dict(fields, server="prod_official_asia"),
+            ) if resource == "challenge" else (fields,)
+            for arguments in invalid:
+                with self.assertRaises(ValueError):
+                    await self.reader.reply({**read, "arguments": arguments})
+        self.fetch.assert_not_called()
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200, headers={"Content-Type": "application/json"},
+            final_url="https://bbs-api-os.hoyolab.com/game_record/hkrpg/api/challenge",
+            body=b"{}",
+        )
+        for seq, period in enumerate(("1", "2"), start=1):
+            arguments = {"schedule_type": period, "need_all": "true"}
+            result = await self.reader.reply({**challenge, "seq": seq, "arguments": arguments})
+            self.assertIn("body", result)
+            request = self.fetch.await_args.args[0]
+            self.assertEqual(request.query, (("need_all", "true"), ("schedule_type", period)))
+            self.assertEqual(self.fetch.await_args.kwargs["expected"].application_sha256, proof)
+
     async def test_device_comparison_is_never_dropped_on_an_older_host(self):
         self.reader.module = "sayusr"
         frame = {

@@ -360,6 +360,8 @@ def probes_by_symbol():
             )
         ],
         "genshin_role_records_contract": [
+            "utils.api.mys.base_request.BaseMysApi.simple_mys_req",
+            "utils.api.mys.base_request.BaseMysApi.endpoint_request",
             "utils.api.mys.request.MysApi.get_info",
             "utils.api.mys.request.MysApi.get_gcg_info",
             "utils.api.mys.request.MysApi.get_gcg_deck",
@@ -617,7 +619,7 @@ PROBE_LIMITS = {
     "shutdown_event": "Same plugin completed background work at shutdown across two native lifespans and two worker generations.",
     "sign": "Controlled external HTTP and synthetic account data. Real account actions remain untested.",
     "mys_bbs": "Compared controlled public post responses. Production service acceptance remains open.",
-    "genshin_role_records": "Original overseas Genshin handlers with synthetic enrollment, fixed role authorization and a loopback TLS publisher. A repeated index query revalidates across calls; domestic and custom devices remain open.",
+    "genshin_role_records": "Original overseas Genshin and Star Rail handlers with synthetic enrollment, fixed role authorization and a loopback TLS publisher. Star Rail compares the application and device for index, challenge and rogue_tourn. Repeated Genshin index reads revalidate across calls. Domestic and custom devices remain open.",
     "pool": "Generation-owned thread executor. Isolated subprocess execution remains open.",
     "inbound_adapter": "Compared controlled adapter frames. Production YGL lacks trusted raw frames and role grants.",
     "bot_identity": "Compared event equality, receiving bot identity, mentions and session keys for adapter frames and command text. Command events have no websocket connection.",

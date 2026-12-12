@@ -188,9 +188,12 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await self.api.get_info(self.uid), {"sample": 1})
                     self.assertEqual(await self.api.get_info(self.uid), {"sample": 1})
                     record.assert_awaited_once()
-                    with binding_scope("other", "adapter", True, writable=True):
-                        self.assertIsNone(await self.api.get_ck(self.uid))
-                        self.assertEqual(await self.api.get_info(self.uid), -51)
+                # The other actor has a cache miss. Exercise the real authorization
+                # check below _record, not the successful first actor's mock.
+                with binding_scope("other", "adapter", True, writable=True):
+                    self.assertIsNone(await self.api.get_ck(self.uid))
+                    self.assertEqual(await self.api.get_info(self.uid), -51)
+                    self.authorize.assert_not_called()
             event.set()
             self.assertIsNone(await late)
             with mys.account_scope("gs", self.account):

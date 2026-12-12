@@ -1,4 +1,4 @@
-"""Verify protected role-record GETs through the original Genshin handlers and Core TLS."""
+"""Verify protected role GETs through original Genshin and Star Rail handlers and Core TLS."""
 
 import argparse
 import asyncio
@@ -14,12 +14,28 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mys_package_session_fixture as session
 from mys_role_card_contract import account_test_device, application_constants
+from mys_multi_exchange_contract import document_lines
 from player_delivery_contract import ROOT, add_core_archive_options, check
 
 TEST_ACCOUNT = "700000007"
 PREFIX = "/game_record/genshin/api/"
+SR_PREFIX = "/game_record/hkrpg/api/"
 CARD = "/game_record/card/wapi/getGameRecordCard"
+SR_COMMANDS = {
+    "challenge": ("sr上期深渊", "send_srabyss_info", {
+        "schedule_id": 42,
+        "begin_time": {"year": 2026, "month": 1, "day": 1, "hour": 4, "minute": 0},
+        "end_time": {"year": 2026, "month": 1, "day": 15, "hour": 4, "minute": 0},
+        "star_num": 0, "max_floor": "", "battle_num": 0, "has_data": False,
+        "all_floor_detail": [],
+    }),
+    "rogue_tourn": ("sr常规演算", "send_srrogue_tourn_info", {
+        "basic": {}, "normal_detail": {"records": []},
+    }),
+    "sr_index": ("sr查询", "send_role_info", None),
+}
 COMMANDS = {
+    **SR_COMMANDS,
     "role_combat": ("gs上期剧诗", "send_poetry_abyss_info", {"is_unlock": False, "data": []}),
     "gcg/basicInfo": ("gs七圣数据总览", "send_gcg_pic", {"covers": []}),
     "gcg/deckList": (
@@ -30,37 +46,55 @@ COMMANDS = {
     "index": ("gs查询", "send_role_info", None),
 }
 HOST = "bbs-api-os.hoyolab.com"
-ROLE = {"role_id": session.UID, "server": "os_usa"}
-COMBAT_ARGUMENTS = (("need_detail", "true"), ("active", "2"))
+ARGUMENTS = {
+    "role_combat": (("need_detail", "true"), ("active", "2")),
+    "challenge": (("need_all", "true"), ("schedule_type", "2")),
+}
+
+
+def profile(name):
+    return "starrail" if name in SR_COMMANDS else "genshin"
+
+
+def record_headers(name):
+    headers = application_constants(name != "role_combat")
+    if name in SR_COMMANDS:
+        headers.update({"x-rpc-device_model": "Mi 10", "x-rpc-sys_version": "13"})
+    return headers
 
 
 def role_params(name):
-    return dict(ROLE, **dict(COMBAT_ARGUMENTS)) if name == "role_combat" else ROLE
+    region = "prod_official_usa" if name in SR_COMMANDS else "os_usa"
+    return {"role_id": session.UID, "server": region, **dict(ARGUMENTS.get(name, ()))}
 
 
 def role_path(name):
+    if name in SR_COMMANDS:
+        return SR_PREFIX + name.removeprefix("sr_")
     prefix = "/game_record/app/genshin/api/" if name == "role_combat" else PREFIX
     return prefix + name
 
 
 def business_body(name):
-    if name == "index":
+    if COMMANDS[name][2] is None:
         return {"retcode": 10102, "message": "private profile"}
     return {"retcode": 0, "data": COMMANDS[name][2]}
 
 
 def native_cases(key, stored=False):
-    assert key == "genshin" and not stored
+    assert key in ("genshin", "starrail") and not stored
+    commands = [(label, row[0]) for label, row in COMMANDS.items() if profile(label) == key]
+    prefix = "sr" if key == "starrail" else "gs"
     return [
-        ("bind", "A", f"gs绑定UID {session.UID}"),
+        ("bind", "A", f"{prefix}绑定UID {session.UID}"),
         (
             "cookie",
             "A",
             f"core添加 account_id={session.ACCOUNT};cookie_token={session.COOKIE}",
         ),
-        *[(label, "A", row[0]) for label, row in COMMANDS.items()],
-        ("index_repeat", "A", COMMANDS["index"][0]),
-        ("other", "B", COMMANDS["gcg/basicInfo"][0]),
+        *[(label, "A", text) for label, text in commands],
+        *([("index_repeat", "A", COMMANDS["index"][0])] if key == "genshin" else []),
+        *[("other_" + label, "B", text) for label, text in commands],
     ]
 
 
@@ -114,7 +148,8 @@ def native_main():
                     "content-length",
                 }
             )
-            expected = {k.lower(): v for k, v in application_constants(name != "role_combat").items()}
+            assert profile(name) == key
+            expected = {k.lower(): v for k, v in record_headers(name).items()}
             device = account_test_device(TEST_ACCOUNT)
             expected.update(
                 {"x-rpc-device_id": device["id"], "x-rpc-device_fp": device["fp"]}
@@ -140,14 +175,20 @@ class Scenario:
     def __init__(self, name, allowed, native):
         self.name = name
         self.allowed = allowed
-        self.role_path = role_path(name if allowed else "dailyNote")
+        note = SR_PREFIX + "note" if name in SR_COMMANDS else PREFIX + "dailyNote"
+        self.role_path = role_path(name) if allowed else note
         entries = {row["case"]: row for row in native["cases"]}
         row = entries[name]
-        component = "genshinuid_roleinfo" if name == "index" else "genshinuid_gcg"
-        if name == "role_combat":
-            component = "genshinuid_poetry_abyss"
+        package = "StarRailUID" if name in SR_COMMANDS else "GenshinUID"
+        component = {
+            "index": "genshinuid_roleinfo",
+            "role_combat": "genshinuid_poetry_abyss",
+            "challenge": "starrailuid_abyss",
+            "rogue_tourn": "starrailuid_rogue",
+            "sr_index": "starrailuid_roleinfo",
+        }.get(name, "genshinuid_gcg")
         assert row["executed_handlers"] == [
-            f"plugins.GenshinUID.GenshinUID.{component}." + COMMANDS[name][1]
+            f"plugins.{package}.{package}.{component}." + COMMANDS[name][1]
         ]
         assert (
             len(row["http_details"]) == 1
@@ -166,11 +207,19 @@ class Scenario:
             )
         )
         self.native_text = "".join(b["text"] for b in row["parts"] if "text" in b)
+        other = entries["other_" + name]
+        assert other["executed_handlers"] == row["executed_handlers"]
+        assert not other["http_details"] and not other["external_http"]
+        self.unbound = "".join(b["text"] for b in other["parts"] if "text" in b)
+        assert "还没有绑定过uid" in self.unbound
         expected = {
             "role_combat": "[幻想真境剧诗] 你还没有解锁该模式！",
             "gcg/basicInfo": f"UID{session.UID}还没有开启七圣召唤玩法 或 未去米游社激活数据！",
             "gcg/deckList": "你没有第3套卡组！",
             "index": "已经设置了隐私",
+            "sr_index": "已经设置了隐私",
+            "challenge": "你还没有挑战本期深渊",
+            "rogue_tourn": "你还没有挑战常规演算",
         }[name]
         assert expected in self.native_text
         if name == "index":
@@ -191,11 +240,16 @@ class Scenario:
                 PlayerQueryField("need_detail", choices=("true",)),
                 PlayerQueryField("active", choices=("1", "2"), optional=True),
             )
+        elif self.name == "challenge" and self.allowed:
+            fields = (
+                PlayerQueryField("need_all", choices=("true",)),
+                PlayerQueryField("schedule_type", choices=("1", "2")),
+            )
         return PlayerRoleQuery("role_id", "server", (region,), fields)
 
     @property
     def role_arguments(self):
-        return COMBAT_ARGUMENTS if self.name == "role_combat" and self.allowed else ()
+        return ARGUMENTS.get(self.name, ()) if self.allowed else ()
 
     def delivery_options(self):
         from ygl_test_subject.services.player_delivery import PlayerApplicationHeaders
@@ -205,22 +259,44 @@ class Scenario:
             issuer_device=True,
         )
         role_headers = PlayerApplicationHeaders(
-            constants=tuple(application_constants(self.name != "role_combat").items()),
+            constants=tuple(record_headers(self.name).items()),
             issuer_device=True,
         )
         return {"account_headers": headers, "role_headers": role_headers}
 
     def resource_body(self, path):
         if path == CARD:
-            return session.account_response(path, "genshin")
+            return session.account_response(path, profile(self.name))
         assert self.allowed and path == self.role_path
         return business_body(self.name)
 
+    def configure_app(self, app, peer):
+        # The common peer receipt projects only a subset of application headers.
+        # Compare all native fields at the TLS destination, including model and OS.
+        from aiohttp import web
+
+        device = account_test_device(self.account)
+        expected = {k.lower(): v for k, v in record_headers(self.name).items()}
+        expected.update({"x-rpc-device_id": device["id"], "x-rpc-device_fp": device["fp"]})
+        self.verified_requests = 0
+
+        @web.middleware
+        async def inspect_request(request, handler):
+            if request.path == self.role_path:
+                assert self.allowed and request.method == "GET"
+                transport = {"host", "connection", "accept", "accept-encoding", "content-length"}
+                names = {key.lower() for key in request.headers} - transport
+                assert names == set(expected) | {"ds", "cookie"}
+                assert all(request.headers.getall(k) == [v] for k, v in expected.items())
+                assert all(len(request.headers.getall(k)) == 1 for k in ("ds", "cookie"))
+                self.verified_requests += 1
+            return await handler(request)
+
+        app.middlewares.append(inspect_request)
+
     async def observe(self, command, peer, binding, digest):
         def text(result):
-            return "".join(
-                b.text for b in result.document.ordered_blocks if b.kind == "text"
-            )
+            return "\n".join(document_lines(result.document, require_text=True))
 
         def device_for_account(subject):
             assert subject == self.account
@@ -228,7 +304,8 @@ class Scenario:
 
         peer.device_for_account = device_for_account
         peer.role_arguments = self.role_arguments
-        assert (await command(f"gs绑定UID {session.UID}")).status.value == "success"
+        prefix = "sr" if self.name in SR_COMMANDS else "gs"
+        assert (await command(f"{prefix}绑定UID {session.UID}")).status.value == "success"
         cookie = f"account_id={self.account};cookie_token={self.token}"
         before = len(peer.receipts)
         enrollment = await command("core添加 " + cookie)
@@ -250,14 +327,8 @@ class Scenario:
                 ("resource", self.role_path),
             ]
             assert all(dict(r[2]) == role_params(self.name) for r in sent)
-            account, path, headers = peer.application_receipts[-1]
+            account, path, _ = peer.application_receipts[-1]
             assert (account, path) == (self.account, self.role_path)
-            device = account_test_device(self.account)
-            assert headers == {
-                **application_constants(self.name != "role_combat"),
-                "x-rpc-device_id": device["id"],
-                "x-rpc-device_fp": device["fp"],
-            }
         else:
             assert result.status.value == "error" and not sent
         repeat = None
@@ -277,17 +348,19 @@ class Scenario:
                 "reason": "A new private invocation revalidates current publisher authorization.",
             }
         before = len(peer.receipts)
-        assert "还没有绑定过uid" in text(await command(COMMANDS[self.name][0], "bob"))
+        other = await command(COMMANDS[self.name][0], "bob")
+        assert other.status.value == "success" and self.unbound in text(other)
         assert (await command("fixture-revoke")).status.value == "success"
         assert (await command(COMMANDS[self.name][0])).status.value == "error"
         assert len(peer.receipts) == before
+        assert self.verified_requests == int(self.allowed) + int(repeat is not None)
         return {
             "package": digest,
             "snapshot": binding[4],
             "worker": binding[2],
             "native_handler": COMMANDS[self.name][1],
             "resource": self.role_path,
-            "region": ROLE["server"],
+            "region": role_params(self.name)["server"],
             "owner_matched_native_text": self.allowed,
             "role_grant": "matching" if self.allowed else "note_only",
             "enrollment_reads": 1,
@@ -315,7 +388,8 @@ def main():
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    args.profile, args.source = "genshin", "sayu_player_os"
+    args.profile, args.source = profile(args.record), "sayu_player_os"
+    selected = [args.record] if args.record else [n for n in COMMANDS if profile(n) == args.profile]
     raw = args.native.read_bytes()
     native = json.loads(raw)
     records = []
@@ -324,7 +398,7 @@ def main():
         # interpreter per policy so no import can refer to a removed checkout.
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "case.json"
-            for name in ([args.record] if args.record else COMMANDS):
+            for name in selected:
                 for grant in ("note_only", "matching"):
                     subprocess.run([
                         sys.executable, "-IB", "-X", "utf8", __file__, *sys.argv[1:],
@@ -338,7 +412,7 @@ def main():
             "core_commit": args.core_commit, "core_archive_sha256": args.core_archive_sha256,
         }, indent=2), encoding="utf8")
         return
-    for name in ([args.record] if args.record else COMMANDS):
+    for name in selected:
         for allowed in ([args.grant == "matching"] if args.grant else (False, True)):
             with tempfile.TemporaryDirectory(dir=ROOT) as folder:
                 records.append(
