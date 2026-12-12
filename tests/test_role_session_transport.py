@@ -349,3 +349,22 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
             "player_read_unavailable",
         )
         self.reader.http.fetch_player.assert_not_called()
+
+    async def test_domestic_notes_cannot_omit_the_enrolled_profile(self):
+        for module, resource, region in (
+            ("sayugs", "sayu_gs_note_cn", "cn_gf01"),
+            ("sayusr", "sayu_sr_note_cn", "prod_gf_cn"),
+        ):
+            self.reader.module = module
+            frame = {
+                "player_get": resource,
+                "role_id": self.frame["role_id"],
+                "account_id": "1",
+                "region": region,
+                "invocation": self.nonce,
+                "seq": 1,
+                "credential_sha256": self.frame["credential_sha256"],
+            }
+            with self.assertRaisesRegex(ValueError, "missing application comparison"):
+                await self.reader.reply(frame)
+        self.fetch.assert_not_called()

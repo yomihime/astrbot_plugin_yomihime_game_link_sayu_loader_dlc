@@ -619,9 +619,22 @@ class BaseMysApi:
         if not matches(row) or not row.mys_id:
             return -51
         application_sha256 = None
-        if header:
+        application = None
+        if not is_os:
+            # Native endpoint_request merges the caller's application profile
+            # into the defaults, then fills device metadata from the role row.
+            # The host supplies the credential and proof for the verified GET.
+            application = {**self._HEADER, **(header or {})}
+            if row.device_info is not None or any(
+                type(key) is not str or key.lower() in ("ds", "cookie")
+                for key in application
+            ):
+                raise Unsupported("unsupported domestic application profile")
+            application.setdefault("x-rpc-device_id", row.device_id)
+            application.setdefault("x-rpc-device_fp", row.fp)
+        elif header:
             proof = header.get("DS")
-            if (not is_os or type(proof) is not _IssuerProofIntent
+            if (type(proof) is not _IssuerProofIntent
                     or not proof.current() or header.get("Cookie") != row.cookie):
                 raise Unsupported("the player source cannot deliver caller-supplied headers")
             application = {
@@ -632,6 +645,7 @@ class BaseMysApi:
                     raise Unsupported("role arguments differ from the requested proof")
                 application.setdefault("x-rpc-device_id", row.device_id)
                 application.setdefault("x-rpc-device_fp", row.fp)
+        if application is not None:
             if (not row.device_id or not row.fp or application.get("x-rpc-device_id") != row.device_id
                     or application.get("x-rpc-device_fp") != row.fp
                     or not all(type(k) is str and type(v) is str for k, v in application.items())

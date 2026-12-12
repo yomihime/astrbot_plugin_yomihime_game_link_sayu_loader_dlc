@@ -1,6 +1,7 @@
 """Deterministic mainland-shaped role IDs for isolated contract tests."""
 
 from hashlib import sha256
+from uuid import UUID
 
 
 def _role(slot):
@@ -14,3 +15,7 @@ OTHER_ROLE = _role(1)
 RAIL_ROLE = _role(2)
 OTHER_OWNER_ROLE = _role(3)
 SECOND_BINDING_ROLE = _role(4)
+
+# Inert values in the device registry format accepted by the loopback issuer.
+NOTE_DEVICE = str(UUID(bytes=sha256(b"note-device").digest()[:16], version=4))
+NOTE_FP = sha256(b"note-profile").hexdigest()[:13]

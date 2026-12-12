@@ -32,8 +32,13 @@ APPLICATION_RECORDS = {
     ("sayusr", "sayu_sr_challenge_os"): "/game_record/hkrpg/api/challenge",
     ("sayusr", "sayu_sr_rogue_tourn_os"): "/game_record/hkrpg/api/rogue_tourn",
 }
-APPLICATION_READS = frozenset({
+REQUIRED_APPLICATION_READS = frozenset({
     *APPLICATION_RECORDS,
+    ("sayusr", "sayu_sr_note_cn"),
+    ("sayugs", "sayu_gs_note_cn"),
+})
+APPLICATION_READS = frozenset({
+    *REQUIRED_APPLICATION_READS,
     ("sayusr", "sayu_sr_note_os"),
     ("sayugs", "sayu_gs_app_combat_os"),
 })

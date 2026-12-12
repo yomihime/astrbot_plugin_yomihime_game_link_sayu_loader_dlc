@@ -24,7 +24,7 @@ from .player_sources import (
     ROLE_SESSION_PATH,
     role_session_target,
     OWNER_FORMS,
-    APPLICATION_RECORDS,
+    REQUIRED_APPLICATION_READS,
     APPLICATION_READS,
     MODULES,
     REFERENCE_KINDS,
@@ -233,7 +233,7 @@ class PlayerReads:
                 raise ValueError("unexpected player query")
             source_id = SOURCES[territory]
             compare = {"account_id": account, "role_id": role, "region": region}
-            if (self.module, source) in APPLICATION_RECORDS and "application_sha256" not in frame:
+            if (self.module, source) in REQUIRED_APPLICATION_READS and "application_sha256" not in frame:
                 raise ValueError("missing application comparison")
             if "application_sha256" in frame:
                 application = frame["application_sha256"]

@@ -366,6 +366,13 @@ def probes_by_symbol():
             "utils.api.mys.request.MysApi.get_gcg_info",
             "utils.api.mys.request.MysApi.get_gcg_deck",
         ],
+        "mys_cn_note_contract": [
+            "utils.api.mys.base_request.BaseMysApi.simple_mys_req",
+            "utils.api.mys.base_request.BaseMysApi.endpoint_request",
+            "utils.api.mys.base_request.BaseMysApi.get_user_device_id",
+            "utils.api.mys.base_request.BaseMysApi.get_user_fp",
+            "utils.api.mys.request.MysApi.get_daily_data",
+        ],
         "mys_bbs_contract": ["utils.api.mys.request.MysApi.get_bbs_post_detail"],
         "pool_contract": [
             "pool.to_thread",
@@ -609,6 +616,7 @@ PROBE_LIMITS = {
     "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
     "mys_models": "Compared pinned model definitions and public endpoint values and regions. A declaration does not authorize network access.",
     "player_json": "Compared four role JSON routes and a dated GET with a synthetic overseas owner, including character normalization and provider refusal. Foreign users and revoked grants made no resource calls on Loader. No live issuer or domestic account.",
+    "mys_cn_note": "Mainland status handlers using a synthetic existing device, verified application headers and a controlled issuer. New device issuance, custom device metadata and real sessions remain open.",
     "mys_request_types": "Checked identity of the public request-module imports against their canonical types and endpoints. A plugin used the mapped account classes and request alias in a controlled private game-record GET.",
     "hakush": "Compared all 25 TypedDict models and four public readers in each sealed profile against GsCore. Checked method, URL, user agent, dictionary and non-dictionary results, and malformed JSON. Host detail requests are limited to IDs in the pinned public catalog. Live provider availability and arbitrary private requests remain unverified.",
     "subscribe": "Compared role-scoped records. End-to-end scheduled external delivery requires a target grant.",

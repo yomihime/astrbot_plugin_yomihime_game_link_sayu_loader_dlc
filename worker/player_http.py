@@ -70,7 +70,7 @@ def player_scope(module, nonce, write, actor, adapter):
 
 async def read_account(url, query, account_id, cookie, *, application_sha256=None):
     from plugin_account_intake import require_account_owner
-    from player_sources import APPLICATION_READS, APPLICATION_RECORDS
+    from player_sources import APPLICATION_READS, REQUIRED_APPLICATION_READS
 
     lease = _current.get()
     if (
@@ -109,7 +109,7 @@ async def read_account(url, query, account_id, cookie, *, application_sha256=Non
             raise MissingPlayerAuthority() from None
     if not matches(module, source, account_id, role, region):
         raise MissingPlayerAuthority()
-    if (module, source) in APPLICATION_RECORDS and application_sha256 is None:
+    if (module, source) in REQUIRED_APPLICATION_READS and application_sha256 is None:
         raise MissingPlayerAuthority()
     if application_sha256 is not None:
         if (

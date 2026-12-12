@@ -6,9 +6,9 @@ from gsuid_core.utils.api.mys_api import mys_api
 from gsuid_core.utils.database.models import GsUser
 
 if __package__:
-    from .fixture_role_ids import PRIMARY_ROLE
+    from .fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
 else:
-    from fixture_role_ids import PRIMARY_ROLE
+    from fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
 
 
 service = SV("CN note fixture", area="DIRECT")
@@ -19,18 +19,23 @@ async def insert_through_public_model(bot, ev):
     await GsUser.insert_data(
         user_id=ev.user_id,
         bot_id=ev.bot_id,
+        uid=PRIMARY_ROLE,
+        region="cn_gf01",
         sr_uid=PRIMARY_ROLE,
         sr_region="prod_gf_cn",
         mys_id="700000077",
         cookie="account_id=700000077;cookie_token=TEST-ONLY-ACCOUNT-FIXTURE",
-        device_id="fixture-existing-device",
-        fp="fixture-existing-fp",
+        device_id=NOTE_DEVICE,
+        fp=NOTE_FP,
     )
     await bot.send("synthetic record inserted")
 
 
 @service.on_fullmatch("fixturecnnotedefault", prefix=False, block=True)
 async def headerless_account_query(bot, ev):
+    if "GenshinUID" in __name__.split("."):
+        result = await mys_api.get_daily_data(PRIMARY_ROLE)
+        return await bot.send("confirmed resin " + str(result["current_resin"]))
     note = ApiEndpoint(
         cn="https://api-takumi-record.mihoyo.com/game_record/app/hkrpg/api/note",
         os="https://bbs-api-os.hoyolab.com/game_record/hkrpg/api/note",
