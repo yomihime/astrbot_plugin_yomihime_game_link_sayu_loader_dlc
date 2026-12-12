@@ -138,6 +138,8 @@ async def native_handler(libraries, game, kind, values):
     accepted = values.get("mode") == "accepted"
     if values.get("reopen"):
         messages = [("status", "A", GAMES[game][0] + "当前状态")]
+    elif values.get("refresh"):
+        messages = [("refresh", "A", "core刷新CK")]
     selected = values["issued_session"] if kind == "ticket" else values["session"]
 
     def publisher(method, url, headers, key, details, *, params=None, body=None):
@@ -219,6 +221,9 @@ async def native_handler(libraries, game, kind, values):
                 "stuid": ACCOUNT,
                 "stoken": selected,
             }
+            if values.get("refuse_refresh"):
+                observations.append(["cookie", "denied"])
+                return {"retcode": -100, "message": "session rejected"}
             observations.append(["cookie", "accepted"])
             return {
                 "retcode": 0,
@@ -239,7 +244,7 @@ async def native_handler(libraries, game, kind, values):
 
     @contextmanager
     def trace(calls):
-        with original_trace(calls):
+        with original_trace(calls, extra=("send_refresh_ck_msg",)):
             previous = sys.getprofile()
 
             def observe(frame, event, value):
@@ -297,6 +302,51 @@ async def native_handler(libraries, game, kind, values):
         assert observations == [["note", "accepted"]]
         assert any(h.endswith(".send_daily_info") for h in intake["executed_handlers"])
         return {"text": status_text(game, "".join(p["text"] for p in intake["parts"]))}
+    if values.get("refresh"):
+        assert any(
+            h.endswith(".send_refresh_ck_msg") for h in intake["executed_handlers"]
+        )
+        text = "".join(p["text"] for p in intake["parts"])
+        if values.get("refuse_refresh"):
+            assert "成功刷新CK0个" in text and not devices
+            assert observations[-1] == ["cookie", "denied"]
+            assert snapshots == [dict(EMPTY, gsuser=1, gsuid=1)]
+            rows = [
+                result
+                for db, tables in databases((Path.cwd() / "data").rglob("*"))
+                if "gsuser" in tables
+                for result in db.execute(
+                    "SELECT cookie=?, stoken=? FROM gsuser WHERE mys_id=?",
+                    (
+                        f"account_id={ACCOUNT};cookie_token={values['cookie']}",
+                        f"stuid={ACCOUNT};stoken={selected}",
+                        ACCOUNT,
+                    ),
+                )
+            ]
+            assert rows == [(1, 1)]
+            return {"text": sha(text), "tables": snapshots, "http": observations}
+        assert "成功刷新CK1个" in text
+        assert len(device_results) == 1 and devices == [device_results[0][:2]] * 2
+        assert ["cookie", "accepted"] in observations
+        assert ["role-card", "accepted"] in observations
+        assert snapshots == [dict(EMPTY, gsuser=1, gsuid=2)]
+        matches = []
+        for db, tables in databases((Path.cwd() / "data").rglob("*")):
+            if "gsuser" in tables:
+                matches.extend(
+                    db.execute(
+                        "SELECT cookie=?, stoken=?, device_id=? FROM gsuser WHERE mys_id=?",
+                        (
+                            f"account_id={ACCOUNT};cookie_token={values['cookie']}",
+                            f"stuid={ACCOUNT};stoken={selected}",
+                            devices[0][1],
+                            ACCOUNT,
+                        ),
+                    )
+                )
+        assert matches == [(1, 1, 1)]
+        return {"text": sha(text), "tables": snapshots, "http": observations}
     assert any(
         name.endswith(".send_add_ck_msg") for name in intake["executed_handlers"]
     )
@@ -421,6 +471,10 @@ def run_native(
         return json.loads(child.stdout)
 
     report = invoke(values)
+    if values.get("renewal") and "error" not in report:
+        report["refusal"] = invoke(dict(values, refresh=True, refuse_refresh=True))
+        values = dict(values, cookie=values["renewal"])
+        report["refresh"] = invoke(dict(values, refresh=True))
     if reopen and "error" not in report:
         report["reopened"] = invoke(dict(values, reopen=True))
     report.update(snapshot_sha256=digest, upstream_commit=pinned["commit"])
@@ -443,6 +497,8 @@ class Domestic:
         self.serialized = f"account_id={ACCOUNT};cookie_token={self.values['cookie']}"
         self.calls = []
         self.wrong_session = False
+        self.refreshing = False
+        self.refuse_refresh = False
         self.metadata = dict(
             fingerprint=secrets.token_hex(7)[:13],
             device_id=str(uuid.uuid4()),
@@ -540,13 +596,19 @@ class Domestic:
                     claims["credential_sha256"],
                 )
             assert kind == "cookie" and selector == sha(self.session)
+            if self.refuse_refresh:
+                return -100, None, grants, claims["credential_sha256"]
             return 0, self.values["cookie"], grants, sha(self.serialized)
 
         issuer = LiveIssuer(self.profile.parent / "issuer.sqlite", exchange)
         session_digest = sha(f"stuid={ACCOUNT};stoken={self.session}")
 
         def sign_session(claims):
-            if self.args.profile == "starrail" and self.calls[-1] == "cookie":
+            if (
+                self.args.profile == "starrail"
+                and self.calls[-1] == "cookie"
+                and not self.refuse_refresh
+            ):
                 claims["session_sha256"] = session_digest
 
         issuer.receipt_mutator = sign_session
@@ -608,7 +670,9 @@ class Domestic:
         )
         peer.codes[code][1]["exchange_inputs"] = {
             "session": [sha(self.values["ticket"])],
-            "cookie": [sha(self.values["session"])],
+            "cookie": [
+                sha(self.session if self.refreshing else self.values["session"])
+            ],
         }
         return code
 
@@ -697,6 +761,64 @@ class Domestic:
         await enable(True)
         self.verify_owner()
         accepted = self.args.mode == "accepted"
+        native_inputs = dict(self.values)
+        refresh = None
+        refusal = None
+        if self.args.refresh:
+            from mys_multi_exchange_contract import document_lines
+
+            # New issuer authority permits one new exchange. The handler gets
+            # no token input and must resolve the session from the owner DB.
+            assert (await command("fixture-revoke")).status.value == "success"
+            self.refreshing = True
+            self.refuse_refresh = True
+            await login()
+            before = len(self.peer.receipts)
+            reply = await command("core刷新CK")
+            expected.append("cookie")
+            assert reply.status.value == "success" and self.calls == expected
+            summary = "\n".join(document_lines(reply.document, require_text=True))
+            assert "成功刷新CK0个" in summary and len(self.peer.receipts) == before
+            self.verify_owner()
+            refusal = dict(
+                text=sha(summary),
+                tables=[counts((self.profile / "orm").glob("*.sqlite3"))],
+            )
+            assert (await command("fixture-revoke")).status.value == "success"
+            self.refuse_refresh = False
+            native_inputs["renewal"] = self.values["cookie"] = (
+                "yglc1_" + secrets.token_hex(32)
+            )
+            self.serialized = (
+                f"account_id={ACCOUNT};cookie_token={self.values['cookie']}"
+            )
+            self.metadata.update(
+                device_id=str(uuid.uuid4()),
+                seed_id=str(uuid.uuid4()),
+                seed_time=str(time.time_ns() // 1_000_000),
+            )
+            await login()
+            before = len(self.peer.receipts)
+            reply = await command("core刷新CK")
+            expected.extend(
+                ["cookie", "device_register", "device_login", "device_save"]
+            )
+            assert reply.status.value == "success" and self.calls == expected, (
+                reply.status.value,
+                getattr(reply.error, "code", None),
+                self.calls,
+            )
+            summary = "\n".join(document_lines(reply.document, require_text=True))
+            assert "成功刷新CK1个" in summary
+            assert [[r[0], r[1]] for r in self.peer.receipts[before:]] == wire
+            self.verify_owner()
+            await enable(False)
+            await enable(True)
+            self.verify_owner()
+            refresh = dict(
+                text=sha(summary),
+                tables=[counts((self.profile / "orm").glob("*.sqlite3"))],
+            )
         before = len(self.peer.receipts)
         query = GAMES[self.args.profile][0] + "当前状态"
         if accepted and self.args.profile == "starrail":
@@ -742,7 +864,8 @@ class Domestic:
         assert len(self.peer.receipts) == before
         self.verify_owner()
         assert self.calls == expected
-        assert counts((self.profile / "orm").glob("*.sqlite3")) == snapshots[-1]
+        final = refresh["tables"][-1] if refresh else snapshots[-1]
+        assert counts((self.profile / "orm").glob("*.sqlite3")) == final
         native_home = self.profile.parent / "native"
         native_home.mkdir()
         original = await asyncio.to_thread(
@@ -750,12 +873,19 @@ class Domestic:
             self.args,
             native_home,
             binding,
-            self.values,
+            native_inputs,
             inherit_path=False,
             reopen=accepted,
         )
         if accepted:
             assert original["reopened"]["text"] == note_hash
+        if refresh:
+            assert all(
+                original["refresh"][key] == value for key, value in refresh.items()
+            )
+            assert all(
+                original["refusal"][key] == value for key, value in refusal.items()
+            )
         native_success = "intake_success_text" in original["methods"]
         loader_success = steps[-1]["status"] == "success"
         assert native_success and loader_success and snapshots == original["tables"]
@@ -769,6 +899,8 @@ class Domestic:
             "kind": self.args.kind,
             "mode": self.args.mode,
             "status_after_restart": note_hash,
+            "owner_refresh": refresh,
+            "owner_refresh_refusal": refusal,
             "status_calls": calls,
             "status_resource": resource,
             "wrong_session_rejected": accepted and self.args.profile == "starrail",
@@ -826,7 +958,10 @@ def main():
         choices=("accepted", "denied", "disabled", "unknown"),
         default="denied",
     )
+    parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
+    if args.refresh and args.mode != "accepted":
+        parser.error("a confirmed first enrollment is required for refresh")
     args.core = args.core.resolve()
     args.source = "sayu_player_cn"
     head = subprocess.check_output(

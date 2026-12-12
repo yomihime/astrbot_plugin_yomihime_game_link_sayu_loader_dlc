@@ -595,6 +595,9 @@ def probes_by_symbol():
             "utils.api.mys.base_request.BaseMysApi.ck_in_new_device",
             "utils.api.mys.base_request.BaseMysApi._mys_request",
             "utils.api.mys.tools.get_ds_token",
+            "utils.cookie_manager.add_ck.get_ck_by_stoken",
+            "utils.cookie_manager.add_ck.refresh_ck_by_uid_list",
+            "buildin_plugins.core_command.user_login.send_refresh_ck_msg",
         ],
         "image_io_contract": [
             "utils.image.image_io." + name for name in (
@@ -638,13 +641,14 @@ PROBE_LIMITS = {
     "mys_domestic_enrollment": (
         "Original private intake after a confirmed session exchange and role card. "
         "Compares account writes, image pixels, and reopened reads including queryless session GET. "
+        "The refresh probe uses the actor's stored session with separately granted exchanges. "
         "Only an invocation-local proof intent is supported. Standalone proof strings are unavailable. "
         "Pre-cookie device setup, existing custom profiles and real device login are outside this probe."
     ),
     "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
     "player_delivery": "Original handlers with a private CoreRuntime grant, SQLite and a cooperating loopback issuer. The live scheduler host has no such player issuer. Standalone overseas Star Rail signing remains unavailable.",
     "mys_read_error": "Owner's read-only GET, connection refusal, malformed response, ordered messages, and no-Bot failure. Uncertain requests are not replayed.",
-    "account_refresh": "Original owner handler, checked target lists, missing and malformed credentials, persisted rows and reopening. A valid Stoken still needs an external issuer.",
+    "account_refresh": "Original owner handler, target lists, missing and malformed credentials, persisted rows and reopening without an issuer. See the domestic enrollment probe for confirmed owner exchanges.",
     "account_enumeration": "Compared raw lists with a private administrator grant. Ordinary production chat cannot enumerate.",
     "upstream_account": "Original chat callback on synthetic inputs and isolated storage. External session issuance and signed game reads remain unavailable on the Loader.",
     "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
