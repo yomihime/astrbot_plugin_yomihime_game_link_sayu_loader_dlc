@@ -117,6 +117,9 @@ def role_response(game):
 def commands(game, kind, values):
     field = "login_ticket" if kind == "ticket" else "stoken"
     text = f"core添加 account_id={ACCOUNT};{field}={values[kind]}"
+    if values.get("mid"):
+        assert kind == "session"
+        text = f"core添加 stuid_v2={ACCOUNT};stoken_v2={values[kind]};stmid_v2={values['mid']}"
     return [
         ("bind", "A", GAMES[game][0] + "绑定UID " + PRIMARY_ROLE),
         ("cookie", "A", text),
@@ -164,6 +167,11 @@ async def native_handler(libraries, game, kind, values):
         messages = [("refresh", "A", "core刷新CK")]
     selected = values["issued_session"] if kind == "ticket" else values["session"]
 
+    alias = {"mid": values["mid"]} if "mid" in values else {}
+    expected_session = f"stuid={ACCOUNT};stoken={selected}"
+    if alias:
+        expected_session += ";mid=" + alias["mid"]
+
     def publisher(method, url, headers, key, details, *, params=None, body=None):
         from gsuid_core.utils.api.mys.api import (
             DEVICE_LOGIN,
@@ -184,7 +192,7 @@ async def native_handler(libraries, game, kind, values):
             )
             lower = {name.lower(): value for name, value in headers.items()}
             assert (
-                lower["cookie"] == f"stuid={ACCOUNT};stoken={selected}" and lower["ds"]
+                lower["cookie"] == expected_session and lower["ds"]
             )
             assert all(lower[k.lower()] == v for k, v in web_headers().items())
             assert "x-rpc-device_id" not in lower and "x-rpc-device_fp" not in lower
@@ -198,7 +206,7 @@ async def native_handler(libraries, game, kind, values):
             assert lower["ds"] and lower["x-rpc-device_fp"] == values["fingerprint"]
             if session_read:
                 assert not params and not urlsplit(str(url)).query
-                assert lower["cookie"] == f"stuid={ACCOUNT};stoken={selected}"
+                assert lower["cookie"] == expected_session
                 assert all(lower[k.lower()] == v for k, v in session_headers().items())
             else:
                 assert params == {"role_id": PRIMARY_ROLE, "server": GAMES[game][2]}
@@ -226,7 +234,7 @@ async def native_handler(libraries, game, kind, values):
             if path == endpoint.get(False):
                 assert method == "POST"
                 if category in ("device-login", "device-save"):
-                    assert headers["Cookie"] == f"stuid={ACCOUNT};stoken={selected}"
+                    assert headers["Cookie"] == expected_session
                     devices.append(
                         (headers["x-rpc-device_fp"], headers["x-rpc-device_id"])
                     )
@@ -252,11 +260,13 @@ async def native_handler(libraries, game, kind, values):
                 },
             }
         if path == GET_COOKIE_TOKEN.get(False):
-            assert method == "GET" and params == {"stoken": selected, "uid": ACCOUNT}
+            assert method == "GET" and params == {"stoken": selected, "uid": ACCOUNT, **alias}
+            assert headers["Cookie"] == expected_session
             cookies = SimpleCookie(headers["Cookie"])
             assert {k: v.value for k, v in cookies.items()} == {
                 "stuid": ACCOUNT,
                 "stoken": selected,
+                **alias,
             }
             if values.get("refuse_refresh"):
                 observations.append(["cookie", "denied"])
@@ -370,7 +380,7 @@ async def native_handler(libraries, game, kind, values):
                     "SELECT cookie=?, stoken=? FROM gsuser WHERE mys_id=?",
                     (
                         f"account_id={ACCOUNT};cookie_token={values['cookie']}",
-                        f"stuid={ACCOUNT};stoken={selected}",
+                        expected_session,
                         ACCOUNT,
                     ),
                 )
@@ -390,7 +400,7 @@ async def native_handler(libraries, game, kind, values):
                         "SELECT cookie=?, stoken=?, device_id=? FROM gsuser WHERE mys_id=?",
                         (
                             f"account_id={ACCOUNT};cookie_token={values['cookie']}",
-                            f"stuid={ACCOUNT};stoken={selected}",
+                            expected_session,
                             devices[0][1],
                             ACCOUNT,
                         ),
@@ -427,7 +437,7 @@ async def native_handler(libraries, game, kind, values):
                         fp,
                         device_id,
                         f"account_id={ACCOUNT};cookie_token={values['cookie']}",
-                        f"stuid={ACCOUNT};stoken={selected}",
+                        expected_session,
                         ACCOUNT,
                     ),
                 )
@@ -524,7 +534,8 @@ def run_native(
     report = invoke(values)
     if values.get("renewal") and "error" not in report:
         report["refusal"] = invoke(dict(values, refresh=True, refuse_refresh=True))
-        values = dict(values, cookie=values["renewal"])
+        updates = values["renewal"]
+        values = dict(values, **(updates if isinstance(updates, dict) else {"cookie": updates}))
         report["refresh"] = invoke(dict(values, refresh=True))
     if reopen and "error" not in report:
         report["reopened"] = invoke(dict(values, reopen=True))
@@ -546,6 +557,8 @@ class Domestic:
             "cookie": "yglc1_" + secrets.token_hex(32),
         }
         self.serialized = f"account_id={ACCOUNT};cookie_token={self.values['cookie']}"
+        if args.v2:
+            self.values.update(session="v2_" + secrets.token_hex(20), mid=secrets.token_hex(10))
         self.calls = []
         self.wrong_session = False
         self.refreshing = False
@@ -605,12 +618,13 @@ class Domestic:
         headers = application(self.args.profile)
         role = PlayerRoleQuery("role_id", "server", (region,))
         additional = ()
+        fields = ("stuid", "stoken", "mid") if self.args.v2 else ("stuid", "stoken")
         if self.args.profile == "starrail":
             additional = (
                 PlayerRoleResource(
                     SESSION_PATH,
                     role,
-                    session_fields=("stuid", "stoken"),
+                    session_fields=fields,
                     session_headers=PlayerApplicationHeaders(
                         tuple(session_headers().items()), issuer_device=True
                     ),
@@ -626,7 +640,7 @@ class Domestic:
                         (region,),
                         (PlayerQueryField("game_id", ("2",)),),
                     ),
-                    session_fields=("stuid", "stoken"),
+                    session_fields=fields,
                     session_headers=PlayerApplicationHeaders(
                         tuple(web_headers().items())
                     ),
@@ -660,7 +674,7 @@ class Domestic:
             grants = {k: list(v) for k, v in claims["exchange_inputs"].items()}
             self.calls.append(kind)
             if kind.startswith("device_"):
-                assert selector == sha(self.session) and selector in grants["cookie"]
+                assert selector == sha(self.selector) and selector in grants["cookie"]
                 assert claims["sub"] == ACCOUNT and claims["credential_sha256"] == sha(
                     self.serialized
                 )
@@ -678,13 +692,13 @@ class Domestic:
                     grants,
                     claims["credential_sha256"],
                 )
-            assert kind == "cookie" and selector == sha(self.session)
+            assert kind == "cookie" and selector == sha(self.selector)
             if self.refuse_refresh:
                 return -100, None, grants, claims["credential_sha256"]
             return 0, self.values["cookie"], grants, sha(self.serialized)
 
         issuer = LiveIssuer(self.profile.parent / "issuer.sqlite", exchange)
-        session_digest = sha(f"stuid={ACCOUNT};stoken={self.session}")
+        session_digest = sha(self.session_header)
 
         def sign_session(claims):
             if (
@@ -705,7 +719,10 @@ class Domestic:
                 expected = [["game_id", "2"]] if target["path"] == WEB_PATH else []
                 assert target["query"] == expected and target["method"] == "GET"
                 token = secrets.token_hex(24) if self.wrong_session else self.session
-                return {"stuid": ACCOUNT, "stoken": token}, secrets.token_urlsafe(24)
+                fields = {"stuid": ACCOUNT, "stoken": token}
+                if self.args.v2:
+                    fields["mid"] = self.values["mid"]
+                return fields, secrets.token_urlsafe(24)
             assert target["account"] == ACCOUNT and target["credential_sha256"] == sha(
                 self.serialized
             )
@@ -759,7 +776,7 @@ class Domestic:
         peer.codes[code][1]["exchange_inputs"] = {
             "session": [sha(self.values["ticket"])],
             "cookie": [
-                sha(self.session if self.refreshing else self.values["session"])
+                sha(self.selector if self.refreshing or self.args.v2 else self.values["session"])
             ],
         }
         return code
@@ -769,6 +786,17 @@ class Domestic:
         return self.values[
             "issued_session" if self.args.kind == "ticket" else "session"
         ]
+
+    @property
+    def session_header(self):
+        header = f"stuid={ACCOUNT};stoken={self.session}"
+        if self.args.v2:
+            return header + ";mid=" + self.values["mid"]
+        return header
+
+    @property
+    def selector(self):
+        return self.session_header if self.args.v2 else self.session
 
     def verify_owner(self):
         state = sys.modules["sayu_player_fixture_state"]
@@ -791,7 +819,7 @@ class Domestic:
                     self.metadata["fingerprint"],
                     self.metadata["device_id"],
                     self.serialized,
-                    f"stuid={ACCOUNT};stoken={self.session}",
+                    self.session_header,
                 ),
             ).fetchall()
         assert rows == [(1,) * 8]
@@ -800,6 +828,11 @@ class Domestic:
         snapshots = []
         steps = []
         for label, _, text in commands(self.args.profile, self.args.kind, self.values):
+            if label == "cookie" and self.args.v2:
+                changed = dict(self.values, mid="other-" + self.values["mid"])
+                other = commands(self.args.profile, self.args.kind, changed)[1][2]
+                assert (await command(other)).status.value == "error"
+                assert not self.calls and counts((self.profile / "orm").glob("*.sqlite3")) == EMPTY
             result = await command(text)
             steps.append(
                 {
@@ -1022,6 +1055,7 @@ class Domestic:
             "status_resource": resource,
             "wrong_session_rejected": accepted and self.args.profile == "starrail",
             "same_input": True,
+            "changed_alias_blocked_before_exchange": self.args.v2,
             "intake_output_and_storage_match": True,
             "compared_device_stages": ["register", "login", "save"],
             "not_compared": ["pre-cookie device bootstrap"],
@@ -1077,7 +1111,10 @@ def main():
     )
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--web", action="store_true")
+    parser.add_argument("--v2", action="store_true", help="Use an alias-bound v2 session.")
     args = parser.parse_args()
+    if args.v2 and args.kind != "session":
+        parser.error("v2 input requires a direct session")
     if args.web and (args.mode != "accepted" or args.profile != "genshin"):
         parser.error("web session probe requires a confirmed Genshin enrollment")
     if args.refresh and args.mode != "accepted":

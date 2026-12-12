@@ -1,5 +1,17 @@
 # Sayu 插件契约基线
 
+## 带账号别名的 v2 会话
+
+候选 100 的 DLC SHA-256 为 `0b62190ec5077d721126e5bf10ed2ae4a49365b248693a0646df594f1e543e2b`，配套下节冻结的 Core `ec1e49c`。GsCore 0.12.2 的私聊录入处理器会把 v2 会话及其账号别名 `mid` 一起传给交换方法。原先的 Loader 仅接受两项字段，导致已获授权的完整会话在抵达发行方前就被拒绝。现在国内、海外交换及国内设备操作共用同一输入校验，授权规则见[宿主接口说明](ygl-host-ports.md#带别名的会话输入)。
+
+| 原生与冻结 Loader 对照 | 观察结果 |
+| --- | --- |
+| [境内录入](../scripts/mys_domestic_enrollment_contract.py)的 `--kind session --v2 --mode accepted --refresh` | 原神和星铁各一组。原版 `core添加` 解析版本化字段并写入完整会话。重开后 `core刷新CK` 只读本人数据库。拒绝后原值不变，重新授权后更新 Cookie 和设备，保留会话。再次重开的 `gs当前状态` 和 `sr当前状态` 与原生全文一致。原神另带 `--web` 验证两种小组件调用 |
+| [海外录入](../scripts/mys_multi_exchange_contract.py)的 `--kind session --v2 --check-intake-image --check-stored-rejection` | 原神和星铁各两组。其中各一组加 `--refresh`，由原版处理器读取已存 v2 会话。拒绝后没有读取角色卡，成功时读取一次，更新会话、登录和 Cookie 三项。对照重新打开的账号行、字段顺序、状态全文、查询拒绝及恢复结果 |
+| [公开交换方法](../scripts/mys_exchange_arguments_contract.py) | 境内及海外各对照传统、版本化两种输入，包含空显式令牌时从 `full_sk` 提取 `stoken_v2`。四组共八次返回与固定原生方法一致。每组四次越权或参数不匹配均未新增发行方调用 |
+
+六组私有录入图片均为 800 × 260，逐像素匹配。四组刷新的拒绝和成功回复全文、账号行数及角色索引变化均匹配。六组在正式录入前另行改变别名，宿主均拒绝且未交换、未写账号。这是宿主授权检查。对照使用隔离测试身份和受控服务，未接入真实账号、厂商登录或现场 WebChat。未验证票据直接签发带别名的 v2 会话，未覆盖任意 Cookie 组合。回退可恢复候选 99 与其完整 worker、旧授权和配套的空测试目录，Core 不变。
+
 ## 固定参数的会话读取
 
 候选 99 的 DLC SHA-256 为 `e5e0c88a50e815bd2c66db314b0c43a0785acba8b624f815238adbc0cb456f00`。配套 [Core #41 的 ec1e49c](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/ec1e49c4df74a813473c383b02e08e4f4b77a85a) 包 SHA-256 为 `219720f34056556f6b7ace8ef9896671db4219616a4de765761b7ae1879e90bc`，含主线 `2d64486`。回退时一起恢复候选 98、其完整 worker 和 Core `73cae3f`，按旧策略重新授权。

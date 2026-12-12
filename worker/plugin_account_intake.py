@@ -17,23 +17,35 @@ class IssuerUnavailable(Unsupported):
 
 
 def _session_credential(stoken, mys_id, full_sk):
+    """Return the projection token and the exact input covered by issuer consent."""
     if type(stoken) is not str or type(mys_id) is not str:
         raise IssuerUnavailable()
-    prefix = f"stuid={mys_id};stoken="
     if full_sk is not None and type(full_sk) is not str:
         raise IssuerUnavailable()
+    selector = None
     if full_sk:
-        if not full_sk.startswith(prefix):
+        if len(full_sk) > 4096 + len(f"stuid={mys_id};stoken="):
             raise IssuerUnavailable()
-        embedded = full_sk[len(prefix):]
+        fields = full_sk.split(";")
+        if len(fields) not in (2, 3) or fields[0] != f"stuid={mys_id}":
+            raise IssuerUnavailable()
+        name, _, embedded = fields[1].partition("=")
+        if name not in ("stoken", "stoken_v2"):
+            raise IssuerUnavailable()
+        if len(fields) == 3 and not re.fullmatch(r"mid=[A-Za-z0-9_-]{1,64}", fields[2]):
+            raise IssuerUnavailable()
         if stoken and stoken != embedded:
             raise IssuerUnavailable()
         stoken = embedded
-    # Exactly one unquoted RFC 6265 cookie value. Other fields require a
-    # separate host grant, including when supplied inside the token argument.
+        # Additional fields or a different cookie name must never inherit the
+        # legacy token-only grant. The transport sends only the selector hash.
+        if len(fields) == 3 or name != "stoken":
+            if len(full_sk) > 4096:
+                raise IssuerUnavailable()
+            selector = full_sk
     if not re.fullmatch(r"[!-~]{1,4096}", stoken) or any(c in stoken for c in '",;\\'):
         raise IssuerUnavailable()
-    return stoken
+    return stoken, selector or stoken
 
 
 def _confirmed_role_list(raw):
@@ -72,8 +84,8 @@ class AccountExchangeMethods:
         return await self.get_cookie_token_by_stoken_cn(stoken, mys_id, full_sk)
 
     async def get_cookie_token_by_stoken_cn(self, stoken, mys_id, full_sk=None):
-        stoken = _session_credential(stoken, mys_id, full_sk)
-        value = await _private_reference("cookie", mys_id, stoken, False)
+        _, selector = _session_credential(stoken, mys_id, full_sk)
+        value = await _private_reference("cookie", mys_id, selector, False)
         if type(value) is int:
             return value
         return {"uid": mys_id, "cookie_token": value}
@@ -81,8 +93,8 @@ class AccountExchangeMethods:
     async def get_all_token_by_stoken_os(self, stoken, mys_id, full_sk=None):
         from plugin_account_projection import project_os_account_tokens
 
-        stoken = _session_credential(stoken, mys_id, full_sk)
-        value = await _private_reference("cookie", mys_id, stoken, True, account_tokens=True)
+        stoken, selector = _session_credential(stoken, mys_id, full_sk)
+        value = await _private_reference("cookie", mys_id, selector, True, account_tokens=True)
         if type(value) is int:
             return value
         return project_os_account_tokens(mys_id, stoken, **value)
@@ -115,11 +127,11 @@ class DeviceExchangeMethods:
             app_cookie = await self.get_stoken(uid, game_name)
             if app_cookie is None:
                 return None
-        match = re.match(r"stuid=([0-9]{1,32});stoken=", app_cookie) if type(app_cookie) is str else None
+        match = re.match(r"stuid=([0-9]{1,32});", app_cookie) if type(app_cookie) is str else None
         if not match:
             raise IssuerUnavailable()
         account_id = match[1]
-        session = _session_credential("", account_id, app_cookie)
+        _, selector = _session_credential("", account_id, app_cookie)
         stored = await users.base_select_data(stoken=app_cookie)
         if stored and stored.device_info:
             raise Unsupported("existing device profiles require issuer verification")
@@ -127,7 +139,7 @@ class DeviceExchangeMethods:
         for kind in DEVICE_STAGES:
             # The reference returns metadata even for completed refusals.
             # An absent receipt or a changed identity must abort before writing.
-            _, current = await _private_reference(kind, account_id, session, False)
+            _, current = await _private_reference(kind, account_id, selector, False)
             if metadata is not None and metadata != current:
                 raise PlayerExchangeUnknown()
             metadata = current

@@ -633,9 +633,11 @@ PROBE_LIMITS = {
     "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
     "image_tools": "Compared fixed drawing inputs, pixels and exceptions. Inputs and rendered surfaces are bounded.",
     "image_io": "Compared inline references, image types, encoder bytes, frames, cursor positions and errors. Remote and filesystem reads are outside this probe.",
-    "mys_exchange_arguments": "Canonical cookie embedded in full_sk, domestic and overseas single-reference results, domestic default ticket and authority errors. Additional fields in the submitted cookie require separate authority.",
+    "mys_exchange_arguments": "Canonical and versioned full_sk, domestic and overseas single-reference results, domestic default ticket and authority errors. The full versioned header requires separate authority.",
     "mys_multi_exchange": (
         "Confirmed overseas sets with versioned cookie, login and session references. "
+        "The v2 input probe binds the submitted account alias to the exchange. "
+        "The refresh probe compares a refusal and replacement of all three stored fields after reopening. "
         "Compared cookie field order, role cards, owner isolation and queries after both processes reopened. "
         "After a lost receipt the Loader fences resubmission. Native may submit again. "
         "Domestic device enrollment has a separate probe."
@@ -645,6 +647,7 @@ PROBE_LIMITS = {
         "Compares account writes, image pixels, and reopened reads including queryless session GET. "
         "A separate plugin compares typed and direct session reads with a fixed game parameter. "
         "The refresh probe uses the actor's stored session with separately granted exchanges. "
+        "The v2 probe includes the account alias in the exchange and stored session checks. "
         "Only an invocation-local proof intent is supported. Standalone proof strings are unavailable. "
         "Pre-cookie device setup, existing custom profiles and real device login are outside this probe."
     ),

@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mys_live_exchange_contract import Scenario as LiveExchange
 from mys_package_session_fixture import ACCOUNT
 from mys_reference_oracle import COOKIE, COOKIE_CN, TICKET, TICKET_CN, fingerprint
-from player_delivery_contract import check, offline_worker
+from mys_reference_contract import sha
+from player_delivery_contract import add_core_archive_options, check, offline_worker
 
 
 class Arguments(LiveExchange):
@@ -25,6 +26,24 @@ class Arguments(LiveExchange):
             self.region = "cn_gf01" if self.game == "genshin" else "prod_gf_cn"
         self.worker_script = __file__
         self.native_calls = []
+        self.v2 = args.v2
+        self.fields = {"stuid": ACCOUNT, "stoken": self.session_input}
+        if self.v2:
+            self.fields = {"stuid": ACCOUNT, "stoken_v2": self.session_input, "mid": "fixture"}
+        self.header = ";".join(f"{k}={v}" for k, v in self.fields.items())
+
+    def confirm(self, peer, sid):
+        code = super().confirm(peer, sid)
+        if self.v2:
+            peer.codes[code][1]["exchange_inputs"]["cookie"] = [sha(self.header)]
+        return code
+
+    def issue(self, kind, selector, claims):
+        if self.v2 and kind == "cookie":
+            assert selector == sha(self.header)
+            self.issued.append((kind, selector))
+            return 0, self.cookie, claims["exchange_inputs"], sha(self.serialized)
+        return super().issue(kind, selector, claims)
 
     def test_plugin(self, generation):
         source = generation / "fixture-arguments"
@@ -67,14 +86,13 @@ class Arguments(LiveExchange):
                 }
                 result = {"list": [{"name": "stoken", "token": self.session}]}
             else:
-                assert dict(request.cookies) == {
-                    "stuid": ACCOUNT,
-                    "stoken": self.session_input,
-                }
+                assert request.headers["Cookie"] == self.header
+                assert dict(request.cookies) == self.fields
                 if path == COOKIE_CN:
                     assert request.method == "GET" and dict(request.query) == {
                         "stoken": self.session_input,
                         "uid": ACCOUNT,
+                        **({"mid": "fixture"} if self.v2 else {}),
                     }
                     result = {"uid": ACCOUNT, "cookie_token": self.cookie}
                 else:
@@ -129,15 +147,16 @@ class Arguments(LiveExchange):
             cookie = await native.get_cookie_token_by_stoken(
                 "",
                 ACCOUNT,
-                f"stuid={ACCOUNT};stoken={self.session_input}",
+                self.header,
                 is_os=self.overseas,
             )
         assert self.native_calls == (
             [TICKET, COOKIE] if self.overseas else [TICKET_CN, COOKIE_CN]
         )
+        case_name = "versioned" if self.v2 else "cookie"
         for case, territory, value, result in (
             ("ticket", ticket_zone, self.ticket, session),
-            ("cookie", zone, self.session_input, cookie),
+            (case_name, zone, self.session_input, cookie),
         ):
             reply = await command(
                 f"exchangefixture {case} {territory} {ACCOUNT} {value}"
@@ -153,7 +172,8 @@ class Arguments(LiveExchange):
         assert [kind for kind, _ in self.issued] == ["session", "cookie"]
         for who, case, region in (
             ("alice", "extra", zone),
-            ("bob", "cookie", zone),
+            ("bob", case_name, zone),
+            ("alice", "cookie" if self.v2 else "versioned", zone),
             ("alice", "ticket", "auto" if self.overseas else "os"),
         ):
             value = self.ticket if case == "ticket" else self.session_input
@@ -169,7 +189,8 @@ class Arguments(LiveExchange):
             native_requests=self.native_calls,
             live_exchanges=2,
             equal_method_returns=2,
-            denied_without_extra_exchange=3,
+            denied_without_extra_exchange=4,
+            versioned_input=self.v2,
         )
 
 
@@ -180,6 +201,8 @@ def main():
     for name in ("core", "package", "native", "reference-source", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--core-commit", required=True)
+    add_core_archive_options(parser)
+    parser.add_argument("--v2", action="store_true")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
     parser.add_argument("--territory", choices=("cn", "os"), required=True)
@@ -197,6 +220,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
         report = asyncio.run(check(args, Path(tmp), Arguments(args, Path(tmp))))
     report["core_commit"] = head
+    report["core_archive_sha256"] = args.core_archive_sha256
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
 
 

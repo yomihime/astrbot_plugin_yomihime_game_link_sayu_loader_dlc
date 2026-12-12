@@ -92,14 +92,37 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
                     await player_http._locked_exchange(lease, source, frame)
             self.assertEqual(writes, [{**frame, "invocation": nonce, "seq": 1}])
 
-    async def test_full_session_input_cannot_add_cookie_fields(self):
+    async def test_session_selector_includes_every_nonlegacy_field(self):
+        from plugin_account_intake import _session_credential
+
+        token = "v2_fixture=="
+        plain = f"stuid={self.uid};stoken={token}"
+        for explicit in ("", token):
+            self.assertEqual(_session_credential(explicit, self.uid, plain), (token, token))
+            for full in (
+                plain + ";mid=alias_1",
+                plain + ";mid=alias_2",
+                plain.replace("stoken=", "stoken_v2="),
+                plain.replace("stoken=", "stoken_v2=") + ";mid=alias_1",
+            ):
+                self.assertEqual(_session_credential(explicit, self.uid, full), (token, full))
+
+    async def test_full_session_input_cannot_smuggle_cookie_fields(self):
         from plugin_account_intake import IssuerUnavailable
 
         exchange = AsyncMock()
         with patch("plugin_account_intake._private_reference", exchange):
             for explicit, full in (
                 ("a;mid=b", None),
-                ("", f"stuid={self.uid};stoken=a;mid=b"),
+                ("", f"stuid={self.uid};stoken=a;mid="),
+                ("", f"stuid={self.uid};stoken=a;mid=b;mid=b"),
+                ("", f"stuid={self.uid};stoken=a;mid=b\n"),
+                ("", f"stuid={self.uid};stoken=a;mid=" + "a" * 65),
+                ("", f"stuid={self.uid};stoken=a;stoken_v2=a"),
+                ("", f"stuid={self.uid};stoken=a;other=b"),
+                ("", f"stuid={self.uid};stoken_v2=;mid=b"),
+                ("", f"stuid={self.uid};stoken_v2=a;mid=b;"),
+                ("", f"stuid={self.uid};stoken_v2=" + "a" * 4096),
                 ("a", f"stuid={self.uid};stoken=b"),
                 ("", "stuid=other;stoken=a"),
                 ("", f"stuid={self.uid};stoken=a\nb"),

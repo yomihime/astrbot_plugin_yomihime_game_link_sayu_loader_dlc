@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mys_domestic_enrollment_contract import run_native, sha
+from mys_domestic_enrollment_contract import counts, run_native, sha
 from image_contract_fixture import pixel_signature, set_image_quality
 from mys_native_enrollment import (
     enrolled_rows,
@@ -74,11 +74,21 @@ def stored(values, kind):
             ltmid_v2=values["alias"],
             cookie_token=values["cookie"],
         )
+    if values.get("renewal"):
+        return dict(
+            stuid=ACCOUNT, stoken=values["next"], mid=values["alias"],
+            ltoken=values["login"], ltuid=ACCOUNT,
+            cookie_token_v2=values["cookie"], account_id_v2=ACCOUNT,
+            account_mid_v2=values["alias"],
+        )
+    # Updating a previously supplied mid preserves its original position.
+    account = dict(stuid=ACCOUNT, mid=values["alias"])
+    if values.get("input_alias"):
+        account = dict(mid=values["alias"], stuid=ACCOUNT)
     return dict(
         account_id=ACCOUNT,
         stoken=values["next"],
-        stuid=ACCOUNT,
-        mid=values["alias"],
+        **account,
         ltoken=values["login"],
         ltuid=ACCOUNT,
         cookie_token_v2=values["cookie"],
@@ -97,7 +107,18 @@ def full_session(values):
 
 def intake(kind, values):
     field = "login_ticket" if kind == "ticket" else "stoken"
-    return f"core添加 account_id={ACCOUNT};{field}={values[kind]}"
+    text = f"core添加 account_id={ACCOUNT};{field}={values[kind]}"
+    if values.get("input_alias") and values[kind].startswith("v2_"):
+        if values.get("renewal"):
+            text = f"core添加 stuid={ACCOUNT};{field}={values[kind]}"
+        text += ";mid=" + values["input_alias"]
+    return text
+
+
+def input_selector(values):
+    if values.get("input_alias"):
+        return f"stuid={ACCOUNT};stoken={values['session']};mid={values['input_alias']}"
+    return values["session"]
 
 
 def cookie_fields(header):
@@ -231,6 +252,8 @@ async def native_handler(libraries, game, kind, values):
         ("status", "A", prefix + "当前状态"),
     ]
     cookies = stored(values, kind)
+    if values.get("refresh"):
+        messages = [("refresh", "A", "core刷新CK")]
     if values.get("reopen"):
         messages = [messages[-1]]
         if values.get("check_preferences"):
@@ -295,15 +318,17 @@ async def native_handler(libraries, game, kind, values):
                     if fields == dict(stuid=ACCOUNT, stoken=values["lost_input"]):
                         calls.append("lost_response")
                         raise aiohttp.ClientConnectionError("response unavailable")
-                    assert (
-                        method == "POST"
-                        and not params
-                        and options["json"] == {"dst_token_types": [1, 2, 4]}
-                    )
-                    assert fields == dict(
-                        stuid=ACCOUNT,
-                        stoken=values["initial" if kind == "ticket" else "session"],
-                    )
+                    if values.get("refresh"):
+                        assert headers["Cookie"] == values["refresh_input"]
+                        if values.get("refuse_refresh"):
+                            calls.append("refused_refresh")
+                            return FixtureResponse({"retcode": -100, "message": "rejected"})
+                    else:
+                        assert fields == dict(
+                            **({"mid": values["input_alias"]} if values.get("input_alias") else {}),
+                            stuid=ACCOUNT,
+                            stoken=values["initial" if kind == "ticket" else "session"],
+                        )
                     payload = {
                         "retcode": 0,
                         "data": {
@@ -358,6 +383,12 @@ async def native_handler(libraries, game, kind, values):
 
     work = Path.cwd()
     with ExitStack() as stack:
+        if values.get("refresh"):
+            original_trace = upstream.mys_session.handler_trace
+            stack.enter_context(patch.object(
+                upstream.mys_session, "handler_trace",
+                lambda calls: original_trace(calls, extra=("send_refresh_ck_msg",)),
+            ))
         if values.get("check_intake_image") and not values.get("reopen"):
             set_image_quality(work / "data", 37)
             original_compact = upstream.compact
@@ -382,6 +413,19 @@ async def native_handler(libraries, game, kind, values):
             {"phase": "initialize", "finished": [], "logged_errors": []},
             True,
         )
+    if values.get("refresh"):
+        case, = result["cases"]
+        assert any(h.endswith(".send_refresh_ck_msg") for h in case["executed_handlers"])
+        assert all("text" in p for p in case["parts"])
+        text = "".join(p["text"] for p in case["parts"])
+        refused = values.get("refuse_refresh")
+        assert ("成功刷新CK0个" if refused else "成功刷新CK1个") in text
+        assert calls == (["refused_refresh"] if refused else ["exchange", "card"])
+        row, = enrolled_rows(work, game)
+        check_row(row, "A", "onebot", values, kind)
+        tables = counts((work / "data").rglob("*"))
+        assert tables == dict(gsuid=1 if refused else 2, gsuser=1, gscache=0)
+        return dict(text=sha(text), tables=tables, calls=calls)
     if values.get("reopen"):
         note, *preferences = result["cases"]
         expected_calls = 1
@@ -509,6 +553,8 @@ class Multiple:
         self.failed = values["rejected_input"]
         self.unknown = values["lost_input"]
         self.accepted = []
+        self.refreshing = False
+        self.refuse_refresh = False
         self.refuse_note = False
         self.initial_digest = sha(secrets.token_hex(20))
 
@@ -576,7 +622,9 @@ class Multiple:
             inputs["cookie"].append(sha(self.values["initial"]))
             return 0, self.values["initial"], inputs, claims["credential_sha256"]
         assert kind == "cookie"
-        if selector == sha(self.failed):
+        if selector == sha(self.failed) or (
+            self.refuse_refresh and selector == sha(self.values["refresh_input"])
+        ):
             return (
                 -100,
                 {"fields": [], "account_alias": None},
@@ -586,7 +634,7 @@ class Multiple:
         assert selector in {
             sha(self.unknown),
             sha(self.values["initial"]),
-            sha(self.values["session"]),
+            sha(self.selector),
         }
         fields = [
             {
@@ -634,6 +682,12 @@ class Multiple:
             policy, reply=reply, material=material, configure_app=self.issuer.configure
         )
 
+    @property
+    def selector(self):
+        if self.refreshing:
+            return self.values["refresh_input"]
+        return input_selector(self.values)
+
     def confirm(self, peer, sid):
         self.peer = peer
         if self.args.profile == "starrail" and not self.args.without_device_profile:
@@ -649,7 +703,7 @@ class Multiple:
             exchange_account_alias=self.values["alias"],
             exchange_inputs={
                 "cookie": [
-                    sha(x) for x in (self.values["session"], self.failed, self.unknown)
+                    sha(x) for x in (self.selector, self.failed, self.unknown)
                 ],
                 "session": [sha(self.values["ticket"])],
             },
@@ -684,6 +738,35 @@ class Multiple:
             ).fetchall()
         return [check_row(r, who, adapter, self.values, self.args.kind) for r in rows]
 
+    async def refresh_owner(self, command, enable, login, original):
+        self.refreshing = True
+        observed = {}
+        for step in ("refusal", "refresh"):
+            assert (await command("fixture-revoke")).status.value == "success"
+            self.refuse_refresh = step == "refusal"
+            if not self.refuse_refresh:
+                self.values.update(self.values["renewal"])
+                self.fields = stored(self.values, self.args.kind)
+            await login()
+            before = len(self.peer.receipts)
+            count = len(self.accepted)
+            reply = await command("core刷新CK")
+            assert reply.status.value == "success"
+            assert self.accepted[count:] == [("cookie", sha(self.values["refresh_input"]))]
+            reads = [r[:2] for r in self.peer.receipts[before:]]
+            assert [tuple(r) for r in reads] == (
+                [] if self.refuse_refresh else [("material", CARD), ("resource", CARD)]
+            )
+            text = "\n".join(document_lines(reply.document, require_text=True))
+            tables = counts([self.owner_database("alice")[0]])
+            assert original[step]["text"] == sha(text) and original[step]["tables"] == tables
+            assert self.rows("alice") == [original["cookie_fields"]] and not self.rows("bob")
+            observed[step] = dict(text=sha(text), tables=tables, card_reads=len(reads) // 2)
+            await enable(False)
+            await enable(True)
+            assert self.rows("alice") == [original["cookie_fields"]]
+        return observed
+
     async def check_restart(self, command, enable, login, binding, digest):
         kind, game = self.args.kind, self.args.profile
         work = self.root / "native"
@@ -701,6 +784,8 @@ class Multiple:
             inherit_path=not self.values.get("check_intake_image"),
         )
         assert "error" not in original, original
+        for step in ("refusal", "refresh", "reopened"):
+            assert "error" not in original.get(step, {}), original[step]
         assert original["reopened"]["note_text_sha256"] == original["note_text_sha256"]
         prefix = GAMES[game][0]
         for actor in ("alice", "bob"):
@@ -735,6 +820,10 @@ class Multiple:
                 role_reads=0,
                 rows=0,
             )
+        if self.values.get("input_alias"):
+            changed = dict(self.values, input_alias="other-" + self.values["input_alias"])
+            assert (await command(intake(kind, changed))).status.value == "error"
+            assert not calls() and not self.rows("alice") and not self.accepted
         denied = await command(
             intake("session", dict(self.values, session=self.failed))
         )
@@ -791,6 +880,9 @@ class Multiple:
         await enable(False)
         await enable(True)
         assert self.rows("alice") == [original["cookie_fields"]]
+        renewal = None
+        if self.values.get("renewal"):
+            renewal = await self.refresh_owner(command, enable, login, original)
         setup = nullcontext()
         if self.values.get("expired_first"):
             setup = earlier_expired_session(
@@ -884,6 +976,8 @@ class Multiple:
             result_fields=["session", "login", "cookie"],
             issuer_receipt_lengths=receipt_lengths,
             alias_matches=True,
+            changed_alias_blocked_before_exchange=bool(self.values.get("input_alias")),
+            **({"owner_renewal": renewal} if renewal else {}),
             role_card_delivered=True,
             reopened_owner_rows=1,
             other_rows=0,
@@ -950,6 +1044,8 @@ def main():
         help="Compare a refused status read and a fresh successful read with the same stored session.",
     )
     parser.add_argument("--native-only", action="store_true")
+    parser.add_argument("--v2", action="store_true", help="Use an alias-bound v2 session.")
+    parser.add_argument("--refresh", action="store_true", help="Rotate a stored v2 session after a refusal.")
     parser.add_argument("--check-intake-image", action="store_true",
                         help="compare the native enrollment card pixels with the private SDK image at JPEG quality 37")
     parser.add_argument("--expired-first", action="store_true",
@@ -985,6 +1081,20 @@ def main():
     if args.check_preferences and args.expect_legacy:
         parser.error("preference comparison requires a successful enrollment")
     values = fixtures(args.kind)
+    if args.v2:
+        if args.kind != "session":
+            parser.error("v2 input requires a direct session")
+        values.update(session="v2_" + values["session"], input_alias=values["alias"])
+    if args.refresh:
+        if not args.v2 or args.expect_legacy or args.without_device_profile:
+            parser.error("refresh requires an authorized v2 session")
+        values["next"] = "v2_" + values["next"]
+        values["refresh_input"] = full_session(values)
+        values["renewal"] = {
+            "next": "v2_ygls1_" + secrets.token_hex(32),
+            "cookie": "v2_yglc1_" + secrets.token_hex(32),
+            "login": "ygll1_" + secrets.token_hex(32),
+        }
     values["check_intake_image"] = args.check_intake_image
     values["expired_first"] = args.expired_first
     values["check_preferences"] = args.check_preferences

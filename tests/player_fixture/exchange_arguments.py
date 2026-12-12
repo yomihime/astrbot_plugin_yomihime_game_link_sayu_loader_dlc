@@ -19,6 +19,8 @@ async def exchange(bot, ev):
         full = f"stuid={account};stoken={value}"
         if case == "extra":
             full += ";mid=fixture"
+        elif case == "versioned":
+            full = f"stuid={account};stoken_v2={value};mid=fixture"
         result = await mys_api.get_cookie_token_by_stoken(
             "", account, full, is_os=region == "os"
         )
