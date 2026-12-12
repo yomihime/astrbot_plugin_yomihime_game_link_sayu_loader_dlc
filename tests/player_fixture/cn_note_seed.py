@@ -6,9 +6,9 @@ from gsuid_core.utils.api.mys_api import mys_api
 from gsuid_core.utils.database.models import GsUser
 
 if __package__:
-    from .fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
+    from .fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE, PRIMARY_ROLE
 else:
-    from fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
+    from fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE, PRIMARY_ROLE
 
 
 service = SV("CN note fixture", area="DIRECT")
@@ -29,6 +29,14 @@ async def insert_through_public_model(bot, ev):
         fp=NOTE_FP,
     )
     await bot.send("synthetic record inserted")
+
+
+@service.on_fullmatch("fixturemysprofile", prefix=False, block=True)
+async def update_device(bot, ev):
+    await GsUser.update_data_by_uid_without_bot_id(
+        PRIMARY_ROLE, "gs", device_info=NOTE_PROFILE
+    )
+    await bot.send("synthetic profile updated")
 
 
 @service.on_fullmatch("fixturecnnotedefault", prefix=False, block=True)

@@ -590,6 +590,16 @@ class BaseMysApi:
             models.GsUser, account.uid, game, self.get_device_id(), expected=expected
         )
 
+    def _device_user_agent(self, device_info):
+        # GsCore applies this after merging the endpoint headers. A malformed
+        # profile must fail before requesting a proof, just as in _mys_request.
+        device = device_info.split("/")
+        return (
+            f"Mozilla/5.0 (Linux; Android 13; {device[1]} {device[3]} "
+            "; wv)AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Version/4.0 Chrome/104.0.5112.97Mobile Safari/537.36 miHoYoBBS/2{self.mysVersion}"
+        )
+
     async def _read_stored_role(self, account, game, url, params, header, stored, authorized):
         from player_http import read_account
         from player_sources import OVERSEAS_ENROLLED_RECORDS, resolve_route
@@ -625,13 +635,16 @@ class BaseMysApi:
             # into the defaults, then fills device metadata from the role row.
             # The host supplies the credential and proof for the verified GET.
             application = {**self._HEADER, **(header or {})}
-            if row.device_info is not None or any(
+            if any(
                 type(key) is not str or key.lower() in ("ds", "cookie")
                 for key in application
             ):
                 raise Unsupported("unsupported domestic application profile")
-            application.setdefault("x-rpc-device_id", row.device_id)
-            application.setdefault("x-rpc-device_fp", row.fp)
+            if "x-rpc-device_id" not in application or "x-rpc-device_fp" not in application:
+                application["x-rpc-device_id"] = row.device_id
+                application["x-rpc-device_fp"] = row.fp
+            if row.device_info is not None:
+                application["User-Agent"] = self._device_user_agent(row.device_info)
         elif header:
             proof = header.get("DS")
             if (type(proof) is not _IssuerProofIntent
@@ -755,12 +768,7 @@ class BaseMysApi:
         if account.fp is not None:
             headers["x-rpc-device_fp"] = account.fp
         if account.device_info is not None:
-            device = account.device_info.split("/")
-            headers["User-Agent"] = (
-                f"Mozilla/5.0 (Linux; Android 13; {device[1]} {device[3]} "
-                "; wv)AppleWebKit/537.36 (KHTML, like Gecko) "
-                f"Version/4.0 Chrome/104.0.5112.97Mobile Safari/537.36 miHoYoBBS/2{self.mysVersion}"
-            )
+            headers["User-Agent"] = self._device_user_agent(account.device_info)
         if ds_mode != "none" or (header and any(key.lower() == "ds" for key in header)):
             if not account.authorize:
                 from player_http import has_player_lease

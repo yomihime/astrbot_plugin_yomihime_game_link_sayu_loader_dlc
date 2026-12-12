@@ -361,6 +361,43 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.api.get_server_id("500000001"), "cn_qd01")
 
+    async def test_domestic_profile_rechecked_after_read(self):
+        from port_errors import Unsupported
+
+        params = {"role_id": self.uid, "server": "cn_gf01"}
+        users = SimpleNamespace(select_data_by_uid=AsyncMock())
+        request = AsyncMock(return_value=b'{"retcode":0,"data":{"ok":true}}')
+        profile = "fixture/Model/OS/Build.sample"
+
+        def row(info):
+            return SimpleNamespace(
+                id=3, uid=self.uid, region="cn_gf01", cookie=self.account.cookie,
+                mys_id="test-owner", status=0, device_info=info, device_id="device", fp="fp",
+            )
+
+        async def read(header=None):
+            return await self.api._read_stored_role(
+                self.account, "gs", self.endpoint.cn, params, header,
+                mys._StoredSession(3, "cookie", "OWNER"), lambda: True,
+            )
+
+        with (
+            patch.object(mys, "_owner_models", return_value=SimpleNamespace(GsUser=users)),
+            patch("player_http.read_account", request),
+        ):
+            users.select_data_by_uid.side_effect = [row("invalid"), row(profile)]
+            with self.assertRaises(IndexError):
+                await read()
+            with self.assertRaises(Unsupported):
+                await read({"x-rpc-device_id": "foreign", "x-rpc-device_fp": "fp"})
+            request.assert_not_awaited()
+            users.select_data_by_uid.side_effect = [row(profile), row(None), row(profile), row(profile)]
+            self.assertEqual(await read(), -51)
+            expected = request.await_args
+            result = await read({"User-Agent": "ignored", "x-rpc-device_id": "ignored"})
+            self.assertEqual(result["data"], {"ok": True})
+            self.assertEqual(request.await_args, expected)
+
     async def test_enrolled_record_device_before_and_after_authorized_read(self):
         from port_errors import Unsupported
 
