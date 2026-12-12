@@ -180,6 +180,20 @@ def probes_by_symbol():
             "utils.database.write_gate.SqliteWriteGate.hold",
             "utils.database.write_gate.WriteGateTimeout",
         ],
+        "table_management_contract": [
+            "webconsole.mount_app.Site.register_admin",
+            "webconsole.mount_app.get_caller_plugin_name",
+            *["utils.database.admin_api." + name for name in (
+                "ColumnInfo.to_dict", "DatabaseTableInfo.to_dict", "PluginDatabaseInfo.to_dict",
+                "PaginatedData.to_dict", "get_all_plugin_databases", "get_plugin_databases",
+                "get_table_info", "csv_cell", "encode_csv_rows", "iter_table_csv", "get_table_data",
+                "create_record", "update_record", "delete_record",
+            )],
+            *["utils.database.csv_import." + name for name in (
+                "ImportCounts.to_dict", "import_error_text", "decode_csv_bytes",
+                "prepare_import_rows", "import_fields", "apply_import_rows", "import_table_csv",
+            )],
+        ],
         "stored_user_contract": [
             "utils.database.base_models.User.get_user_attr_by_uid",
             "utils.database.base_models.User.get_user_cookie_by_uid",
@@ -590,6 +604,7 @@ def proof_index():
 
 # These are the observed limits of each probe, not blanket claims about a module.
 PROBE_LIMITS = {
+    "table_management": "Registered plugin tables in isolated SQLite with an explicit management context. Compared metadata, filters, CRUD, CSV batches, merge, replacement and rollback. Host tables, WebConsole access and other database engines are outside this probe.",
     "stored_user": "Synthetic GsUser rows, explicit and omitted adapters, missing fields, invalidation and two process generations. The Loader keeps adapter files separate when native omits the adapter filter.",
     "data_path": "Existing local files, directory creation, cwd-relative targets and reopen across two processes. Loader anchors returned paths to the profile and denies targets outside it.",
     "trigger": "Registered callbacks, ordering and match samples; adapter-specific triggers need a trusted event.",

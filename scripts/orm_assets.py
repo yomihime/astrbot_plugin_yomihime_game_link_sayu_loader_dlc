@@ -17,6 +17,8 @@ GATE_PATH = "gsuid_core/utils/database/write_gate.py"
 GATE_DIGEST = "32c0b8fe5fbcc6517224f3c1152d7d83d1f8035fed8c6d782a7375f1c9f06833"
 SWITCH_PATH = "gsuid_core/utils/database/config_switch.py"
 SWITCH_DIGEST = "1d9be8888b018e51d4e1199292a30a5d0e75d80a553b70c5c8eca9916459b1c8"
+ADMIN_DIGEST = "0fc310fdd740061f48e7a14ef104bff114a5035d23178b396b6002ed3ca67092"
+CSV_DIGEST = "54ad33ef547c2586a980e9ed7d77f28f5f1a02ae7ab56f0c1b6904a92de9b38b"
 CLASSES = ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push")
 PRELUDE = '''"""Native SQLModel classes from Genshin-bots/gsuid_core, commit
 96cd7353be3100ff982bccc33e554961837c778e. Source gsuid_core/utils/database/base_models.py.
@@ -55,6 +57,43 @@ def _verified_source(reference, path, digest):
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("native SQLModel declarations checksum mismatch")
     return raw.decode("utf-8")
+
+
+def management_declarations(reference):
+    """Keep the pinned table DTOs, SQL filters and CSV codecs independent of the DB driver."""
+    ports = {}
+    for module, digest in (("admin_api", ADMIN_DIGEST), ("csv_import", CSV_DIGEST)):
+        path = f"gsuid_core/utils/database/{module}.py"
+        source = _verified_source(reference, path, digest)
+        parts = [f'"""GsCore 0.12.2 (96cd7353), {path}. GPL-3.0, see licenses/gsuid_core-COPYING.txt."""']
+        for node in ast.parse(source).body:
+            if isinstance(node, ast.ImportFrom) and node.module in {
+                "gsuid_core.utils.database.base_models",
+                "gsuid_core.utils.database.write_gate",
+            }:
+                continue
+            name = getattr(node, "name", None)
+            if module == "admin_api" and (
+                isinstance(node, ast.AsyncFunctionDef) or name == "_collect_admin_models"
+            ):
+                continue
+            if module == "csv_import" and name in {
+                "_server_engine", "_commit_in_session", "_commit_import",
+            }:
+                continue
+            if not isinstance(node, ast.Expr):
+                parts.append(ast.unparse(node))
+        if module == "admin_api":
+            parts.append(
+                "from plugin_admin_data import (_collect_admin_models, iter_table_csv, "
+                "get_table_data, create_record, update_record, delete_record)"
+            )
+        else:
+            parts.append("from plugin_admin_data import _commit_import")
+        body = "\n\n".join(parts) + "\n"
+        compile(body, path, "exec")
+        ports[f"plugin_db_ports/{module}.py"] = body.encode("utf8")
+    return ports
 
 
 def verified_orm_models(reference=None):
@@ -161,6 +200,7 @@ def verified_orm_models(reference=None):
     if budget_names:
         raise ValueError("missing pinned SQLite cancellation implementation")
     return {
+        **management_declarations(reference),
         "plugin_orm_models.py": body.encode("utf-8"),
         "plugin_account_models.py": account_models.encode("utf-8"),
         "plugin_db_ports/config_switch.py": _verified_source(reference, SWITCH_PATH, SWITCH_DIGEST).encode("utf-8"),

@@ -685,6 +685,16 @@ async def profile_directory():
     return [inserted, before, cleaned, groups, tag, [r.tag_name for r in rows], deletion]
 
 
+def registered_tables():
+    from gsuid_core.utils.database.admin_api import get_plugin_databases, get_table_info
+
+    plugin = get_plugin_databases(PLUGIN)
+    assert plugin is not None and len(plugin.tables) == 7
+    for table in plugin.tables:
+        assert get_table_info(table.table_name).model_class is table.model_class
+    return json.loads(json.dumps(plugin.to_dict(), default=str))
+
+
 async def child(kind, source, worker):
     sys.addaudithook(offline)
     work = Path.cwd()
@@ -700,6 +710,7 @@ async def child(kind, source, worker):
         await startup.trans_adapter()
         await models._waves_auto_migrate()
         return {
+            "registered_tables": registered_tables(),
             "directory": await profile_directory(),
             "observations": await business(models, base),
             "preferences": await presentation(models),
@@ -826,6 +837,7 @@ async def child(kind, source, worker):
                 )
                 assert result == -51
         return {
+            "registered_tables": registered_tables(),
             "persistent_uid": uid,
             "persistent_numeric_uid": "000000284",
             "persisted_account_and_alias": True,
@@ -1054,6 +1066,7 @@ async def child(kind, source, worker):
     with actor():
         assert await models.WavesBind.get_uid_by_game("actor", "adapter") == "1205"
     return {
+        "registered_tables": registered_tables(),
         "directory": directory,
         "observations": observed,
         "preferences": preferences,
@@ -1091,6 +1104,8 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             source, native, loader = (work / p for p in ("source", "native", "loader"))
+            # Native Site identifies the registering plugin from this directory boundary.
+            source = source / "gsuid_core" / "plugins"
             sources = copy_reference(args.reference.resolve(), native)
             loader.mkdir()
             (work / "independent").mkdir()
@@ -1142,6 +1157,8 @@ def main():
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     if not args.child:
+        assert report["native"]["registered_tables"] == report["loader"]["registered_tables"]
+        assert report["loader"]["registered_tables"] == report["reload"]["registered_tables"]
         if any(
             report["native"][k] != report["loader"][k]
             for k in ("directory", "observations", "preferences", "numeric_uids", "legacy_uid_selection", "account_rows")
