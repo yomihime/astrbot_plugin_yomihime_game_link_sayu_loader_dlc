@@ -600,6 +600,7 @@ def probes_by_symbol():
             "buildin_plugins.core_command.user_login.send_refresh_ck_msg",
         ],
         "mys_domestic_enrollment_contract": [
+            "utils.api.mys.account_request.AccountMysApi.get_stoken_by_login_ticket",
             "utils.api.mys.base_request.BaseMysApi.get_user_fp",
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken",
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken_cn",
@@ -659,7 +660,7 @@ PROBE_LIMITS = {
         "Compares account writes, image pixels, and reopened reads including queryless session GET. "
         "A separate plugin compares typed and direct session reads with a fixed game parameter. "
         "The refresh probe uses the actor's stored session with separately granted exchanges. "
-        "The v2 probe includes the account alias in the exchange and stored session checks. "
+        "The v2 probe includes direct sessions and ticket results with an alias supplied on intake. "
         "Only an invocation-local proof intent is supported. Standalone proof strings are unavailable. "
         "Stored profiles cover retained or absent fingerprints, including initialization on first use. "
         "Pre-cookie device setup and real device login are outside this probe."

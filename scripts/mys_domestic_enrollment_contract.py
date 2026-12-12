@@ -118,8 +118,9 @@ def role_response(game):
 def commands(game, kind, values):
     field = "login_ticket" if kind == "ticket" else "stoken"
     text = f"core添加 account_id={ACCOUNT};{field}={values[kind]}"
-    if values.get("mid"):
-        assert kind == "session"
+    if values.get("mid") and kind == "ticket":
+        text += ";mid=" + values["mid"]
+    elif values.get("mid"):
         text = f"core添加 stuid_v2={ACCOUNT};stoken_v2={values[kind]};stmid_v2={values['mid']}"
     return [
         ("bind", "A", GAMES[game][0] + "绑定UID " + PRIMARY_ROLE),
@@ -596,7 +597,9 @@ class Domestic:
         }
         self.serialized = f"account_id={ACCOUNT};cookie_token={self.values['cookie']}"
         if args.v2:
-            self.values.update(session="v2_" + secrets.token_hex(20), mid=secrets.token_hex(10))
+            self.values["mid"] = secrets.token_hex(10)
+            key = "issued_session" if args.kind == "ticket" else "session"
+            self.values[key] = "v2_" + self.values[key]
         self.calls = []
         self.wrong_session = False
         self.refreshing = False
@@ -746,7 +749,8 @@ class Domestic:
             assert selector in grants[kind]
             if kind == "session":
                 assert selector == sha(self.values["ticket"])
-                grants["cookie"].append(sha(self.values["issued_session"]))
+                if not self.args.v2:
+                    grants["cookie"].append(sha(self.values["issued_session"]))
                 return (
                     0,
                     self.values["issued_session"],
@@ -941,7 +945,10 @@ class Domestic:
                 changed = dict(self.values, mid="other-" + self.values["mid"])
                 other = commands(self.args.profile, self.args.kind, changed)[1][2]
                 assert (await command(other)).status.value == "error"
-                assert not self.calls and counts((self.profile / "orm").glob("*.sqlite3")) == EMPTY
+                # A ticket is redeemed before the handler reads the alias.
+                # The next command must use that receipt exactly once.
+                assert self.calls == (["session"] if self.args.kind == "ticket" else [])
+                assert counts((self.profile / "orm").glob("*.sqlite3")) == EMPTY
             result = await command(text)
             steps.append(
                 {
@@ -1202,7 +1209,8 @@ class Domestic:
             "status_resource": resource,
             "wrong_session_rejected": accepted and self.args.profile == "starrail",
             "same_input": True,
-            "changed_alias_blocked_before_exchange": self.args.v2,
+            "changed_alias_blocked_before_exchange": self.args.v2 and self.args.kind == "session",
+            "changed_alias_blocked_before_cookie": self.args.v2,
             "intake_output_and_storage_match": True,
             "compared_device_stages": ["register", "login", "save"],
             "not_compared": ["pre-cookie device bootstrap"],
@@ -1268,8 +1276,6 @@ def main():
         parser.error("interleaving requires an existing fingerprint")
     if args.stored_profile and not args.refresh:
         parser.error("stored profiles require refresh")
-    if args.v2 and args.kind != "session":
-        parser.error("v2 input requires a direct session")
     if args.web and (args.mode != "accepted" or args.profile != "genshin"):
         parser.error("web session probe requires a confirmed Genshin enrollment")
     if args.refresh and args.mode != "accepted":

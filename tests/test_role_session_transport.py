@@ -153,6 +153,17 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((request.method, request.path), ("POST", path))
         self.assertIsNone(self.fetch.await_args.kwargs["expected"].role_id)
 
+    def test_versioned_scalar_reference_is_session_only(self):
+        from packages.sayu_loader.sayu.player_sources import valid_exchange_result
+
+        token = secrets.token_hex(32)
+        session = "v2_ygls1_" + token
+        self.assertTrue(valid_exchange_result("session", 0, session))
+        self.assertFalse(valid_exchange_result("cookie", 0, session))
+        self.assertFalse(valid_exchange_result("cookie", 0, "v2_yglc1_" + token))
+        for value in ("v2_" + session, session[:-1], session + "0", "v2_" + token):
+            self.assertFalse(valid_exchange_result("session", 0, value))
+
     async def test_reference_is_limited_to_issuer_purpose_and_module(self):
         self.sdk.PlayerExchangeResult = ExchangeResult
         token = secrets.token_hex(32)

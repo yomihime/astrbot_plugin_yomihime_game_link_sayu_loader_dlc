@@ -226,6 +226,8 @@ def valid_device_result(code, metadata):
 
 def issued_reference(kind, value):
     prefix = REFERENCE_KINDS.get(kind)
+    if kind == "session" and type(value) is str:
+        value = value.removeprefix("v2_")
     return (
         prefix is not None
         and type(value) is str

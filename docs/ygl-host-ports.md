@@ -1,5 +1,11 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 登录票据的会话版本与刷新后的字段变化
+
+原生 `get_stoken_by_login_ticket` 保留返回的会话版本，`_deal_ck` 再从私聊输入读取账号别名。旧的标量接口只接受第一版引用。[Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `e2b6515` 和 Loader 允许实时票据交换返回带 `v2_` 前缀的会话引用。字段投影也保留版本。标量 Cookie 及静态引用格式不变。返回 v2 引用不自动授予以该引用单独换取 Cookie 的权限。发行方须事先登记包含别名的规范化输入摘要。
+
+海外账号在刷新后可能同时改变字段名称及顺序。Core `0a5c108` 为结构化交换增加宿主策略 `additional_cookie_profiles`，最多可在原有字段组合之外再登记七组。顺序参与授权范围计算，变更后需重新授权。启用后，实际材料必须与某一组的字段集合完全一致，并按登记顺序拼接为无空格的 `name=value` 序列，以分号分隔。SHA-256 必须与签名凭据摘要及调用方的预期一致。不得拼接不同组合的字段。独立会话读取仍只接受自己的字段清单。两个改动均沿用现有模块接口及调度入口。
+
 ### 已有设备资料与延迟初始化
 
 同一会话可对应不同设备资料。仅凭会话摘要无法确认允许复用哪个指纹，也不能区分注册和首次查询时的独立初始化。[Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `179c63e` 和 `d53f8cd` 复用 SDK dev57 的 `exchange_player_device`。策略变更参与授权范围计算。旧策略不自动授予新能力，调度入口不变。

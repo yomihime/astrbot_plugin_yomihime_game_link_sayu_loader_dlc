@@ -1,5 +1,20 @@
 # Sayu 插件契约基线
 
+## 票据换取 v2 会话及跨版本刷新
+
+本次最终配对沿用候选 103 的冻结 DLC，SHA-256 为 `23c0c8fce13a1dc6dff586dd75ea02a80a3f043235f76ac72480a3b258e5bdbd`。配套 [Core #41 的 0a5c108](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/0a5c1081c6d028c79b9ecfcce3db9c30cd9bec6e) 包 SHA-256 为 `6092e5c94e5d02e96e732a9afccc14f60156fc3029846b07023297e82bf1029c`。两端使用相同的隔离身份、票据输入和受控服务结果。GsCore 0.12.2 只用于对照。
+
+| 用同一对包运行的原版处理器 | 结果 |
+| --- | --- |
+| [国内](../scripts/mys_domestic_enrollment_contract.py)原神、星铁各一组 `--kind ticket --v2 --mode accepted --refresh` | `core添加` 交换后录入。原神加 `--stored-profile existing --web`，刷新时复用指纹，另验两次小组件读取。星铁加 `--stored-profile missing`，在重开后首次查询时独立写回指纹 |
+| [海外](../scripts/mys_multi_exchange_contract.py)原神、星铁各一组 `--kind ticket --v2 --refresh --check-stored-rejection --check-intake-image` | 录入后与刷新后各八个 Cookie 字段，名称和顺序变化，分别与原生逐项匹配。刷新拒绝时无角色卡读取，成功时读取一次。另一用户始终零行，另验已存会话查询的拒绝与恢复 |
+
+四组录入图片均为 800 × 260，像素与原生一致。重开后 `core刷新CK` 仅从本人数据读取会话，分别比较拒绝、重新授权成功后的回复和数据库变化。再次重开后 `gs当前状态` 或 `sr当前状态` 全文一致。宿主另行验证错误别名。原版先兑票再读取别名，因此错误别名会在 Cookie 交换前被拒绝。换回正确别名后复用已确认回执，四组各只有一次票据兑换。
+
+首次配套 Core `e2b6515` 时，国内两组通过，海外两组在刷新阶段报错。该版本仅允许首次录入的字段组合。保持 DLC、worker 和上游快照不变，在 Core 增加[预先登记与摘要比对](ygl-host-ports.md#登录票据的会话版本与刷新后的字段变化)后四组通过。另在 `e2b6515` 上定向复验了国内原神传统票据、星铁直录 v2、海外星铁传统票据和原神直录 v2。它们不计作最终配对的四组结果。
+
+本次仅在隔离 CoreRuntime 和回环服务上验证。账号别名由私聊输入提供，完整后续输入摘要由测试发行方预先授权。没有测试真实厂商签发、任意字段变更或现场 AstrBot。回退用下节候选 102 的完整包及其 worker、Core `d53f8cd` 和独立测试目录，按旧策略重新授权。
+
 ## 已存设备与首次查询时的指纹写回
 
 候选 102 的 DLC SHA-256 为 `02131e585fd3eccbc61d8741e850b5369d2f0ec4516c3d645f102632fd08ddce`。配套 [Core #41 的 d53f8cd](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/d53f8cd544dc37da61a6a11b30b9797726aa3937) 包 SHA-256 为 `7655f9ce10146fe5620bbe8a7aec8a62adf3863d36930502ed3b509b7060cf88`，包含主线 `2d64486`。回退时配对恢复下节的候选 100、完整 worker 与 Core `ec1e49c`，在独立测试目录按旧策略重新授权。未替换共享实例。

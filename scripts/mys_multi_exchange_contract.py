@@ -63,12 +63,13 @@ def fixtures(kind):
 
 def stored(values, kind):
     # Literal contracts for two different upstream token-version mixtures.
-    if kind == "ticket":
+    if kind == "ticket" and not values.get("rotated"):
+        account = dict(stuid=ACCOUNT, stoken=values["next"], mid=values["alias"])
+        if values.get("input_alias"):
+            account = dict(mid=values["alias"], stuid=ACCOUNT, stoken=values["next"])
         return dict(
             account_id=ACCOUNT,
-            stuid=ACCOUNT,
-            stoken=values["next"],
-            mid=values["alias"],
+            **account,
             ltoken_v2=values["login"],
             ltuid_v2=ACCOUNT,
             ltmid_v2=values["alias"],
@@ -108,8 +109,8 @@ def full_session(values):
 def intake(kind, values):
     field = "login_ticket" if kind == "ticket" else "stoken"
     text = f"core添加 account_id={ACCOUNT};{field}={values[kind]}"
-    if values.get("input_alias") and values[kind].startswith("v2_"):
-        if values.get("renewal"):
+    if values.get("input_alias") and (kind == "ticket" or values[kind].startswith("v2_")):
+        if kind == "session" and values.get("renewal"):
             text = f"core添加 stuid={ACCOUNT};{field}={values[kind]}"
         text += ";mid=" + values["input_alias"]
     return text
@@ -117,7 +118,8 @@ def intake(kind, values):
 
 def input_selector(values):
     if values.get("input_alias"):
-        return f"stuid={ACCOUNT};stoken={values['session']};mid={values['input_alias']}"
+        token = values["initial"] if values["initial"].startswith("v2_") else values["session"]
+        return f"stuid={ACCOUNT};stoken={token};mid={values['input_alias']}"
     return values["session"]
 
 
@@ -422,10 +424,10 @@ async def native_handler(libraries, game, kind, values):
         assert ("成功刷新CK0个" if refused else "成功刷新CK1个") in text
         assert calls == (["refused_refresh"] if refused else ["exchange", "card"])
         row, = enrolled_rows(work, game)
-        check_row(row, "A", "onebot", values, kind)
+        keys = check_row(row, "A", "onebot", values, kind)
         tables = counts((work / "data").rglob("*"))
         assert tables == dict(gsuid=1 if refused else 2, gsuser=1, gscache=0)
-        return dict(text=sha(text), tables=tables, calls=calls)
+        return dict(text=sha(text), tables=tables, calls=calls, cookie_fields=keys)
     if values.get("reopen"):
         note, *preferences = result["cases"]
         expected_calls = 1
@@ -590,6 +592,11 @@ class Multiple:
             role_headers = PlayerApplicationHeaders(
                 tuple(static.items()), issuer_device=True
             )
+        profiles = ()
+        if self.values.get("renewal"):
+            rotated = stored({**self.values, **self.values["renewal"]}, self.args.kind)
+            if tuple(rotated) != tuple(self.fields):
+                profiles = (tuple(rotated),)
         return PlayerReadPolicy(
             owner,
             "sayu_player_os",
@@ -600,6 +607,7 @@ class Multiple:
             PlayerDelivery(
                 CARD,
                 cookie_names=tuple(self.fields),
+                additional_cookie_profiles=profiles,
                 proof_header="DS" if role_headers else "X-Test-Proof",
                 role_headers=role_headers,
                 exchange_path="/private-exchange",
@@ -619,7 +627,8 @@ class Multiple:
         self.accepted.append((kind, selector))
         if kind == "session":
             assert selector == sha(self.values["ticket"])
-            inputs["cookie"].append(sha(self.values["initial"]))
+            if not self.values.get("input_alias"):
+                inputs["cookie"].append(sha(self.values["initial"]))
             return 0, self.values["initial"], inputs, claims["credential_sha256"]
         assert kind == "cookie"
         if selector == sha(self.failed) or (
@@ -760,11 +769,11 @@ class Multiple:
             text = "\n".join(document_lines(reply.document, require_text=True))
             tables = counts([self.owner_database("alice")[0]])
             assert original[step]["text"] == sha(text) and original[step]["tables"] == tables
-            assert self.rows("alice") == [original["cookie_fields"]] and not self.rows("bob")
+            assert self.rows("alice") == [original[step]["cookie_fields"]] and not self.rows("bob")
             observed[step] = dict(text=sha(text), tables=tables, card_reads=len(reads) // 2)
             await enable(False)
             await enable(True)
-            assert self.rows("alice") == [original["cookie_fields"]]
+            assert self.rows("alice") == [original[step]["cookie_fields"]]
         return observed
 
     async def check_restart(self, command, enable, login, binding, digest):
@@ -820,10 +829,6 @@ class Multiple:
                 role_reads=0,
                 rows=0,
             )
-        if self.values.get("input_alias"):
-            changed = dict(self.values, input_alias="other-" + self.values["input_alias"])
-            assert (await command(intake(kind, changed))).status.value == "error"
-            assert not calls() and not self.rows("alice") and not self.accepted
         denied = await command(
             intake("session", dict(self.values, session=self.failed))
         )
@@ -832,7 +837,17 @@ class Multiple:
             and not self.rows("alice")
             and self.accepted == [("cookie", sha(self.failed))]
         )
+        if self.values.get("input_alias"):
+            changed = dict(self.values, input_alias="other-" + self.values["input_alias"])
+            assert (await command(intake(kind, changed))).status.value == "error"
+            assert not calls() and not self.rows("alice")
+            expected = [("cookie", sha(self.failed))]
+            if kind == "ticket":
+                expected.append(("session", sha(self.values["ticket"])))
+            assert self.accepted == expected
         result = await command(intake(kind, self.values))
+        if kind == "ticket":
+            assert self.accepted.count(("session", sha(self.values["ticket"]))) == 1
         with closing(
             sqlite3.connect(self.issuer.database.as_uri() + "?mode=ro", uri=True)
         ) as db:
@@ -881,8 +896,10 @@ class Multiple:
         await enable(True)
         assert self.rows("alice") == [original["cookie_fields"]]
         renewal = None
+        current_keys = original["cookie_fields"]
         if self.values.get("renewal"):
             renewal = await self.refresh_owner(command, enable, login, original)
+            current_keys = original["refresh"]["cookie_fields"]
         setup = nullcontext()
         if self.values.get("expired_first"):
             setup = earlier_expired_session(
@@ -936,7 +953,7 @@ class Multiple:
                 body = "\n".join(document_lines(reply.document, require_text=True))
                 assert calls()[before:] == [self.note], label
                 assert self.rows("alice") == [
-                    original["cookie_fields"]
+                    current_keys
                 ] and not self.rows("bob")
                 note_sequence[label] = dict(
                     status=reply.status.value,
@@ -961,7 +978,7 @@ class Multiple:
             repeated.status.value == "error"
             and self.accepted.count(("cookie", sha(self.unknown))) == 1
         )
-        assert self.rows("alice") == [original["cookie_fields"]] and not self.rows(
+        assert self.rows("alice") == [current_keys] and not self.rows(
             "bob"
         )
         return dict(
@@ -976,7 +993,10 @@ class Multiple:
             result_fields=["session", "login", "cookie"],
             issuer_receipt_lengths=receipt_lengths,
             alias_matches=True,
-            changed_alias_blocked_before_exchange=bool(self.values.get("input_alias")),
+            changed_alias_blocked_before_exchange=kind == "session" and bool(self.values.get("input_alias")),
+            changed_alias_blocked_before_cookie=bool(self.values.get("input_alias")),
+            ticket_exchanges=sum(k == "session" for k, _ in self.accepted),
+            cookie_layout_changed=current_keys != original["cookie_fields"],
             **({"owner_renewal": renewal} if renewal else {}),
             role_card_delivered=True,
             reopened_owner_rows=1,
@@ -1082,15 +1102,16 @@ def main():
         parser.error("preference comparison requires a successful enrollment")
     values = fixtures(args.kind)
     if args.v2:
-        if args.kind != "session":
-            parser.error("v2 input requires a direct session")
-        values.update(session="v2_" + values["session"], input_alias=values["alias"])
+        key = "initial" if args.kind == "ticket" else "session"
+        values[key] = "v2_" + values[key]
+        values["input_alias"] = values["alias"]
     if args.refresh:
         if not args.v2 or args.expect_legacy or args.without_device_profile:
             parser.error("refresh requires an authorized v2 session")
         values["next"] = "v2_" + values["next"]
         values["refresh_input"] = full_session(values)
         values["renewal"] = {
+            "rotated": True,
             "next": "v2_ygls1_" + secrets.token_hex(32),
             "cookie": "v2_yglc1_" + secrets.token_hex(32),
             "login": "ygll1_" + secrets.token_hex(32),
