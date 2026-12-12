@@ -7,6 +7,8 @@ The account and stamina databases start empty on both sides.
 Use --images DIR to retain the two synthetic cards. For a matched Windows font
 environment add --private-font-path to the native run. Run
 compare NATIVE_JSON SDK_JSON [--equal-pixels] for the business and image checks.
+Use --check-delivery on the SDK run and comparison to require the complete
+private PNG at the AstrBot adapter's test event on both reads.
 Pass --check-receiver to the SDK run and comparison to verify the receiving
 bot stored by the original handler before and after reopening its database.
 """
@@ -418,6 +420,7 @@ def run_sdk():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--expect-frozen49", action="store_true")
     parser.add_argument("--check-receiver", action="store_true")
+    parser.add_argument("--check-delivery", action="store_true")
     parser.add_argument("--core-commit", help="Verify the Core checkout against this full commit")
     add_core_archive_options(parser)
     parser.add_argument("--sha256", required=True)
@@ -448,6 +451,10 @@ def run_sdk():
 
     class Scenario(RoleList):
         worker_script = __file__
+        command_images = args.check_delivery
+
+        def observe_route(self, outcome):
+            self.route = outcome.output
 
         async def observe_result(self, services, context, result):
             from yomihime_game_link_sdk import CacheVisibility
@@ -531,12 +538,20 @@ def run_sdk():
                 trace = self.profile / "card-trace.jsonl"
                 start = len(draws(trace))
                 offset = len(peer.requests)
+                sent = len(self.deliveries) if self.command_images else None
                 out = await command(
                     "ww体力", bot_self_id=RECEIVER if args.check_receiver else None
                 )
                 after = stored(self.profile)
                 records = stamina_records(self.profile)
                 images = []
+                if self.command_images:
+                    assert self.route.status.value == "sent" and self.route.receipt is not None
+                    ((target, message),) = self.deliveries[sent:]
+                    assert target.endswith(":FriendMessage:alice")
+                    (delivered,) = message.chain
+                    (resource,) = self.images.values()
+                    assert isinstance(delivered, bytes) and delivered == resource
                 for block in out.document.ordered_blocks if out.document else ():
                     if block.kind == "image":
                         assert block.visibility.value == "private"
@@ -555,6 +570,7 @@ def run_sdk():
                     error=out.error.code.value if out.error else None,
                     rows=len(after),
                     images=images,
+                    event_image=self.command_images,
                     render=draws(trace)[start:],
                     rotated=before[0]["bat"] != after[0]["bat"],
                     persisted=after[0]["bat"] == peer.session_values["91"],
@@ -595,7 +611,7 @@ def run_sdk():
                 assert row["blocks"] == ["image"] and row["status"] == "success"
 
 
-def compare(native_path, sdk_path, *, equal_pixels=False, check_receiver=False):
+def compare(native_path, sdk_path, *, equal_pixels=False, check_receiver=False, check_delivery=False):
     reference = json.loads(Path(native_path).read_bytes())
     sdk = json.loads(Path(sdk_path).read_bytes())
     assert (
@@ -606,6 +622,8 @@ def compare(native_path, sdk_path, *, equal_pixels=False, check_receiver=False):
     for stage in ("expired", "reopened"):
         left, right = reference[stage], sdk["facts"][stage]
         assert left["stamina"] == right["stamina"] == [47]
+        if check_delivery:
+            assert right["event_image"] is True
         if check_receiver:
             expected = [dict(stamina=47, receiver=RECEIVER)]
             previous = [] if stage == "expired" else expected
@@ -650,6 +668,7 @@ if __name__ == "__main__":
             *sys.argv[2:4],
             equal_pixels="--equal-pixels" in sys.argv,
             check_receiver="--check-receiver" in sys.argv,
+            check_delivery="--check-delivery" in sys.argv,
         )
     elif "--mode" in sys.argv:
         run_native()

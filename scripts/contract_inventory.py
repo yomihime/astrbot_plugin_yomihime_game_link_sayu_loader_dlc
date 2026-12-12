@@ -389,11 +389,15 @@ def probes_by_symbol():
             "utils.api.mys.base_request.BaseMysApi._mys_request",
             "utils.api.mys.base_request.BaseMysApi.get_ck",
         ],
-        "genshin_resin_contract": [
+        "mys_daily_card_contract": [
             "utils.database.models.GsUID.get_main_uid",
             "utils.api.mys.base_request.BaseMysApi.endpoint_request",
             "utils.api.mys.request.MysApi.get_daily_data",
             "utils.api.mys.sign_request.SignMysApi.get_sign_info",
+            "utils.api.mys.base_request.BaseMysApi.get_user_device_id",
+            "utils.api.mys.base_request.BaseMysApi.get_user_fp",
+            "utils.image.image_tools.CustomizeImage.get_image",
+            "utils.image.convert.convert_img",
         ],
         "genshin_compute_contract": [
             "utils.api.mys.request.MysApi.get_batch_compute_info",
@@ -706,7 +710,7 @@ PROBE_LIMITS = {
     "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
     "mys_models": "Compared pinned model definitions and public endpoint values and regions. A declaration does not authorize network access.",
     "player_json": "Overseas role JSON and dated GET plus mainland and overseas calculation reads. Compared nested records, ordered IDs and provider refusal. Foreign users and revoked grants made no resource calls on Loader. Synthetic data only.",
-    "genshin_resin": "Original overseas daily card. Checked joined role reads, activity refusal, isolated owner, reopen and exact RGB through the prepared event sender. Controlled services and test event only.",
+    "mys_daily_card": "Original overseas daily cards in Genshin and Star Rail. Checked joined role reads, refusal, isolated owner, reopen and exact RGB through the prepared event sender. Controlled services and test event only.",
     "genshin_compute": "Original inventory handler with independent card and calculation grants. Compared full batch fields, device, controlled refusal and unbound actor. Successful inventory rendering and live publisher access are unverified.",
     "mys_cn_note": "Mainland status with default and custom stored device profiles, original game handlers and public GET/JSON calls under bounded multi-path grants. The publisher and issuer are controlled. New device issuance and live sessions remain open.",
     "mys_activity": "Read-only status and rewards in both regions for Genshin and Star Rail. Checked missing credentials, request fields, refusal, malformed success, reopened storage and recovery. No reward claim or live service.",

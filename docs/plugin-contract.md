@@ -6,7 +6,7 @@
 
 原版 `gs每日` 直接等待 `asyncio.gather` 绘制每个角色。候选 113 在子任务里查不到账号，两次资源请求都未发生。候选 114 允许受管读取后，原生 `GsUID.get_main_uid` 在同一会话委托 `_get_main_uid` 时仍被拒绝。候选 115 为 `get_main_uid` 与 `uid_exist` 登记原版内部查询函数，复用同一只读会话，并在返回前重新校验所属任务和代次。
 
-[便笺对照](../scripts/genshin_resin_contract.py) 使用同一海外合成角色、公开资料样本与两个独立的受控来源。原生参数为 `--mode native --profile genshin --mys-session`。配套运行需提供 `--profile genshin`、原生结果 `--native`、两份冻结包及其摘要和 Core 提交。两端均逐次核对角色、区服、应用和设备请求头、凭据与证明。每条指令先读便笺，再读活动状态。
+[便笺对照](../scripts/mys_daily_card_contract.py) 使用同一海外合成角色、公开资料样本与两个独立的受控来源。原生参数为 `--mode native --profile genshin --mys-session`。配套运行需提供 `--profile genshin`、原生结果 `--native`、两份冻结包及其摘要和 Core 提交。两端均逐次核对角色、区服、应用和设备请求头、凭据与证明。每条原神指令先读便笺，再读活动状态。
 
 | 活动服务响应 | 原版行为 | 700 × 1300 图片 RGB SHA-256 前缀 |
 | --- | --- | --- |
@@ -14,7 +14,13 @@
 | 已签到 | 停用再启用后显示已签到 | `2356fc1e2f7e` |
 | 拒绝并返回 `-777` | 显示未知状态，保留便笺数据 | `bff7b44b1f1b` |
 
-每次均收到一条私有图片链。原生结果、SDK 私有资源与 Core 的 `AstrBotMessagePort` 在测试事件投递的 PNG 全部 RGB 像素一致。另一位用户只收到原版无绑定提示，两个来源均无额外请求。测试使用 Core 的命令卡片渲染和发送前校验，替代外部服务、消息组件和收件事件。未执行签到、真实登录或现场 WebChat。另在该包复验了原神、星铁海外活动状态与异常恢复。
+同一冻结包用 `--profile starrail` 对照 StarRailUID 0.2.0 原版 `sr每日`。海外角色每次只查询一次便笺，绘图从原包中取同一张背景。首次开拓力 185/300、重开后拒绝 `-100`、恢复为 260/300 对应三张 700 × 1200 图片，RGB SHA-256 前缀为 `6906d19c7821`、`3700fc2bb866`、`c27a5849159a`。
+
+原生星铁启动时，资源更新和光锥评价更新收到了测试账号服务的简化响应，调用 `raise_for_status` 产生两次 `AttributeError`。对照程序已把离线启动期的下载请求与账号请求分开，复验时两次下载明确报 `ClientConnectionError`。资源更新失败后，插件尝试删除 `starrail_damage_cal` 安装目录中的版本文件，写入隔离检查拒绝了该操作。保留 `PermissionError`，未修改依赖或授予额外权限。资源更新不计入通过项。
+
+六次均收到一条私有图片链。原生结果、SDK 私有资源与 Core 的 `AstrBotMessagePort` 在测试事件投递的 PNG 全部 RGB 像素一致。另一位用户在两款游戏中均只收到原版无绑定提示，受控来源均无额外请求。测试使用 Core 的命令卡片渲染和发送前校验，替代外部服务、消息组件和收件事件。未执行签到、真实登录或现场 WebChat。另在该包复验了原神、星铁海外活动状态与异常恢复。
+
+[鸣潮体力对照](../scripts/waves_stamina_expiry_contract.py) 在同一对冻结包上运行 XutheringWavesUID 3.8.1 原版 `ww体力`。SDK 和比较步骤都加 `--check-receiver --check-delivery`，比较时另加 `--equal-pixels`。首次查询从空体力表开始，已过期的合成会话续期一次并写回。重开后，在再次发送前已读到体力 47 和相同接收标识，再查无重复续期。两张 1150 × 850 图片分别与原生逐像素相同，每次测试事件收到的唯一 PNG 与本次私有资源逐字节相同。三份原包分别使用独立的 CoreRuntime 测试目录。
 
 首次图片对照中，原生进程继承 Windows 的 PATH，额外加载 FriBidi，文字位置与隔离 worker 有差异。两端按 worker 的隔离查找路径运行后对齐，未调整字体、业务图片或像素比较精度。回退使用候选 113 的完整包和 worker，DLC 提交 `9ec43af`，Core 不变。
 

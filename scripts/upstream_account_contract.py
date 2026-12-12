@@ -568,6 +568,11 @@ async def child(
         target = urlsplit(str(url))
         data = kwargs.get("data") or {}
         headers = kwargs.get("headers", {})
+        if method == "GET" and lifecycle["phase"] in ("start_before", "start"):
+            # The account peer does not serve startup downloads. Model a
+            # connection failure before a resource updater sees a JSON-only
+            # account reply and mistakes it for a complete ClientResponse.
+            raise aiohttp.ClientConnectionError("offline resource origin")
         if include_core_login:
             payload = mys_session.reply(
                 method, url, headers, key, http_details,
