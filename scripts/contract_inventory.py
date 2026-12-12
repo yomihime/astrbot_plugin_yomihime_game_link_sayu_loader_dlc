@@ -249,6 +249,10 @@ def probes_by_symbol():
         "mys_account_contract": [
             "utils.api.mys.base_request.BaseMysApi.endpoint_request",
             "utils.api.mys.base_request.BaseMysApi.get_server_id",
+            *("utils.api.mys.base_request.BaseMysApi." + method for method in (
+                "check_os", "get_device_id", "get_seed", "generate_random_fp",
+                "generate_seed", "generate_ID", "generate_model_name",
+            )),
             "utils.api.mys.api.ApiEndpoint.get",
         ],
         "player_delivery_contract": [

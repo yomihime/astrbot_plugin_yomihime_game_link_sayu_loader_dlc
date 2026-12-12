@@ -9,8 +9,11 @@ from io import BytesIO
 import json
 import logging
 from pathlib import Path
+import random
 import sys
 import tempfile
+import time
+import uuid
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -23,6 +26,54 @@ COOKIE = "fixture-session"
 DEVICE = "fixture-device"
 FP = "fixture-fp"
 SR_UID = "700000001"
+
+
+def local_helpers(api):
+    # Compare outputs and random state with the same private RNG state.
+    # No generated strings or identifiers are written to evidence.
+    before = random.getstate()
+    try:
+        random.seed(17)
+        cases = []
+        for method, defaults in (
+            (api.generate_random_fp, [()]), (api.generate_seed, []),
+            (api.generate_ID, [()]), (api.generate_model_name, [()]),
+        ):
+            lengths = [] if method.__name__ == "generate_model_name" else [
+                (0,), (1,), (29,), (-1,), (None,), ("4",),
+            ]
+            for args in defaults + lengths:
+                try:
+                    cases.append((method.__name__, method(*args)))
+                except TypeError as exc:
+                    cases.append((method.__name__, type(exc), str(exc)))
+        cases.append(random.getstate())
+        for role in ("", "a", *"123456789", "10" + "0" * 8, "17" + "0" * 8):
+            for game in ("gs", "sr", "zzz", "unknown", None):
+                for lookup in (api.get_server_id, api.check_os):
+                    try:
+                        cases.append(lookup(role, game))
+                    except (IndexError, ValueError) as exc:
+                        cases.append(type(exc))
+        first = api.get_device_id()
+        start = int(time.time() * 1000)
+        second, stamp = api.get_seed()
+        assert start <= int(stamp) <= int(time.time() * 1000)
+        assert type(stamp) is str and first != second
+        assert all(str(uuid.UUID(v)) == v and uuid.UUID(v).version == 4 for v in (first, second))
+
+        class Extension(type(api)):
+            def get_device_id(self):
+                return "local-id"
+
+            def generate_ID(self, length=64):
+                return length
+
+        extension = Extension()
+        cases.extend((extension.get_seed()[0], extension.generate_model_name()))
+        return cases
+    finally:
+        random.setstate(before)
 
 
 async def plugin_role_reads(api_type, role, *, cookie, stoken, fp, device):
@@ -276,6 +327,7 @@ async def main_async(work, worker):
 
     with native_capture.native_transport():
         native_api = _MysApi()
+        helpers = local_helpers(native_api)
         native_reads = await plugin_role_reads(
             _MysApi, UID, cookie=COOKIE, stoken="fixture-role-session", fp=FP, device=DEVICE
         )
@@ -314,6 +366,7 @@ async def main_async(work, worker):
         ),
     ):
         api = mys.MysApi()
+        assert local_helpers(api) == helpers
         reads = await plugin_role_reads(
             type(api), UID, cookie=COOKIE, stoken=session.stoken, fp=FP, device=DEVICE
         )
@@ -430,6 +483,8 @@ def main():
                         (args.worker if args.worker.is_file() else args.worker / "plugin_mys.py").read_bytes()
                     ).hexdigest(),
                     "role_lookup": reads,
+                    "local_helpers": {"random_state": True, "uuid_and_time": True,
+                                      "subclass_dispatch": True, "server_and_region": True},
                     "cases": result,
                     "response_shapes": shapes,
                     "headers": headers,

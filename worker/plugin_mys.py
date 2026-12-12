@@ -276,6 +276,23 @@ class BaseMysApi(DeviceExchangeMethods):
     def get_device_id(self):
         return str(uuid.uuid4())
 
+    def get_seed(self):
+        return self.get_device_id(), str(int(time.time() * 1000))
+
+    # Local formatting helpers only. Neither device enrollment nor a resource
+    # request accepts these values in place of issuer confirmation.
+    def generate_random_fp(self, length=13):
+        return "".join(random.choices(string.hexdigits[:16], k=length))
+
+    def generate_seed(self, length):
+        return "".join(random.choices(string.hexdigits[:16], k=length))
+
+    def generate_ID(self, length=64):
+        return "".join(random.choices(string.digits + string.ascii_uppercase, k=length))
+
+    def generate_model_name(self):
+        return self.generate_ID(6)
+
     @staticmethod
     def get_overseas_device_id(account_id):
         return str(uuid.uuid3(uuid.NAMESPACE_URL, str(account_id)))
