@@ -13,13 +13,21 @@ service = SV("Game records", area="DIRECT")
 async def run_record(user, adapter, uid, account, operation):
     if operation == "seed":
         return await GsUser.insert_data(
-            user_id=user, bot_id=adapter, uid=uid, region="os_usa", mys_id=account,
+            user_id=user,
+            bot_id=adapter,
+            uid=uid,
+            region="os_usa",
+            mys_id=account,
             cookie=f"account_id={account};cookie_token=local-test-input",
             device_id=mys_api.get_overseas_device_id(account),
             fp=mys_api.get_overseas_device_fp(account),
         )
     if operation == "detail":
         return await mys_api.get_character_detail(uid, [42, 7, 42])
+    if operation == "denied":
+        return await mys_api.get_character_detail(uid, [7])
+    if operation == "normalized":
+        return await mys_api.get_character(uid, [42])
     if operation == "list":
         return await mys_api.get_character_list(uid, "OWNER")
     if operation == "calendar":

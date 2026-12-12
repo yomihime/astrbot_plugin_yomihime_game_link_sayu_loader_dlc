@@ -1,5 +1,11 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 命令来源的私聊类型
+
+0.2.13 正式包能在入站辨别群聊与私聊，但未向命令的 `InvocationView` 传递 `conversation_kind`。即使是私有投递，也不能据此推断原消息来自私聊。无此字段时，Loader 会在向 worker 发送账号操作前拒绝执行。[命令入口](../packages/sayu_loader/sayu/module.py) · [身份拒绝测试](../tests/test_module_worker_recovery.py)
+
+[Core #41 的命令转递](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/b1e6ab9634dc24846b5c3c40be5fa9eea06062b6) 使用已校验的入站类型。独立移植至 0.2.13 后，私聊、群聊和未知消息的分派测试通过，现场合成身份绑定可在重载后读取。该能力不授予外部凭据访问权。现场未部署 #41 的迁移或签发方。
+
 ### 受限的角色 JSON 读取
 
 角色详情需要在 JSON 正文传递有序 ID 列表，角色列表、日历、成就的正文只需要角色和区服。原有的表单 POST 与角色 GET 都无法表达这些条件。[Core 草稿 #41 的 4c410bf](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/4c410bf681c440b0afaceb31c4687c0e1d84aab6) 增加了 `PlayerRoleBody`，复用 SDK 的 `HttpRequest.body`。策略绑定方法、路径、字段名和数量上限。宿主拒绝重复键、未声明字段和身份覆盖，从授权身份补入角色与区服，把完整 JSON 交给签发方确认后再发出请求。DLC 限制角色列表参数为至多 128 个数字 ID。
