@@ -79,7 +79,11 @@
           "required_sources": [
             "sayu_player_cn",
             "sayu_player_os",
-            "sayu_sr_ledger"
+            "sayu_sr_ledger",
+            "sayu_sr_info_cn",
+            "sayu_sr_home_cn",
+            "sayu_sr_info_os",
+            "sayu_sr_home_os"
           ]
         }
       ],
@@ -133,6 +137,30 @@
         {
           "source_id": "sayu_sr_ledger",
           "host": "api-takumi.mihoyo.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_sr_info_cn",
+          "host": "api-takumi.mihoyo.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_sr_home_cn",
+          "host": "api-takumi.mihoyo.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_sr_info_os",
+          "host": "sg-public-api.hoyolab.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_sr_home_os",
+          "host": "sg-public-api.hoyolab.com",
           "authorization_only": true,
           "max_redirects": 0
         }
@@ -213,7 +241,11 @@
             "sayu_calc_cn",
             "sayu_calc_os",
             "sayu_gs_ledger_cn",
-            "sayu_gs_ledger_os"
+            "sayu_gs_ledger_os",
+            "sayu_gs_info_cn",
+            "sayu_gs_home_cn",
+            "sayu_gs_info_os",
+            "sayu_gs_home_os"
           ]
         }
       ],
@@ -358,6 +390,30 @@
           "timeout_seconds": 4,
           "requests_per_minute": 32,
           "requests_per_hour": 240,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_gs_info_cn",
+          "host": "api-takumi.mihoyo.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_gs_home_cn",
+          "host": "api-takumi.mihoyo.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_gs_info_os",
+          "host": "sg-hk4e-api.hoyolab.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_gs_home_os",
+          "host": "sg-hk4e-api.hoyolab.com",
+          "authorization_only": true,
           "max_redirects": 0
         }
       ]

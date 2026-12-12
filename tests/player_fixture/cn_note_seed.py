@@ -26,6 +26,17 @@ async def ledger_role(bot, ev):
     await seed_role(bot, ev, ev.text.strip())
 
 
+@service.on_prefix("fixtureactivity", prefix=False, block=True)
+async def read_activity(bot, ev):
+    name, game, uid = ev.text.strip().split()
+    methods = {"info": mys_api.get_sign_info, "home": mys_api.get_sign_list}
+    try:
+        result = await methods[name](uid, game)
+    except KeyError as exc:
+        result = {"missing": exc.args[0]}
+    await bot.send(json.dumps(result, sort_keys=True, separators=(",", ":")))
+
+
 async def seed_role(bot, ev, uid):
     await GsUser.insert_data(
         user_id=ev.user_id,

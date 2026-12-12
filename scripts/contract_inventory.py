@@ -378,6 +378,12 @@ def probes_by_symbol():
                 "get_batch_compute_info",
             )
         ],
+        "mys_activity_contract": [
+            "utils.api.mys.sign_request.SignMysApi.get_sign_info",
+            "utils.api.mys.sign_request.SignMysApi.get_sign_list",
+            "utils.api.mys.base_request.BaseMysApi._mys_request",
+            "utils.api.mys.base_request.BaseMysApi.get_ck",
+        ],
         "mys_ledger_contract": [
             "utils.api.mys.sign_request.SignMysApi.get_award",
             "utils.api.mys.base_request.BaseMysApi._mys_request",
@@ -696,6 +702,7 @@ PROBE_LIMITS = {
     "player_json": "Overseas role JSON and dated GET plus mainland and overseas calculation reads. Compared nested records, ordered IDs and provider refusal. Foreign users and revoked grants made no resource calls on Loader. Synthetic data only.",
     "genshin_compute": "Original inventory handler with independent card and calculation grants. Compared full batch fields, device, controlled refusal and unbound actor. Successful inventory rendering and live publisher access are unverified.",
     "mys_cn_note": "Mainland status with default and custom stored device profiles, original game handlers and public GET/JSON calls under bounded multi-path grants. The publisher and issuer are controlled. New device issuance and live sessions remain open.",
+    "mys_activity": "Read-only status and rewards in both regions for Genshin and Star Rail. Checked missing credentials, request fields, refusal, malformed success, reopened storage and recovery. No reward claim or live service.",
     "mys_ledger": "Original monthly readers with repeated success, refusal and recovery. Checked regional role fields, device headers, private delivery, other actor and revoked grant. No live publisher, login or check-in.",
     "mys_request_types": "Checked identity of the public request-module imports against their canonical types and endpoints. A plugin used the mapped account classes and request alias in a controlled private game-record GET.",
     "hakush": "Compared all 25 TypedDict models and four public readers in each sealed profile against GsCore. Checked method, URL, user agent, dictionary and non-dictionary results, and malformed JSON. Host detail requests are limited to IDs in the pinned public catalog. Live provider availability and arbitrary private requests remain unverified.",

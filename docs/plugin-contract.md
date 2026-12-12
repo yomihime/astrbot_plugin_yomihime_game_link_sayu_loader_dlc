@@ -1,5 +1,18 @@
 # Sayu 插件契约基线
 
+## 候选 113 的活动状态与奖励列表
+
+配套 [Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `8fde11ee53f1f6862bed8776dec75fda533e11f6`，SDK 仍为 `0.1.0a25.dev58`。DLC 包 SHA-256 为 `339403fa2fc04853f41aa7173655ea761375e06cae9ae2fc1b9bc7a9dd33013b`，Core 包 SHA-256 为 `9a934bbd2677d8f7dc29a7f267736fa6113aeb450a6374ce6c1633c38789cece`。
+
+[对照程序](../scripts/mys_activity_contract.py) 在原生 GsCore `96cd7353` 与冻结 CoreRuntime 上运行同一测试插件。原神、星铁各覆盖国内与海外的 `get_sign_info` 和 `get_sign_list`。八组共 40 次返回或异常一致。每组先验证无凭据返回 `-51` 且无请求，再比较成功字典、服务拒绝 `-777`、成功缺字段触发的 `KeyError("data")` 和恢复成功。Loader 在第四次读取前停用再启用，另测错误角色与其他用户无法读取凭据、撤销授权后无资源请求。
+
+| 接口 | 国内资源请求 | 海外资源请求 |
+| --- | --- | --- |
+| 活动状态 | 角色、区服和设备 | 角色、区服、设备和 DS |
+| 奖励列表 | 不发送角色、区服、设备或 DS | 保留设备和 DS，省略角色和区服 |
+
+四组原版 `gs每月统计` 与 `sr每月统计` 复验使用候选 112 的原生记录，16 次返回一致。以上使用隔离合成资料和受控签发与资源服务，未执行签到、领取、绝区零查询、真实登录或 WebChat 验收。角色授权与回退见[宿主契约](ygl-host-ports.md)。
+
 ## 候选 112 的月度统计与无回复命令
 
 配套 [Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `28a23123c3ff94ad543d985c86bca61518b60f15`，SDK 为 `0.1.0a25.dev58`。DLC 包 SHA-256 为 `b588027e0e2ea523b1e73d6cfe0b20001976a319a783bc1b77ff5b76eed219ee`，Core 包 SHA-256 为 `e28302fb9136eed3b52833dafa97a1464deeefdbf4f3a474ed43e67e5a0df71c`。Core 的三个接口改动与回退约束见[宿主契约](ygl-host-ports.md)。

@@ -41,7 +41,34 @@ LEDGER_ARGUMENTS = {
     ),
     "sayu_gs_ledger_os": (("act_id", "e202009291139501"), ("month", "0")),
 }
-ROUTES = dict(LEDGER_ROUTES)
+
+@dataclass(frozen=True)
+class ActivityRead:
+    forward_role: bool
+    forward_proof: bool
+    application: str
+    activity: str
+
+    @property
+    def requires_device(self):
+        # Native GET adds device metadata for a uid query or an overseas DS.
+        return self.forward_role or self.forward_proof
+
+
+ACTIVITY_READS = {}
+DIRECT_ROLE_GETS = dict(LEDGER_ROUTES)
+for game, application, region, host, path, activity in (
+    ("gs", "hk4e", "cn", "api-takumi.mihoyo.com", "/event/luna", "e202311201442471"),
+    ("gs", "hk4e", "os", "sg-hk4e-api.hoyolab.com", "/event/sol", "e202102251931481"),
+    ("sr", "hkrpg", "cn", "api-takumi.mihoyo.com", "/event/luna", "e202304121516551"),
+    ("sr", "hkrpg", "os", "sg-public-api.hoyolab.com", "/event/luna/os", "e202303301540311"),
+):
+    for operation in ("info", "home"):
+        resource = f"sayu_{game}_{operation}_{region}"
+        ACTIVITY_READS[resource] = ActivityRead(operation == "info", region == "os", application, activity)
+        DIRECT_ROLE_GETS["sayu" + game, resource] = (host, f"{path}/{operation}", region, "role")
+
+ROUTES = dict(DIRECT_ROLE_GETS)
 REGIONS = {
     ("sayugs", "cn"): {"cn_gf01", "cn_qd01"},
     ("sayugs", "os"): {"os_usa", "os_euro", "os_asia", "os_cht"},
@@ -92,7 +119,7 @@ SESSION_RECORDS = {
 }
 WEB_SESSION_ARGUMENTS = {"sayu_gs_widget_cn": (("game_id", 2),)}
 REQUIRED_APPLICATION_READS = frozenset({
-    *LEDGER_ROUTES,
+    *DIRECT_ROLE_GETS,
     *SESSION_RECORDS,
     *APPLICATION_RECORDS,
     *DOMESTIC_RECORDS,
@@ -140,7 +167,7 @@ ROLE_JSON = {
 def role_parameters(resource):
     if resource == "sayu_gs_ledger_cn":
         return "bind_uid", "bind_region"
-    if resource in CALCULATOR_SOURCES or resource in ("sayu_gs_ledger_os", "sayu_sr_ledger"):
+    if resource in ACTIVITY_READS or resource in CALCULATOR_SOURCES or resource in ("sayu_gs_ledger_os", "sayu_sr_ledger"):
         return "uid", "region"
     return "role_id", "server"
 
@@ -245,6 +272,11 @@ def role_arguments(resource, fields):
     """Normalize extra GET arguments at both ends of the worker channel."""
     if type(fields) is not dict:
         raise ValueError("invalid role query")
+    if resource in ACTIVITY_READS:
+        expected = {"act_id": ACTIVITY_READS[resource].activity, "lang": "zh-cn"}
+        if fields != expected or not all(type(v) is str for v in fields.values()):
+            raise ValueError("unregistered activity query")
+        return tuple(expected.items())
     if resource == "sayu_sr_ledger":
         month = fields.get("month")
         if set(fields) != {"month"} or type(month) is not int or not 1 <= month <= 12:

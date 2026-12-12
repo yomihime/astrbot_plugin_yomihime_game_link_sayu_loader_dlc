@@ -13,7 +13,7 @@ from .player_sources import (
     ROUTES,
     SOURCES,
     CALCULATOR_SOURCES,
-    LEDGER_ROUTES,
+    DIRECT_ROLE_GETS,
     matches,
     role_arguments,
     role_body,
@@ -243,7 +243,7 @@ class PlayerReads:
                 query = role_arguments(source, frame.get("arguments", {}))
             if "arguments" in frame and not query:
                 raise ValueError("unexpected player query")
-            if (self.module, source) in LEDGER_ROUTES:
+            if (self.module, source) in DIRECT_ROLE_GETS:
                 source_id = source
             else:
                 source_id = CALCULATOR_SOURCES.get(source, SOURCES[territory])

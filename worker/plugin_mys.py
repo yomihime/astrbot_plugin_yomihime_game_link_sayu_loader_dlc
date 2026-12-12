@@ -574,27 +574,42 @@ class BaseMysApi(DeviceExchangeMethods):
         uid = (params or {}).get("role_id") or (params or {}).get("uid")
         account = _account(uid, game_name)
         proof = (header or {}).get("DS")
-        if isinstance(proof, _IssuerProofIntent) and proof.query is None:
-            from player_sources import LEDGER_ROUTES, resolve_route, role_parameters
+        from player_sources import ACTIVITY_READS, DIRECT_ROLE_GETS, resolve_route, role_parameters
 
-            game = game_name or "gs"
-            module = ROLE_MODULES.get(game)
-            target = (base_url or "") + url
-            route = resolve_route(module, target)
-            if route and (module, route[0]) in LEDGER_ROUTES:
-                role = (params or {}).get(role_parameters(route[0])[0])
+        game = game_name or "gs"
+        module = ROLE_MODULES.get(game)
+        target = (base_url or "") + url
+        route = resolve_route(module, target)
+        if route and (module, route[0]) in DIRECT_ROLE_GETS:
+            resource = route[0]
+            profile = ACTIVITY_READS.get(resource)
+            if (
+                method != "GET" or data is not None or type(params) is not dict
+                or not header or not header.get("Cookie") or time_out != 300
+            ):
+                raise NotImplementedError("invalid authorized role request")
+            uid_key, region_key = role_parameters(resource)
+            if profile and not profile.forward_role:
+                scope = _comparison_role.get()
                 if (
-                    type(role) is not str or not role.isascii() or not role.isdigit()
-                    or method != "GET" or data is not None or not proof.current()
-                    or use_proxy is not self.check_os(role, game) or not header.get("Cookie")
+                    scope is None or scope[1] != game or scope[2] is not asyncio.current_task()
+                    or uid_key in params or region_key in params
                 ):
-                    raise NotImplementedError("invalid authorized role request")
-                # Native sets use_proxy on overseas reads, but sends the
-                # resolved URL directly. Core controls the actual transport.
-                return await self.endpoint_request(
-                    ApiEndpoint(target, target), role, params=params, header=header,
-                    cookie=header["Cookie"], game_name=game,
-                )
+                    raise NotImplementedError("fixed read requires a role for comparison")
+                role = scope[0]
+                # These two values are routed only to Core's role verifier.
+                params = {**params, uid_key: role, region_key: self.get_server_id(role, game)}
+            else:
+                role = params.get(uid_key)
+            if (
+                type(role) is not str or not role.isascii() or not role.isdigit()
+                or use_proxy is not (profile is None and self.check_os(role, game))
+            ):
+                raise NotImplementedError("invalid role or transport")
+            return await self.endpoint_request(
+                ApiEndpoint(target, target), role, params=params, header=header,
+                cookie=header["Cookie"], game_name=game,
+            )
         if type(proof) is _WebProofIntent or type(proof) is _IssuerProofIntent and proof.query == "":
             if method != "GET" or data is not None or use_proxy:
                 raise NotImplementedError("session proof requires an approved GET")
@@ -602,12 +617,7 @@ class BaseMysApi(DeviceExchangeMethods):
                 (base_url or "") + url, header, game_name or "gs", proof, params
             )
         if not account and type(proof) is _IssuerProofIntent and proof.query is not None:
-            from player_sources import DOMESTIC_RECORDS, ROLE_JSON, resolve_route
-
-            target = (base_url or "") + url
-            game = game_name or "gs"
-            module = ROLE_MODULES.get(game)
-            route = resolve_route(module, target)
+            from player_sources import DOMESTIC_RECORDS, ROLE_JSON
             overseas = self.check_os(uid, game) if uid else False
             domestic_get = (
                 not overseas and route is not None
@@ -759,7 +769,7 @@ class BaseMysApi(DeviceExchangeMethods):
     async def _read_stored_role(self, account, game, url, params, header, stored, authorized):
         from player_http import read_account
         from player_sources import (
-            LEDGER_ROUTES, OVERSEAS_ENROLLED_RECORDS, REQUEST_ID_READS,
+            ACTIVITY_READS, LEDGER_ROUTES, OVERSEAS_ENROLLED_RECORDS, REQUEST_ID_READS,
             resolve_route, role_parameters,
         )
         from port_errors import Unsupported
@@ -794,6 +804,16 @@ class BaseMysApi(DeviceExchangeMethods):
         application_sha256 = None
         application = None
         request_id = REQUEST_ID_READS.get(route[0])
+        activity = ACTIVITY_READS.get(route[0])
+        if activity:
+            if type(header) is not dict or header.get("Cookie") != row.cookie:
+                raise Unsupported("activity cookie differs from selected role")
+            if is_os:
+                proof = header.get("DS")
+                if type(proof) is not _IssuerProofIntent or proof.query is not None or not proof.current():
+                    raise Unsupported("activity proof must belong to the current owner")
+            elif header != {"Cookie": row.cookie, "x-rpc-signgame": activity.application}:
+                raise Unsupported("invalid activity application")
         if (module, route[0]) in LEDGER_ROUTES:
             application = dict(header or {})
             proof = application.pop("DS", None)
@@ -809,11 +829,13 @@ class BaseMysApi(DeviceExchangeMethods):
                     raise Unsupported("expected a host-issued request identifier")
             elif row.device_info is not None and stored.main_uid is None:
                 application["User-Agent"] = self._device_user_agent(row.device_info)
+        elif activity and not activity.requires_device:
+            application = {"x-rpc-signgame": activity.application}
         elif not is_os:
             # Native endpoint_request merges the caller's application profile
             # into the defaults, then fills device metadata from the role row.
             # The host supplies the credential and proof for the verified read.
-            application = {**self._HEADER, **(header or {})}
+            application = dict(header) if activity else {**self._HEADER, **(header or {})}
             if "Cookie" in application and application.pop("Cookie") != row.cookie:
                 raise Unsupported("role cookie differs from the selected session")
             if "DS" in application:
@@ -868,7 +890,7 @@ class BaseMysApi(DeviceExchangeMethods):
                 application.setdefault("x-rpc-device_id", row.device_id)
                 application.setdefault("x-rpc-device_fp", row.fp)
         if application is not None:
-            if not request_id and (
+            if not request_id and (not activity or activity.requires_device) and (
                 not row.device_id or not row.fp or application.get("x-rpc-device_id") != row.device_id
                 or application.get("x-rpc-device_fp") != row.fp
             ):
@@ -879,6 +901,8 @@ class BaseMysApi(DeviceExchangeMethods):
             # Only compare the request with the host's independently authorized
             # header profile. No caller-supplied headers go onto the wire.
             comparison = ["ds", sorted((k.lower(), v) for k, v in application.items())]
+            if activity and not (activity.forward_role and activity.forward_proof):
+                comparison.append(["role-get-v1", activity.forward_role, activity.forward_proof])
             if request_id:
                 comparison.append(["request-id-v1", request_id.lower()])
             encoded = json.dumps(comparison, ensure_ascii=True, separators=(",", ":")).encode("ascii")
@@ -937,7 +961,7 @@ class BaseMysApi(DeviceExchangeMethods):
         if stored is not None:
             from player_http import has_player_lease
             from player_sources import (
-                APPLICATION_RECORDS, CALCULATOR_SOURCES, DOMESTIC_RECORDS, LEDGER_ROUTES,
+                APPLICATION_RECORDS, CALCULATOR_SOURCES, DIRECT_ROLE_GETS, DOMESTIC_RECORDS,
                 ROLE_JSON, resolve_route,
             )
 
@@ -945,7 +969,7 @@ class BaseMysApi(DeviceExchangeMethods):
             route = resolve_route(module, url)
             json_read = route is not None and route[0] in ROLE_JSON
             application_read = route is not None and (
-                (module, route[0]) in APPLICATION_RECORDS or (module, route[0]) in LEDGER_ROUTES
+                (module, route[0]) in APPLICATION_RECORDS or (module, route[0]) in DIRECT_ROLE_GETS
             )
             domestic = route is not None and (module, route[0]) in DOMESTIC_RECORDS
             calculator = route is not None and route[0] in CALCULATOR_SOURCES
@@ -1275,6 +1299,18 @@ class MysApi(BBSMysApi):
 
     async def get_gcg_deck(self, uid):
         return await self._record("GCG_DECK", uid)
+
+
+_comparison_role = ContextVar("comparison_role", default=None)
+
+
+@contextmanager
+def _compare_role(uid, game):
+    token = _comparison_role.set((uid, game, asyncio.current_task()))
+    try:
+        yield
+    finally:
+        _comparison_role.reset(token)
 
 
 class _RequestIdentifier(str):

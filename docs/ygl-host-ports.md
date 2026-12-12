@@ -1,5 +1,13 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 已授权角色的只读请求字段
+
+候选 113 配套 [Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `8fde11e`。原生活动列表省略角色参数，国内活动读取省略 DS。若一律转发，资源端会收到原生契约以外的身份字段。
+
+Core 在 `PlayerDelivery` 增加默认开启的 `forward_role` 和 `forward_proof`。只有宿主登记固定应用参数、单角色 GET、无账号路径和请求体时才允许缩减字段。非默认组合计入应用摘要和授权目标。签发方仍须确认主体、区服、角色、凭据及有效证明，Core 也会核对有序凭据摘要。DLC 只声明固定来源，不能逐次切换标志。奖励列表的授权角色由本次调用保存，不能通过列表查询参数改写。
+
+回退时配对使用 Core `28a2312` 和 DLC `917cf45`，撤下新增来源。该变更没有数据库迁移。
+
 ### 受限应用请求标识、空行与零发送
 
 [Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 同步 0.2.13 后继续增加以下通用契约。

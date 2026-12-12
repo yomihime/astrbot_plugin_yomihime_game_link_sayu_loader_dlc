@@ -330,6 +330,35 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.source_id, "sayu_calc_cn")
         self.assertEqual(request.body, b'{"items":["007",1,1]}')
 
+    async def test_activity_read_cannot_change_role_application_or_fixed_fields(self):
+        self.reader.module = "sayugs"
+        fields = {"act_id": "e202311201442471", "lang": "zh-cn"}
+        frame = {
+            "player_get": "sayu_gs_home_cn", "account_id": "1",
+            "role_id": self.frame["role_id"], "region": "cn_gf01",
+            "credential_sha256": self.frame["credential_sha256"],
+            "invocation": self.nonce, "seq": 1, "arguments": fields,
+        }
+        with self.assertRaises(ValueError):
+            await self.reader.reply(frame)
+        frame["application_sha256"] = "b" * 64
+        for change in (
+            {"role_id": None}, {"region": "os_usa"}, {"player_get": "sayu_sr_home_cn"},
+            {"arguments": dict(fields, lang="en")}, {"arguments": dict(fields, uid="3")},
+            {"arguments": dict(fields, act_id="e202304121516551")}, {"forward_role": True},
+            {"player_get": "sayu_gs_sign_cn"}, {"arguments": {}},
+        ):
+            with self.assertRaises(ValueError):
+                await self.reader.reply(dict(frame, **change))
+        self.fetch.assert_not_called()
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200, headers={"Content-Type": "application/json"},
+            final_url="https://api-takumi.mihoyo.com/event/luna/home", body=b"{}",
+        )
+        self.assertIn("body", await self.reader.reply(frame))
+        self.assertEqual(self.fetch.await_args.args[0].query, tuple(fields.items()))
+        self.assertEqual(self.fetch.await_args.kwargs["expected"].role_id, frame["role_id"])
+
     async def test_shared_ledger_origin_still_checks_subject_region_and_month(self):
         self.reader.module = "sayusr"
         frame = {

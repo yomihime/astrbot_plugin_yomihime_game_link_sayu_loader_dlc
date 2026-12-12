@@ -37,6 +37,8 @@ GAMES = {
 
 class Ledger:
     account, token = session.ACCOUNT, session.COOKIE
+    forward_role = forward_proof = True
+    device = True
 
     def __init__(self, key, overseas):
         self.key, self.overseas = key, overseas
@@ -117,7 +119,10 @@ class Ledger:
 
     def headers(self, headers):
         values = {k.lower(): v for k, v in headers.items()}
-        assert values["ds"]
+        if self.forward_proof:
+            assert values["ds"]
+        else:
+            assert "ds" not in values
         cookies = SimpleCookie(values["cookie"])
         assert {k: v.value for k, v in cookies.items()} == {
             "cookie_token": self.token, "account_id": self.account,
@@ -128,8 +133,10 @@ class Ledger:
             assert re.fullmatch("[0-9A-F]{32}", identifier)
             assert identifier not in self.identifiers
             self.identifiers.add(identifier)
-        else:
+        elif self.device:
             expected.update({"x-rpc-device_id": NOTE_DEVICE, "x-rpc-device_fp": NOTE_FP})
+        if "user-agent" not in expected and "user-agent" in values:
+            assert values.pop("user-agent").startswith("Python/")
         transport = {"host", "accept", "accept-encoding", "content-length", "connection", "cookie", "ds"}
         assert {k: v for k, v in values.items() if k not in transport} == expected
 
@@ -137,7 +144,7 @@ class Ledger:
         location = urlsplit(str(url))
         assert key == self.key and method == "GET" and body is None
         assert location.hostname == self.host and location.path == self.role_path and not location.query
-        assert params == self.query and type(params["month"]) is type(self.extra["month"])
+        assert params == self.query and all(type(params[k]) is type(v) for k, v in self.query.items())
         self.headers(headers)
         calls.append(dict(overseas=self.overseas, path=self.role_path, query=params,
                           checked_application=True, sequence=self.reads + 1))
@@ -148,15 +155,16 @@ class Ledger:
         from ygl_test_subject.services.player_source import PlayerQueryField, PlayerReadPolicy, PlayerRoleQuery
 
         application = PlayerApplicationHeaders(
-            tuple(self.constants.items()), issuer_device=not self.request_id,
+            tuple(self.constants.items()), issuer_device=self.device and not self.request_id,
             request_id_header="x-rpc-device_id" if self.request_id else None,
         )
         fields = tuple(PlayerQueryField(k, (v,)) for k, v in self.role_arguments)
         return PlayerReadPolicy(
             owner, self.source, self.host, self.role_path, "account",
-            PlayerRoleQuery(*self.role_keys, (self.region,), fields),
+            PlayerRoleQuery(*(self.role_keys or ("uid", "region")), (self.region,), fields),
             PlayerDelivery(None, cookie_names=("account_id", "cookie_token"),
-                           proof_header="DS", role_headers=application),
+                           proof_header="DS", role_headers=application,
+                           forward_role=self.forward_role, forward_proof=self.forward_proof),
         )
 
     def test_plugin(self, generation):
