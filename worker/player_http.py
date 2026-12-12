@@ -11,7 +11,7 @@ import json
 import re
 import sys
 
-from player_sources import MAX_BODY, matches, resolve_route
+from player_sources import MAX_BODY, matches, resolve_route, role_arguments
 from port_errors import Unsupported
 
 
@@ -90,17 +90,23 @@ async def read_account(url, query, account_id, cookie, *, application_sha256=Non
     if route is None:
         raise MissingPlayerAuthority()
     source, (_, _, _, kind) = route
+    fields = {}
     if kind == "account":
         if query != {"uid": account_id}:
             raise MissingPlayerAuthority()
         role = region = None
     else:
-        if set(query) != {"role_id", "server"}:
+        if not {"role_id", "server"} <= set(query):
             raise MissingPlayerAuthority()
         role, region = query["role_id"], query["server"]
+        extra = {k: v for k, v in query.items() if k not in ("role_id", "server")}
+        try:
+            if role_arguments(source, extra):
+                fields["arguments"] = extra
+        except ValueError:
+            raise MissingPlayerAuthority() from None
     if not matches(module, source, account_id, role, region):
         raise MissingPlayerAuthority()
-    fields = {}
     if application_sha256 is not None:
         if (
             (module, source) not in APPLICATION_READS

@@ -36,8 +36,8 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         loader = adapter(None)
         self.sdk = loader.ygl
         loader.ygl.PlayerReadExpectation = SimpleNamespace
-        loader.ygl.HttpRequest = lambda source, path, method: SimpleNamespace(
-            source_id=source, path=path, method=method
+        loader.ygl.HttpRequest = lambda source, path, method, query=(): SimpleNamespace(
+            source_id=source, path=path, method=method, query=query
         )
         self.fetch = AsyncMock()
         self.nonce = secrets.token_hex(16)
@@ -209,6 +209,34 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
                 await self.reader.reply({**frame, "seq": self.reader.sequence + 1, **override})
         self.assertEqual(exchange.await_count, calls)
         scalar.assert_not_awaited()
+
+    async def test_role_query_validates_dates_and_rejects_identity_injection(self):
+        self.reader.module = "sayugs"
+        frame = {
+            "player_get": "sayu_gs_season_os",
+            "role_id": self.frame["role_id"],
+            "account_id": "1",
+            "region": "os_usa",
+            "invocation": self.nonce,
+            "seq": 1,
+            "credential_sha256": self.frame["credential_sha256"],
+        }
+        date_fields = {"year": "2024", "month": "2", "day": "29"}
+        for arguments in (
+            {}, {**date_fields, "year": "2023"}, {**date_fields, "role_id": "2"},
+            {**date_fields, "day": True}, {"month": "2", "day": "29"},
+        ):
+            with self.assertRaises(ValueError):
+                await self.reader.reply({**frame, "arguments": arguments})
+        self.fetch.assert_not_called()
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200, headers={"Content-Type": "application/json"},
+            final_url="https://bbs-api-os.hoyolab.com/game_record/genshin/wapi/query_tool",
+            body=b"{}",
+        )
+        result = await self.reader.reply({**frame, "arguments": date_fields})
+        self.assertIn("body", result)
+        self.assertEqual(self.fetch.await_args.args[0].query, tuple(date_fields.items()))
 
     async def test_device_comparison_is_never_dropped_on_an_older_host(self):
         self.reader.module = "sayusr"

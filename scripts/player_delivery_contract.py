@@ -271,7 +271,8 @@ async def check(args, root, scenario=None):
             host,
             role_path,
             "account",
-            PlayerRoleQuery("role_id", "server", (region,)),
+            scenario.role_query(region) if hasattr(scenario, "role_query")
+            else PlayerRoleQuery("role_id", "server", (region,)),
             PlayerDelivery(
                 card_path, cookie_names=("account_id", "cookie_token"), proof_header="DS",
                 **(scenario.delivery_options() if hasattr(scenario, "delivery_options") else {}),
@@ -317,7 +318,7 @@ async def check(args, root, scenario=None):
         expected = (
             {"uid": ACCOUNT}
             if path == card_path
-            else {"role_id": UID, "server": region}
+            else {"role_id": UID, "server": region, **dict(getattr(scenario, "role_arguments", ()))}
         )
         assert path in (card_path, role_path) and query == expected
         if "body" in enrollment_reply:

@@ -1,5 +1,13 @@
 # Sayu 插件契约基线
 
+## 通过 Core 授权的原版剧诗查询
+
+候选 85 的 DLC SHA-256 为 `e149f80526f045cde9c7cb488a0e37cd133c6b08ec6c0f0d8af898072a38a3d8`。配套 Core 为 [草稿 #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `ab0a626`，包 SHA-256 为 `ddf8d9f4de50b74665622208336207308f2ba4106217d45bc214f2af77b10b36`。可用候选 83、对应 worker 和 Core `2440344` 恢复上一对归档。
+
+原生 GsCore 0.12.2 与 Loader 使用同一份 GenshinUID 6.4.0、合成账号和外部响应。原版 `gs上期剧诗` 由 `send_poetry_abyss_info` 处理。该插件覆写了战绩读取方法，实际使用的海外路径含 `/app/`，应用请求头也与基础类不同。第一轮按基础类地址提供响应时原生收到错误码 -1。改用原版插件请求的路径后，受控服务返回未解锁的角色状态，两端均回复「[幻想真境剧诗] 你还没有解锁该模式！」。
+
+两组授权分别在独立进程中从冻结包启动。匹配授权下签发一次，资源服务器收到一次 GET，角色、区服、`need_detail=true`、`active=2` 和登记的应用、设备请求头与原生观察一致。仅授权体力资源、其他用户、撤权后三种情况的剧诗资源请求均为零。对照使用本机 TLS 服务及 Core 命令入口。现场 WebChat、真实账号和其他新增路径仍待验。[原版 handler 对照](../scripts/genshin_role_records_contract.py) · [参数与日期测试](../tests/test_role_session_transport.py)
+
 ## 角色、活动和深境挑战查询
 
 候选 83 在公开的 `request.MysApi` 上接入 GsCore 0.12.2 的 13 个战绩方法，覆盖角色列表与详情、成就、计算材料、活动日历等。包入口及旧版 `mys_api` 实例使用同一个公开类。对照脚本逐个比较这 13 个方法与固定参考源码的语法树。[实现](../worker/plugin_mys_schema/request.py) · [对照](../scripts/mys_request_types_contract.py)

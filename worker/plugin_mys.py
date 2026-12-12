@@ -73,6 +73,8 @@ PUBLIC_BBS_READ_ROUTES = {
 }
 SIGNED_RECORDS = (endpoint_schema.POETRY_ABYSS, endpoint_schema.SEASON_POST)
 SIGNED_RECORD_URLS = {url for endpoint in SIGNED_RECORDS for url in (endpoint.cn, endpoint.os)}
+APP_RECORD_OS = RECORD_BASE_OS + "/game_record/app/genshin/api/role_combat"
+SIGNED_RECORD_URLS.add(APP_RECORD_OS)
 READ_ROUTES = {
     url: (game, is_os)
     for game, endpoints in (
@@ -88,6 +90,7 @@ READ_ROUTES = {
     for endpoint in endpoints
     for is_os, url in ((False, endpoint.cn), (True, endpoint.os))
 }
+READ_ROUTES[APP_RECORD_OS] = ("gs", True)
 
 
 @dataclass(repr=False)
@@ -522,6 +525,21 @@ class BaseMysApi:
     ):
         uid = (params or {}).get("role_id") or (params or {}).get("uid")
         account = _account(uid, game_name)
+        proof = (header or {}).get("DS")
+        if not account and type(proof) is _IssuerProofIntent and proof.query is not None:
+            target = (base_url or "") + url
+            game = game_name or "gs"
+            if (
+                not proof.current() or not uid or method != "GET" or data is not None
+                or use_proxy or not header.get("Cookie")
+                or READ_ROUTES.get(target) != (game, self.check_os(uid, game))
+                or proof.query != "&".join(f"{key}={value}" for key, value in params.items())
+            ):
+                raise NotImplementedError("player proof requires a matching authorized GET")
+            return await self.endpoint_request(
+                ApiEndpoint(target, target), uid, params=params, header=header,
+                cookie=header["Cookie"], game_name=game,
+            )
         if not account:
             return -51
         credential = (header or {}).get("Cookie")
@@ -584,7 +602,7 @@ class BaseMysApi:
             raise NotImplementedError("account request authorization unavailable")
         enrolled_record = route[0] in OVERSEAS_ENROLLED_RECORDS.get(module, {})
         region = self.get_server_id(account.uid, game)
-        if params != {"role_id": account.uid, "server": region}:
+        if params.get("role_id") != account.uid or params.get("server") != region:
             return -51
         users = _owner_models().GsUser
         uid_field, region_field = ("uid", "region") if game == "gs" else ("sr_uid", "sr_region")
@@ -608,6 +626,11 @@ class BaseMysApi:
             application = {
                 name: value for name, value in header.items() if name not in ("DS", "Cookie")
             }
+            if proof.query is not None:
+                if proof.query != "&".join(f"{key}={value}" for key, value in params.items()):
+                    raise Unsupported("role arguments differ from the requested proof")
+                application.setdefault("x-rpc-device_id", row.device_id)
+                application.setdefault("x-rpc-device_fp", row.fp)
             if (not row.device_id or not row.fp or application.get("x-rpc-device_id") != row.device_id
                     or application.get("x-rpc-device_fp") != row.fp
                     or not all(type(k) is str and type(v) is str for k, v in application.items())
@@ -1039,7 +1062,8 @@ def install_mys(package):
     signing.random_hex, signing.random_text, signing.md5 = random_hex, random_text, md5
     # Package modules import these eagerly, even for tasks that never sign.
     # Only a complete, owner-bound request can receive host authorization.
-    signing.get_ds_token = signing.get_web_ds_token = _unbound_signature
+    signing.get_ds_token = _query_proof_intent
+    signing.get_web_ds_token = _unbound_signature
     signing.generate_os_ds = _overseas_proof_intent
     legacy = package("gsuid_core.utils.api.mys_api")
     from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
@@ -1059,10 +1083,11 @@ def _unbound_signature(*args, **kwargs):
 class _IssuerProofIntent:
     """Copyable intent used only to request a proof on an authorized full GET."""
 
-    __slots__ = ("owner",)
+    __slots__ = ("owner", "query")
 
-    def __init__(self, owner):
+    def __init__(self, owner, query=None):
         self.owner = owner
+        self.query = query
 
     def current(self):
         from player_http import has_player_lease
@@ -1082,6 +1107,17 @@ class _IssuerProofIntent:
         from port_errors import Unsupported
 
         raise Unsupported("standalone account signatures require a trusted issuer")
+
+
+def _query_proof_intent(q="", b=None, salt_id="25"):
+    if type(q) is not str or not q or b is not None or salt_id != "25":
+        return _unbound_signature()
+    owner = plugin_bindings._current.get()
+    if owner is not None:
+        intent = _IssuerProofIntent(owner, q)
+        if intent.current():
+            return intent
+    return _unbound_signature()
 
 
 def _overseas_proof_intent():

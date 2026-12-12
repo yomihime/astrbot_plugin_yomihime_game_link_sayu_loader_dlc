@@ -12,6 +12,7 @@ from .player_sources import (
     ROUTES,
     SOURCES,
     matches,
+    role_arguments,
     FORM_HOST,
     FORM_PATH,
     FORM_SOURCE,
@@ -133,6 +134,7 @@ class PlayerReads:
         return {**result, "code": 0, "fields": tokens}
 
     async def reply(self, frame):
+        query = ()
         session = "role_session" in frame
         record = "owner_form" in frame
         form = "player_form" in frame or session or record
@@ -154,6 +156,8 @@ class PlayerReads:
         else:
             operation = "player_get"
             keys.update((operation, "account_id", "role_id", "region"))
+            if "arguments" in frame:
+                keys.add("arguments")
             if "application_sha256" in frame:
                 keys.add("application_sha256")
         if set(frame) != keys:
@@ -210,7 +214,11 @@ class PlayerReads:
             )
             if not matches(self.module, source, account, role, region):
                 raise ValueError("unapproved player read")
-            host, path, territory, _ = ROUTES[self.module, source]
+            host, path, territory, kind = ROUTES[self.module, source]
+            if kind == "role":
+                query = role_arguments(source, frame.get("arguments", {}))
+            if "arguments" in frame and not query:
+                raise ValueError("unexpected player query")
             source_id = SOURCES[territory]
             compare = {"account_id": account, "role_id": role, "region": region}
             if "application_sha256" in frame:
@@ -243,7 +251,7 @@ class PlayerReads:
             self.pending_sessions.add(target)
         try:
             pending = fetch(
-                ygl.HttpRequest(source_id, path, "POST" if form else "GET"),
+                ygl.HttpRequest(source_id, path, "POST" if form else "GET", query=query),
                 expected=expectation(credential_sha256=digest, **compare),
             )
         except TypeError:

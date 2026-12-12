@@ -4,7 +4,7 @@
 
 候选 83 对照中，幻想真境剧诗 GET 携带角色、区服、`need_detail` 和可选的 `active`，旅行者札记 GET 另带年、月、日。现有玩家读取端口根据宿主已核实的角色和区服生成查询串。仅登记新的资源路径无法传递这些附加参数。[受控请求对照](../scripts/mys_request_types_contract.py) · [Core 的参数生成](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/blob/2440344c1ae02ce1c07c0c79479fd4c199e24cf2/services/player_delivery.py#L171)
 
-可在资源声明中增加具名查询字段及其类型，区分随资源固定的值与每次请求的输入。Core 根据声明校验附加字段，再与宿主解析的角色、区服合并，用同一份参数授权和发送。需用受控服务验证布尔值序列化、可选期数、省略值、日期边界、未声明字段拒绝，以及取消后的投递次数。此能力需在 Core 独立交付。
+[Core 草稿 #41 的 ab0a626](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/ab0a626) 已为角色 GET 增加 `PlayerQueryField`。字段声明及顺序参与授权范围计算，原来没有附加字段的资源保留原授权范围。DLC 用现有 `HttpRequest.query` 提交附加字段。Core 校验枚举或有上限的整数并合并发行方核实的角色、区服。重复字段、身份覆盖及未声明参数在签发前拒绝。候选 85 的原版剧诗查询通过本机双端对照。其他来源需要各自的路径授权及声明，日期查询的全链路对照和携带参数的取消场景仍待验。
 
 ### 已有账号缺少设备字段时的外部签发
 

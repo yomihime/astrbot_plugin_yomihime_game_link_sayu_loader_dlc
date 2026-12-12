@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from datetime import date
 
 
 MAX_BODY = 8 * 1024 * 1024
@@ -26,7 +27,10 @@ ROLE_RESOURCES = {
 }
 # These signed requests select an enrolled application/device profile in
 # addition to the role and cookie. Other routes cannot submit this comparison.
-APPLICATION_READS = frozenset({("sayusr", "sayu_sr_note_os")})
+APPLICATION_READS = frozenset({
+    ("sayusr", "sayu_sr_note_os"),
+    ("sayugs", "sayu_gs_app_combat_os"),
+})
 # Native overseas enrollment persists the account's published device identity
 # on the game-role row. Domestic device enrollment uses a different contract.
 OVERSEAS_ENROLLED_RECORDS = {
@@ -34,6 +38,10 @@ OVERSEAS_ENROLLED_RECORDS = {
         "sayu_gs_index_os": "/game_record/genshin/api/index",
         "sayu_gs_gcg_info_os": "/game_record/genshin/api/gcg/basicInfo",
         "sayu_gs_gcg_deck_os": "/game_record/genshin/api/gcg/deckList",
+        "sayu_gs_combat_os": "/game_record/genshin/api/role_combat",
+        "sayu_gs_app_combat_os": "/game_record/app/genshin/api/role_combat",
+        "sayu_gs_abyss_os": "/game_record/genshin/api/spiralAbyss",
+        "sayu_gs_season_os": "/game_record/genshin/wapi/query_tool",
     }
 }
 for module, resources in ROLE_RESOURCES.items():
@@ -60,6 +68,32 @@ def resolve_route(module, url):
         if owner == module and url == f"https://{host}{path}":
             return resource, spec
     return None
+
+
+def role_arguments(resource, fields):
+    """Normalize extra GET arguments at both ends of the worker channel."""
+    if type(fields) is not dict:
+        raise ValueError("invalid role query")
+    if resource in ("sayu_gs_combat_os", "sayu_gs_app_combat_os"):
+        if set(fields) <= {"need_detail", "active"} and fields.get("need_detail") is True:
+            pairs = (("need_detail", "true"),)
+            if "active" not in fields:
+                return pairs
+            if type(fields["active"]) is int and fields["active"] in (1, 2):
+                return pairs + (("active", str(fields["active"])),)
+    elif resource == "sayu_gs_abyss_os":
+        if set(fields) == {"schedule_type"} and fields["schedule_type"] in ("1", "2"):
+            return (("schedule_type", fields["schedule_type"]),)
+    elif resource == "sayu_gs_season_os":
+        keys = ("year", "month", "day")
+        if set(fields) == set(keys) and all(
+            type(v) is str and re.fullmatch("[1-9][0-9]{0,3}", v) for v in fields.values()
+        ):
+            date(*(int(fields[key]) for key in keys))
+            return tuple((key, fields[key]) for key in keys)
+    elif not fields:
+        return ()
+    raise ValueError("unapproved role arguments")
 
 
 def digits(value):

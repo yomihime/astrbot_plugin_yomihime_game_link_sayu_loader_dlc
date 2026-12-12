@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
@@ -13,12 +14,13 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mys_package_session_fixture as session
 from mys_role_card_contract import account_test_device, application_constants
-from player_delivery_contract import ROOT, check
+from player_delivery_contract import ROOT, add_core_archive_options, check
 
 TEST_ACCOUNT = "700000007"
 PREFIX = "/game_record/genshin/api/"
 CARD = "/game_record/card/wapi/getGameRecordCard"
 COMMANDS = {
+    "role_combat": ("gs上期剧诗", "send_poetry_abyss_info", {"is_unlock": False, "data": []}),
     "gcg/basicInfo": ("gs七圣数据总览", "send_gcg_pic", {"covers": []}),
     "gcg/deckList": (
         "gs我的卡组3",
@@ -29,6 +31,16 @@ COMMANDS = {
 }
 HOST = "bbs-api-os.hoyolab.com"
 ROLE = {"role_id": session.UID, "server": "os_usa"}
+COMBAT_ARGUMENTS = (("need_detail", "true"), ("active", "2"))
+
+
+def role_params(name):
+    return dict(ROLE, **dict(COMBAT_ARGUMENTS)) if name == "role_combat" else ROLE
+
+
+def role_path(name):
+    prefix = "/game_record/app/genshin/api/" if name == "role_combat" else PREFIX
+    return prefix + name
 
 
 def business_body(name):
@@ -81,10 +93,10 @@ def native_main():
     def reply(method, url, headers, key, calls, *, params=None):
         response = ordinary(method, url, headers, key, calls, params=params)
         parsed = urlsplit(str(url))
-        name = parsed.path.removeprefix(PREFIX)
-        if parsed.hostname == HOST and name in COMMANDS:
+        name = next((key for key in COMMANDS if parsed.path == role_path(key)), None)
+        if parsed.hostname == HOST and name is not None:
             request = calls[-1]
-            assert method == "GET" and request["query"] == ROLE
+            assert method == "GET" and {k: str(v) for k, v in request["query"].items()} == role_params(name)
             assert (
                 request["synthetic_cookie"]
                 and request["account_matched"]
@@ -102,7 +114,7 @@ def native_main():
                     "content-length",
                 }
             )
-            expected = {k.lower(): v for k, v in application_constants(True).items()}
+            expected = {k.lower(): v for k, v in application_constants(name != "role_combat").items()}
             device = account_test_device(TEST_ACCOUNT)
             expected.update(
                 {"x-rpc-device_id": device["id"], "x-rpc-device_fp": device["fp"]}
@@ -128,19 +140,21 @@ class Scenario:
     def __init__(self, name, allowed, native):
         self.name = name
         self.allowed = allowed
-        self.role_path = PREFIX + (name if allowed else "dailyNote")
+        self.role_path = role_path(name if allowed else "dailyNote")
         entries = {row["case"]: row for row in native["cases"]}
         row = entries[name]
         component = "genshinuid_roleinfo" if name == "index" else "genshinuid_gcg"
+        if name == "role_combat":
+            component = "genshinuid_poetry_abyss"
         assert row["executed_handlers"] == [
             f"plugins.GenshinUID.GenshinUID.{component}." + COMMANDS[name][1]
         ]
         assert (
             len(row["http_details"]) == 1
-            and row["http_details"][0]["path"] == PREFIX + name
+            and row["http_details"][0]["path"] == role_path(name)
         )
         request = row["http_details"][0]
-        assert request["query"] == ROLE and not row["external_http"]
+        assert {k: str(v) for k, v in request["query"].items()} == role_params(name) and not row["external_http"]
         assert request["method"] == "GET" and request["host"] == HOST
         assert all(
             request[field] is True
@@ -153,6 +167,7 @@ class Scenario:
         )
         self.native_text = "".join(b["text"] for b in row["parts"] if "text" in b)
         expected = {
+            "role_combat": "[幻想真境剧诗] 你还没有解锁该模式！",
             "gcg/basicInfo": f"UID{session.UID}还没有开启七圣召唤玩法 或 未去米游社激活数据！",
             "gcg/deckList": "你没有第3套卡组！",
             "index": "已经设置了隐私",
@@ -167,6 +182,21 @@ class Scenario:
     def test_plugin(self, generation):
         return generation / "source"
 
+    def role_query(self, region):
+        from ygl_test_subject.services.player_source import PlayerQueryField, PlayerRoleQuery
+
+        fields = ()
+        if self.name == "role_combat" and self.allowed:
+            fields = (
+                PlayerQueryField("need_detail", choices=("true",)),
+                PlayerQueryField("active", choices=("1", "2"), optional=True),
+            )
+        return PlayerRoleQuery("role_id", "server", (region,), fields)
+
+    @property
+    def role_arguments(self):
+        return COMBAT_ARGUMENTS if self.name == "role_combat" and self.allowed else ()
+
     def delivery_options(self):
         from ygl_test_subject.services.player_delivery import PlayerApplicationHeaders
 
@@ -174,7 +204,11 @@ class Scenario:
             constants=tuple(application_constants(True).items()),
             issuer_device=True,
         )
-        return {"account_headers": headers, "role_headers": headers}
+        role_headers = PlayerApplicationHeaders(
+            constants=tuple(application_constants(self.name != "role_combat").items()),
+            issuer_device=True,
+        )
+        return {"account_headers": headers, "role_headers": role_headers}
 
     def resource_body(self, path):
         if path == CARD:
@@ -193,6 +227,7 @@ class Scenario:
             return account_test_device(subject)
 
         peer.device_for_account = device_for_account
+        peer.role_arguments = self.role_arguments
         assert (await command(f"gs绑定UID {session.UID}")).status.value == "success"
         cookie = f"account_id={self.account};cookie_token={self.token}"
         before = len(peer.receipts)
@@ -214,12 +249,12 @@ class Scenario:
                 ("material", self.role_path),
                 ("resource", self.role_path),
             ]
-            assert all(dict(r[2]) == ROLE for r in sent)
+            assert all(dict(r[2]) == role_params(self.name) for r in sent)
             account, path, headers = peer.application_receipts[-1]
             assert (account, path) == (self.account, self.role_path)
             device = account_test_device(self.account)
             assert headers == {
-                **application_constants(True),
+                **application_constants(self.name != "role_combat"),
                 "x-rpc-device_id": device["id"],
                 "x-rpc-device_fp": device["fp"],
             }
@@ -271,6 +306,10 @@ def main():
         return native_main()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, required=True)
+    parser.add_argument("--core-commit")
+    add_core_archive_options(parser)
+    parser.add_argument("--record", choices=COMMANDS)
+    parser.add_argument("--grant", choices=("matching", "note_only"))
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--native", type=Path, required=True)
@@ -280,8 +319,27 @@ def main():
     raw = args.native.read_bytes()
     native = json.loads(raw)
     records = []
-    for name in COMMANDS:
-        for allowed in (False, True):
+    if args.core_archive and not args.grant:
+        # Each extracted Core has its own SDK and module registry. Keep a fresh
+        # interpreter per policy so no import can refer to a removed checkout.
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "case.json"
+            for name in ([args.record] if args.record else COMMANDS):
+                for grant in ("note_only", "matching"):
+                    subprocess.run([
+                        sys.executable, "-IB", "-X", "utf8", __file__, *sys.argv[1:],
+                        "--record", name, "--grant", grant, "--output", output,
+                    ], check=True, timeout=180)
+                    case = json.loads(output.read_bytes())
+                    assert case["native_sha256"] == sha256(raw).hexdigest()
+                    records.extend(case["cases"])
+        args.output.write_text(json.dumps({
+            "native_sha256": sha256(raw).hexdigest(), "cases": records,
+            "core_commit": args.core_commit, "core_archive_sha256": args.core_archive_sha256,
+        }, indent=2), encoding="utf8")
+        return
+    for name in ([args.record] if args.record else COMMANDS):
+        for allowed in ([args.grant == "matching"] if args.grant else (False, True)):
             with tempfile.TemporaryDirectory(dir=ROOT) as folder:
                 records.append(
                     asyncio.run(
