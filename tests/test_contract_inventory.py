@@ -26,6 +26,25 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertEqual(len({row["scope_and_gap"] for row in record["behavior_samples"]}), 2)
         self.assertEqual(contract_record(symbol, "overload", node, paths)["behavior_samples"], [])
 
+    def test_owner_refresh_evidence_distinguishes_both_issuers_and_local_checks(self):
+        index = probes_by_symbol()
+        for name in (
+            "utils.cookie_manager.add_ck.get_ck_by_stoken",
+            "utils.cookie_manager.add_ck.refresh_ck_by_uid_list",
+            "buildin_plugins.core_command.user_login.send_refresh_ck_msg",
+        ):
+            paths = index["gsuid_core." + name]
+            self.assertIn("scripts/account_refresh_contract.py", paths)
+            self.assertIn("scripts/mys_multi_exchange_contract.py", paths)
+            self.assertIn("scripts/mys_domestic_enrollment_contract.py", paths)
+        for region_method, comparison in (
+            ("get_cookie_token_by_stoken_cn", "mys_domestic_enrollment_contract"),
+            ("get_all_token_by_stoken_os", "mys_multi_exchange_contract"),
+        ):
+            paths = index["gsuid_core.utils.api.mys.account_request.AccountMysApi." + region_method]
+            self.assertIn("scripts/mys_exchange_arguments_contract.py", paths)
+            self.assertIn(f"scripts/{comparison}.py", paths)
+
     def test_implementation_evidence_does_not_verify_each_overload(self):
         source = """
 @overload
@@ -45,7 +64,7 @@ def image(data): return bytes(data)
     def test_each_behavior_probe_has_a_runnable_path_and_scope(self):
         root = Path(__file__).resolve().parents[1]
         node = ast.parse("def sample(): pass").body[0]
-        for probe in set(proof_index().values()):
+        for probe in {path for paths in probes_by_symbol().values() for path in paths}:
             with self.subTest(probe=probe):
                 self.assertTrue((root / probe).is_file())
                 row = contract_record("sample", "function", node, probe)
