@@ -17,7 +17,7 @@ import uuid
 
 import plugin_bindings
 import plugin_logger
-from plugin_account_intake import AccountExchangeMethods
+from plugin_account_intake import AccountExchangeMethods, DeviceExchangeMethods
 from plugin_mys_schema import api as endpoint_schema
 from plugin_mys_schema.api import ApiEndpoint
 
@@ -241,7 +241,7 @@ class _StoredSession:
         )
 
 
-class BaseMysApi:
+class BaseMysApi(DeviceExchangeMethods):
     mysVersion = "2.102.1"
     RECOGNIZE_SERVER = SERVER
     _HEADER = {
@@ -527,6 +527,12 @@ class BaseMysApi:
         uid = (params or {}).get("role_id") or (params or {}).get("uid")
         account = _account(uid, game_name)
         proof = (header or {}).get("DS")
+        if type(proof) is _IssuerProofIntent and proof.query == "":
+            if method != "GET" or data is not None or params or use_proxy:
+                raise NotImplementedError("session proof requires an empty GET")
+            return await self._read_stored_session(
+                (base_url or "") + url, header, game_name or "gs", proof
+            )
         if not account and type(proof) is _IssuerProofIntent and proof.query is not None:
             from player_sources import DOMESTIC_RECORDS, ROLE_JSON, resolve_route
 
@@ -569,6 +575,53 @@ class BaseMysApi:
             None,
             time_out,
         )
+
+    async def _read_stored_session(self, url, header, game, proof):
+        """A queryless GET still requires one exact, enrolled owner role."""
+        from player_http import MissingPlayerAuthority, read_account
+        from player_sources import resolve_route
+
+        models = _owner_models()
+        route = resolve_route(ROLE_MODULES.get(game), url)
+        application = dict(header)
+        credential = application.pop("Cookie", None)
+        if (
+            models is None or not proof.current() or not route or route[1][3] != "session"
+            or application.pop("DS", None) is not proof
+            or type(credential) is not str or not credential
+            or not all(type(k) is str and type(v) is str for k, v in application.items())
+            or len({k.lower() for k in application}) != len(application)
+        ):
+            raise MissingPlayerAuthority()
+        users = models.GsUser
+        column = users.get_gameid_name(game)
+        territory = "region" if game == "gs" else game + "_region"
+
+        async def selected():
+            rows = await users.select_rows(stoken=credential)
+            if not rows or len(rows) != 1:
+                raise MissingPlayerAuthority()
+            row = rows[0]
+            return (row.id, row.mys_id, getattr(row, column), getattr(row, territory),
+                    row.device_id, row.fp, row.device_info)
+
+        original = await selected()
+        _, account_id, role, region, device_id, fp, _ = original
+        if (not device_id or not fp or application.get("x-rpc-device_id") != device_id
+                or application.get("x-rpc-device_fp") != fp or not proof.current()):
+            raise MissingPlayerAuthority()
+        encoded = json.dumps(
+            ["ds", sorted((k.lower(), v) for k, v in application.items())],
+            ensure_ascii=True, separators=(",", ":"),
+        ).encode("ascii")
+        # Role and region are verified against the grant, never added to the URL.
+        raw = await read_account(
+            url, {"role_id": role, "server": region}, account_id, credential,
+            application_sha256=hashlib.sha256(encoded).hexdigest(),
+        )
+        if await selected() != original or not proof.current():
+            raise MissingPlayerAuthority()
+        return _decode_response(raw, complete_json=True)
 
     async def _stored_device(self, stored, account, game, credential, *, initialize):
         models = _owner_models()
@@ -1176,7 +1229,7 @@ class _IssuerProofIntent:
 
 
 def _query_proof_intent(q="", b=None, salt_id="25"):
-    if type(q) is not str or not q or b is not None or salt_id != "25":
+    if type(q) is not str or b is not None or salt_id != "25":
         return _unbound_signature()
     owner = plugin_bindings._current.get()
     if owner is not None:

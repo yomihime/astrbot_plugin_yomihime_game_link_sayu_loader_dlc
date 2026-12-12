@@ -31,6 +31,15 @@ class FieldsResult:
     account_alias: str | None = None
 
 
+@dataclass(frozen=True)
+class DeviceResult:
+    code: int
+    fingerprint: str
+    device_id: str
+    seed_id: str
+    seed_time: str
+
+
 class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         loader = adapter(None)
@@ -53,6 +62,39 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
             "seq": 1,
             "deadline_ns": time.monotonic_ns() + 10**10,
         }
+
+    async def test_private_device_stage_is_typed_and_source_bound(self):
+        self.sdk.PlayerDeviceResult = DeviceResult
+        self.reader.module = "sayusr"
+        source = "sayu_player_cn"
+        frame = {
+            "player_reference": source, "kind": "device_register",
+            "account_id": "1", "credential_sha256": self.frame["credential_sha256"],
+            "invocation": self.nonce, "seq": 1,
+        }
+        scalar = self.reader.http.exchange_player_reference = AsyncMock()
+        for changed in ({"player_reference": "sayu_player_os"}, {"projection": "account_tokens"},
+                        {"kind": "device_other"}, {"account_id": ""}):
+            with self.assertRaises(ValueError):
+                await self.reader.reply({**frame, **changed})
+        self.assertEqual((await self.reader.reply(frame))["error"], "player_read_unavailable")
+        metadata = [secrets.token_hex(8) for _ in range(3)] + ["1700000000000"]
+        device = self.reader.http.exchange_player_device = AsyncMock(
+            return_value=DeviceResult(-1, *metadata)
+        )
+        reply = await self.reader.reply(dict(frame, seq=2))
+        device.assert_awaited_once_with(
+            source, account_id="1", stage="register", input_sha256=frame["credential_sha256"]
+        )
+        self.assertEqual((reply["code"], reply["metadata"]), (-1, metadata))
+        for seq, result in enumerate((
+            ExchangeResult(-1, None), DeviceResult(False, *metadata),
+            DeviceResult(-1, *metadata[:3], "bad"),
+        ), 3):
+            device.return_value = result
+            reply = await self.reader.reply(dict(frame, seq=seq))
+            self.assertEqual(reply["error"], "player_exchange_unknown")
+        scalar.assert_not_called()
 
     async def test_cancel_after_dispatch_fences_native_retry(self):
         started = asyncio.Event()

@@ -98,7 +98,51 @@ class AccountExchangeMethods:
         return value
 
 
-class _CookieIssuer(AccountExchangeMethods):
+class DeviceExchangeMethods:
+    __slots__ = ()
+
+    async def ck_in_new_device(self, uid, app_cookie=None, game_name=None):
+        from player_http import PlayerExchangeUnknown
+        from player_sources import DEVICE_STAGES
+        from plugin_mys import _owner_models, _require_role
+
+        models = _owner_models()
+        if models is None:
+            raise IssuerUnavailable()
+        _require_role(uid)
+        users = models.GsUser
+        if app_cookie is None:
+            app_cookie = await self.get_stoken(uid, game_name)
+            if app_cookie is None:
+                return None
+        match = re.match(r"stuid=([0-9]{1,32});stoken=", app_cookie) if type(app_cookie) is str else None
+        if not match:
+            raise IssuerUnavailable()
+        account_id = match[1]
+        session = _session_credential("", account_id, app_cookie)
+        stored = await users.base_select_data(stoken=app_cookie)
+        if stored and stored.device_info:
+            raise Unsupported("existing device profiles require issuer verification")
+        metadata = None
+        for kind in DEVICE_STAGES:
+            # The reference returns metadata even for completed refusals.
+            # An absent receipt or a changed identity must abort before writing.
+            _, current = await _private_reference(kind, account_id, session, False)
+            if metadata is not None and metadata != current:
+                raise PlayerExchangeUnknown()
+            metadata = current
+        row = await users.select_data_by_uid(uid, game_name)
+        if row is not None:
+            if row.mys_id != account_id:
+                raise IssuerUnavailable()
+            await users.update_data_by_xx(
+                {users.get_gameid_name(game_name): uid, "mys_id": account_id},
+                fp=metadata[0], device_id=metadata[1],
+            )
+        return metadata
+
+
+class _CookieIssuer(AccountExchangeMethods, DeviceExchangeMethods):
     """Require an authorized, confirmed role list before recording enrollment."""
 
     __slots__ = ()
@@ -127,8 +171,10 @@ class _CookieIssuer(AccountExchangeMethods):
                     raise Unsupported("invalid account role identifier")
         return roles
 
-    async def ck_in_new_device(self, uid, app_cookie=None, game_name=None):
-        raise IssuerUnavailable()
+    async def get_stoken(self, uid, game_name=None):
+        from gsuid_core.utils.api.mys_api import mys_api
+
+        return await mys_api.get_stoken(uid, game_name)
 
     @staticmethod
     def get_overseas_device_id(account_id):

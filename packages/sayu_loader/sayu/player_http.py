@@ -28,6 +28,8 @@ from .player_sources import (
     APPLICATION_READS,
     MODULES,
     REFERENCE_KINDS,
+    DEVICE_STAGES,
+    valid_device_result,
     digits,
     valid_account_tokens,
     valid_exchange_result,
@@ -61,11 +63,12 @@ class PlayerReads:
     async def _exchange_reference(self, frame, source, digest, seq):
         kind, account = frame["kind"], frame["account_id"]
         fields = "projection" in frame
+        device = kind in DEVICE_STAGES
         if (
             self.module not in MODULES.values()
             or source not in SOURCES.values()
             or type(kind) is not str
-            or kind not in REFERENCE_KINDS
+            or (source != SOURCES["cn"] if device else kind not in REFERENCE_KINDS)
             or not digits(account)
             or (fields and (
                 frame["projection"] != "account_tokens"
@@ -76,7 +79,10 @@ class PlayerReads:
         self.sequence = seq
         result = {"source": source, "invocation": self.nonce, "seq": seq}
         denied = {**result, "error": "player_read_unavailable"}
-        if fields:
+        if device:
+            exchange = getattr(self.http, "exchange_player_device", None)
+            result_type = getattr(ygl, "PlayerDeviceResult", None)
+        elif fields:
             exchange = getattr(self.http, "exchange_player_fields", None)
             result_type = getattr(ygl, "PlayerExchangeFieldsResult", None)
         else:
@@ -85,9 +91,8 @@ class PlayerReads:
         if exchange is None or result_type is None:
             return denied
         try:
-            issued = await exchange(
-                source, account_id=account, kind=kind, input_sha256=digest
-            )
+            target = {"stage": kind.removeprefix("device_")} if device else {"kind": kind}
+            issued = await exchange(source, account_id=account, input_sha256=digest, **target)
         except (ygl.AccessDenied, ygl.ServiceUnavailable, ygl.InvalidInvocation):
             return denied
         except ygl.SourceHttpError as exc:
@@ -102,6 +107,11 @@ class PlayerReads:
             return {**result, "error": "upstream_error"}
         if type(issued) is not result_type:
             return {**result, "error": "player_exchange_unknown"}
+        if device:
+            metadata = [issued.fingerprint, issued.device_id, issued.seed_id, issued.seed_time]
+            if not valid_device_result(issued.code, metadata):
+                return {**result, "error": "player_exchange_unknown"}
+            return {**result, "code": issued.code, "metadata": metadata}
         if fields:
             return self._issued_fields(issued, result)
         if not valid_exchange_result(kind, issued.code, issued.reference):

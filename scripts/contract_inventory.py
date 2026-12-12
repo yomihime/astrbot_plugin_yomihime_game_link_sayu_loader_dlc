@@ -587,6 +587,11 @@ def probes_by_symbol():
         "mys_multi_exchange_contract": [
             "utils.api.mys.account_request.AccountMysApi.get_all_token_by_stoken_os",
         ],
+        "mys_domestic_enrollment_contract": [
+            "utils.api.mys.base_request.BaseMysApi.ck_in_new_device",
+            "utils.api.mys.base_request.BaseMysApi._mys_request",
+            "utils.api.mys.tools.get_ds_token",
+        ],
         "image_io_contract": [
             "utils.image.image_io." + name for name in (
                 "sniff_image_mime", "guess_image_mime_from_name", "unwrap_image_url",
@@ -624,7 +629,13 @@ PROBE_LIMITS = {
         "Confirmed overseas sets with versioned cookie, login and session references. "
         "Compared cookie field order, role cards, owner isolation and queries after both processes reopened. "
         "After a lost receipt the Loader fences resubmission. Native may submit again. "
-        "Domestic enrollment after a device-service denial still differs."
+        "Domestic device enrollment has a separate probe."
+    ),
+    "mys_domestic_enrollment": (
+        "Original private intake after a confirmed session exchange and role card. "
+        "Compares account writes, image pixels, and reopened reads including queryless session GET. "
+        "Only an invocation-local proof intent is supported. Standalone proof strings are unavailable. "
+        "Pre-cookie device setup, existing custom profiles and real device login are outside this probe."
     ),
     "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
     "player_delivery": "Original handlers with a private CoreRuntime grant, SQLite and a cooperating loopback issuer. The live scheduler host has no such player issuer. Standalone overseas Star Rail signing remains unavailable.",

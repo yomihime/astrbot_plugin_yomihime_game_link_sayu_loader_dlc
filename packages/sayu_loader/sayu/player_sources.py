@@ -54,7 +54,11 @@ DOMESTIC_RECORDS = {
         )
     },
 }
+SESSION_RECORDS = {
+    ("sayusr", "sayu_sr_widget_cn"): "/game_record/app/hkrpg/aapi/widget",
+}
 REQUIRED_APPLICATION_READS = frozenset({
+    *SESSION_RECORDS,
     *APPLICATION_RECORDS,
     *DOMESTIC_RECORDS,
     ("sayusr", "sayu_sr_note_cn"),
@@ -131,6 +135,8 @@ for key, path in APPLICATION_RECORDS.items():
     ROUTES[key] = (HOSTS["os"], path, "os", "role")
 for key, path in DOMESTIC_RECORDS.items():
     ROUTES[key] = (HOSTS["cn"], path, "cn", "role")
+for key, path in SESSION_RECORDS.items():
+    ROUTES[key] = (HOSTS["cn"], path, "cn", "session")
 
 
 def resolve_route(module, url):
@@ -191,6 +197,21 @@ def digits(value):
 
 
 REFERENCE_KINDS = {"session": "ygls1_", "cookie": "yglc1_"}
+DEVICE_STAGES = ("device_register", "device_login", "device_save")
+
+
+def valid_device_result(code, metadata):
+    if type(code) is not int or not -(2**31) <= code < 2**31:
+        return False
+    if type(metadata) is not list or len(metadata) != 4:
+        return False
+    return all(
+        type(value) is str and re.fullmatch(pattern, value)
+        for value, pattern in zip(metadata, (
+            "[a-zA-Z0-9_-]{8,64}", "[a-zA-Z0-9_-]{8,64}",
+            "[a-zA-Z0-9_-]{8,64}", "[0-9]{13}",
+        ), strict=True)
+    )
 
 
 def issued_reference(kind, value):

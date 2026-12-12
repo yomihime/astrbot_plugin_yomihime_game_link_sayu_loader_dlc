@@ -1,5 +1,11 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 设备操作和独立会话读取
+
+[Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `e23e5af` 增加 SDK dev57 的 `exchange_player_device`。原有标量凭据回执无法区分设备注册、登录和保存的业务拒绝与传输中断。新接口要求私聊写能力、明确启用设备操作的签名授权、同账号和同会话输入的成功交换。各阶段绑定前序回执并复核身份和设备连续性。Loader 只在三次结果均已确认后向原版处理器提供四项设备元数据。元数据不会赋予读取权限。
+
+`73cae3f` 为 `fetch_player` 增加可单独授权的会话资源。旧策略只能用同一组 Cookie 字段，且会把角色和区服写到请求参数中。新策略按资源固定会话字段顺序和应用资料，校验签名授权、设备以及实际待发会话的摘要。角色与区服仅作授权比对。模块无需新的调度接口，也无法取得签名密钥。未配置策略或服务时明确失败。设备和会话服务只用本地受控发行方验证。
+
 ### 角色查询参数的大小写
 
 原生的部分角色查询使用 `isPrev`。Core `5bab810` 的 `PlayerQueryField` 只允许小写，改名会改变接口契约。[Core #41 的 34e1f05](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/34e1f052da9e277873ffd6edba8f3a9c71a13d4b) 保留小写首字母，后续允许大小写 ASCII 字母、数字和下划线。字段的准确拼写参与授权摘要和请求校验。声明时按大小写不敏感的方式排除与角色、区服及其他参数重名的字段。未新增模块 API 或调度规则。

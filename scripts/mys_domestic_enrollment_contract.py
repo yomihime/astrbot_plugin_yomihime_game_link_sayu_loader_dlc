@@ -1,12 +1,8 @@
-"""Compare domestic intake under an unavailable device service using inert accounts.
-
-Both processes use the same ephemeral credentials and role response. The native
-adapter drops device requests at its HTTP boundary. The SDK talks only to its
-own local TLS issuer. Neither side receives device material from the fixture.
-"""
+"""Compare native enrollment with an isolated, signed loopback device issuer."""
 
 import argparse
 import asyncio
+import base64
 from contextlib import closing, contextmanager, ExitStack
 import hashlib
 from http.cookies import SimpleCookie
@@ -18,12 +14,15 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from urllib.parse import urlsplit
 from unittest.mock import patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_role_ids import PRIMARY_ROLE
+from image_contract_fixture import pixel_signature, set_image_quality
 from mys_native_enrollment import read_frame, write_frame
 from mys_package_session_fixture import ACCOUNT
 from native_contract import copy_reference, REFERENCE_COMMIT
@@ -33,11 +32,61 @@ import upstream_account_contract as upstream
 TABLES = ("gsuid", "gsuser", "gscache")
 EMPTY = dict.fromkeys(TABLES, 0)
 CARD = "/game_record/card/wapi/getGameRecordCard"
+SESSION_PATH = "/game_record/app/hkrpg/aapi/widget"
 GAMES = {"genshin": ("gs", 2, "cn_gf01"), "starrail": ("sr", 6, "prod_gf_cn")}
 
 
 def sha(value):
     return hashlib.sha256(value.encode("utf8")).hexdigest()
+
+
+def note_path(game):
+    suffix = "genshin/api/dailyNote" if game == "genshin" else "hkrpg/api/note"
+    return "/game_record/app/" + suffix
+
+
+def status_text(game, text):
+    assert ("185/300" if game == "starrail" else "174/200") in text
+    return sha(text)
+
+
+def session_headers():
+    from mys_role_card_contract import application_constants
+
+    headers = application_constants(False)
+    del headers["Origin"]
+    headers.update(
+        {
+            "x-rpc-channel": "beta",
+            "x-rpc-device_model": "Mi 10",
+            "x-rpc-sys_version": "12",
+            "User-Agent": "okhttp/4.8.0",
+            "Referer": "https://app.mihoyo.com",
+        }
+    )
+    return headers
+
+
+def session_response():
+    return {
+        "retcode": 0,
+        "data": {
+            "current_stamina": 185,
+            "max_stamina": 300,
+            "stamina_recover_time": 0,
+            "accepted_expedition_num": 0,
+            "total_expedition_num": 4,
+            "expeditions": [],
+            "current_train_score": 20,
+            "max_train_score": 500,
+            "current_rogue_score": 0,
+            "max_rogue_score": 100,
+            "has_signed": False,
+            "sign_url": "",
+            "home_url": "",
+            "note_url": "",
+        },
+    }
 
 
 def role_response(game):
@@ -84,7 +133,11 @@ async def native_handler(libraries, game, kind, values):
     snapshots = []
     methods = []
     device_results = []
+    devices = []
     messages = commands(game, kind, values)
+    accepted = values.get("mode") == "accepted"
+    if values.get("reopen"):
+        messages = [("status", "A", GAMES[game][0] + "当前状态")]
     selected = values["issued_session"] if kind == "ticket" else values["session"]
 
     def publisher(method, url, headers, key, details, *, params=None, body=None):
@@ -98,6 +151,34 @@ async def native_handler(libraries, game, kind, values):
         )
 
         path = urlsplit(str(url))._replace(query="").geturl()
+        session_read = game == "starrail"
+        resource = SESSION_PATH if session_read else note_path(game)
+        if path == "https://api-takumi-record.mihoyo.com" + resource:
+            lower = {name.lower(): value for name, value in headers.items()}
+            assert values["reopen"] and method == "GET"
+            assert lower["ds"] and lower["x-rpc-device_fp"] == values["fingerprint"]
+            if session_read:
+                assert not params and not urlsplit(str(url)).query
+                assert lower["cookie"] == f"stuid={ACCOUNT};stoken={selected}"
+                assert all(lower[k.lower()] == v for k, v in session_headers().items())
+            else:
+                assert params == {"role_id": PRIMARY_ROLE, "server": GAMES[game][2]}
+                assert (
+                    lower["cookie"]
+                    == f"account_id={ACCOUNT};cookie_token={values['cookie']}"
+                )
+            assert any(
+                db.execute("SELECT device_id FROM gsuser").fetchall()
+                == [(lower["x-rpc-device_id"],)]
+                for db, tables in databases((Path.cwd() / "data").rglob("*"))
+                if "gsuser" in tables
+            )
+            observations.append(["note", "accepted"])
+            return (
+                session_response()
+                if session_read
+                else upstream.mys_session.account_response(resource, game)
+            )
         for category, endpoint in (
             ("device-registration", GET_FP),
             ("device-login", DEVICE_LOGIN),
@@ -105,6 +186,17 @@ async def native_handler(libraries, game, kind, values):
         ):
             if path == endpoint.get(False):
                 assert method == "POST"
+                if category in ("device-login", "device-save"):
+                    assert headers["Cookie"] == f"stuid={ACCOUNT};stoken={selected}"
+                    devices.append(
+                        (headers["x-rpc-device_fp"], headers["x-rpc-device_id"])
+                    )
+                if accepted:
+                    observations.append([category, "accepted"])
+                    return {
+                        "retcode": 0,
+                        "data": {"code": 200, "device_fp": values["fingerprint"]},
+                    }
                 observations.append([category, "denied"])
                 return {"retcode": -1, "message": "unavailable"}
         if path == GET_STOKEN_BY_LOGIN_TICKET.get(False):
@@ -179,6 +271,18 @@ async def native_handler(libraries, game, kind, values):
 
     lifecycle = {"phase": "initialize", "finished": [], "logged_errors": []}
     with ExitStack() as stack:
+        set_image_quality(Path.cwd() / "data", 37)
+        compact = upstream.compact
+
+        def observe_part(kind, data):
+            part = compact(kind, data)
+            if kind == "image":
+                part["pixels"] = pixel_signature(
+                    base64.b64decode(data.removeprefix("base64://"), validate=True)
+                )
+            return part
+
+        stack.enter_context(patch.object(upstream, "compact", observe_part))
         stack.enter_context(
             patch.object(upstream.mys_session, "scenarios", lambda *a, **kw: messages)
         )
@@ -189,12 +293,17 @@ async def native_handler(libraries, game, kind, values):
         )
     intake = result["cases"][-1]
     assert "error" not in intake and lifecycle["scheduler_stopped"]
+    if values.get("reopen"):
+        assert observations == [["note", "accepted"]]
+        assert any(h.endswith(".send_daily_info") for h in intake["executed_handlers"])
+        return {"text": status_text(game, "".join(p["text"] for p in intake["parts"]))}
     assert any(
         name.endswith(".send_add_ck_msg") for name in intake["executed_handlers"]
     )
     assert snapshots[0] == EMPTY and "_deal_ck" in methods
     assert ["role-card", "accepted"] in observations
-    assert ["device-registration", "denied"] in observations
+    outcome = "accepted" if accepted else "denied"
+    assert ["device-registration", outcome] in observations
     images = [p["image_bytes"] for p in intake["parts"] if "image_bytes" in p]
     assert len(intake["parts"]) == len(images) == 1 and images[0] > 0
     assert "intake_success_text" in methods
@@ -202,6 +311,10 @@ async def native_handler(libraries, game, kind, values):
     assert len(device_results) == 1 and len(device_results[0]) == 4
     # Compare in memory. Receipts contain neither credentials nor device values.
     fp, device_id, _, _ = device_results[0]
+    assert devices == [(fp, device_id)] * 2
+    assert observations[-3:] == [
+        ["device-" + name, outcome] for name in ("registration", "login", "save")
+    ]
     writes = []
     for db, tables in databases((Path.cwd() / "data").rglob("*")):
         if "gsuser" in tables:
@@ -231,10 +344,20 @@ async def native_handler(libraries, game, kind, values):
         },
         "http": observations,
         "images": images,
+        "image": intake["parts"][0]["pixels"],
     }
 
 
-def run_native(args, work, binding, values, *, child_script=__file__, reopen=False, inherit_path=True):
+def run_native(
+    args,
+    work,
+    binding,
+    values,
+    *,
+    child_script=__file__,
+    reopen=False,
+    inherit_path=True,
+):
     copy_reference(args.reference_source, work)
     lock = json.loads(
         (Path(__file__).resolve().parents[1] / "profiles/lock.json").read_bytes()
@@ -319,33 +442,75 @@ class Domestic:
         }
         self.serialized = f"account_id={ACCOUNT};cookie_token={self.values['cookie']}"
         self.calls = []
+        self.wrong_session = False
+        self.metadata = dict(
+            fingerprint=secrets.token_hex(7)[:13],
+            device_id=str(uuid.uuid4()),
+            seed_id=str(uuid.uuid4()),
+            seed_time=str(time.time_ns() // 1_000_000),
+        )
+        self.images = {}
+        self.values.update(mode=args.mode, fingerprint=self.metadata["fingerprint"])
+        set_image_quality(self.profile / "resources", 37)
+
+    async def observe_result(self, services, context, result):
+        from yomihime_game_link_sdk import CacheVisibility
+
+        if result.document is not None:
+            for block in result.document.ordered_blocks:
+                if block.kind == "image":
+                    assert block.visibility.value == "private"
+                    scope = await services.scopes.bind(context)
+                    content = await scope.resources.read(
+                        block.asset_id, visibility=CacheVisibility.USER
+                    )
+                    self.images[block.asset_id] = pixel_signature(content)
 
     def player_policy(self, owner):
-        from ygl_test_subject.services.player_delivery import PlayerDelivery
+        from ygl_test_subject.services.player_delivery import (
+            PlayerApplicationHeaders,
+            PlayerDelivery,
+        )
+        from mys_cn_note_contract import application
         from ygl_test_subject.services.player_source import (
             PlayerReadPolicy,
             PlayerRoleQuery,
+            PlayerRoleResource,
         )
 
         region = GAMES[self.args.profile][2]
-        note = (
-            "genshin/api/dailyNote"
-            if self.args.profile == "genshin"
-            else "hkrpg/api/note"
-        )
+        headers = application(self.args.profile)
+        role = PlayerRoleQuery("role_id", "server", (region,))
+        additional = ()
+        if self.args.profile == "starrail":
+            additional = (
+                PlayerRoleResource(
+                    SESSION_PATH,
+                    role,
+                    session_fields=("stuid", "stoken"),
+                    session_headers=PlayerApplicationHeaders(
+                        tuple(session_headers().items()), issuer_device=True
+                    ),
+                ),
+            )
         return PlayerReadPolicy(
             owner,
             "sayu_player_cn",
             "api-takumi-record.mihoyo.com",
-            "/game_record/app/" + note,
+            note_path(self.args.profile),
             "account",
-            PlayerRoleQuery("role_id", "server", (region,)),
+            role,
             PlayerDelivery(
                 CARD,
                 cookie_names=("account_id", "cookie_token"),
-                proof_header="X-Test-Proof",
+                proof_header="DS",
+                role_headers=PlayerApplicationHeaders(
+                    tuple(headers.items()), issuer_device=True
+                ),
                 exchange_path="/private-exchange",
+                device_enrollment=self.args.mode != "disabled",
             ),
+            additional_roles=additional,
         )
 
     def external_peer(self, policy):
@@ -354,8 +519,17 @@ class Domestic:
 
         def exchange(kind, selector, claims):
             grants = {k: list(v) for k, v in claims["exchange_inputs"].items()}
-            assert selector in grants[kind]
             self.calls.append(kind)
+            if kind.startswith("device_"):
+                assert selector == sha(self.session) and selector in grants["cookie"]
+                assert claims["sub"] == ACCOUNT and claims["credential_sha256"] == sha(
+                    self.serialized
+                )
+                if self.args.mode == "unknown" and kind == "device_login":
+                    issuer.unconfirmed = True
+                code = 0 if self.args.mode == "accepted" else -1
+                return code, self.metadata, grants, claims["credential_sha256"]
+            assert selector in grants[kind]
             if kind == "session":
                 assert selector == sha(self.values["ticket"])
                 grants["cookie"].append(sha(self.values["issued_session"]))
@@ -365,12 +539,27 @@ class Domestic:
                     grants,
                     claims["credential_sha256"],
                 )
-            assert kind == "cookie"
+            assert kind == "cookie" and selector == sha(self.session)
             return 0, self.values["cookie"], grants, sha(self.serialized)
 
         issuer = LiveIssuer(self.profile.parent / "issuer.sqlite", exchange)
+        session_digest = sha(f"stuid={ACCOUNT};stoken={self.session}")
+
+        def sign_session(claims):
+            if self.args.profile == "starrail" and self.calls[-1] == "cookie":
+                claims["session_sha256"] = session_digest
+
+        issuer.receipt_mutator = sign_session
 
         def material(target):
+            if target["path"] == SESSION_PATH:
+                assert (
+                    target["account"] == ACCOUNT
+                    and target["credential_sha256"] == session_digest
+                )
+                assert target["query"] == [] and target["method"] == "GET"
+                token = secrets.token_hex(24) if self.wrong_session else self.session
+                return {"stuid": ACCOUNT, "stoken": token}, secrets.token_urlsafe(24)
             assert target["account"] == ACCOUNT and target["credential_sha256"] == sha(
                 self.serialized
             )
@@ -380,6 +569,16 @@ class Domestic:
             }, secrets.token_urlsafe(24)
 
         def response(path, query):
+            if path == SESSION_PATH:
+                assert self.args.mode == "accepted" and not query
+                return session_response()
+            if path == note_path(self.args.profile):
+                assert self.args.mode == "accepted" and self.args.profile == "genshin"
+                assert query == {
+                    "role_id": PRIMARY_ROLE,
+                    "server": GAMES[self.args.profile][2],
+                }
+                return upstream.mys_session.account_response(path, self.args.profile)
             assert path == CARD and query == {"uid": ACCOUNT}
             return role_response(self.args.profile)
 
@@ -389,6 +588,17 @@ class Domestic:
 
     def confirm(self, peer, session):
         self.peer = peer
+
+        def device(account):
+            assert account == ACCOUNT
+            if self.args.mode != "accepted":
+                return None
+            return {
+                "id": self.metadata["device_id"],
+                "fp": self.metadata["fingerprint"],
+            }
+
+        peer.device_for_account = device
         code = peer.confirm(
             session,
             ACCOUNT,
@@ -401,6 +611,38 @@ class Domestic:
             "cookie": [sha(self.values["session"])],
         }
         return code
+
+    @property
+    def session(self):
+        return self.values[
+            "issued_session" if self.args.kind == "ticket" else "session"
+        ]
+
+    def verify_owner(self):
+        state = sys.modules["sayu_player_fixture_state"]
+        (identity,) = [v for k, v in state.identities.items() if k.endswith(":alice")]
+        who, adapter = identity["actor_id"], identity["adapter_id"]
+        db = (
+            self.profile
+            / "orm"
+            / (sha(json.dumps([adapter, who], ensure_ascii=True)) + ".sqlite3")
+        )
+        role = "uid" if self.args.profile == "genshin" else "sr_uid"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            rows = conn.execute(
+                f"SELECT user_id=?, bot_id=?, {role}=?, mys_id=?, fp=?, device_id=?, cookie=?, stoken=? FROM gsuser",
+                (
+                    who,
+                    adapter,
+                    PRIMARY_ROLE,
+                    ACCOUNT,
+                    self.metadata["fingerprint"],
+                    self.metadata["device_id"],
+                    self.serialized,
+                    f"stuid={ACCOUNT};stoken={self.session}",
+                ),
+            ).fetchall()
+        assert rows == [(1,) * 8]
 
     async def check_restart(self, command, enable, login, binding, digest):
         snapshots = []
@@ -419,23 +661,105 @@ class Domestic:
             [r[0], r[1]] for r in self.peer.receipts if r[0] in ("material", "resource")
         ]
         assert wire == [["material", CARD], ["resource", CARD]]
-        assert self.calls == (
-            ["session", "cookie"] if self.args.kind == "ticket" else ["cookie"]
-        )
+        expected = ["session", "cookie"] if self.args.kind == "ticket" else ["cookie"]
+        if self.args.mode != "disabled":
+            expected.extend(["device_register", "device_login"])
+        if self.args.mode in ("accepted", "denied"):
+            expected.append("device_save")
         assert steps[0]["status"] == "success"
-        assert steps[1]["error"] == "unsupported"
-        assert snapshots == [EMPTY, dict(EMPTY, gsuid=1)]
+        assert self.calls == expected, (steps, self.calls)
+        if self.args.mode in ("unknown", "disabled"):
+            assert steps[1]["status"] == "error" and not self.images
+            assert snapshots == [EMPTY, dict(EMPTY, gsuid=1)]
+            await enable(False)
+            await enable(True)
+            assert (await command(text)).status.value == "error"
+            assert self.calls == expected
+            # A second, manual command runs the native single-role branch
+            # again. It appends the alias before calling the device service.
+            repeated = counts((self.profile / "orm").glob("*.sqlite3"))
+            assert repeated == dict(EMPTY, gsuid=2), repeated
+            return dict(
+                package=digest,
+                worker=binding[2],
+                mode=self.args.mode,
+                exchange=self.calls,
+                steps=steps,
+                tables=snapshots,
+                after_retry=repeated,
+                device_not_resubmitted=True,
+            )
+        assert steps[1]["status"] == "success", steps
+        (block,) = result.document.ordered_blocks
+        image = self.images[block.asset_id]
+        self.verify_owner()
+        await enable(False)
+        await enable(True)
+        self.verify_owner()
+        accepted = self.args.mode == "accepted"
+        before = len(self.peer.receipts)
+        query = GAMES[self.args.profile][0] + "当前状态"
+        if accepted and self.args.profile == "starrail":
+            self.wrong_session = True
+            assert (await command(query)).status.value == "error"
+            assert [r[0] for r in self.peer.receipts[before:]] == ["material"]
+            self.wrong_session = False
+            before = len(self.peer.receipts)
+        note = await command(query)
+        calls = [r[0] for r in self.peer.receipts[before:]]
+        resource = (
+            SESSION_PATH
+            if self.args.profile == "starrail"
+            else note_path(self.args.profile)
+        )
+        assert all(r[1] == resource for r in self.peer.receipts[before:])
+        if accepted:
+            from mys_multi_exchange_contract import document_lines
+
+            assert note.status.value == "success" and calls == [
+                "material",
+                "resource",
+            ], (note.status.value, calls)
+            note_hash = status_text(
+                self.args.profile,
+                "\n".join(document_lines(note.document, require_text=True)),
+            )
+        else:
+            assert note.status.value == "error" and calls == ["material"], (
+                note.status.value,
+                calls,
+            )
+            note_hash = None
+        before = len(self.peer.receipts)
+        # Exercise authorization with a bound role. Unbound users would exit
+        # the native handler at the UID hint, before requesting a credential.
+        bind = commands(self.args.profile, self.args.kind, self.values)[0][2]
+        assert (await command(bind, "bob")).status.value == "success"
+        assert (await command(text, "bob")).status.value == "error"
+        assert (await command("fixture-revoke")).status.value == "success"
+        assert (await command(text)).status.value == "error"
+        assert (await command(query)).status.value == "error"
+        assert len(self.peer.receipts) == before
+        self.verify_owner()
+        assert self.calls == expected
+        assert counts((self.profile / "orm").glob("*.sqlite3")) == snapshots[-1]
         native_home = self.profile.parent / "native"
         native_home.mkdir()
         original = await asyncio.to_thread(
-            run_native, self.args, native_home, binding, self.values
+            run_native,
+            self.args,
+            native_home,
+            binding,
+            self.values,
+            inherit_path=False,
+            reopen=accepted,
         )
+        if accepted:
+            assert original["reopened"]["text"] == note_hash
         native_success = "intake_success_text" in original["methods"]
         loader_success = steps[-1]["status"] == "success"
-        equivalent = (
-            native_success == loader_success and original["tables"][-1] == snapshots[-1]
-        )
-        assert not equivalent
+        assert native_success and loader_success and snapshots == original["tables"]
+        assert image == original["image"], (image["size"], original["image"]["size"])
         return {
             "package": digest,
             "worker": binding[2],
@@ -443,14 +767,24 @@ class Domestic:
             "reference": REFERENCE_COMMIT,
             "profile": self.args.profile,
             "kind": self.args.kind,
+            "mode": self.args.mode,
+            "status_after_restart": note_hash,
+            "status_calls": calls,
+            "status_resource": resource,
+            "wrong_session_rejected": accepted and self.args.profile == "starrail",
             "same_input": True,
-            "equivalent": equivalent,
+            "intake_output_and_storage_match": True,
+            "compared_device_stages": ["register", "login", "save"],
+            "not_compared": ["pre-cookie device bootstrap"],
             "native": original,
             "loader": {
                 "steps": steps,
                 "http": wire,
                 "exchange": self.calls,
                 "tables": snapshots,
+                "image": image,
+                "owner_fields_after_restart": True,
+                "reject_other_and_revoked": True,
             },
         }
 
@@ -487,6 +821,11 @@ def main():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=tuple(GAMES), required=True)
     parser.add_argument("--kind", choices=("ticket", "session"), required=True)
+    parser.add_argument(
+        "--mode",
+        choices=("accepted", "denied", "disabled", "unknown"),
+        default="denied",
+    )
     args = parser.parse_args()
     args.core = args.core.resolve()
     args.source = "sayu_player_cn"
