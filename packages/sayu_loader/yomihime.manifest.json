@@ -202,7 +202,9 @@
           "privacy_floor": "owner",
           "required_sources": [
             "sayu_player_cn",
-            "sayu_player_os"
+            "sayu_player_os",
+            "sayu_calc_cn",
+            "sayu_calc_os"
           ]
         }
       ],
@@ -250,6 +252,18 @@
         {
           "source_id": "sayu_player_os",
           "host": "bbs-api-os.hoyolab.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_calc_cn",
+          "host": "api-takumi.mihoyo.com",
+          "authorization_only": true,
+          "max_redirects": 0
+        },
+        {
+          "source_id": "sayu_calc_os",
+          "host": "sg-public-api.hoyolab.com",
           "authorization_only": true,
           "max_redirects": 0
         },

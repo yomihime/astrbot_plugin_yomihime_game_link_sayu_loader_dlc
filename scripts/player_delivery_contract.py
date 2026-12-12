@@ -202,6 +202,8 @@ async def check(args, root, scenario=None):
     import yomihime_game_link_sdk as sdk
     from mys_package_session_fixture import ACCOUNT, COOKIE, UID, account_response
 
+    UID = getattr(scenario, "test_uid", UID)
+
     for component in (tests, sdk, sys.modules[CoreRuntime.__module__]):
         assert Path(component.__file__).resolve().is_relative_to(core_root)
     package = args.package.resolve()
@@ -258,7 +260,7 @@ async def check(args, root, scenario=None):
     role_path = getattr(scenario, "role_path", role_path)
     card_path = "/game_record/card/wapi/getGameRecordCard"
     region = "os_usa" if prefix == "gs" else "prod_official_usa"
-    if scenario is not None and not hasattr(scenario, "player_policy"):
+    if scenario is not None and (not hasattr(scenario, "player_policy") or hasattr(scenario, "test_uid")):
         ACCOUNT, COOKIE = scenario.account, scenario.token
         if not overseas:
             region = "cn_gf01" if prefix == "gs" else "prod_gf_cn"
@@ -340,7 +342,8 @@ async def check(args, root, scenario=None):
         expected = (
             {"uid": ACCOUNT}
             if path == card_path
-            else {"role_id": UID, "server": region, **dict(getattr(record, "role_arguments", ()))}
+            else {**dict(zip(getattr(record, "role_keys", ("role_id", "server")), (UID, region))),
+                  **dict(getattr(record, "role_arguments", ()))}
         )
         if path == getattr(record, "role_path", role_path) and getattr(record, "role_json", None) is not None:
             expected = {}

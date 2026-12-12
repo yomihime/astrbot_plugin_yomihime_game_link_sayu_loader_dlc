@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mys_package_session_fixture import UID
+from fixture_role_ids import PRIMARY_ROLE
 from mys_role_card_contract import account_test_device, application_constants
 from native_contract import copy_reference, offline, REFERENCE_COMMIT
 from player_delivery_contract import ROOT, add_core_archive_options, check
@@ -32,6 +33,11 @@ PATHS = {
     "achievement": BASE + "api/achievement",
     "season": BASE + "wapi/query_tool",
 }
+CALC = "/event/e20200928calculate/"
+for territory in ("os", "cn"):
+    PATHS["calculate-" + territory] = CALC + "v1/sync/avatar/detail"
+    for operation in ("compute", "compute_ids"):
+        PATHS[operation + "-" + territory] = CALC + "v3/batch_compute"
 PAYLOAD = {
     "detail": {"list": [{"base": {"id": 42}}, {"base": {"id": 7}}]},
     "normalized": {"list": [{"base": {"id": 42, "image": "portrait"}, "relics": [7]}]},
@@ -42,7 +48,26 @@ PAYLOAD = {
 }
 
 
-def parameters(case):
+def host(case):
+    if case.endswith("-cn"):
+        return "api-takumi.mihoyo.com"
+    if case.endswith("-os"):
+        return "sg-public-api.hoyolab.com"
+    return "bbs-api-os.hoyolab.com"
+
+
+def parameters(case, body):
+    if case.startswith("calculate-"):
+        return {"avatar_id": 42}
+    if case.startswith("compute_ids-"):
+        return {"items": ["007", 3, 3]}
+    if case.startswith("compute-"):
+        items = body["items"]
+        assert len(items) == 64 and [item["avatar_id"] for item in items] == list(range(64))
+        assert "weapon" not in items[0] and items[1]["weapon"]["is_recommend"] is False
+        assert [skill["id"] for skill in items[0]["skill_list"]] == ["1", "2", "9"]
+        assert len(json.dumps(items)) > 16384
+        return {"items": items}
     if case == "denied":
         return {"character_ids": [7]}
     if case == "season":
@@ -52,20 +77,24 @@ def parameters(case):
 
 
 def service_response(case):
-    if case == "denied":
+    if case == "denied" or case.startswith("compute_ids-"):
         return {"retcode": 10102, "message": "private profile"}
+    if case.startswith("calculate-"):
+        return {"retcode": 0, "data": {"avatar_id": 42, "level": 30}}
+    if case.startswith("compute-"):
+        return {"retcode": 0, "data": {"overall_consume": [{"id": 8, "num": 12}]}}
     return {"retcode": 0, "data": PAYLOAD[case]}
 
 
 def check_native_value(case, value):
-    if case == "denied":
+    if case == "denied" or case.startswith("compute_ids-"):
         assert type(value) is int and value == 10102
     elif case == "normalized":
         (character,) = value["list"]
         assert character["id"] == 42 and character["card_image"] == "portrait"
         assert character["reliquaries"] == [7] and "base" not in character
     else:
-        expected = PAYLOAD[case]
+        expected = service_response(case)["data"]
         assert value == (
             expected["list"] if case in {"detail", "achievement"} else expected
         )
@@ -99,12 +128,15 @@ async def native():
     async def service(self, method, url, **kwargs):
         location = urlsplit(str(url))
         assert (
-            location.hostname == "bbs-api-os.hoyolab.com"
+            location.hostname == host(case)
             and location.path == PATHS[case]
         )
-        assert method == ("GET" if case == "season" else "POST")
+        get = case == "season" or case.startswith("calculate-")
+        assert method == ("GET" if get else "POST")
         role = {"role_id": UID, "server": "os_usa"}
-        extra = parameters(case)
+        if "-" in case:
+            role = {"uid": UID, "region": "os_usa"} if overseas else {"uid": PRIMARY_ROLE, "region": "cn_gf01"}
+        extra = parameters(case, kwargs.get("json"))
         assert (kwargs.get("params") or {}) == (
             {**role, **extra} if method == "GET" else {}
         )
@@ -120,24 +152,28 @@ async def native():
             and headers["x-rpc-device_fp"] == device["fp"]
         )
         assert all(
-            headers[key] == value for key, value in application_constants(True).items()
+            headers[key] == value for key, value in application_constants(overseas).items()
         )
         calls.append({"method": method, "path": location.path, "extra": extra})
         return Response()
 
     async def invoke(name):
-        return await plugin.run_record("reader", "adapter", UID, ACCOUNT, name)
+        uid = UID if overseas else PRIMARY_ROLE
+        return await plugin.run_record("reader", "adapter", uid, ACCOUNT, name)
 
     results = {}
     try:
-        assert await invoke("seed") == 0
         with patch.object(aiohttp.ClientSession, "_request", service):
-            for case in PATHS:
-                before = len(calls)
-                value = await invoke(case)
-                assert len(calls) == before + 1
-                check_native_value(case, value)
-                results[case] = dict(calls[-1], value=value)
+            for overseas in (True, False):
+                assert await invoke("seed") == 0
+                for case in PATHS:
+                    if case.endswith("-cn") == overseas:
+                        continue
+                    before = len(calls)
+                    value = await invoke(case.split("-")[0])
+                    assert len(calls) == before + 1
+                    check_native_value(case, value)
+                    results[case] = dict(calls[-1], value=value)
     finally:
         await base_models.engine.dispose()
     return {
@@ -154,12 +190,14 @@ class Scenario:
 
     def __init__(self, case, oracle):
         self.case = case
+        self.overseas = not case.endswith("-cn")
+        self.test_uid = UID if self.overseas else PRIMARY_ROLE
         self.expected = oracle["records"][case]
         self.role_path = PATHS[case]
         assert self.expected["path"] == self.role_path
         extra = self.expected["extra"]
         self.role_json = extra if self.expected["method"] == "POST" else None
-        self.role_arguments = tuple(extra.items()) if self.role_json is None else ()
+        self.role_arguments = tuple((k, str(v)) for k, v in extra.items()) if self.role_json is None else ()
 
     def test_plugin(self, root):
         source = root / "game-record-source"
@@ -173,7 +211,7 @@ class Scenario:
 
         return {
             "role_headers": PlayerApplicationHeaders(
-                constants=tuple(application_constants(True).items()),
+                constants=tuple(application_constants(self.overseas).items()),
                 issuer_device=True,
             )
         }
@@ -202,7 +240,7 @@ class Scenario:
         peer.role_arguments = self.role_arguments
 
         async def invoke(case, who="alice"):
-            result = await command(f"recordfixture {UID} {ACCOUNT} {case}", who)
+            result = await command(f"recordfixture {self.test_uid} {ACCOUNT} {case}", who)
             assert result.status.value == "success", (
                 case,
                 result.status.value,
@@ -213,8 +251,9 @@ class Scenario:
             return json.loads(record.split("record-result=", 1)[1])
 
         assert await invoke("seed") == 0
-        assert await invoke(self.case, "bob") == -51 and not peer.receipts
-        assert await invoke(self.case) == self.expected["value"]
+        operation = self.case.split("-")[0]
+        assert await invoke(operation, "bob") == -51 and not peer.receipts
+        assert await invoke(operation) == self.expected["value"]
         assert [item[:2] for item in peer.receipts] == [
             ("material", self.role_path),
             ("resource", self.role_path),
@@ -222,7 +261,7 @@ class Scenario:
         assert peer.receipts[0][2] == peer.receipts[1][2]
         assert len(peer.application_receipts) == 1
         assert (await command("fixture-revoke")).status.value == "success"
-        denied = await command(f"recordfixture {UID} {ACCOUNT} {self.case}")
+        denied = await command(f"recordfixture {self.test_uid} {ACCOUNT} {operation}")
         assert denied.status.value == "error" and len(peer.receipts) == 2
         return {
             "package": digest,
@@ -233,6 +272,43 @@ class Scenario:
             "revoked_reads": 0,
             "matched": True,
         }
+
+
+class Calculation(Scenario):
+    role_keys = ("uid", "region")
+
+    def player_policy(self, owner):
+        from ygl_test_subject.services.player_delivery import PlayerDelivery
+        from ygl_test_subject.services.player_source import (
+            PlayerQueryField, PlayerReadPolicy, PlayerRecord, PlayerRoleBody, PlayerRoleQuery,
+        )
+
+        fields = ()
+        body = None
+        if self.role_json is None:
+            fields = (PlayerQueryField("avatar_id", maximum=2**31 - 1),)
+        else:
+            levels = (
+                ("id", "id"), ("name", "label"), ("max_level", "uint"),
+                ("levelRange", (2, 2, "uint")), ("level_current", "uint"), ("level_target", "uint"),
+            )
+            skill = PlayerRecord((*levels, ("group_id", "id")))
+            weapon = PlayerRecord((*levels, ("weapon_cat_id", "uint"), ("weapon_level", "uint"),
+                                   ("is_recommend", "flag")))
+            row = PlayerRecord((
+                ("avatar_id", "uint"), ("avatar_level_current", "uint"), ("avatar_level_target", "uint"),
+                ("element_attr_id", "uint"), ("level", "uint"), ("name", "label"),
+                ("skill_list", (0, 32, skill)),
+            ), (("weapon", weapon),))
+            body = PlayerRoleBody("items", 256, row)
+        region = "os_usa" if self.overseas else "cn_gf01"
+        return PlayerReadPolicy(
+            owner, "sayu_calc_" + self.case[-2:], host(self.case), self.role_path, "account",
+            PlayerRoleQuery(*self.role_keys, (region,), fields),
+            PlayerDelivery(None, cookie_names=("account_id", "cookie_token"),
+                           proof_header="DS", **self.delivery_options()),
+            role_body=body,
+        )
 
 
 def main():
@@ -277,9 +353,13 @@ def main():
             and oracle["plugin"] == sha256(PLUGIN.read_bytes()).hexdigest()
         )
         args.profile, args.source = "genshin", "sayu_player_os"
+        scenario = Scenario
+        if "-" in args.case:
+            scenario = Calculation
+            args.source = "sayu_calc_" + args.case[-2:]
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             report = asyncio.run(
-                check(args, Path(directory), Scenario(args.case, oracle))
+                check(args, Path(directory), scenario(args.case, oracle))
             )
         report.update(
             core=args.core_commit,

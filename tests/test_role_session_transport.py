@@ -297,6 +297,39 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.body, b'{"character_ids":[3,"007",3]}')
         self.assertEqual(self.fetch.await_args.kwargs["expected"].role_id, frame["role_id"])
 
+    async def test_calculator_sources_cannot_substitute_identity_or_application(self):
+        self.reader.module = "sayugs"
+        frame = {
+            "player_get": "sayu_gs_compute_cn", "account_id": "1",
+            "role_id": self.frame["role_id"], "region": "cn_gf01",
+            "credential_sha256": self.frame["credential_sha256"],
+            "invocation": self.nonce, "seq": 1,
+        }
+        body = {"items": ["007", 1, 1]}
+        with self.assertRaises(ValueError):
+            await self.reader.reply(dict(frame, role_json=body))
+        frame["application_sha256"] = "b" * 64
+        for invalid in (
+            {**body, "uid": "1"}, {"items": [True]}, {"items": []},
+            {"items": [{"region": "os_usa"}]}, {"items": [1] * 257},
+        ):
+            with self.assertRaises(ValueError):
+                await self.reader.reply(dict(frame, role_json=invalid))
+        query = dict(frame, player_get="sayu_gs_calculate_cn")
+        for args in ({}, {"avatar_id": True}, {"avatar_id": 1, "uid": "2"}):
+            with self.assertRaises(ValueError):
+                await self.reader.reply(dict(query, arguments=args))
+        self.fetch.assert_not_called()
+        self.fetch.return_value = SimpleNamespace(
+            status_code=200, headers={"Content-Type": "application/json"},
+            final_url="https://api-takumi.mihoyo.com/event/e20200928calculate/v3/batch_compute",
+            body=b"{}",
+        )
+        self.assertIn("body", await self.reader.reply(dict(frame, role_json=body)))
+        request = self.fetch.await_args.args[0]
+        self.assertEqual(request.source_id, "sayu_calc_cn")
+        self.assertEqual(request.body, b'{"items":["007",1,1]}')
+
     async def test_fixed_session_query_cannot_select_another_game_or_role(self):
         self.reader.module = "sayugs"
         frame = {

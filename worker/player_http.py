@@ -70,7 +70,7 @@ def player_scope(module, nonce, write, actor, adapter):
 
 async def read_account(url, query, account_id, cookie, *, application_sha256=None):
     from plugin_account_intake import require_account_owner
-    from player_sources import APPLICATION_READS, REQUIRED_APPLICATION_READS
+    from player_sources import APPLICATION_READS, REQUIRED_APPLICATION_READS, role_parameters
 
     lease = _current.get()
     if (
@@ -96,10 +96,11 @@ async def read_account(url, query, account_id, cookie, *, application_sha256=Non
             raise MissingPlayerAuthority()
         role = region = None
     else:
-        if not {"role_id", "server"} <= set(query):
+        uid_key, region_key = role_parameters(source)
+        if not {uid_key, region_key} <= set(query):
             raise MissingPlayerAuthority()
-        role, region = query["role_id"], query["server"]
-        extra = {k: v for k, v in query.items() if k not in ("role_id", "server")}
+        role, region = query[uid_key], query[region_key]
+        extra = {k: v for k, v in query.items() if k not in (uid_key, region_key)}
         try:
             if source in ROLE_JSON:
                 fields["role_json"] = role_body(source, extra)

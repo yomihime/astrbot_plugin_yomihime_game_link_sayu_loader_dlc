@@ -1,5 +1,6 @@
 """Pinned publisher routes and the owner claims each operation requires."""
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -9,6 +10,15 @@ MAX_BODY = 8 * 1024 * 1024
 MODULES = {"genshin": "sayugs", "starrail": "sayusr"}
 HOSTS = {"cn": "api-takumi-record.mihoyo.com", "os": "bbs-api-os.hoyolab.com"}
 SOURCES = {"cn": "sayu_player_cn", "os": "sayu_player_os"}
+CALCULATOR_HOSTS = {"cn": "api-takumi.mihoyo.com", "os": "sg-public-api.hoyolab.com"}
+CALCULATOR_PATHS = {
+    "calculate": "/event/e20200928calculate/v1/sync/avatar/detail",
+    "compute": "/event/e20200928calculate/v3/batch_compute",
+}
+CALCULATOR_SOURCES = {
+    f"sayu_gs_{name}_{region}": f"sayu_calc_{region}"
+    for region in CALCULATOR_HOSTS for name in CALCULATOR_PATHS
+}
 ROUTES = {}
 REGIONS = {
     ("sayugs", "cn"): {"cn_gf01", "cn_qd01"},
@@ -65,6 +75,7 @@ REQUIRED_APPLICATION_READS = frozenset({
     *DOMESTIC_RECORDS,
     ("sayusr", "sayu_sr_note_cn"),
     ("sayugs", "sayu_gs_note_cn"),
+    *(("sayugs", f"sayu_gs_{name}_cn") for name in CALCULATOR_PATHS),
 })
 APPLICATION_READS = frozenset({
     *REQUIRED_APPLICATION_READS,
@@ -75,6 +86,7 @@ APPLICATION_READS = frozenset({
 # on the game-role row. Domestic device enrollment uses a different contract.
 OVERSEAS_ENROLLED_RECORDS = {
     "sayugs": {
+        **{f"sayu_gs_{name}_os": path for name, path in CALCULATOR_PATHS.items()},
         "sayu_gs_index_os": "/game_record/genshin/api/index",
         "sayu_gs_gcg_info_os": "/game_record/genshin/api/gcg/basicInfo",
         "sayu_gs_gcg_deck_os": "/game_record/genshin/api/gcg/deckList",
@@ -89,6 +101,8 @@ OVERSEAS_ENROLLED_RECORDS = {
     }
 }
 ROLE_JSON = {
+    "sayu_gs_compute_cn": "items",
+    "sayu_gs_compute_os": "items",
     "sayu_gs_char_detail_cn": "character_ids",
     "sayu_gs_char_list_cn": "character_ids",
     "sayu_gs_calendar_cn": None,
@@ -100,6 +114,52 @@ ROLE_JSON = {
 }
 
 
+def role_parameters(resource):
+    if resource in CALCULATOR_SOURCES:
+        return "uid", "region"
+    return "role_id", "server"
+
+
+def _uint(value):
+    return type(value) is int and 0 <= value <= 2**31 - 1
+
+
+def _label(value):
+    return type(value) is str and 0 < len(value) <= 128 and value.isprintable()
+
+
+def _levels(value, *, weapon):
+    fields = {"id", "name", "max_level", "levelRange", "level_current", "level_target"}
+    fields.update(("weapon_cat_id", "weapon_level", "is_recommend") if weapon else ("group_id",))
+    if type(value) is not dict or set(value) != fields or not _label(value["name"]):
+        return False
+    levels = value["levelRange"]
+    if type(levels) is not list or len(levels) != 2 or not all(map(_uint, levels)):
+        return False
+    if weapon:
+        if type(value["is_recommend"]) is not bool:
+            return False
+    elif not (_uint(value["group_id"]) or digits(value["group_id"])):
+        return False
+    return (_uint(value["id"]) or digits(value["id"])) and all(
+        _uint(value[k]) for k in fields - {"id", "group_id", "name", "levelRange", "is_recommend"}
+    )
+
+
+def _compute_item(value):
+    numbers = {"avatar_id", "avatar_level_current", "avatar_level_target", "element_attr_id", "level"}
+    fields = numbers | {"name", "skill_list"}
+    if type(value) is not dict or set(value) not in (fields, fields | {"weapon"}):
+        return False
+    skills = value["skill_list"]
+    return (
+        all(_uint(value[key]) for key in numbers) and _label(value["name"])
+        and type(skills) is list and len(skills) <= 32
+        and all(_levels(skill, weapon=False) for skill in skills)
+        and ("weapon" not in value or _levels(value["weapon"], weapon=True))
+    )
+
+
 def role_body(resource, fields):
     """Return only the input fields permitted alongside the issuer's role."""
     key = ROLE_JSON[resource]
@@ -108,11 +168,15 @@ def role_body(resource, fields):
     if key is None:
         return {}
     ids = fields[key]
-    if type(ids) is not list or len(ids) > 128 or not all(
+    batch = resource in CALCULATOR_SOURCES
+    if type(ids) is not list or len(ids) > (256 if batch else 128) or not all(
         (type(value) is int and 0 <= value <= 2**53 - 1) or digits(value)
+        or (batch and _compute_item(value))
         for value in ids
     ):
         raise ValueError("invalid role identifier list")
+    if batch and (not ids or len(json.dumps(fields, separators=(",", ":"))) > 524288):
+        raise ValueError("invalid role batch size")
     return {key: list(ids)}
 
 
@@ -131,7 +195,8 @@ for module, resources in ROLE_RESOURCES.items():
         )
 for module, resources in OVERSEAS_ENROLLED_RECORDS.items():
     for resource, path in resources.items():
-        ROUTES[module, resource] = (HOSTS["os"], path, "os", "role")
+        host = CALCULATOR_HOSTS["os"] if resource in CALCULATOR_SOURCES else HOSTS["os"]
+        ROUTES[module, resource] = (host, path, "os", "role")
 
 for key, path in APPLICATION_RECORDS.items():
     ROUTES[key] = (HOSTS["os"], path, "os", "role")
@@ -139,6 +204,8 @@ for key, path in DOMESTIC_RECORDS.items():
     ROUTES[key] = (HOSTS["cn"], path, "cn", "role")
 for key, path in SESSION_RECORDS.items():
     ROUTES[key] = (HOSTS["cn"], path, "cn", "session")
+for name, path in CALCULATOR_PATHS.items():
+    ROUTES["sayugs", f"sayu_gs_{name}_cn"] = (CALCULATOR_HOSTS["cn"], path, "cn", "role")
 
 
 def resolve_route(module, url):
@@ -160,7 +227,10 @@ def role_arguments(resource, fields):
         ):
             raise ValueError("unregistered session arguments")
         return tuple((k, str(v)) for k, v in required)
-    if resource in ("sayu_gs_combat_os", "sayu_gs_app_combat_os", "sayu_gs_combat_cn"):
+    if resource in ("sayu_gs_calculate_cn", "sayu_gs_calculate_os"):
+        if set(fields) == {"avatar_id"} and _uint(fields["avatar_id"]):
+            return (("avatar_id", str(fields["avatar_id"])),)
+    elif resource in ("sayu_gs_combat_os", "sayu_gs_app_combat_os", "sayu_gs_combat_cn"):
         if set(fields) <= {"need_detail", "active"} and fields.get("need_detail") is True:
             pairs = (("need_detail", "true"),)
             if "active" not in fields:

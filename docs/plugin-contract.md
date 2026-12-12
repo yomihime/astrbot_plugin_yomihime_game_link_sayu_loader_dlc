@@ -1,5 +1,19 @@
 # Sayu 插件契约基线
 
+## 计算服务的角色授权和批量输入
+
+候选 108 的 DLC SHA-256 为 `f022bccd7445735014cdd5973c8d7f0379f8094e1eba0a1c3cfafaecda5a1085`。配套 [Core #41 的 d3b6531](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/d3b653186a9f31483761d3d7ef68bc9f5c3a5172) 包 SHA-256 为 `7e025bbbe726c7fa79a9b16fa63f084d83188531451061361e137b3acbd3290f`，已包含 Core 主线 `2d64486`。回退可恢复候选 107、对应 worker 和 Core `0a5c108`。本轮没有升级共享实例或迁移其数据。
+
+对照使用固定 GsCore 0.12.2、隔离数据库和本机受控服务。加载端由冻结 CoreRuntime 验证授权和发送请求。两个计算来源分别登记，战绩授权不能代替计算授权。[宿主接口和授权约束](ygl-host-ports.md)
+
+| 输入 | 核对结果 |
+| --- | --- |
+| [原版 GenshinUID 6.4.0](../scripts/genshin_compute_contract.py) 的 `gs我的背包` | 原生回调 `my_bag` 生成 110 个角色、330 项技能及 106 件武器。仅授权战绩时 Loader 拒绝请求，计算服务签发零次。增加计算授权后，服务逐项核对原生请求与加载端实际 POST 的角色、区服、列表、设备与应用资料。受控服务返回 10102，两端隐私提示全文一致。另一用户收到相同的未绑定提示，没有额外读取 |
+| [同一自有插件](../tests/player_fixture/game_records.py) 的 [六组对照](../scripts/player_json_contract.py) | 国内和海外各测三组。`get_calculate_info` 的 GET 返回字典，`get_batch_compute_info` 的 64 项嵌套 POST 返回消耗列表，带前导零与重复 ID 的请求保留顺序并返回整数 10102。每组本人读取一次，其他用户和撤销授权后读取均为零 |
+| 受影响的旧路径 | 复验海外角色详情与日期 GET。国内多角色 v2 票据及海外多角色 v2 会话含过期首行两组均复验录入图、重开、映射查询及刷新行为，结果与下节一致。Core 定向测试 21 项和 DLC 定向测试 40 项通过 |
+
+这里验收的是计算请求、返回与拒绝的转译。原版背包样本只覆盖外部拒绝，未验证成功出图。无真实账号、生产签发服务或现场 WebChat 证据。本轮未跑全量测试。
+
 ## 按副角色查找已存会话
 
 候选 107 的 DLC SHA-256 为 `9d549761935ae015267ed426404a7fc1bcc9d86f4654ed7f5d5c95951280effa`，配套 [Core #41 的 0a5c108](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/0a5c1081c6d028c79b9ecfcce3db9c30cd9bec6e) 包 SHA-256 为 `6092e5c94e5d02e96e732a9afccc14f60156fc3029846b07023297e82bf1029c`。可整套恢复候选 106 和对应 worker，Core 不变。

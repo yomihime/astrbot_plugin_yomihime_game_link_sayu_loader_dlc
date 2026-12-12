@@ -1,5 +1,13 @@
 # Sayu 插件与 YGL 公共接口之间的缺口
 
+### 独立资源域的结构化角色查询
+
+原生 `MysApi.get_calculate_info` 和 `get_batch_compute_info` 在计算服务使用 `uid`、`region`。该服务与战绩卡片的域名不同。原先的 `PlayerDelivery` 强制要求一条账号路径，`PlayerRoleBody` 仅允许数字列表，无法表示带技能与装备的角色记录。
+
+[Core #41 的 d3b6531](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/commit/d3b653186a9f31483761d3d7ef68bc9f5c3a5172) 允许宿主登记只有角色查询的来源，不开放账号读取、引用或交换。受信宿主可显式声明嵌套记录的必填项、可选项、标量类型和列表上下限。结构约束计入授权范围。原有数字列表仍限制为 16 KiB，声明记录结构后上限为 512 KiB，签发服务回显额外允许的字节数受目标请求长度约束。
+
+DLC 在原神私聊账号能力下声明两个独立计算来源，每个来源都要得到相应的宿主策略和授权。发往 Core 的参数不带身份，角色和区服由 Core 核验后填入。模块继续调用原有的 `fetch_player`。受控服务的登记示例见 [Calculation.player_policy](../scripts/player_json_contract.py)，正式环境未配置该签发服务。
+
 ### 登录票据的会话版本与刷新后的字段变化
 
 原生 `get_stoken_by_login_ticket` 保留返回的会话版本，`_deal_ck` 再从私聊输入读取账号别名。旧的标量接口只接受第一版引用。[Core #41](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/pull/41) 的 `e2b6515` 和 Loader 允许实时票据交换返回带 `v2_` 前缀的会话引用。字段投影也保留版本。标量 Cookie 及静态引用格式不变。返回 v2 引用不自动授予以该引用单独换取 Cookie 的权限。发行方须事先登记包含别名的规范化输入摘要。

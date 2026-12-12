@@ -737,7 +737,7 @@ class BaseMysApi(DeviceExchangeMethods):
 
     async def _read_stored_role(self, account, game, url, params, header, stored, authorized):
         from player_http import read_account
-        from player_sources import OVERSEAS_ENROLLED_RECORDS, resolve_route
+        from player_sources import OVERSEAS_ENROLLED_RECORDS, resolve_route, role_parameters
         from port_errors import Unsupported
 
         is_os = self.check_os(account.uid, game)
@@ -748,7 +748,8 @@ class BaseMysApi(DeviceExchangeMethods):
             raise NotImplementedError("account request authorization unavailable")
         enrolled_record = route[0] in OVERSEAS_ENROLLED_RECORDS.get(module, {})
         region = self.get_server_id(account.uid, game)
-        if params.get("role_id") != account.uid or params.get("server") != region:
+        uid_key, region_key = role_parameters(route[0])
+        if params.get(uid_key) != account.uid or params.get(region_key) != region:
             return -51
         users = _owner_models().GsUser
         uid_field, region_field = ("uid", "region") if game == "gs" else ("sr_uid", "sr_region")
@@ -869,14 +870,17 @@ class BaseMysApi(DeviceExchangeMethods):
             return -51
         if stored is not None:
             from player_http import has_player_lease
-            from player_sources import APPLICATION_RECORDS, DOMESTIC_RECORDS, ROLE_JSON, resolve_route
+            from player_sources import (
+                APPLICATION_RECORDS, CALCULATOR_SOURCES, DOMESTIC_RECORDS, ROLE_JSON, resolve_route,
+            )
 
             module = ROLE_MODULES.get(game)
             route = resolve_route(module, url)
             json_read = route is not None and route[0] in ROLE_JSON
             application_read = route is not None and (module, route[0]) in APPLICATION_RECORDS
             domestic = route is not None and (module, route[0]) in DOMESTIC_RECORDS
-            if json_read or application_read or domestic:
+            calculator = route is not None and route[0] in CALCULATOR_SOURCES
+            if json_read or application_read or domestic or calculator:
                 if not has_player_lease() or stored.field != "cookie" or ds_mode != "auto":
                     raise NotImplementedError("verified role read required")
                 if json_read:

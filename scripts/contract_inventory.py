@@ -374,8 +374,13 @@ def probes_by_symbol():
         "player_json_contract": [
             "utils.api.mys.request.MysApi." + name for name in (
                 "get_character_detail", "get_character_list", "get_character", "get_calendar_data",
-                "get_achievement_info", "get_season_post_data",
+                "get_achievement_info", "get_season_post_data", "get_calculate_info",
+                "get_batch_compute_info",
             )
+        ],
+        "genshin_compute_contract": [
+            "utils.api.mys.request.MysApi.get_batch_compute_info",
+            "utils.api.mys.base_request.BaseMysApi.endpoint_request",
         ],
         "genshin_role_records_contract": [
             "utils.api.mys.base_request.BaseMysApi.simple_mys_req",
@@ -681,7 +686,8 @@ PROBE_LIMITS = {
     "upstream_account": "Original chat callback on synthetic inputs and isolated storage. External session issuance and signed game reads remain unavailable on the Loader.",
     "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
     "mys_models": "Compared pinned model definitions and public endpoint values and regions. A declaration does not authorize network access.",
-    "player_json": "Compared four role JSON routes and a dated GET with a synthetic overseas owner, including character normalization and provider refusal. Foreign users and revoked grants made no resource calls on Loader. No live issuer or domestic account.",
+    "player_json": "Overseas role JSON and dated GET plus mainland and overseas calculation reads. Compared nested records, ordered IDs and provider refusal. Foreign users and revoked grants made no resource calls on Loader. Synthetic data only.",
+    "genshin_compute": "Original inventory handler with independent card and calculation grants. Compared full batch fields, device, controlled refusal and unbound actor. Successful inventory rendering and live publisher access are unverified.",
     "mys_cn_note": "Mainland status with default and custom stored device profiles, original game handlers and public GET/JSON calls under bounded multi-path grants. The publisher and issuer are controlled. New device issuance and live sessions remain open.",
     "mys_request_types": "Checked identity of the public request-module imports against their canonical types and endpoints. A plugin used the mapped account classes and request alias in a controlled private game-record GET.",
     "hakush": "Compared all 25 TypedDict models and four public readers in each sealed profile against GsCore. Checked method, URL, user agent, dictionary and non-dictionary results, and malformed JSON. Host detail requests are limited to IDs in the pinned public catalog. Live provider availability and arbitrary private requests remain unverified.",
