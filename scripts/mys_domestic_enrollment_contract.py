@@ -23,7 +23,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fixture_role_ids import NOTE_PROFILE, PRIMARY_ROLE
+from fixture_role_ids import NOTE_PROFILE, OTHER_ROLE, PRIMARY_ROLE, SECOND_BINDING_ROLE
 from image_contract_fixture import pixel_signature, set_image_quality
 from mys_native_enrollment import read_frame, write_frame
 from mys_package_session_fixture import ACCOUNT
@@ -108,11 +108,31 @@ def session_response():
     }
 
 
-def role_response(game):
+def role_response(game, values, target=PRIMARY_ROLE):
+    roles = [target]
+    if "main_role" in values:
+        # Native intake stores the last card role as main. Its zero-based
+        # insertion leaves the second element in the model's uid_1 column.
+        roles = [values["first_role"], target, values["main_role"]]
     return {
         "retcode": 0,
-        "data": {"list": [{"game_id": GAMES[game][1], "game_role_id": PRIMARY_ROLE}]},
+        "data": {"list": [{"game_id": GAMES[game][1], "game_role_id": role} for role in roles]},
     }
+
+
+def check_role_index(paths, game, values, target=PRIMARY_ROLE):
+    prefix = GAMES[game][0]
+    column = "uid" if prefix == "gs" else "sr_uid"
+    region = "region" if prefix == "gs" else "sr_region"
+    found = []
+    for db, tables in databases(paths):
+        if "gsuid" in tables:
+            found.extend(db.execute(
+                f"SELECT i.main_uid, i.uid_1, u.{region} FROM gsuid AS i "
+                f"JOIN gsuser AS u ON u.{column}=i.main_uid WHERE i.game_name=?",
+                (prefix,),
+            ))
+    assert found == [(values["main_role"], target, values["main_region"])]
 
 
 def commands(game, kind, values):
@@ -296,7 +316,7 @@ async def native_handler(libraries, game, kind, values):
                 "cookie_token": values["cookie"],
             }
             observations.append(["role-card", "accepted"])
-            return role_response(game)
+            return role_response(game, values)
         return None
 
     original_trace = upstream.mys_session.handler_trace
@@ -363,6 +383,8 @@ async def native_handler(libraries, game, kind, values):
         )
     intake = result["cases"][0 if values.get("reopen") else -1]
     assert "error" not in intake and lifecycle["scheduler_stopped"]
+    if "main_role" in values:
+        check_role_index((Path.cwd() / "data").rglob("*"), game, values)
     if values.get("reopen"):
         web = []
         if values.get("web"):
@@ -596,6 +618,11 @@ class Domestic:
             "cookie": "yglc1_" + secrets.token_hex(32),
         }
         self.serialized = f"account_id={ACCOUNT};cookie_token={self.values['cookie']}"
+        if args.mapped_role:
+            self.values.update(
+                first_role=OTHER_ROLE, main_role=SECOND_BINDING_ROLE,
+                main_region=GAMES[args.profile][2],
+            )
         if args.v2:
             self.values["mid"] = secrets.token_hex(10)
             key = "issued_session" if args.kind == "ticket" else "session"
@@ -829,7 +856,7 @@ class Domestic:
                 }
                 return upstream.mys_session.account_response(path, self.args.profile)
             assert path == CARD and query == {"uid": ACCOUNT}
-            return role_response(self.args.profile)
+            return role_response(self.args.profile, self.values)
 
         return player_peer(
             policy, reply=response, material=material, configure_app=issuer.configure
@@ -852,7 +879,10 @@ class Domestic:
             session,
             ACCOUNT,
             secrets.token_bytes(32),
-            role=PRIMARY_ROLE,
+            # Session requests contain no role query. Their grant follows
+            # the stored session holder, while a role GET names its target.
+            role=(self.values.get("main_role", PRIMARY_ROLE)
+                  if self.args.profile == "starrail" else PRIMARY_ROLE),
             region=GAMES[self.args.profile][2],
         )
         peer.codes[code][1]["exchange_inputs"] = {
@@ -926,7 +956,7 @@ class Domestic:
                 (
                     who,
                     adapter,
-                    PRIMARY_ROLE,
+                    self.values.get("main_role", PRIMARY_ROLE),
                     ACCOUNT,
                     None if pending and self.args.stored_profile == "missing" else self.current_fp,
                     device_id,
@@ -936,6 +966,8 @@ class Domestic:
                 ),
             ).fetchall()
         assert rows == [(1,) * 9]
+        if self.args.mapped_role:
+            check_role_index([db], self.args.profile, self.values)
 
     async def check_restart(self, command, enable, login, binding, digest):
         snapshots = []
@@ -1201,6 +1233,7 @@ class Domestic:
             "kind": self.args.kind,
             "mode": self.args.mode,
             "stored_profile": self.args.stored_profile,
+            "mapped_role": self.args.mapped_role,
             "status_after_restart": note_hash,
             "session_methods": web,
             "owner_refresh": refresh,
@@ -1267,6 +1300,8 @@ def main():
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--web", action="store_true")
     parser.add_argument("--v2", action="store_true", help="Use an alias-bound v2 session.")
+    parser.add_argument("--mapped-role", action="store_true",
+                        help="Compare the role and session read paths for a secondary binding.")
     parser.add_argument("--stored-profile", choices=("existing", "missing"),
                         help="Set owner profile before refresh, with a stored or absent fingerprint.")
     parser.add_argument("--change-profile", action="store_true",

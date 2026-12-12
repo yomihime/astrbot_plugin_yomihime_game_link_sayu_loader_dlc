@@ -592,6 +592,9 @@ def probes_by_symbol():
             "utils.api.mys.account_request.AccountMysApi.get_stoken_by_login_ticket",
         ],
         "mys_multi_exchange_contract": [
+            "utils.database.models.GsUID.get_main_uid",
+            "utils.api.mys.base_request.BaseMysApi.endpoint_request",
+            "utils.api.mys.account_request.AccountMysApi.get_stoken_by_login_ticket",
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_stoken",
             "utils.api.mys.account_request.AccountMysApi.get_all_token_by_stoken_os",
             "utils.cookie_manager.add_ck.get_ck_by_stoken",
@@ -650,6 +653,7 @@ PROBE_LIMITS = {
     "mys_multi_exchange": (
         "Confirmed overseas sets with versioned cookie, login and session references. "
         "The v2 input probe binds the submitted account alias to the exchange. "
+        "The mapped-role probe checks a secondary role and an independently authorized target. "
         "The refresh probe compares a refusal and replacement of all three stored fields after reopening. "
         "Compared cookie field order, role cards, owner isolation and queries after both processes reopened. "
         "After a lost receipt the Loader fences resubmission. Native may submit again. "

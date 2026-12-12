@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mys_domestic_enrollment_contract import counts, run_native, sha
+from mys_domestic_enrollment_contract import check_role_index, counts, role_response, run_native, sha
 from image_contract_fixture import pixel_signature, set_image_quality
 from mys_native_enrollment import (
     enrolled_rows,
@@ -128,14 +128,14 @@ def cookie_fields(header):
 
 
 def check_row(row, actor, adapter, values, kind):
-    assert row[:4] == (actor, adapter, UID, ACCOUNT)
+    assert row[:4] == (actor, adapter, values.get("main_role", UID), ACCOUNT)
     assert row[4] == serialized(stored(values, kind))
     assert row[5] == full_session(values)
     return list(cookie_fields(row[4]))
 
 
 @contextmanager
-def earlier_expired_session(files, cookie, game):
+def earlier_expired_session(files, cookie, game, main_role=UID):
     """Present an expired first row and a valid default for one reopened read."""
     role_field = {"genshin": "uid", "starrail": "sr_uid"}[game]
     owner_header = game == "starrail"
@@ -147,7 +147,7 @@ def earlier_expired_session(files, cookie, game):
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='gsuser'").fetchone():
                 matches = db.execute(
                     f"SELECT id, status FROM gsuser WHERE {role_field}=? AND mys_id=? AND cookie=?",
-                    (UID, ACCOUNT, cookie),
+                    (main_role, ACCOUNT, cookie),
                 ).fetchall()
                 eligible.extend((path, *row) for row in matches)
     ((path, row_id, status),) = eligible
@@ -267,6 +267,8 @@ async def native_handler(libraries, game, kind, values):
                 (label, "A", prefix + "当前状态")
                 for label in ("refused_note", "next_note")
             )
+        if values.get("mapped_refresh"):
+            messages.append(("mapped_refresh", "A", "core刷新CK"))
     active_label = None
     preference_history = []
 
@@ -352,6 +354,7 @@ async def native_handler(libraries, game, kind, values):
                     payload = (
                         REFUSED_NOTE
                         if cat == "note" and active_label == "refused_note"
+                        else role_response(game, values, UID) if cat == "card"
                         else account_response(u.path, game)
                     )
                 calls.append(cat)
@@ -365,7 +368,10 @@ async def native_handler(libraries, game, kind, values):
                     active_label = messages[args[2]][0]
                     setup = nullcontext()
                     if values.get("expired_first") and values.get("reopen") and active_label == "status":
-                        setup = earlier_expired_session((Path.cwd() / "data").rglob("*"), serialized(cookies), game)
+                        setup = earlier_expired_session(
+                            (Path.cwd() / "data").rglob("*"), serialized(cookies),
+                            game, values.get("main_role", UID),
+                        )
                     with setup:
                         parts = await original_send(*args, **kw)
                     observe_send.diagnostics = original_send.diagnostics
@@ -373,7 +379,7 @@ async def native_handler(libraries, game, kind, values):
                     if (
                         values.get("reopen")
                         and values.get("check_preferences")
-                        and active_label not in ("refused_note", "next_note")
+                        and active_label not in ("refused_note", "next_note", "mapped_refresh")
                     ):
                         preference_history.append(
                             preference_values((Path.cwd() / "data").rglob("*"), game)
@@ -385,7 +391,7 @@ async def native_handler(libraries, game, kind, values):
 
     work = Path.cwd()
     with ExitStack() as stack:
-        if values.get("refresh"):
+        if values.get("refresh") or (values.get("reopen") and values.get("mapped_refresh")):
             original_trace = upstream.mys_session.handler_trace
             stack.enter_context(patch.object(
                 upstream.mys_session, "handler_trace",
@@ -415,6 +421,8 @@ async def native_handler(libraries, game, kind, values):
             {"phase": "initialize", "finished": [], "logged_errors": []},
             True,
         )
+    if "main_role" in values:
+        check_role_index((work / "data").rglob("*"), game, values, UID)
     if values.get("refresh"):
         case, = result["cases"]
         assert any(h.endswith(".send_refresh_ck_msg") for h in case["executed_handlers"])
@@ -432,6 +440,14 @@ async def native_handler(libraries, game, kind, values):
         note, *preferences = result["cases"]
         expected_calls = 1
         note_sequence = {}
+        refresh = {}
+        if values.get("mapped_refresh"):
+            summary = preferences.pop()
+            assert summary["case"] == "mapped_refresh"
+            assert any(h.endswith(".send_refresh_ck_msg") for h in summary["executed_handlers"])
+            text = "".join(p["text"] for p in summary["parts"])
+            assert "成功刷新CK0个！跳过1个!" in text
+            refresh["mapped_refresh"] = sha(text)
         if values.get("check_stored_rejection"):
             expected_calls += 2
             preferences, sequence = preferences[:-2], preferences[-2:]
@@ -480,6 +496,7 @@ async def native_handler(libraries, game, kind, values):
         return {
             "calls": calls,
             "rows": 1,
+            **refresh,
             "note_text_sha256": sha(text),
             **({"preferences": observed} if steps else {}),
             **({"note_sequence": note_sequence} if note_sequence else {}),
@@ -558,6 +575,9 @@ class Multiple:
         self.refreshing = False
         self.refuse_refresh = False
         self.refuse_note = False
+        self.grant_role = values.get("main_role", UID)
+        self.grant_region = values.get("main_region", self.region)
+        self.change_mapping = False
         self.initial_digest = sha(secrets.token_hex(20))
 
     async def observe_result(self, services, context, result):
@@ -597,13 +617,16 @@ class Multiple:
             rotated = stored({**self.values, **self.values["renewal"]}, self.args.kind)
             if tuple(rotated) != tuple(self.fields):
                 profiles = (tuple(rotated),)
+        regions = (self.region,)
+        if "main_region" in self.values:
+            regions += (self.values["main_region"],)
         return PlayerReadPolicy(
             owner,
             "sayu_player_os",
             "bbs-api-os.hoyolab.com",
             self.note,
             "account",
-            PlayerRoleQuery("role_id", "server", (self.region,)),
+            PlayerRoleQuery("role_id", "server", regions),
             PlayerDelivery(
                 CARD,
                 cookie_names=tuple(self.fields),
@@ -685,6 +708,17 @@ class Multiple:
             )
             if path == self.note and self.refuse_note:
                 return REFUSED_NOTE
+            if path == self.note and self.change_mapping:
+                with closing(sqlite3.connect(self.owner_database("alice")[0])) as db:
+                    count = db.execute(
+                        "UPDATE gsuid SET uid_1=NULL WHERE main_uid=? AND uid_1=?",
+                        (self.values["main_role"], UID),
+                    ).rowcount
+                    assert count == 1
+                    db.commit()
+                self.change_mapping = False
+            if path == CARD:
+                return role_response(self.args.profile, self.values, UID)
             return account_response(path, self.args.profile)
 
         return player_peer(
@@ -704,7 +738,7 @@ class Multiple:
 
             peer.device_for_account = registered_fixture_device
         token = peer.confirm(
-            sid, ACCOUNT, secrets.token_bytes(20), role=UID, region=self.region
+            sid, ACCOUNT, secrets.token_bytes(20), role=self.grant_role, region=self.grant_region
         )
         claims = peer.codes[token][1]
         claims.update(
@@ -895,6 +929,24 @@ class Multiple:
         await enable(False)
         await enable(True)
         assert self.rows("alice") == [original["cookie_fields"]]
+        if "main_role" in self.values:
+            db = self.owner_database("alice")[0]
+            check_role_index([db], game, self.values, UID)
+            self.initial_digest = sha(serialized(self.fields))
+            before = len(self.peer.receipts)
+            # Start with the main-role grant. Isolate wrong-role and
+            # wrong-region failures before granting the requested pair.
+            for target, region in (
+                (self.grant_role, self.region), (UID, self.grant_region), (UID, self.region),
+            ):
+                denied_role = await command(prefix + "当前状态")
+                assert denied_role.status.value == "error"
+                assert len(self.peer.receipts) == before
+                assert (await command("fixture-revoke")).status.value == "success"
+                self.grant_role, self.grant_region = target, region
+                await login()
+            await command(prefix + "当前状态", "bob")
+            assert len(self.peer.receipts) == before and not self.rows("bob")
         renewal = None
         current_keys = original["cookie_fields"]
         if self.values.get("renewal"):
@@ -903,7 +955,8 @@ class Multiple:
         setup = nullcontext()
         if self.values.get("expired_first"):
             setup = earlier_expired_session(
-                [self.owner_database("alice")[0]], serialized(stored(self.values, kind)), game
+                [self.owner_database("alice")[0]], serialized(stored(self.values, kind)),
+                game, self.values.get("main_role", UID),
             )
         before_note = len(calls())
         with setup:
@@ -961,6 +1014,28 @@ class Multiple:
                     equivalent=reply.status.value == "success"
                     and sha(body) == original["reopened"]["note_sequence"][label],
                 )
+        if "main_role" in self.values:
+            if self.values.get("mapped_refresh"):
+                # Native refresh selects by the exact bound role. It does
+                # not resolve the alias used by the record query API.
+                before = len(self.peer.receipts), len(self.accepted)
+                summary = await command("core刷新CK")
+                assert summary.status.value == "success"
+                text = "\n".join(document_lines(summary.document, require_text=True))
+                assert sha(text) == original["reopened"]["mapped_refresh"]
+                assert before == (len(self.peer.receipts), len(self.accepted))
+                assert self.rows("alice") == [current_keys]
+                check_role_index([db], game, self.values, UID)
+            # Remove the mapping while the resource response is pending.
+            self.change_mapping = True
+            before = len(calls())
+            pending = await command(prefix + "当前状态")
+            assert not self.change_mapping and calls()[before:] == [self.note]
+            assert pending.status.value == "error"
+            await enable(False)
+            await enable(True)
+            await command(prefix + "当前状态")
+            assert len(calls()) == before + 1
         self.issuer.unconfirmed = True
         before = len(calls())
         unknown = await command(
@@ -997,6 +1072,10 @@ class Multiple:
             changed_alias_blocked_before_cookie=bool(self.values.get("input_alias")),
             ticket_exchanges=sum(k == "session" for k, _ in self.accepted),
             cookie_layout_changed=current_keys != original["cookie_fields"],
+            **(dict(mapped_role=True, blocked_role_grants=3, stale_role_withheld=True)
+               if "main_role" in self.values else {}),
+            **(dict(mapped_refresh_skipped_without_exchange=True)
+               if self.values.get("mapped_refresh") else {}),
             **({"owner_renewal": renewal} if renewal else {}),
             role_card_delivered=True,
             reopened_owner_rows=1,
@@ -1065,7 +1144,10 @@ def main():
     )
     parser.add_argument("--native-only", action="store_true")
     parser.add_argument("--v2", action="store_true", help="Use an alias-bound v2 session.")
-    parser.add_argument("--refresh", action="store_true", help="Rotate a stored v2 session after a refusal.")
+    parser.add_argument("--mapped-role", action="store_true",
+                        help="Bind a secondary role and store a main role in another region.")
+    parser.add_argument("--refresh", action="store_true",
+                        help="Compare refresh after reopen, including exact-role lookup on mapped roles.")
     parser.add_argument("--check-intake-image", action="store_true",
                         help="compare the native enrollment card pixels with the private SDK image at JPEG quality 37")
     parser.add_argument("--expired-first", action="store_true",
@@ -1101,11 +1183,18 @@ def main():
     if args.check_preferences and args.expect_legacy:
         parser.error("preference comparison requires a successful enrollment")
     values = fixtures(args.kind)
+    if args.mapped_role:
+        values.update(
+            first_role="8" + UID[1:], main_role="7" + UID[1:],
+            main_region="os_euro" if args.profile == "genshin" else "prod_official_euro",
+        )
     if args.v2:
         key = "initial" if args.kind == "ticket" else "session"
         values[key] = "v2_" + values[key]
         values["input_alias"] = values["alias"]
-    if args.refresh:
+    if args.refresh and args.mapped_role:
+        values["mapped_refresh"] = True
+    elif args.refresh:
         if not args.v2 or args.expect_legacy or args.without_device_profile:
             parser.error("refresh requires an authorized v2 session")
         values["next"] = "v2_" + values["next"]

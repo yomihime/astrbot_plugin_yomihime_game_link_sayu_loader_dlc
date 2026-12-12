@@ -96,6 +96,23 @@ async def replacement_row(user, session, uid, game, first_id, cookie, row_id=Non
     return selected
 
 
+async def mapped_role_row(user, target, game, stored):
+    """Keep the index and credential in separately authorized owner reads."""
+    from plugin_account_models import GsUID, GsUser
+
+    owner = _private_owner(user)
+    if user is not GsUser or await GsUID.get_main_uid(target, game) != stored.main_uid:
+        return None
+    row = await stored.select_row(user, stored.main_uid, game)
+    if row is None or (row.user_id, row.bot_id) != (owner.actor, owner.adapter):
+        return None
+    # The table-specific grants cannot share a transaction. Check the role
+    # on both sides of selection, before and after the authorized HTTP call.
+    if await GsUID.get_main_uid(target, game) != stored.main_uid:
+        return None
+    return row
+
+
 @with_session
 async def _cached_cookie(cache, session, user, uid, game_name, first):
     return await _select_cookie(session, user, uid, game_name, first, cache)

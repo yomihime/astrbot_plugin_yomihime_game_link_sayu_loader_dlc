@@ -229,14 +229,22 @@ class _StoredSession:
     field: str
     mode: str
     selection: _RandomSelection | None = None
+    main_uid: str | None = None
 
     async def current_row(self, users, account, game):
+        if self.main_uid is not None:
+            from plugin_account_cookie import mapped_role_row
+
+            return await mapped_role_row(users, account.uid, game, self)
+        return await self.select_row(users, account.uid, game)
+
+    async def select_row(self, users, uid, game):
         if self.selection is None:
-            return await users.select_data_by_uid(account.uid, game)
+            return await users.select_data_by_uid(uid, game)
         from plugin_account_cookie import replacement_row
 
         return await replacement_row(
-            users, account.uid, game, self.selection.first_id, self.selection.cookie,
+            users, uid, game, self.selection.first_id, self.selection.cookie,
             self.selection.row_id, return_first=self.row_id == self.selection.first_id,
         )
 
@@ -403,15 +411,24 @@ class BaseMysApi(DeviceExchangeMethods):
             if models is None:
                 return -51
             canonical = await self.get_uid(uid, game)
+            _require_role(canonical)
+            main_uid = None
+            if canonical != uid:
+                from player_http import has_player_lease
+                from player_sources import digits
+
+                # GsUID chooses the credential, never the target of the grant.
+                # Only the host's signed role channel may carry a mapped read.
+                if (
+                    game not in ROLE_MODULES or not digits(uid) or not digits(canonical)
+                    or cookie_type != "cookie" or ds_mode != "auto" or not has_player_lease()
+                    or self.check_os(canonical, game) != self.check_os(uid, game)
+                ):
+                    raise NotImplementedError("mapped role requires a verified same-territory read")
+                main_uid = canonical
             row = await models.GsUser.select_data_by_uid(canonical, game)
             if row is None:
                 return -51
-            if canonical != uid:
-                # Looking up an alias can return the owner's credential, but
-                # sending it for a different role requires a verified target.
-                raise NotImplementedError(
-                    "external record target needs its own authorization"
-                )
             selection = None
             effective_mode = cookie_mode
             if cookie_mode == "RANDOM" and row.status:
@@ -422,7 +439,7 @@ class BaseMysApi(DeviceExchangeMethods):
                 selected = cookie if cookie is not None else await self.get_ck(uid, "RANDOM", game)
                 if type(selected) is not str or not selected:
                     return -51
-                eligible = await replacement_row(models.GsUser, uid, game, row.id, selected)
+                eligible = await replacement_row(models.GsUser, canonical, game, row.id, selected)
                 if eligible is None:
                     return -51
                 selection = _RandomSelection(row.id, eligible.id, selected)
@@ -442,7 +459,7 @@ class BaseMysApi(DeviceExchangeMethods):
                 fp=row.fp,
                 device_info=row.device_info,
             )
-            stored = _StoredSession(row.id, cookie_type, effective_mode, selection)
+            stored = _StoredSession(row.id, cookie_type, effective_mode, selection, main_uid)
         credential = account.stoken if cookie_type == "stoken" else account.cookie
         if not credential or (cookie is not None and cookie != credential):
             return -51
@@ -718,11 +735,14 @@ class BaseMysApi(DeviceExchangeMethods):
             return -51
         users = _owner_models().GsUser
         uid_field, region_field = ("uid", "region") if game == "gs" else ("sr_uid", "sr_region")
+        credential_uid = stored.main_uid or account.uid
+        credential_region = self.get_server_id(credential_uid, game)
 
         def matches(row):
             return (
                 row is not None and row.id == stored.row_id and row.cookie == account.cookie
-                and getattr(row, uid_field) == account.uid and getattr(row, region_field) == region
+                and getattr(row, uid_field) == credential_uid
+                and getattr(row, region_field) == credential_region
                 and (stored.mode != "RANDOM" or not row.status)
             )
 
@@ -788,6 +808,8 @@ class BaseMysApi(DeviceExchangeMethods):
         raw = await read_account(url, params, row.mys_id, account.cookie, **context)
         after = await stored.current_row(users, account, game)
         if not authorized() or not matches(after) or after.mys_id != row.mys_id:
+            if stored.main_uid is not None:
+                raise Unsupported("role mapping or account changed during read")
             return -51
         if (enrolled_record or application_sha256 is not None) and (
             after.device_info != row.device_info or after.device_id != row.device_id or after.fp != row.fp

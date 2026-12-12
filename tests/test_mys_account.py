@@ -443,6 +443,25 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["data"], {"ok": True})
             self.assertEqual(request.await_args, expected)
 
+    async def test_mapped_role_requires_a_private_signed_cookie_read_in_its_territory(self):
+        models = SimpleNamespace(GsUser=SimpleNamespace(select_data_by_uid=AsyncMock()))
+        with (
+            patch.object(mys, "_owner_models", return_value=models),
+            patch.object(self.api, "get_uid", AsyncMock(return_value=self.uid)),
+            patch("player_http.has_player_lease") as permitted,
+        ):
+            for active, target, options in (
+                (False, "200000001", {}),
+                (True, "600000001", {}),
+                (True, "200000001", {"cookie_type": "stoken"}),
+                (True, "200000001", {"ds_mode": "none"}),
+                (True, "2invalid", {}),
+            ):
+                permitted.return_value = active
+                with self.assertRaises(NotImplementedError):
+                    await self.api.endpoint_request(self.endpoint, target, **options)
+            models.GsUser.select_data_by_uid.assert_not_awaited()
+
     async def test_enrolled_record_device_before_and_after_authorized_read(self):
         from port_errors import Unsupported
 
