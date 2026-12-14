@@ -5,12 +5,15 @@ No command payload can install this transport or supply the next event.
 """
 
 import asyncio
+import json
+import re
+import sys
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from plugin_messages import Event, Message
-from target_transport import BoundTarget, UnsupportedMessage
+from target_transport import BoundTarget, UnsupportedMessage, confirm_followup
 
 
 @dataclass
@@ -30,6 +33,7 @@ class Waiters:
 
 
 _active = ContextVar("sayu_conversation", default=None)
+_prompts = ContextVar("sayu_command_prompts", default=None)
 
 
 class _Registry:
@@ -37,7 +41,7 @@ class _Registry:
         self.name = name
 
     def __get__(self, instance, cls):
-        active = _active.get()
+        active = _active.get() or _prompts.get()
         if active is None:
             # No ambient registry shared between unrelated platform commands.
             return {}
@@ -118,25 +122,7 @@ class Conversation:
         """Route a decoded event from the owner of this adapter conversation."""
         if self.closed or self.task is None or self.task.cancelling():
             raise UnsupportedMessage("conversation is closed")
-        if not reply.msg_id or reply.msg_id in self.seen or len(self.seen) > 64:
-            raise UnsupportedMessage("invalid conversation message id")
-        who = reply.user_id if reply.user_type == "direct" else reply.group_id
-        key = f"{reply.bot_id}%%%{who}%%%{reply.user_id}"
-        single = self.waiters.instances.get(key)
-        if single and single.receive_tag:
-            single.validate_reply(reply)
-            self.seen.add(reply.msg_id)
-            single.resp.append(reply)
-            single.set_event()
-            return
-        multi = self.waiters.mutiply_instances.get(self.waiters.mutiply_map.get(who))
-        if multi and multi.mutiply_tag:
-            multi.validate_reply(reply)
-            self.seen.add(reply.msg_id)
-            multi.mutiply_resp.append(reply)
-            multi.set_mutiply_event()
-            return
-        raise UnsupportedMessage("no matching conversation waiter")
+        _deliver(self.waiters, self.seen, reply)
 
     async def send(self, event, message):
         self.check()
@@ -155,6 +141,134 @@ class Conversation:
         self.check()
         self.sent += 1
         return delivered
+
+
+def _deliver(waiters, seen, reply):
+    if not reply.msg_id or reply.msg_id in seen or len(seen) > 64:
+        raise UnsupportedMessage("invalid conversation message id")
+    who = reply.user_id if reply.user_type == "direct" else reply.group_id
+    key = f"{reply.bot_id}%%%{who}%%%{reply.user_id}"
+    single = waiters.instances.get(key)
+    if single and single.receive_tag:
+        single.validate_reply(reply)
+        seen.add(reply.msg_id)
+        single.resp.append(reply)
+        single.set_event()
+        return
+    multi = waiters.mutiply_instances.get(waiters.mutiply_map.get(who))
+    if multi and multi.mutiply_tag:
+        multi.validate_reply(reply)
+        seen.add(reply.msg_id)
+        multi.mutiply_resp.append(reply)
+        multi.set_mutiply_event()
+        return
+    raise UnsupportedMessage("no matching conversation waiter")
+
+
+class CommandDialogue:
+    """One worker command owns the pipe until its final result is returned."""
+
+    def __init__(self, nonce, write, event, io_lock):
+        if (
+            type(nonce) is not str or not re.fullmatch("[0-9a-f]{32}", nonce)
+            or not callable(write) or not event.get("bot_self_id")
+            or not event.get("message_id") or event.get("conversation_kind") != "direct"
+            or event.get("group_id") or not event.get("actor_id") or not event.get("adapter_id")
+        ):
+            raise UnsupportedMessage("invalid dialogue authority")
+        self.nonce, self.write, self.io_lock = nonce, write, io_lock
+        self.event = event.copy()
+        self.waiters = Waiters()
+        self.seen = {event["message_id"]}
+        self.sequence = self.sent = 0
+        self.task = None
+
+    @contextmanager
+    def open(self):
+        if self.task is not None or _prompts.get() is not None or _active.get() is not None:
+            raise UnsupportedMessage("overlapping dialogues")
+        self.task = asyncio.current_task()
+        token = _prompts.set(self)
+        try:
+            yield self
+        finally:
+            self.task = None
+            self.waiters.clear()
+            _prompts.reset(token)
+
+    def check(self):
+        if (self.task is None or self.task is not asyncio.current_task()
+                or self.task.cancelling() or _prompts.get() is not self):
+            raise UnsupportedMessage("expired dialogue")
+
+    def accept_event(self, reply):
+        self.check()
+        _deliver(self.waiters, self.seen, reply)
+
+    async def ask(self, bot, timeout):
+        from sayu_compat import command_event, dispatch_event
+
+        self.check()
+        bot.validate_reply(bot.ev)
+        if (
+            bot.ev.msg_id not in self.seen
+            or bot.ev.user_type != "direct" or bot.ev.group_id
+            or bot.ev.bot_id != self.event["adapter_id"]
+            or bot.ev.bot_self_id != self.event["bot_self_id"]
+            or bot.ev.user_id != self.event["actor_id"]
+            or type(timeout) not in (int, float) or not 0 <= timeout <= 300
+            or any(part.keys() != {"text"} for part in bot.messages)
+        ):
+            raise UnsupportedMessage("expected an owner text prompt")
+        prompt = "\n".join(part["text"] for part in bot.messages)
+        if len(prompt) > 2048:
+            raise UnsupportedMessage("oversized owner prompt")
+        async with self.io_lock:
+            self.check()
+            self.sequence += 1
+            bot.messages.clear()
+            self.write({"ask": prompt, "timeout": timeout, "invocation": self.nonce, "seq": self.sequence})
+            reading = asyncio.create_task(asyncio.to_thread(sys.stdin.buffer.readline, 262144))
+            try:
+                raw = await asyncio.shield(reading)
+            except asyncio.CancelledError:
+                await asyncio.shield(reading)
+                raise
+            self.check()
+        try:
+            answer = json.loads(raw)
+        except ValueError:
+            raise UnsupportedMessage("malformed dialogue result") from None
+        if (
+            not raw.endswith(b"\n") or type(answer) is not dict
+            or answer.get("invocation") != self.nonce
+            or type(answer.get("seq")) is not int or answer["seq"] != self.sequence
+        ):
+            raise UnsupportedMessage("unconfirmed dialogue result")
+        if answer.keys() == {"invocation", "seq", "timeout"} and answer["timeout"] is True:
+            self.sent += 1
+            return False
+        if (
+            answer.keys() != {"invocation", "seq", "message_id", "text"}
+            or type(answer["message_id"]) is not str
+            or not re.fullmatch("[0-9a-f]{24}", answer["message_id"])
+            or type(answer["text"]) is not str or not answer["text"].strip()
+            or len(answer["text"]) > 16384
+        ):
+            raise UnsupportedMessage("invalid dialogue message")
+        event = command_event(answer["text"], **{**self.event, "message_id": answer["message_id"]})
+        await dispatch_event(event, mapped=False, reply_to=self)
+        if bot.receive_tag:
+            confirm_followup(event)
+        self.sent += 1
+        return True
+
+
+def current_prompts():
+    active = _prompts.get()
+    if active is not None:
+        active.check()
+    return active
 
 
 def current_conversation():

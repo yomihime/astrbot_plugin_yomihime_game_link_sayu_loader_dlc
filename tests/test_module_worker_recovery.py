@@ -42,6 +42,12 @@ for line in sys.stdin:
     request=json.loads(line)
     label=request['text']
     record(label)
+    if label.startswith('prompt-'):
+        nonce=request.get('dialogue_invocation','')
+        send(dict(ask="choose",timeout=2,seq=1,invocation=nonce))
+        response=json.loads(sys.stdin.readline())
+        send(dict(answer=response.get("text"),pid=os.getpid()))
+        continue
     if label.startswith('anonymous-'):
         nonce=request.get('anonymous_invocation','')
         for i in (1,2) if label in ('anonymous-twice','anonymous-repeat') else (1,):
@@ -416,6 +422,56 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue((await self.module.exchange(req, owner_context=ctx))["owner"])
         self.assertEqual(self.records("denied"), [])
+
+    async def test_cancelled_question_never_replays_or_reuses_the_pending_pipe(self):
+        entered = asyncio.Event()
+
+        async def ask(prompt, *, timeout):
+            self.assertEqual((prompt, timeout), ("choose", 2))
+            entered.set()
+            await asyncio.Event().wait()
+
+        view = SimpleNamespace(
+            origin="command", parent_id=None, capability_id="direct",
+            adapter_id="adapter", actor_id="actor", conversation_kind="direct",
+            conversation_id="dm", bot_self_id="receiver", invocation_id="first",
+        )
+
+        async def bind(context):
+            self.assertIs(context, view)
+            return SimpleNamespace(invocation=view, message=SimpleNamespace(ask=ask))
+
+        self.module.services = SimpleNamespace(scopes=SimpleNamespace(bind=bind))
+        request = {
+            "text": "prompt-pending", "event": self.module.event(view, True),
+            "capability_id": "direct", "private_image": True,
+        }
+        original = self.module.process
+        pending = asyncio.create_task(self.module.exchange(request, owner_context=view))
+        await asyncio.wait_for(entered.wait(), 5)
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        self.assertIsNotNone(original.returncode)
+        self.assertNotEqual((await self.request("fresh"))["pid"], original.pid)
+        self.assertEqual(len(self.records("prompt-pending")), 1)
+
+    async def test_unbound_questions_and_ambiguous_prompt_frames_fail_closed(self):
+        with self.assertRaises(ValueError):
+            await self.module.exchange({"text": "prompt-forged", "dialogue_invocation": "f" * 32})
+        self.assertEqual(len(self.records("prompt-forged")), 1)
+        port = self.adapter.OwnerDialogue(SimpleNamespace())
+        valid = {"ask": "question", "timeout": 1, "seq": 1, "invocation": port.nonce}
+        for change in (
+            {"target": "other"}, {"seq": True}, {"seq": 2}, {"invocation": "wrong"},
+            {"timeout": float("nan")}, {"ask": "ygls1_" + "a" * 64},
+        ):
+            with self.assertRaises(ValueError):
+                await port.reply({**valid, **change})
+        with self.assertRaises(self.adapter.ygl.ServiceUnavailable):
+            await port.reply(valid)
+        with self.assertRaises(ValueError):
+            await port.reply(valid)
 
     async def test_owner_image_descriptor_omits_raw_account_arguments(self):
         sdk = self.adapter.ygl

@@ -71,7 +71,7 @@ def player_scope(module, nonce, write, actor, adapter):
     lease = Lease(module, nonce, write, actor, adapter)
     token = _current.set(lease)
     try:
-        yield
+        yield lease.io_lock
     finally:
         lease.task = None
         _current.reset(token)

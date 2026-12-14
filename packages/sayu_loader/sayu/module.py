@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import tempfile
 import zipfile
@@ -26,6 +27,48 @@ MAX_REPLY = 6 * 1024 * 1024
 PREPARE_LEAD = 3.0
 SLOW_EXCHANGE = 1.0
 RECYCLE_CHECK_INTERVAL = 1.0
+
+
+class OwnerDialogue:
+    """Correlate worker prompts with one bound owner command, never a supplied target."""
+
+    def __init__(self, scope):
+        self.scope = scope
+        self.nonce = os.urandom(16).hex()
+        self.sequence = 0
+
+    async def reply(self, frame):
+        if (
+            frame.keys() != {"ask", "invocation", "seq", "timeout"}
+            or frame["invocation"] != self.nonce
+            or type(frame["seq"]) is not int
+            or frame["seq"] != self.sequence + 1
+            or type(frame["timeout"]) not in (int, float)
+            or not 0 <= frame["timeout"] <= 300
+            or type(frame["ask"]) is not str
+            or len(frame["ask"]) > 2048
+            or re.search(r"ygl[scl]1_[0-9a-f]{64}", frame["ask"])
+        ):
+            raise ValueError("invalid owner prompt")
+        self.sequence += 1
+        ask = getattr(getattr(self.scope, "message", None), "ask", None)
+        if not callable(ask):
+            raise ygl.ServiceUnavailable()
+        answer = await ask(frame["ask"], timeout=frame["timeout"])
+        receipt = {"invocation": self.nonce, "seq": self.sequence}
+        if answer is None:
+            return {**receipt, "timeout": True}
+        if (
+            type(answer.text) is not str or not answer.text.strip()
+            or len(answer.text) > 16384
+            or re.search(r"ygl[scl]1_[0-9a-f]{64}", answer.text)
+            or type(answer.event_ref) is not str or not answer.event_ref
+        ):
+            raise ygl.AccessDenied()
+        message_id = hmac.new(
+            self.nonce.encode(), answer.event_ref.encode(), "sha256"
+        ).hexdigest()[:24]
+        return {**receipt, "text": answer.text, "message_id": message_id}
 
 
 class Factory:
@@ -353,9 +396,10 @@ class Module:
                 # This bit is minted only after binding the live SDK invocation.
                 request = {
                     k: v for k, v in request.items()
-                    if k not in ("owner_action", "anonymous_invocation", "player_invocation")
+                    if k not in ("owner_action", "anonymous_invocation", "player_invocation", "dialogue_invocation")
                 }
                 scope = None
+                dialogue = None
                 if owner_context is not None:
                     # Recheck Core's live owner proof after waiting for the worker.
                     scope = await self.services.scopes.bind(owner_context)
@@ -370,6 +414,17 @@ class Module:
                     ):
                         raise ygl.AccessDenied()
                     request = {**request, "owner_action": True}
+                    event = request["event"]
+                    if (
+                        event.get("bot_self_id") and event["message_id"]
+                        and event["conversation_kind"] == "direct"
+                        and owner_context.actor_id and owner_context.adapter_id
+                        and owner_context.conversation_id
+                        and getattr(owner_context, "grant_id", None) is None
+                        and request["capability_id"] != FORM_CAPABILITY
+                    ):
+                        dialogue = OwnerDialogue(scope)
+                        request["dialogue_invocation"] = dialogue.nonce
                 player = None
                 context = owner_context if owner_context is not None else invocation_context
                 route = PLAYER_BINDINGS.get((self.key, request.get("capability_id")))
@@ -411,7 +466,7 @@ class Module:
                     raise ygl.ServiceUnavailable()
                 deadline = (
                     getattr(context, "deadline", None)
-                    if reads is not None or player is not None else None
+                    if reads is not None or player is not None or dialogue is not None else None
                 )
                 if deadline is not None and deadline <= asyncio.get_running_loop().time():
                     raise TimeoutError
@@ -423,7 +478,11 @@ class Module:
                         await process.stdin.drain()
                         while True:
                             reply = await read_frame(process)
-                            if reply.keys() & {"player_get", "player_form", "role_session", "owner_form", "player_reference"}:
+                            if "ask" in reply:
+                                if dialogue is None:
+                                    raise ValueError("prompt outside owner invocation")
+                                answer = await dialogue.reply(reply)
+                            elif reply.keys() & {"player_get", "player_form", "role_session", "owner_form", "player_reference"}:
                                 if player is None:
                                     raise ValueError("player read outside authorized account invocation")
                                 answer = await player.reply(reply)

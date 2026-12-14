@@ -11,6 +11,32 @@ from target_transport import BoundTarget
 
 
 class TargetTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_only_confirmed_followup_can_change_the_owner_message_id(self):
+        from copy import deepcopy
+        from target_transport import confirm_followup, current_reply, private_command_reply, require_private_reply
+
+        identity = dict(actor_id="owner", adapter_id="adapter", bot_self_id="bot",
+                        conversation_kind="direct", message_id="initial")
+        reply = Event(user_type="direct", user_id="owner", bot_id="adapter",
+                      bot_self_id="bot", msg_id="next")
+        with private_command_reply(identity):
+            route = current_reply()
+            with self.assertRaises(UnsupportedMessage):
+                require_private_reply(route, reply, "direct", "owner")
+            confirm_followup(reply)
+            require_private_reply(route, reply, "direct", "owner")
+            with self.assertRaises(UnsupportedMessage):
+                require_private_reply(route, deepcopy(reply), "direct", "owner")
+            with self.assertRaises(UnsupportedMessage):
+                require_private_reply(route, reply, "direct", "other")
+            reply.msg_id = "changed"
+            with self.assertRaises(UnsupportedMessage):
+                require_private_reply(route, reply, "direct", "owner")
+        with private_command_reply(identity):
+            reply.msg_id = "next"
+            with self.assertRaises(UnsupportedMessage):
+                require_private_reply(current_reply(), reply, "direct", "owner")
+
     async def test_inline_images_require_explicit_support_and_validate_the_entire_frame(self):
         from PIL import Image
 

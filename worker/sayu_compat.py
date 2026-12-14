@@ -18,7 +18,7 @@ from pathlib import Path
 from types import ModuleType
 
 from plugin_settings import install_settings
-from plugin_interaction import Conversation, ReplyState, current_conversation
+from plugin_interaction import Conversation, ReplyState, current_conversation, current_prompts
 from plugin_image_tools import install_image_tools
 from plugin_help import install_help
 from plugin_image_fetch import install_image_fetch
@@ -844,6 +844,7 @@ class Bot(ReplyState):
         self._dispatched = False
         self._record_reply = None
         self._interaction = interaction
+        self._prompts = None
         self.receive_tag = False
         self.mutiply_tag = False
         self._waiting = False
@@ -944,17 +945,22 @@ class Bot(ReplyState):
                 reply, option_list, unsuported_platform, sep, command_tips,
                 command_start_text, at_sender,
             )
-        if self._interaction is None:
+        if self._interaction is None and self._prompts is None:
             raise UnsupportedMessage("host interactive replies unavailable")
         with self.register_wait(is_mutiply):
-            if isinstance(self._interaction, Conversation):
-                self._interaction.check()
+            if self._prompts is not None or isinstance(self._interaction, Conversation):
+                (self._prompts or self._interaction).check()
                 if option_list and reply is None:
                     reply = f"请在{timeout}秒内做出选择..."
                 await self.send_option(
                     reply, option_list, unsuported_platform, sep, command_tips,
                     command_start_text, at_sender,
                 )
+                if self._prompts is not None:
+                    if not await self._prompts.ask(self, timeout):
+                        if is_mutiply:
+                            raise TimeoutError
+                        return None
                 if is_mutiply:
                     return await self.wait_multiple(timeout)
                 return await self.wait_for_key(timeout)
@@ -1453,7 +1459,7 @@ def _match(route, event, mapped):
     return route.check_command(event)
 
 
-async def dispatch(
+def command_event(
     text,
     *,
     actor_id="",
@@ -1484,7 +1490,11 @@ async def dispatch(
     # A host command has no native websocket connection.
     incoming.bot_id = adapter_id
     incoming.WS_BOT_ID = ""
-    return await dispatch_event(incoming, mapped=False)
+    return incoming
+
+
+async def dispatch(text, **identity):
+    return await dispatch_event(command_event(text, **identity), mapped=False)
 
 
 async def dispatch_event(incoming, *, mapped, reply_to=None):
@@ -1606,6 +1616,7 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
         # Meta callbacks use the ordinary Bot channel, without command reply
         # mentions or quotes, even when the event has a group and message ID.
         bot = Bot(ev=event, is_command=route.type not in ("message", "meta"), interaction=conversation)
+        bot._prompts = current_prompts()
         bot._dispatched = history is not None
         bot._reply_route = current_reply()
         bot.messages = parts
@@ -1633,7 +1644,7 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
     if not parts:
         if first_error is not None:
             raise first_error
-        active = current_conversation()
+        active = current_conversation() or current_prompts()
         if active is not None and active.sent:
             return HANDLED_NO_OUTPUT
         if not commands:

@@ -15,6 +15,7 @@ class UnsupportedMessage(ValueError):
 
 
 _reply = ContextVar("private_command_reply", default=None)
+_followup = ContextVar("confirmed_owner_followup", default=None)
 
 
 @contextmanager
@@ -25,9 +26,11 @@ def private_command_reply(event):
             or not key[0] or not key[1] or not key[3]):
         raise UnsupportedMessage("incomplete private command route")
     token = _reply.set((asyncio.current_task(), key))
+    followup = _followup.set(None)
     try:
         yield
     finally:
+        _followup.reset(followup)
         _reply.reset(token)
 
 
@@ -35,12 +38,28 @@ def current_reply():
     return _reply.get()
 
 
+def confirm_followup(event):
+    """Keep the exact confirmed event, never a caller-selected message ID."""
+    route = _reply.get()
+    if (
+        route is None or route[0] is not asyncio.current_task()
+        or event.user_type != "direct" or event.group_id or not event.msg_id
+        or (event.user_id, event.bot_id, event.bot_self_id) != route[1][:3]
+    ):
+        raise UnsupportedMessage("follow-up outside the active private command")
+    _followup.set((event, event.msg_id))
+
+
 def require_private_reply(route, event, kind, recipient):
     task = asyncio.current_task()
+    confirmed = _followup.get()
     if (route is None or route is not _reply.get() or task is None or task is not route[0]
             or task.cancelling() or kind != "direct" or event.user_type != kind or event.group_id
             or recipient != route[1][0]
-            or (event.user_id, event.bot_id, event.bot_self_id or "", event.msg_id) != route[1]):
+            or (event.user_id, event.bot_id, event.bot_self_id or "") != route[1][:3]
+            or (event.msg_id != route[1][3] and (
+                not confirmed or event is not confirmed[0] or event.msg_id != confirmed[1]
+            ))):
         raise UnsupportedMessage("target outside the active private command")
 
 

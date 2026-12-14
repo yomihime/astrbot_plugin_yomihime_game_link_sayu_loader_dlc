@@ -15,6 +15,7 @@ from game_profile import OFFLINE, OWNER_WRITES, PACKAGE, PREFIX, RUNTIME_MODE
 from images import display_parts, prepare_owner_parts, prepare_public_parts
 from plugin_runtime import PluginRuntime
 from plugin_bindings import binding_scope
+from plugin_interaction import CommandDialogue
 from resource_httpx import stream_scope
 from service_settings import management_scope
 from target_transport import private_command_reply
@@ -92,11 +93,13 @@ class Worker:
             if not (OFFLINE or getattr(game_profile, "PUBLIC_RESOURCES_ONLY", False)):
                 raise Unsupported("protected account requests require an isolated worker")
             from player_form_client import form_client
-        # Only an adapter with an out-of-band receiver may supply a live
-        # conversation. The command protocol has no such authority.
+        # A full adapter conversation and an owner prompt use distinct transports.
         if conversation is not None and (not account or remote):
             raise Unsupported("interactive account delivery requires a private account command")
         nonce = request.get("player_invocation")
+        dialogue = request.get("dialogue_invocation")
+        if dialogue is not None and (not owner_action or remote or conversation is not None):
+            raise Unsupported("interactive prompts require a bound private command")
         with (
             conversation.open(event) if conversation is not None else nullcontext(),
             private_command_reply(event) if owner_action and event.get("message_id") and conversation is None
@@ -121,7 +124,9 @@ class Worker:
             player_scope(
                 game_profile.MODULE_ROUTE, nonce, player_write, event["actor_id"], event["adapter_id"]
             )
-            if account and nonce is not None and player_write is not None else nullcontext(),
+            if account and nonce is not None and player_write is not None else nullcontext() as io_lock,
+            CommandDialogue(dialogue, player_write, event, io_lock or asyncio.Lock()).open()
+            if dialogue is not None else nullcontext(),
         ):
             parts = await sayu_compat.dispatch(request["text"], **event)
         if parts is sayu_compat.HANDLED_NO_OUTPUT:
