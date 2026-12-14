@@ -1,54 +1,40 @@
 """Keep admin model and page declarations local to their worker generation."""
 
+from importlib import import_module
 from pathlib import Path
 import sys
-from typing import Any
 
-from pydantic import BaseModel
-
-
-class PageSchema(BaseModel):
-    label: str
-    icon: str
+from port_errors import Unsupported
 
 
-class GsAdminModel:
-    model: Any = None
-    pk_name: str = "id"
-    page_schema: Any = None
-
-
-def install_admin(package, source, plugin):
+def install_admin(package, source, plugin, lifetime):
     plugin_root = (Path(source) / plugin).resolve()
+    name = "gsuid_core.webconsole"
+    webconsole = package(name, Path(__file__).parent / "webconsole_api")
+    sys.modules.pop(name + ".mount_app", None)
+
+    def check():
+        if lifetime.retired or sys.modules.get(name) is not webconsole:
+            raise Unsupported("admin registry belongs to a stopped generation")
 
     def get_caller_plugin_name():
+        check()
         try:
             caller = Path(sys._getframe(2).f_code.co_filename).resolve()
         except ValueError:
             return None
         return plugin if caller.is_relative_to(plugin_root) else None
 
-    class Site:
-        def __init__(self):
-            self.plugins_page = {}
-            self._registered = {}
-            self.is_start = False
+    async def setup_frontend_b():
+        check()
+        raise Unsupported("mounting the WebConsole requires a host administration service")
 
-        def register_admin(self, *admin_cls, _ADD=False):
-            name = get_caller_plugin_name()
-            if name and not _ADD:
-                self.plugins_page.setdefault(name, []).extend(admin_cls)
-            else:
-                self._registered.update((cls, None) for cls in admin_cls if cls)
-                for key in tuple(self._registered):
-                    if key in self.plugins_page:
-                        self._registered[key] = self._registered.pop(key)
-            return admin_cls[0]
-
-    webconsole = package("gsuid_core.webconsole")
-    module = package("gsuid_core.webconsole.mount_app")
-    module.PageSchema = PageSchema
-    module.GsAdminModel = GsAdminModel
-    module.get_caller_plugin_name = get_caller_plugin_name
-    module.Site = Site
-    webconsole.site = module.site = Site()
+    webconsole._check = check
+    webconsole.get_caller_plugin_name = get_caller_plugin_name
+    module = import_module(name + ".mount_app")
+    frontend = package(name + ".setup_frontend")
+    frontend.setup_frontend_b = webconsole.setup_frontend_b = setup_frontend_b
+    webconsole.PageSchema = module.PageSchema
+    webconsole.GsAdminModel = module.GsAdminModel
+    webconsole.site = module.site
+    webconsole.__all__ = ["PageSchema", "GsAdminModel", "site", "setup_frontend_b"]

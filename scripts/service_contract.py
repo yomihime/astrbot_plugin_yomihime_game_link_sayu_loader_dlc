@@ -37,10 +37,7 @@ async def probe(mode, phase, work):
         for declaration in server.load_plugin(work / "gsuid_core/plugins" / NAME):
             server.cached_import(*declaration)
     else:
-        from build_local import worker_archive
-
         worker = work / "worker.pyz"
-        worker.write_bytes(worker_archive({"package": NAME, "prefix": "sp"}))
         sys.path.insert(0, str(worker))
         import sayu_compat as loader
         from service_settings import management_scope
@@ -158,6 +155,7 @@ async def probe(mode, phase, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--worker", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--mode", choices=["native", "loader"], help=argparse.SUPPRESS)
     parser.add_argument("--phase", type=int, help=argparse.SUPPRESS)
@@ -165,10 +163,19 @@ def main():
     if args.mode:
         report = asyncio.run(probe(args.mode, args.phase, Path.cwd()))
     else:
-        from native_contract import copy_reference, REFERENCE_COMMIT
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from current_reference import copy_reference, COMMIT, REFERENCE
+
+        if args.worker:
+            worker = args.worker.read_bytes()
+        else:
+            from build_local import worker_archive
+
+            worker = worker_archive({"package": NAME, "prefix": "sp"})
 
         report = {
-            "reference": REFERENCE_COMMIT,
+            "reference": COMMIT,
+            "worker_sha256": hashlib.sha256(worker).hexdigest(),
             "fixture_sha256": hashlib.sha256(
                 (FIXTURE / "__init__.py").read_bytes()
             ).hexdigest(),
@@ -179,8 +186,10 @@ def main():
                 work.mkdir()
                 source = work / "plugins"
                 if mode == "native":
-                    copy_reference(args.reference.resolve(), work)
+                    report["manifest"] = copy_reference((args.reference or REFERENCE).resolve(), work)
                     source = work / "gsuid_core/plugins"
+                else:
+                    (work / "worker.pyz").write_bytes(worker)
                 shutil.copytree(FIXTURE, source / NAME)
                 phases = []
                 for phase in (1, 2):

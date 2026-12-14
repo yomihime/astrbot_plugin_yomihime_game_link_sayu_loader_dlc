@@ -1,6 +1,7 @@
 """Compare the same plugin settings transaction in isolated native and Loader processes."""
 
 import argparse
+import asyncio
 from contextlib import nullcontext
 import datetime
 import hashlib
@@ -126,7 +127,7 @@ def secret_mask_cases():
 
 def probe():
     from gsuid_core.data_store import get_res_path
-    from gsuid_core.utils.plugins_config.gs_config import StringConfig
+    from gsuid_core.utils.plugins_config.gs_config import ConfigSetManager, StringConfig
     from gsuid_core.utils.plugins_config.models import (
         GsBoolConfig,
         GsIntConfig,
@@ -149,7 +150,14 @@ def probe():
     ]
     moved = path.with_name("new.json")
     reopened = StringConfig("probe", [path, moved], defaults)
+    manager = ConfigSetManager(get_res_path("probe/sets"), defaults)
+    values = manager.get_config_dict("first")
+    assert manager.get_config("first").set_config("count", 7)
+    changed = manager.get_config_dict("first")
+    assert changed["count"] == 7 and values["count"] == 2
+    assert manager.get_config_dict("second") == values
     return {
+        "sets": [values, changed],
         "initial": initial,
         "writes": writes,
         "same": reopened is config,
@@ -177,7 +185,7 @@ def builtin_probe():
     for name in (
         "core_plugins_config", "pic_upload_config", "send_pic_config", "log_config",
         "pic_gen_config", "sp_config", "database_config", "message_cache_config",
-        "status_config", "pass_config", "bm_config",
+        "status_config", "pass_config", "bm_config", "backup_config",
     ):
         obj = getattr(gs_config, name)
         assert gs_config.all_config_list[obj.config_name] is obj
@@ -189,6 +197,57 @@ def builtin_probe():
     assert gs_config.sp_config["HelpMode"].data == "light"
     assert "HelpMode" not in gs_config.core_plugins_config.get_raw_config()
     assert not (RES / "core_config.json").exists()
+    return result
+
+
+async def button_probe():
+    from gsuid_core.utils.plugins_config import button_action as api
+    from gsuid_core.utils.plugins_config.gs_config import all_config_list
+
+    owner = all_config_list["typed config"]
+    endpoint = owner["GsButtonConfig"].endpoint
+    entered, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def handler(report):
+        calls.append(len(calls))
+        if len(calls) == 2:
+            raise ValueError("fixture error")
+        report.update(phase="running", progress=-3, message="step", fields={"ok": "yes"})
+        entered.set()
+        await finish.wait()
+        report.update(phase="success", progress=110, message="done")
+
+    result = [await api.start_button(endpoint), await api.read_button("/api/missing")]
+    assert all(row["status"] == 1 for row in result)
+    for target, callback in (("invalid", handler), (endpoint, handler), (endpoint, handler),
+                             (endpoint, lambda report: None)):
+        try:
+            api.register_config_button(target, callback)
+        except ValueError as exc:
+            result.append(str(exc))
+    assert len(result) == 4
+    result.append(await api.start_button(endpoint))
+    task = api.running_task(endpoint)
+    assert task is not None
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    result.extend([await api.read_button(endpoint), await api.start_button(endpoint)])
+    assert api.running_task(endpoint) is task and result[-1]["data"]["progress"] == 0
+    finish.set()
+    await task
+    assert api.running_task(endpoint) is None
+    result.append(await api.read_button(endpoint))
+    assert result[-1]["data"]["progress"] == 100
+    assert result[-1]["data"]["fields"]["ok"] == "yes"
+    await api.start_button(endpoint)
+    await api.running_task(endpoint)
+    result.append(await api.read_button(endpoint))
+    assert result[-1]["data"]["phase"] == "error" and calls == [0, 1]
+    api.ButtonReport(owner, "GsButtonConfig").update(phase="running", progress=13, message="interrupted")
+    result.append(await api.read_button(endpoint))
+    assert result[-1]["data"]["phase"] == "error"
+    persisted = json.loads(owner.CONFIG_PATH.read_bytes())["GsButtonConfig"]["data"]
+    assert persisted["message"] == result[-1]["data"]["message"]
     return result
 
 
@@ -218,6 +277,10 @@ def main():
             }:
                 raise PermissionError("offline settings fixture")
 
+        # Windows creates its loopback wakeup pair when initializing the event
+        # loop. Install the audit hook before either backend is imported.
+        runner = asyncio.Runner()
+        runner.get_loop()
         sys.addaudithook(offline)
         resource_root = args.child / "data" if args.reference else args.child / "data/resources"
         resource_root.mkdir(exist_ok=True, parents=True)
@@ -233,9 +296,12 @@ def main():
 
             install("probe", "cp", args.child / "data", source_root=args.child)
             grant = management_scope(writable=True)
-        with grant:
+        from contextvars import copy_context
+
+        with runner, grant:
             report = {**probe(), "schema_cases": schema_cases(), "builtins": builtin_probe(),
-                      "secret_mask": secret_mask_cases()}
+                      "secret_mask": secret_mask_cases(),
+                      "buttons": runner.run(button_probe(), context=copy_context())}
         if not args.reference:
             from port_errors import Unsupported
             from gsuid_core.utils.plugins_config.gs_config import all_config_list
@@ -268,7 +334,7 @@ def main():
             str(args.output.resolve()),
         ]
         if args.reference:
-            from native_contract import copy_reference
+            from current_reference import copy_reference
 
             copy_reference(args.reference, root)
             command += ["--reference", temp]

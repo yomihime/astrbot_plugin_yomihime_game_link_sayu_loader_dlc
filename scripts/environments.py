@@ -55,6 +55,11 @@ def verify_environment(exe, inputs):
         "fastapi-amis-admin": "from fastapi_amis_admin.amis.components import PageSchema",
         "pydantic-ai-slim": "from pydantic_ai import RunContext",
         "httpx2": "from httpx2 import AsyncClient",
+        "pytakumi": (
+            "from pytakumi import Renderer, html_to_pic, text_to_pic, set_glyph_cache_max_bytes\n"
+            "from pytakumi.markdown import markdown_to_html, wrap_markdown_html\n"
+            "from markdown_it import MarkdownIt"
+        ),
         "sqlmodel": "from sqlmodel import Field, col, select",
     }
     packages = {

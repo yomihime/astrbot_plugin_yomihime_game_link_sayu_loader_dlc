@@ -55,7 +55,7 @@ def observe(work, archive, existing):
         writable = partial(management_scope, writable=True)
     else:
         writable = nullcontext
-    from gsuid_core.config import core_config, plugin_config_store as store
+    from gsuid_core.config import CoreConfig, PluginConfigStore, core_config, plugin_config_store as store
 
     def disk():
         if archive:
@@ -94,8 +94,13 @@ def observe(work, archive, existing):
         store.set(scope, passed)
         current = store.get(scope)
         passed["priority"] = 91
-        aliases_input = store.get(scope)["priority"] == 91
+        result["set_argument"] = [store.get(scope)["priority"]]
         current["priority"] = 5
+        result["set_argument"].append(passed["priority"])
+        passed["sv"]["query"]["priority"] = 7
+        result["set_argument"].append(current["sv"]["query"]["priority"])
+        current["sv"]["query"]["priority"] = 6
+        result["set_argument"].append(passed["sv"]["query"]["priority"])
         result["memory"] = [old is current, top[scope] is current, disk()["priority"]]
         store.save_dirty()
         result["saved_set"] = disk()
@@ -118,6 +123,20 @@ def observe(work, archive, existing):
         store.get(scope)["priority"] = 9
         store.save(scope)
         result["save"] = disk()
+        assert isinstance(store, PluginConfigStore) and isinstance(core_config, CoreConfig)
+        store.get(scope)["priority"] = 10
+        opened = PluginConfigStore()
+        result["reopen"] = [opened.get(scope)["priority"]]
+        independent = {"priority": 13}
+        opened.set(scope, independent)
+        independent["priority"] = 14
+        opened.save_dirty()
+        result["reopen"].extend([store.get(scope)["priority"], PluginConfigStore().get(scope)["priority"]])
+        # Restore the persisted state so the original handle can continue
+        # without a conflicting write from a different cache.
+        opened.set(scope, result["save"])
+        opened.save_all()
+        store.get(scope)["priority"] = 9
         old["priority"] = 100
         result["detached"] = [old["priority"], store.get(scope)["priority"]]
         store.set(scope, {"priority": 8})
@@ -143,7 +162,11 @@ def observe(work, archive, existing):
         source = work / "plugins" / scope / "__init__.py"
         source.parent.mkdir(parents=True)
         source.write_text(
-            'from gsuid_core.sv import Plugins, SV\np = Plugins("probe", force_prefix=["cp"])\ns = SV("trace", pm=0)\n',
+            'from gsuid_core.sv import Plugins, SV\n'
+            'p = Plugins("probe", force_prefix=["cp"])\n'
+            's = SV("trace", pm=0)\n'
+            'def register(name):\n'
+            '    return SV(name)\n',
             encoding="utf8",
         )
         registered = runpy.run_path(str(source))
@@ -162,18 +185,40 @@ def observe(work, archive, existing):
             plugin.enabled,
             service.pm,
         ]
-        store.get(scope)["sv"]["trace"]["enabled"] = False
-        live_after_raw_edit = service.enabled
-    return {
-        "shared": result,
-        "aliases_set_argument": aliases_input,
-        "registered_enabled_after_raw_disable": live_after_raw_edit,
-    }
+        config = store.get(scope)
+        trace = config["sv"]["trace"]
+        trace["enabled"] = False
+        service.set(priority=13)
+        result["raw_service"] = [service.enabled, trace["enabled"], service.priority]
+        plugin.set(enabled=False)
+        config.update(enabled=True, priority=2, prefix=["next"], force_prefix=["raw"])
+        trace["priority"] = 22
+
+        def state():
+            return [
+                plugin.enabled, plugin.priority, list(plugin.prefix),
+                list(plugin.force_prefix), service.enabled, service.priority, service.pm,
+            ]
+
+        result["registration"] = [state()]
+        assert registered["register"]("trace") is service
+        result["registration"].append(state())
+        assert registered["register"]("extra").plugins is plugin
+        result["registration"].append(state())
+        service.disable()
+        trace["enabled"] = True
+        plugin.set(priority=3)
+        result["explicit"] = [state(), trace["enabled"]]
+        service.enable()
+        result["explicit"].append(state())
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--worker", type=Path)
+    parser.add_argument("--sha256")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--compare", type=Path)
     parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
@@ -191,7 +236,7 @@ def main():
         return
     script = Path(__file__).resolve()
     sys.path.insert(0, str(script.parent))
-    from native_contract import REFERENCE_COMMIT, copy_reference
+    from current_reference import COMMIT, copy_reference
     from build_local import worker_archive
 
     report = {"python": sys.version.split()[0]}
@@ -215,14 +260,16 @@ def main():
                 args_child.append("--existing")
             if args.reference:
                 report["runtime"] = {
-                    "reference": REFERENCE_COMMIT,
+                    "reference": COMMIT,
                     **copy_reference(args.reference.resolve(), work),
                 }
             else:
                 lock = json.loads(
                     (script.parents[1] / "profiles/lock.json").read_bytes()
                 )["starrail"]
-                worker = worker_archive(lock)
+                worker = args.worker.read_bytes() if args.worker else worker_archive(lock)
+                if args.worker and hashlib.sha256(worker).hexdigest() != args.sha256:
+                    parser.error("worker digest mismatch")
                 archive = work / "worker.pyz"
                 archive.write_bytes(worker)
                 args_child += ["--archive", str(archive)]
@@ -239,13 +286,14 @@ def main():
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
     if args.compare:
         oracle = json.loads(args.compare.read_bytes())
+        assert oracle["runtime"]["reference"] == COMMIT
         for label in ("legacy_only", "existing_file"):
-            assert report[label]["shared"] == oracle[label]["shared"], (
+            assert report[label] == oracle[label], (
                 label,
                 report[label],
                 oracle[label],
             )
-        print("matched both migration paths and every shared configuration observation")
+        print("matched both migration paths and every configuration observation")
 
 
 if __name__ == "__main__":

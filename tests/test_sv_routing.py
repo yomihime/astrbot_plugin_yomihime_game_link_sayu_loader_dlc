@@ -1,6 +1,7 @@
 """Authorized routing settings affect future registrations in the active profile."""
 
 from contextvars import copy_context
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -37,6 +38,8 @@ class RoutingTests(unittest.TestCase):
             lambda: self.plugin.set(prefix=["ordinary"]),
             lambda: setattr(self.plugin, "prefix", ["ordinary"]),
             lambda: prefixes.append("ordinary"),
+            lambda: prefixes.sort(),
+            lambda: prefixes.__imul__(0),
             lambda: old_grant.run(aliases.clear),
             lambda: aliases.__setitem__(slice(None), ["ordinary"]),
         ]:
@@ -47,6 +50,27 @@ class RoutingTests(unittest.TestCase):
         loader.install("another", "an", self.root / "another", runtime_mode="package")
         with management_scope(writable=True), self.assertRaises(Unsupported):
             prefixes.append("another")
+
+    def test_prefix_serialization_and_routing_use_authorized_values(self):
+        from gsuid_core.sv import get_plugin_prefixs
+        from gsuid_core.config import plugin_config_store
+
+        items = get_plugin_prefixs(plugin_name="sample")
+        self.assertIsInstance(items, list)
+        with management_scope(writable=True):
+            items.append("a")
+            items.sort()
+            items *= 2
+            del items[2:]
+            self.assertEqual(json.loads(json.dumps(items)), ["a", "old"])
+            self.assertEqual(items, ["a", "old"])
+        # Unbound built-in list methods cannot change the backing settings.
+        list.append(items, "unauthorized")
+        self.assertEqual(self.plugin.prefixes, ("a", "old", "forced"))
+        with management_scope(writable=True):
+            plugin_config_store.save_all()
+        loader.install("sample", "sp", self.root, runtime_mode="package")
+        self.assertEqual(loader.Plugins("sample").prefix, ["a", "old"])
 
     def test_bulk_changes_validate_before_changing_routes_or_acl(self):
         from gsuid_core.config import plugin_config_store

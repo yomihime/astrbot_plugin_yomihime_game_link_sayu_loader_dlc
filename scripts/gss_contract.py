@@ -1,40 +1,48 @@
-"""Compare the adapter registry against GsServer using two in-memory connections."""
+"""Compare a packaged adapter registry with GsServer using memory transports."""
 
 import argparse
 import asyncio
+from hashlib import sha256
 import json
-import logging
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 
-from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 
 class LocalAdapter:
     def __init__(self):
         self.frames = []
+        self.accepted = False
+        self.closed = []
+        self.on_close = None
 
     async def accept(self):
-        pass
+        self.accepted = True
 
     async def send_text(self, text):
+        assert self.accepted and not self.closed
         self.frames.append(text)
 
-    async def close(self):
-        pass
+    async def close(self, code):
+        self.closed.append(code)
+        if self.on_close:
+            await self.on_close()
 
 
-async def exercise(server, module, attach):
+async def exercise(server, module, attach, detach):
     trace = []
     assert module.GsServer() is server
     assert not server.active_bot and not server.active_ws
 
+    @server.on_bot_connect
     def connected():
         trace.append("stale")
-
-    server.on_bot_connect(connected)
 
     def replacement():
         trace.append("sync")
@@ -46,78 +54,147 @@ async def exercise(server, module, attach):
     async def async_hook():
         trace.append("async")
 
+    key = "adapter-a"
     a, b = LocalAdapter(), LocalAdapter()
-    await attach(a, "adapter-a")
+    bot = await attach(a, key)
     await attach(b, "adapter-b")
-    await server.send("only-a", "adapter-a")
+    assert bot.bot is a and bot.bot_id == key and bot.logger.bot is a
+    await server.send("only-a", key)
     await server.send("unroutable", "missing")
     await server.broadcast("all")
-    return {
-        "bots": sorted(server.active_bot),
-        "sockets": sorted(server.active_ws),
-        "callbacks": trace,
-        "frames": [a.frames, b.frames],
-    }, (a, b)
+    assert trace == ["sync", "async"] * 2
+    assert [a.frames, b.frames] == [["only-a", "all"], ["all"]]
+    result = {"bots": sorted(server.active_bot), "sockets": sorted(server.active_ws),
+              "callbacks": trace.copy(), "frames": [a.frames, b.frames]}
+    states = [bot.connection_state]
+    await detach(key, a)
+    assert a.closed == [1001] and key not in server.active_ws
+    assert server.active_bot[key] is bot and bot.bot is None
+    stamp = bot._disconnected_at
+    await detach(key, a)
+    assert stamp == bot._disconnected_at
+    states.extend([bot.get_connection_state(stamp + 300), bot.get_connection_state(stamp + 301)])
+    await server.send("disconnected", key)
+    other = LocalAdapter()
+    assert await attach(other, key) is bot
+    assert bot.bot is other and bot.logger.bot is other
+    states.append(bot.connection_state)
+    await detach(key, a)
+    assert server.active_ws[key] is other
+    newer = LocalAdapter()
+    other.on_close = lambda: attach(newer, key)
+    await detach(key, other)
+    assert server.active_ws[key] is newer and bot.bot is newer
+    await server.send("replacement", key)
+    assert newer.frames == ["replacement"] and not other.frames
+    await detach(key, newer)
+    bot._disconnected_at -= 301
+    assert bot.connection_state == "expired"
+    final = LocalAdapter()
+
+    @server.on_bot_connect
+    def failed():
+        trace.append("sync-failure")
+        raise ValueError("test callback")
+
+    @server.on_bot_connect
+    async def failed_async():
+        trace.append("async-failure")
+        raise ValueError("test async callback")
+
+    fresh = await attach(final, key)
+    assert fresh is not bot and fresh.bot is final
+    assert set(trace[-4:]) == {"sync", "sync-failure", "async", "async-failure"}
+    await detach(key, final)
+    await detach("adapter-b", b)
+    assert states == ["connected", "retained", "expired", "connected"]
+    assert not server.active_ws and len(server.active_bot) == 2
+    result.update(states=states, retained=sorted(server.active_bot), replaced=newer.frames,
+                  failures=sorted(trace[-4:]), closed=[s.closed for s in (a, b, other, newer, final)])
+    return result
 
 
-async def compare(work):
+async def native():
     sys.addaudithook(offline)
-    sys.path.insert(0, str(work))
-    from gsuid_core import server as native_module
+    sys.path.insert(0, str(Path.cwd()))
+    from gsuid_core import server
     from gsuid_core.gss import gss
 
-    native, sockets = await exercise(gss, native_module, gss.connect)
-    for key, sock in zip(native["bots"], sockets, strict=True):
-        await gss.disconnect(key, sock)
-    sys.path.insert(0, str(ROOT / "worker"))
+    return await exercise(gss, server, gss.connect, gss.disconnect)
+
+
+async def loader(worker):
+    sys.addaudithook(offline)
+    sys.path.insert(0, str(worker))
     from plugin_gss import install_gss
+    from port_errors import Unsupported
 
     fixture = SimpleNamespace()
     registry = install_gss(lambda name: SimpleNamespace(), fixture)
+    server = registry.server
 
     async def attach(sock, key):
-        await registry.attach(key, SimpleNamespace(bot_id=key), sock)
+        return await registry.attach(key, sock)
 
-    worker, sockets = await exercise(registry.server, fixture, attach)
-    if (
-        native != worker
-        or worker["frames"] != [["only-a", "all"], ["all"]]
-        or worker["callbacks"] != ["sync", "async"] * 2
-    ):
-        raise ValueError((native, worker))
-    for key, sock in zip(worker["bots"], sockets, strict=True):
-        registry.detach(key, LocalAdapter())
-        assert registry.server.active_ws.get(key) is sock
-        registry.detach(key, sock)
-    return {
-        "reference": REFERENCE_COMMIT,
-        "connected": native,
-        "after_detach": {
-            "native_retained_bots": sorted(gss.active_bot),
-            "loader_bots": sorted(registry.server.active_bot),
-            "native_sockets": sorted(gss.active_ws),
-            "loader_sockets": sorted(registry.server.active_ws),
-        },
-    }
+    result = await exercise(server, fixture, attach, registry.detach)
+    rejected = LocalAdapter()
+    for action in (server.connect(rejected, "untrusted"), server.disconnect("adapter-a")):
+        try:
+            await action
+        except Unsupported:
+            continue
+        raise AssertionError("untrusted registration accepted")
+    assert not rejected.accepted
+    server.bot_connect_def.clear()
+    started = asyncio.Event()
+
+    @server.on_bot_connect
+    async def pending():
+        started.set()
+        await asyncio.Event().wait()
+
+    live = LocalAdapter()
+    connection = asyncio.create_task(attach(live, "adapter-a"))
+    await asyncio.wait_for(started.wait(), 5)
+    await registry.retire()
+    await asyncio.gather(connection, return_exceptions=True)
+    assert connection.cancelled()
+    assert live.closed == [1001] and not server.active_bot and not server.active_ws
+    assert not server.bot_connect_def
+    try:
+        await attach(rejected, "new")
+    except Unsupported:
+        assert not rejected.accepted
+    else:
+        raise AssertionError("registration was allowed after retirement")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference", type=Path, default=REFERENCE)
+    parser.add_argument("--worker", type=Path)
+    parser.add_argument("--worker-sha256")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.native_child:
+        result = asyncio.run(native())
+    else:
+        if not args.worker or sha256(args.worker.read_bytes()).hexdigest() != args.worker_sha256:
+            parser.error("provide a frozen --worker and its --worker-sha256")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            copy_reference(args.reference, work)
+            output = work / "native.json"
+            subprocess.run([sys.executable, "-IB", "-X", "utf8", __file__,
+                            "--native-child", "--output", str(output)], cwd=work, timeout=120, check=True)
+            expected = json.loads(output.read_bytes())
+        actual = asyncio.run(loader(args.worker.resolve()))
+        assert expected == actual
+        result = dict(reference=COMMIT, worker_sha256=args.worker_sha256, native=expected, loader=actual)
+    args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf8")
-    sys.stderr.reconfigure(encoding="utf8")
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
-    )
-    parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="gss-registry-") as tmp:
-        work = Path(tmp)
-        copy_reference(args.reference, work)
-        try:
-            report = asyncio.run(compare(work))
-        finally:
-            logging.shutdown()
-            sys.excepthook = sys.__excepthook__
-    if args.output:
-        args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-    print(json.dumps(report, ensure_ascii=True))
+    main()

@@ -184,11 +184,19 @@ def node_helpers(types):
         flattened = types.normalize_node_items(data, depth)
         cases[name] = [msgspec.to_builtins(flattened), types.format_node_preview(flattened, depth)]
     assert types.normalize_node_items([text])[0] is text
+    try:
+        types.format_node_preview([msg([], "unused")])
+    except TypeError as exc:
+        unknown = type(exc).__name__
+    else:
+        raise AssertionError("unhashable segment type accepted")
     return {
         "mark": types.NODE_MARK, "max_depth": types.NODE_MAX_DEPTH,
         "cases": cases, "before_normalization": types.format_node_preview(nested),
-        "unknown_type": types.format_node_preview([msg([], "unused")]),
+        "unknown_type": unknown,
         "media": types.format_node_preview(media),
+        "limit": types.NODE_MAX_MEDIA,
+        "media_preview": types.format_node_preview(media, media_ids={1: "aud_example", 2: "vid_example"}),
     }
 
 
@@ -304,11 +312,23 @@ async def conversion_probe(*, loader):
         else:
             raise AssertionError(name)
     assert results["invalid_input"] == "Error" and results["unknown_image"] == "AssertionError"
+    try:
+        global_val.merge_dict({"group": {"a": 3}}, {"group": {"a": 4, "b": 1}})
+    except KeyError as exc:
+        results["incomplete_counts"] = [type(exc).__name__, *exc.args]
+    else:
+        raise AssertionError("incomplete platform counters accepted")
+    left = dict(global_val.platform_val, command=3, group={"room": {"a": 3}}, user={"actor": {"a": 1}})
+    right = dict(global_val.platform_val, command=5, group={"room": {"a": 4, "b": 1}}, user={"actor": {"b": 5}})
+    merged = global_val.merge_dict(left, right)
+    assert merged["command"] == 8 and merged["group"] == {"room": {"a": 7, "b": 1}}
+    assert merged["user"] == {"actor": {"a": 1, "b": 5}}
+    assert left["group"]["room"] == {"a": 3} and right["user"]["actor"] == {"b": 5}
     results["traffic"] = [
         await global_val.get_global_val("onebot", "first"),
         await global_val.get_global_val("qqgroup", "second"),
         global_val.get_platform_val(None, None),
-        global_val.merge_dict({"group": {"a": 3}}, {"group": {"a": 4, "b": 1}}),
+        merged,
     ]
     assert [entry["image"] for entry in results["traffic"][:3]] == [8, 1, 9]
     results["custom"] = load_template.custom_buttons
@@ -423,7 +443,8 @@ def main():
     parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
+    from current_reference import COMMIT as REFERENCE_COMMIT, copy_reference
+    from native_contract import ROOT, offline
 
     if args.side:
         # Windows creates a loopback wakeup socket while constructing an event

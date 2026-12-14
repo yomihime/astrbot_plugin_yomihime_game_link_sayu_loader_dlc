@@ -7,9 +7,11 @@ import inspect
 import re
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from enum import StrEnum
+from functools import wraps
 from io import BytesIO
 from os import PathLike
 from pathlib import Path
@@ -45,6 +47,7 @@ from plugin_messages import (
     MessageSend,
     NODE_MARK,
     NODE_MAX_DEPTH,
+    NODE_MAX_MEDIA,
     TaskContext,
     TraceContext,
     format_node_preview,
@@ -58,11 +61,11 @@ from plugin_qrlogin import install_qrlogin
 from plugin_status import install_status
 from plugin_pool import install_pool
 from plugin_user_language import bot_get_lang, bot_t
-from plugin_outbound import message_list_to_str, without_direct_at
+from plugin_outbound import forward_frames, message_list_to_str, without_direct_at
 import plugin_trigger
 import plugin_text_image
 from port_errors import IssuerUnavailable, Unsupported
-from target_transport import UnsupportedMessage, file_payload
+from target_transport import UnsupportedMessage, current_reply, file_payload, require_private_reply
 
 
 HANDLED_NO_OUTPUT = object()
@@ -73,8 +76,7 @@ class NoMatch(LookupError):
 
 
 _routes = []
-_index = None
-_index_version = -1
+_dispatched_callback = ContextVar("dispatched_callback", default=None)
 _account_routes = []
 _plugin_settings = {}
 _services = {}
@@ -153,7 +155,7 @@ def registration_counts():
     routes = [*_routes, *(active_account_routes() if _account_routes else ())]
     return {
         "services": len({id(route.sv) for route in routes}),
-        "handlers": len({route.func for route in routes}),
+        "handlers": len({inspect.unwrap(route.func) for route in routes}),
         "triggers": len(routes),
     }
 
@@ -181,6 +183,54 @@ def check_redeclaration(instance, options):
                 raise Unsupported("conflicting permission declarations for one name")
 
 
+def modify_func(func):
+    """Wrap one registered callback and retire its invocation-local waiters."""
+    generation = sys.modules.get("gsuid_core.app_life")
+
+    @wraps(func)
+    async def wrapper(bot, event):
+        if generation is not None:
+            _active_services(generation)
+        # Resolve before awaiting. After cancellation the conversation no
+        # longer grants access to the registries, even for cleanup.
+        single = Bot.get_instances()
+        multi = Bot.get_mutiply_instances()
+        groups = Bot.get_mutiply_map()
+        try:
+            return await func(bot, event)
+        except (UnsupportedMessage, Unsupported, IssuerUnavailable, ImportError, NotImplementedError):
+            raise
+        except Exception as error:
+            from gsuid_core.logger import logger
+
+            logger.error("service callback failed")
+            logger.exception(error)
+            # The dispatcher must distinguish a failed call from a successful
+            # command without output. Direct callers observe the native None.
+            if _dispatched_callback.get() is wrapper:
+                raise
+        finally:
+            if single.get(bot.session_id) is bot:
+                single.pop(bot.session_id)
+            if bot.mutiply_tag and multi.get(bot.session_id) is bot:
+                multi.pop(bot.session_id)
+                if groups.get(bot.temp_gid) == bot.session_id:
+                    groups.pop(bot.temp_gid)
+
+    return wrapper
+
+
+def _game_triggers(public_routes):
+    # Never expose the separately authorized account handlers in this index.
+    active = set(public_routes)
+    services = dict.fromkeys([*_services.values(), *(r.sv for r in public_routes)])
+    for service in services:
+        for bucket in service.TL.values():
+            for route in bucket.values():
+                if route in active and route.sv is service:
+                    yield route
+
+
 class SVList:
     def __init__(self):
         self.lst = {}
@@ -192,10 +242,19 @@ class SVList:
         return self.lst
 
 
+def _active_services(generation):
+    if sys.modules.get("gsuid_core.app_life") is not generation or generation.retired:
+        raise Unsupported("service registry belongs to a stopped generation")
+
+
 class SV:
-    def __new__(cls, name="", *args, **kwargs):
+    is_initialized = False
+    aside = None
+
+    def __new__(cls, name=None, *args, **kwargs):
         if name is None:
             raise ValueError("SV.name is None!")
+        _active_services(sys.modules["gsuid_core.app_life"])
         if _service_store is not None and name in _services:
             positional = dict(
                 zip(
@@ -229,11 +288,13 @@ class SV:
     ):
         if options:
             raise Unsupported("unsupported service options")
-        if getattr(self, "_initialized", False):
+        if self.is_initialized:
             if aside is not None:
                 self.aside = aside
             return
         self.name = name
+        self._generation = sys.modules["gsuid_core.app_life"]
+        self._registry = _routes
         self.pm = pm
         self.priority = priority
         self.area = area
@@ -259,9 +320,10 @@ class SV:
             sys.modules["gsuid_core.sv"].SL.detail_lst.setdefault(
                 self.plugins, []
             ).append(self)
-        self._initialized = True
+        self.is_initialized = True
 
     def set(self, is_lazy=True, **changes):
+        _active_services(self._generation)
         if _service_store is None or _services.get(self.name) is not self:
             raise Unsupported("service management requires the active package")
         _service_store.update("service", self, changes, is_lazy)
@@ -272,10 +334,10 @@ class SV:
     def disable(self):
         self.set(enabled=False)
 
-    def register(
+    def _on(
         self,
-        mode,
-        commands,
+        type,
+        keyword,
         block=False,
         to_me=False,
         prefix=True,
@@ -288,10 +350,15 @@ class SV:
         background_grace=5.0,
         **options,
     ):
+        mode, commands = type, keyword
+
         def decorate(handler):
+            _active_services(self._generation)
+            if self._registry is not _routes:
+                raise Unsupported("service registration outside its original scope")
             if options:
                 raise Unsupported("unsupported trigger options")
-            if not to_ai and (background or timeout != 60.0 or background_grace != 5.0):
+            if not to_ai.strip() and (background or timeout != 60.0 or background_grace != 5.0):
                 from gsuid_core.logger import logger
 
                 logger.warning("timeout and background options apply only to AI tools")
@@ -300,15 +367,17 @@ class SV:
             words = (commands,) if isinstance(commands, str) else commands
             settings = _plugin_settings.get(self.self_plugin_name)
             prefixes = settings.prefixes if settings else (_prefix,)
-            for word in dict.fromkeys(words):
-                if not isinstance(word, str) or not word:
+            for word in words:
+                if not isinstance(word, str):
                     raise ValueError("invalid trigger keyword")
+                if word in self.TL:
+                    continue
                 prefixed = (
                     prefix and prefixes and mode not in {"message", "meta", "file"}
                 )
                 for literal_prefix in prefixes if prefixed else ("",):
                     route = plugin_trigger.Trigger(
-                        mode, word, handler, literal_prefix, block, to_me, aside, self
+                        mode, word, modify_func(handler), literal_prefix, block, to_me, aside, self
                     )
                     route.ai_description = to_ai
                     route.timeout = timeout
@@ -323,34 +392,43 @@ class SV:
                     table[key] = route
                     _routes.append(route)
                 plugin_trigger.bump_registry_version()
-            return handler
+
+            @wraps(handler)
+            async def decorated(bot, msg):
+                _active_services(self._generation)
+                return await handler(bot, msg)
+
+            return decorated
 
         return decorate
 
-    def on_command(self, commands, *args, **options):
-        return self.register("command", commands, *args, **options)
+    def register(self, mode, commands, *args, **options):
+        return self._on(mode, commands, *args, **options)
 
-    def on_fullmatch(self, commands, *args, **options):
-        return self.register("fullmatch", commands, *args, **options)
+    def on_command(self, keyword, *args, **options):
+        return self.register("command", keyword, *args, **options)
 
-    def on_prefix(self, commands, *args, **options):
-        return self.register("prefix", commands, *args, **options)
+    def on_fullmatch(self, keyword, *args, **options):
+        return self.register("fullmatch", keyword, *args, **options)
 
-    def on_suffix(self, commands, *args, **options):
-        return self.register("suffix", commands, *args, **options)
+    def on_prefix(self, keyword, *args, **options):
+        return self.register("prefix", keyword, *args, **options)
 
-    def on_regex(self, commands, *args, **options):
-        return self.register("regex", commands, *args, **options)
+    def on_suffix(self, keyword, *args, **options):
+        return self.register("suffix", keyword, *args, **options)
 
-    def on_keyword(self, commands, *args, **options):
-        return self.register("keyword", commands, *args, **options)
+    def on_regex(self, keyword, *args, **options):
+        return self.register("regex", keyword, *args, **options)
+
+    def on_keyword(self, keyword, *args, **options):
+        return self.register("keyword", keyword, *args, **options)
 
     def on_file(self, file_type, *args, **options):
         return self.register("file", file_type, *args, **options)
 
     def on_message(self, unique_id=None, *args, **options):
         return self.register(
-            "message", unique_id or str(uuid.uuid4()), *args, **options
+            "message", str(uuid.uuid4()) if unique_id is None else unique_id, *args, **options
         )
 
     def on_meta(self, event_name, block=False, aside=None):
@@ -358,6 +436,14 @@ class SV:
 
 
 class Plugins:
+    def __hash__(self):
+        return hash(f"{self.name}{self.priority}{self.pm}{self.area}")
+
+    def __eq__(self, other):
+        return isinstance(other, Plugins) and (self.name, self.pm, self.priority) == (
+            other.name, other.pm, other.priority
+        )
+
     def __getattr__(self, key):
         if key in ROUTING_FIELDS:
             value = self._routing[key]
@@ -383,9 +469,10 @@ class Plugins:
             values.append("")
         return tuple(dict.fromkeys(values))
 
-    def __new__(cls, name="", *args, **kwargs):
+    def __new__(cls, name=None, *args, **kwargs):
         if name is None:
             raise ValueError("Plugins.name is None!")
+        _active_services(sys.modules["gsuid_core.app_life"])
         if _service_store is not None and name in _plugin_settings:
             positional = dict(
                 zip(
@@ -403,6 +490,8 @@ class Plugins:
                 )
             )
             check_redeclaration(_plugin_settings[name], {**positional, **kwargs})
+            if kwargs.get("force"):
+                return super().__new__(cls)
             return _plugin_settings[name]
         return super().__new__(cls)
 
@@ -431,6 +520,7 @@ class Plugins:
             raise Unsupported("unsupported plugin configuration")
         if getattr(self, "_initialized", False):
             return
+        self._generation = sys.modules["gsuid_core.app_life"]
         self.name = name
         self.area = area
         self.pm = pm
@@ -468,11 +558,16 @@ class Plugins:
             black_list or white_list or bot_black_list or bot_white_list
         )
         if _service_store is not None and name == _service_store.name:
+            if force and name in _plugin_settings:
+                # An omitted argument in a forced reconstruction takes its
+                # default value. Check those defaults as well as explicit ACLs.
+                check_redeclaration(_plugin_settings[name], self._restrictions)
             _service_store.restore("plugin", self, declared=not _implicit)
         _plugin_settings[name] = self
         self._initialized = True
 
     def set(self, is_lazy=True, **changes):
+        _active_services(self._generation)
         if _service_store is None or _plugin_settings.get(self.name) is not self:
             raise Unsupported("plugin management requires the active package")
         if self.name != _service_store.name:
@@ -745,6 +840,9 @@ class Bot(ReplyState):
         )
         self.session_id = f"{self.bid}%%%{self.temp_gid}%%%{self.uid}"
         self._target_transport = target_transport
+        self._reply_route = None
+        self._dispatched = False
+        self._record_reply = None
         self._interaction = interaction
         self.receive_tag = False
         self.mutiply_tag = False
@@ -760,6 +858,27 @@ class Bot(ReplyState):
     @property
     def logger(self):
         return self.bot.logger if self.bot is not None else self._local_logger
+
+    async def ban(self, user_id, group_id, duration, target_type=None, target_id=None):
+        if self.ev.task_event is not None:
+            return
+        if self.bot is None:
+            raise UnsupportedMessage("moderation requires an authorized adapter")
+        if target_type is None:
+            target_type = self.ev.user_type
+        # Native Bot forwards the affected user as the adapter's target.
+        await self.bot.ban(user_id, group_id, duration, target_type, str(user_id),
+                           self.ev.real_bot_id, self.bot_self_id)
+
+    async def unsend(self, message_id, target_type=None, target_id=None):
+        if message_id is None or self.ev.task_event is not None:
+            return
+        if self.bot is None:
+            raise UnsupportedMessage("recall requires an authorized adapter")
+        if target_type is None:
+            target_type = self.ev.user_type
+            target_id = self.ev.user_id if target_type == "direct" else self.ev.group_id
+        await self.bot.unsend(message_id, target_type, target_id, self.ev.real_bot_id, self.bot_self_id)
 
     @property
     def receive_mode(self):
@@ -787,13 +906,18 @@ class Bot(ReplyState):
                 message, target_type, target_id, self.ev.real_bot_id, self.ev.bot_self_id,
                 self.ev.msg_id, at_sender, sender_id, send_source_group, wait_recall=wait_recall,
             )
+        if self._reply_route is not None:
+            require_private_reply(self._reply_route, self.ev, target_type, target_id)
+            if send_source_group or wait_recall or (sender_id and sender_id != target_id):
+                raise UnsupportedMessage("target metadata or recall unsupported")
+            return await self.send(message, at_sender=at_sender)
         if at_sender or sender_id or send_source_group or wait_recall:
             raise UnsupportedMessage("target metadata or recall unsupported")
         if isinstance(self._interaction, Conversation):
             target = self._interaction.target
             if (target_type, target_id) != (target.kind, target.recipient):
                 raise UnsupportedMessage("recipient is outside the active conversation")
-            await self._interaction.send(self.ev, message)
+            await self._send_interactive(message, message, None, targeted=True)
             return
         if self._target_transport is None:
             raise UnsupportedMessage("host target delivery unavailable")
@@ -925,8 +1049,23 @@ class Bot(ReplyState):
             and extra_metadata.get("speech_channel", "command") == "command"
         )
 
+    def _count_send(self, images, frames):
+        if self._dispatched:
+            from gsuid_core.global_val import get_platform_val
+
+            counters = get_platform_val(self.ev.real_bot_id, self.ev.bot_self_id)
+            counters["image"] += images
+            counters["send"] += frames
+
+    async def _send_interactive(self, original, message, metadata, *, targeted=False):
+        delivered = await self._interaction.send(self.ev, message)
+        if self._record_reply is not None:
+            self._record_reply(original, delivered, metadata, targeted=targeted)
+        self._count_send(sum(part.type == "image" for part in delivered), 1)
+
     async def send(self, message, at_sender=False, extra_metadata=None, wait_recall=False):
         self.delivery_attempted = True
+        original = message
         ev = self.ev
         decorate = self._should_auto_decorate(extra_metadata)
         if self.bot is not None:
@@ -945,7 +1084,7 @@ class Bot(ReplyState):
             if ((ev.user_id or "").strip() and sp_config.get_config("ReplyWithMention").data
                     or (ev.msg_id or "").strip() and sp_config.get_config("ReplyWithQuote").data):
                 raise UnsupportedMessage("host cannot deliver configured group reply segments")
-        if wait_recall or extra_metadata:
+        if wait_recall or (extra_metadata and self._record_reply is None):
             raise UnsupportedMessage("host reply metadata or recall unavailable")
         if at_sender and self.ev.user_id and self.ev.user_type != "direct":
             raise UnsupportedMessage("host reply cannot mention the sender")
@@ -961,16 +1100,26 @@ class Bot(ReplyState):
                 else:
                     message.append(part)
         if isinstance(self._interaction, Conversation):
-            await self._interaction.send(self.ev, message)
+            await self._send_interactive(original, message, extra_metadata)
             return
         outgoing = []
         previous = self.part_count, self.text_size, self.image_size
         try:
             self._append(message, outgoing)
+            mode = sys.modules["gsuid_core.bot"].enable_forward if self._dispatched else "允许"
+            frames = forward_frames(outgoing, mode)
+            if outgoing and self._record_reply is not None:
+                self._record_reply(original, outgoing, extra_metadata)
+            images = sum("image" in part for part in outgoing)
+            images += sum("image" in child for part in outgoing for child in part.get("node", ()))
+            self._count_send(images, len(frames))
+            if outgoing and not frames:
+                self.delivery_attempted = False
         except Exception:
             self.part_count, self.text_size, self.image_size = previous
             raise
-        self.messages.extend(outgoing)
+        for frame in frames:
+            self.messages.extend(frame)
 
     async def send_option(
         self,
@@ -1064,12 +1213,13 @@ def flush_loaded_service_settings():
 
 def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     global _plugin, _prefix, _data_root, _source, _service_store, _adapter_log
-    _routes.clear()
+    global _routes, _plugin_settings, _services
+    # A plugin may retain SL or a decorator across a generation boundary.
+    # Never refill the previous generation's mappings with the new services.
+    _routes, _plugin_settings, _services = [], {}, {}
     plugin_trigger.bump_registry_version()
     _account_routes.clear()
     _adapter_log = LocalLogAdapter()
-    _plugin_settings.clear()
-    _services.clear()
     _plugin, _prefix = plugin, prefix
     _data_root = Path(data_root).resolve()
     if runtime_mode is None:
@@ -1089,10 +1239,12 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
         if entry is not None and entry.is_file() and entry.suffix == ".py":
             # Native SV uses the first installed path component, including .py.
             owner = entry.name
-    _service_store = select_service_profile(_data_root, owner, runtime_mode == "package")
     core = package("gsuid_core")
     package("gsuid_core.version").__version__ = core.__version__ = API_VERSION
     install_app_life(package)
+    _service_store = select_service_profile(
+        _data_root, owner, runtime_mode == "package", lifetime=core.app_life
+    )
     triggers = package("gsuid_core.trigger")
     for name in (
         "Trigger",
@@ -1108,12 +1260,31 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     sv.SL.plugins = _plugin_settings
     sv.SL.lst = _services
     sv.SV = SV
+    sv.modify_func = modify_func
+    index = package("gsuid_core.trigger_index")
+    index.SL, index.SV, index.Event = sv.SL, SV, Event
+    index.Trigger = triggers.Trigger
+    index.gap_chars, index.registry_version = triggers.gap_chars, triggers.registry_version
+    public_routes = _routes
+    plugin_trigger.install_index(
+        index, lambda: _game_triggers(public_routes),
+        lambda: sys.modules.get(index.__name__) is index and not core.app_life.retired,
+    )
     sv.Plugins = Plugins
-    sv.get_plugin_available_prefix = get_plugin_available_prefix
-    sv.get_plugin_prefixs = lambda name: plugin_settings(name).prefix
-    sv.get_plugin_prefix = lambda name: sv.get_plugin_prefixs(name)[0]
-    sv.get_plugin_force_prefixs = lambda name: plugin_settings(name).force_prefix
-    sv.get_plugin_force_prefix = lambda name: sv.get_plugin_force_prefixs(name)[0]
+
+    def current_settings(plugin_name):
+        _active_services(core.app_life)
+        return plugin_settings(plugin_name)
+
+    def available_prefix(plugin_name):
+        _active_services(core.app_life)
+        return get_plugin_available_prefix(plugin_name)
+
+    sv.get_plugin_available_prefix = available_prefix
+    sv.get_plugin_prefixs = lambda plugin_name: current_settings(plugin_name).prefix
+    sv.get_plugin_prefix = lambda plugin_name: sv.get_plugin_prefixs(plugin_name)[0]
+    sv.get_plugin_force_prefixs = lambda plugin_name: current_settings(plugin_name).force_prefix
+    sv.get_plugin_force_prefix = lambda plugin_name: sv.get_plugin_force_prefixs(plugin_name)[0]
     messages = package("gsuid_core.message_models")
     messages.Button = Button
     messages.ButtonType = ButtonType
@@ -1143,6 +1314,7 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     models.HttpTraceLife = HttpTraceLife
     models.NODE_MARK = NODE_MARK
     models.NODE_MAX_DEPTH = NODE_MAX_DEPTH
+    models.NODE_MAX_MEDIA = NODE_MAX_MEDIA
     models.normalize_node_items = normalize_node_items
     models.format_node_preview = format_node_preview
     segments = package("gsuid_core.segment")
@@ -1151,14 +1323,32 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     core_config = install_core_config(
         package("gsuid_core.config"), _data_root, _service_store
     )
+    sv.core_config = core_config
+    sv.config_sv = core_config.get_config("sv")
     if _service_store is not None:
+        sv.plugin_config_store = core.config.plugin_config_store
         sv.config_plugins = _service_store.get_all()
     from plugin_inbound import decode_inbound_frame
 
     handler = package("gsuid_core.handler")
+    handler.IS_HANDDLE = True
+
+    def set_handle(is_handle):
+        from service_settings import _grant
+
+        _active_services(core.app_life)
+        grant = _grant.get()
+        if not grant or not grant.writable:
+            raise Unsupported("dispatch control requires a private management grant")
+        handler.IS_HANDDLE = is_handle
+
+    handler.set_handle = set_handle
     handler.command_start = core_config.get_config("command_start")
+    handler.enable_empty = core_config.get_config("enable_empty_start")
+    handler._command_start = list(handler.command_start)
+    if handler.command_start and handler.enable_empty:
+        handler._command_start.append("")
     handler.decode_inbound_frame = decode_inbound_frame
-    install_ai(package)
     install_logger(package("gsuid_core.logger"), core_config, source_root=_source)
     install_data_store(package("gsuid_core.data_store"), get_res_path)
     install_i18n(package("gsuid_core.i18n"), source_root=_source)
@@ -1170,9 +1360,27 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     install_public_api()
     pool = install_pool(package)
     install_settings(package, _data_root, plugin)
+    install_ai(package)
     from plugin_segments import install_segments
 
     install_segments(package, segments, get_res_path)
+    from gsuid_core.utils.plugins_config.gs_config import sp_config
+
+    handler.sp_config = sp_config
+    handler.core_config = core_config
+    handler.get_platform_val = core.global_val.get_platform_val
+    handler.mark_command_dirty = core.global_val.mark_command_dirty
+    bot.enable_forward = sp_config.get_config("EnableForwardMessage").data
+    bot.get_global_val = segments.get_global_val
+    sv.plugins_sample = core.config.plugins_sample
+    sv.bump_registry_version = triggers.bump_registry_version
+    for target in (handler, bot, sv):
+        target.Event, target.Message, target.Bot = Event, Message, Bot
+    handler.SL, handler.SV, handler.Trigger = sv.SL, sv.SV, triggers.Trigger
+    handler.MessageReceive = bot.MessageReceive = MessageReceive
+    handler.dispatch_sort_key = triggers.dispatch_sort_key
+    handler.get_trigger_index = index.get_trigger_index
+    bot.MessageSend, bot.MessageSegment, bot.convert_message = MessageSend, MessageSegment, segments.convert_message
     package("gsuid_core.utils.image")
     profile = sys.modules.get("game_profile")
     published = PublishedImages(
@@ -1262,7 +1470,9 @@ async def dispatch(
 
     message = MessageReceive(
         user_id=actor_id,
-        group_id=group_id,
+        # Native direct replies have no group. The history key distinguishes
+        # None from the empty string used on the SDK command wire.
+        group_id=None if conversation_kind == "direct" and not group_id else group_id,
         user_type="group" if group_id else conversation_kind,
         msg_id=message_id,
         bot_id=adapter_id,
@@ -1277,18 +1487,56 @@ async def dispatch(
     return await dispatch_event(incoming, mapped=False)
 
 
-async def dispatch_event(incoming, *, mapped):
+async def dispatch_event(incoming, *, mapped, reply_to=None):
     """Dispatch a decoded adapter event. Only trusted adapter inputs can supply roles."""
+    from gsuid_core import handler
+
+    if not handler.IS_HANDDLE:
+        raise NoMatch
     history = getattr(sys.modules.get("gsuid_core"), "_history", None)
     if history is None:
-        return await _dispatch_event(incoming, mapped=mapped, history=None)
+        return await _dispatch_event(incoming, mapped=mapped, history=None, reply_to=reply_to)
     with history.delivery(incoming):
-        return await _dispatch_event(incoming, mapped=mapped, history=history)
+        if mapped and (incoming.image_id_list or incoming.audio_id_list or incoming.video_id_list or incoming.node):
+            sys.modules["gsuid_core._media_scope"].attach(incoming)
+        return await _dispatch_event(incoming, mapped=mapped, history=history, reply_to=reply_to)
 
 
-async def _dispatch_event(incoming, *, mapped, history):
-    global _index, _index_version
+async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
+    from gsuid_core import handler
+
+    original = incoming
+    blocked = handler.sp_config.get_config("BlackList").data
+    is_meta = incoming.meta_event_type is not None
+    missing_prefix = False
+    if not is_meta and incoming.raw_text and handler._command_start:
+        for prefix in handler._command_start:
+            if incoming.raw_text.strip().startswith(prefix):
+                incoming = deepcopy(incoming)
+                incoming.raw_text = incoming.raw_text.replace(prefix, "", 1)
+                break
+        else:
+            missing_prefix = True
     private = [route for route in _account_routes if route.check_command(incoming)]
+    if incoming is not original and not private and any(route.check_command(original) for route in _account_routes):
+        raise Unsupported("command prefix conflicts with a reserved account input")
+    if reply_to is not None:
+        # Native follow-ups reach waiters before prefix and cooldown checks.
+        # Keep private account inputs out of ordinary dialogue history.
+        if private or is_meta:
+            raise Unsupported("reserved input cannot satisfy a conversation waiter")
+        reply_to.accept_event(original)
+        return HANDLED_NO_OUTPUT
+    record = None
+    if not is_meta and history is not None:
+        if not private:
+            record = history.record_inbound(original)
+        handler.get_platform_val(incoming.real_bot_id, incoming.bot_self_id)["receive"] += 1
+        delay = handler.sp_config.get_config("SameUserEventCD").data
+        if delay and handler.cooldown_tracker.is_on_cooldown(incoming.user_id, delay):
+            raise NoMatch
+    if missing_prefix or incoming.group_id in blocked or incoming.user_id in blocked:
+        raise NoMatch
     if private:
         # Never send a reserved account input to a game's generic message listeners.
         from plugin_account_intake import require_account_owner
@@ -1303,20 +1551,9 @@ async def _dispatch_event(incoming, *, mapped, history):
             # a deactivated login command to ordinary event listeners.
             raise Unsupported("account provider requires a private host route")
     else:
-        version = plugin_trigger.registry_version()
-        if _index is None or _index_version != version:
-            active = set(_routes)
-            services = dict.fromkeys([*_services.values(), *(r.sv for r in _routes)])
-            ordered = (
-                route
-                for sv in services
-                for bucket in sv.TL.values()
-                for route in bucket.values()
-                if route in active
-            )
-            _index = plugin_trigger.TriggerIndex(ordered)
-            _index_version = version
-        routes = _index.candidates(incoming)
+        from gsuid_core.trigger_index import get_trigger_index
+
+        routes = dict.fromkeys(get_trigger_index().candidates(incoming))
     matched = []
     for route in routes:
         try:
@@ -1330,12 +1567,33 @@ async def _dispatch_event(incoming, *, mapped, history):
         (route for route in matched if route.type != "message"),
         key=lambda r: plugin_trigger.dispatch_sort_key(r, r.sv.priority),
     )
-    if history is not None and not private:
-        history.record_inbound(incoming, commands)
+    if record is not None:
+        history.mark_commands(incoming, commands)
+    if not is_meta and incoming.at and any(
+        incoming.at.startswith(prefix) for prefix in handler.sp_config.get_config("ShieldQQBot").data
+    ):
+        commands = []
+    # Native queues callbacks only through the first blocking trigger. All
+    # command keys and counts are visible by the time a listener runs.
+    conversation = current_conversation()
+    http = conversation is not None and conversation.http
+    for index, route in enumerate(commands):
+        if route.block or http:
+            commands = commands[:index + 1]
+            break
+    keys = {}
+    if history is not None and not is_meta:
+        keys = history.prepare_commands(record, commands)
+        for route in commands:
+            await handler.count_data(incoming, route)
     parts = []
     bytes_used = text_used = part_count = 0
     first_error = None
     delivery_attempted = False
+    if conversation is not None and conversation.admitted is not None and (listeners or commands):
+        conversation.admitted.set_result(True)
+        await asyncio.sleep(0)
+        conversation.check()
     for route in (*listeners, *commands):
         event = deepcopy(incoming)
         if route.type == "meta":
@@ -1343,14 +1601,22 @@ async def _dispatch_event(incoming, *, mapped, history):
         else:
             event = await route.get_command(event)
         event.task_id = str(uuid.uuid4())
-        bot = Bot(ev=event, is_command=True, interaction=current_conversation())
+        if http and route.type != "message":
+            event.task_event = asyncio.Event()
+        # Meta callbacks use the ordinary Bot channel, without command reply
+        # mentions or quotes, even when the event has a group and message ID.
+        bot = Bot(ev=event, is_command=route.type not in ("message", "meta"), interaction=conversation)
+        bot._dispatched = history is not None
+        bot._reply_route = current_reply()
         bot.messages = parts
         bot.part_count = part_count
         bot.text_size, bot.image_size = text_used, bytes_used
+        dispatch_token = _dispatched_callback.set(route.func)
         try:
             # Native command_with_aside awaits the callback for its effects.
             # A returned object alone is never an outbound chat message.
-            await route.func(bot, event)
+            with history.command(record, keys.get(route), bot, incoming) if history and not is_meta else nullcontext():
+                await route.func(bot, event)
             delivery_attempted |= bot.delivery_attempted
         except (UnsupportedMessage, Unsupported, IssuerUnavailable, ImportError, NotImplementedError):
             raise
@@ -1358,10 +1624,12 @@ async def _dispatch_event(incoming, *, mapped, history):
             if first_error is None:
                 first_error = exc
             _adapter_log.counts["ERROR"] += 1
+        finally:
+            bot._reply_route = None
+            bot._dispatched = False
+            _dispatched_callback.reset(dispatch_token)
         text_used, bytes_used = bot.text_size, bot.image_size
         part_count = bot.part_count
-        if route.block and route.type != "message":
-            break
     if not parts:
         if first_error is not None:
             raise first_error

@@ -1,10 +1,12 @@
 """Profile-local subscription management backed by the worker's owner-scoped ORM."""
 
+import asyncio
+import random
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Dict, List, TypedDict
 from types import SimpleNamespace
 
 from sqlalchemy import delete, update
@@ -371,6 +373,64 @@ class SubscriptionManager:
         return private, groups
 
 
+def install_broadcast(package, manager):
+    """Project GsCore's boardcast API onto adapter-owned delivery grants."""
+    from gsuid_core.models import Message
+
+    package("gsuid_core.utils.boardcast")
+    models = package("gsuid_core.utils.boardcast.models")
+    sender = package("gsuid_core.utils.boardcast.send_msg")
+    models.BoardCastMsg = TypedDict("BoardCastMsg", {"bot_id": str, "messages": List[Message]})
+    models.BoardCastMsgDict = TypedDict("BoardCastMsgDict", {
+        "private_msg_dict": Dict[str, List[models.BoardCastMsg]],
+        "group_msg_dict": Dict[str, models.BoardCastMsg],
+    })
+    for model in (models.BoardCastMsg, models.BoardCastMsgDict):
+        model.__module__ = models.__name__
+
+    async def send_board_cast_msg(msgs):
+        private, groups = msgs["private_msg_dict"], msgs["group_msg_dict"]
+        if not private and not groups:
+            return
+        bound = _target.get()
+        if not bound or not bound[1]:
+            raise Unsupported("broadcast requires pre-bound adapter targets")
+        owner, routes = bound
+
+        def check():
+            if (bound is not _target.get() or manager._owner() is not owner
+                    or asyncio.current_task().cancelling()):
+                raise Unsupported("broadcast delivery grant expired")
+
+        check()
+        # All transports in one target_scope have the same destination. Never
+        # send a prefix of a batch that also requests an unauthorized target.
+        route = routes[0]
+        frames = []
+        for kind, entries in (("direct", private), ("group", groups)):
+            for recipient, entry in entries.items():
+                if (kind, recipient) != (route.kind, route.recipient):
+                    raise UnsupportedMessage("broadcast destination is not authorized")
+                for item in entry if kind == "direct" else [entry]:
+                    if item["bot_id"] != owner.adapter:
+                        raise UnsupportedMessage("broadcast adapter is not authorized")
+                    frames.append(BoundTarget.prepare(item["messages"]))
+        for connection in routes:
+            for parts in frames:
+                check()
+                await connection.emit(
+                    [part.copy() for part in parts],
+                    dict(adapter=owner.adapter, receiver="", message_id="", sender="", group=None,
+                         extra_metadata=None),
+                )
+                check()
+        await asyncio.sleep(0.5 if private else 0.5 + random.randint(1, 3))
+        check()
+
+    sender.BoardCastMsgDict = models.BoardCastMsgDict
+    sender.send_board_cast_msg = send_board_cast_msg
+
+
 def install_subscribe(package, orm):
     """Install after ORM initialization. The host supplies no proactive transport."""
     from gsuid_core.utils.database.models import Subscribe
@@ -425,7 +485,18 @@ def install_subscribe(package, orm):
 
     Subscribe.send = send
     module = package("gsuid_core.subscribe")
+    from gsuid_core.models import Message
+
+    module.GroupTask = TypedDict("GroupTask", {
+        "success": int, "fail": int, "event": Subscribe, "push_message": List[Message],
+    })
+    module.PrivTask = TypedDict("PrivTask", {
+        "im": List[str], "event": Subscribe, "push_message": List[Message],
+    })
+    for model in (module.GroupTask, module.PrivTask, GsCoreSubscribe):
+        model.__module__, model.__qualname__ = module.__name__, model.__name__
     module.Subscribe = Subscribe
     module.GsCoreSubscribe = GsCoreSubscribe
     module.gs_subscribe = manager
+    install_broadcast(package, manager)
     return manager

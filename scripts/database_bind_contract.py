@@ -31,6 +31,13 @@ async def phase(mode, worker, reopen):
         from port_errors import Unsupported
         from service_settings import management_scope
 
+        async def denied(call):
+            try:
+                await call
+            except Unsupported:
+                return
+            raise AssertionError("expected a grant denial")
+
         source = here / "source"
         sayu_compat.install("DatabaseFixture", "fixture", here / "data", source_root=source,
                             runtime_mode="package")
@@ -43,6 +50,16 @@ async def phase(mode, worker, reopen):
             models = plugin.MODELS
             async with runtime.orm.startup():
                 from gsuid_core.utils.database import register_plugin_database
+                from gsuid_core.utils.database.bind import run_migration_statements
+
+                maker = models[0].async_maker
+                await denied(run_migration_statements(object(), ["SELECT 1"]))
+                await denied(asyncio.create_task(run_migration_statements(maker, ["SELECT 1"])))
+                await denied(run_migration_statements(maker, [
+                    "ATTACH DATABASE ':memory:' AS forbidden", "CREATE TABLE forbidden_tail(id INTEGER)",
+                ]))
+                async with models[0].engine.connect() as conn:
+                    assert not (await conn.exec_driver_sql("PRAGMA table_info(forbidden_tail)")).all()
 
                 for options in (dict(sqlite_path=here / "outside.db"),
                                 dict(dsn="postgresql://localhost/fixture"),
@@ -96,14 +113,8 @@ async def phase(mode, worker, reopen):
                 assert await Session.select_data_by_uid("222") is None
                 assert await Entry.select_rows() == []
 
-        async def denied(call):
-            try:
-                await call
-            except Unsupported:
-                return
-            raise AssertionError("expected a grant denial")
-
         with binding_scope("owner", "fixture", True, account_records=True):
+            await denied(run_migration_statements(maker, ["SELECT 1"]))
             saved = await Session.select_data_by_uid("222")
             assert saved and saved.cookie == "fixture-only"
             await denied(Session.update_data("other", "fixture", cookie="foreign"))
@@ -125,6 +136,7 @@ async def phase(mode, worker, reopen):
                 raise AssertionError("registered without startup grant")
         factory = first.async_maker
         await runtime.stop()
+        await denied(run_migration_statements(factory, ["SELECT 1"]))
         with binding_scope("owner", "fixture", True, writable=True):
             await denied(Entry.select_rows())
             await denied(cached_owner("same-key", 0))
@@ -138,10 +150,12 @@ async def phase(mode, worker, reopen):
         await core_shutdown_execute()
         assert not first.initialized and not second.initialized
         await base.engine.dispose()
+    assert plugin.SHUTDOWN == [True, False]
+    result["shutdown"] = plugin.SHUTDOWN
     Path("result.json").write_text(json.dumps(result), "utf8")
 
 
-def compare(args):
+def compare(args, script, fixture, loader_checks):
     digest = sha256(args.worker.read_bytes()).hexdigest()
     if digest != args.sha256:
         raise ValueError("worker hash mismatch")
@@ -153,30 +167,30 @@ def compare(args):
             if mode == "native":
                 assert copy_reference(REFERENCE, folder)["verified_blobs"] == MANIFEST_BLOBS
             source = folder / ("gsuid_core/plugins" if mode == "native" else "source")
-            target = source / "DatabaseFixture/__init__.py"
+            target = source / fixture.parent.name / "__init__.py"
             target.parent.mkdir(parents=True)
-            target.write_bytes(FIXTURE.read_bytes())
+            target.write_bytes(fixture.read_bytes())
             results[mode] = []
             for reopen in (False, True):
-                subprocess.run([sys.executable, "-I", "-X", "utf8", "-B", str(Path(__file__).resolve()),
+                python = args.loader_python if mode == "loader" else sys.executable
+                subprocess.run([str(python), "-I", "-X", "utf8", "-B", str(Path(script).resolve()),
                                 "--worker", str(args.worker.resolve()), "--sha256", digest,
                                 "--child", mode, *(["--reopen"] if reopen else [])],
                                cwd=folder, check=True, timeout=75,
                                env={**os.environ, "PYTHONUTF8": "1"})
-                assert target.read_bytes() == FIXTURE.read_bytes()
+                assert target.read_bytes() == fixture.read_bytes()
                 result = folder / "result.json"
                 results[mode].append(json.loads(result.read_bytes()))
                 result.unlink()
     assert results["native"] == results["loader"]
     args.output.write_text(json.dumps(dict(reference=COMMIT, worker_sha256=digest, **results,
-        fixture_sha256=sha256(FIXTURE.read_bytes()).hexdigest(),
-        loader_only=["owner", "adapter", "credential", "private cache", "uid grant", "task", "late registration",
-                     "path confinement", "external DSN", "sidecar", "retirement"]),
+        fixture_sha256=sha256(fixture.read_bytes()).hexdigest(), loader_only=loader_checks),
         indent=2), encoding="utf8")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_contract(script, fixture, observe, loader_checks):
+    parser = argparse.ArgumentParser(description=observe.__doc__)
+    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--child", choices=["native", "loader"])
@@ -186,6 +200,14 @@ if __name__ == "__main__":
     if args.child:
         if sha256(args.worker.read_bytes()).hexdigest() != args.sha256:
             raise ValueError("worker hash mismatch")
-        asyncio.run(phase(args.child, args.worker, args.reopen))
+        asyncio.run(observe(args.child, args.worker, args.reopen))
     else:
-        compare(args)
+        args.loader_python = args.loader_python.resolve()
+        compare(args, script, fixture, loader_checks)
+
+
+if __name__ == "__main__":
+    run_contract(__file__, FIXTURE, phase, [
+        "owner", "adapter", "credential", "private cache", "uid grant", "task", "late registration",
+        "path confinement", "external DSN", "sidecar", "retirement", "migration factory", "migration SQL authorization",
+    ])

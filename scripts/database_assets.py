@@ -25,6 +25,12 @@ def _bind(source):
     result = []
     for node in tree.body:
         if getattr(node, "name", "") == "run_migration_statements":
+            node.name = "_execute_migrations"
+            result.append(node)
+            result.extend(ast.parse(
+                "async def run_migration_statements(maker, statements):\n"
+                "    await _scope.run_migration_statements(maker, statements)"
+            ).body)
             break
         if not isinstance(node, ast.Expr):
             result.append(node)
@@ -63,18 +69,27 @@ def database_ports(read):
                  "7d8c6ed26db7c54cfe6f979970667ac1f9c77e43fa2a2e29d06464c274d5b93a")
     hints = read("gsuid_core/utils/backup/hints.py",
                  "97de26b72b2aeae84b34b9c69dfa83ae87d157a800808c9e806ea6952ea27476")
-    backup = []
-    for node in ast.parse(hints).body:
-        if getattr(node, "name", "") == "merge_backup_dir":
-            break
-        if isinstance(node, ast.ImportFrom) and node.module.startswith("gsuid_core.") and node.module not in {
-            "gsuid_core.data_store", "gsuid_core.utils.path_safety"
-        }:
-            continue
-        backup.append(node)
+    core = read("gsuid_core/utils/backup/backup_core.py",
+                "d74be5928383823b81208469ac77a2db6b60252fa2aab4c9b03f918ba7e51118")
+    # Logical path selection only. The native snapshot/export driver must never
+    # traverse a worker's split owner stores.
+    backup = ast.parse("""
+import re
+from pathlib import Path
+from typing import List, Optional
+from gsuid_core.i18n import t
+from gsuid_core.logger import logger
+from gsuid_core.data_store import gs_data_path
+from gsuid_core.utils.path_safety import PathEscapeError, confine_to_root
+from gsuid_core.utils.plugins_config.models import GsListStrConfig
+from gsuid_core.utils.plugins_config.gs_config import backup_config
+""").body
+    backup.extend(node for node in ast.parse(core).body if isinstance(node, ast.FunctionDef)
+                  and node.name in {"resolve_backup_src", "backup_dir_covers_path"})
     return {
         "plugin_db_ports/bind.py": _bind(bind),
         "plugin_db_ports/exports.py": _module([ast.parse(api).body[-1]], "exports.py"),
-        "plugin_backup_ports/hints.py": _module(backup, "hints.py"),
+        "plugin_backup_ports/hints.py": (NOTICE + hints).encode(),
+        "plugin_backup_ports/backup_core.py": _module(backup, "backup_core.py"),
         "plugin_utils/path_safety.py": (NOTICE + paths).encode(),
     }

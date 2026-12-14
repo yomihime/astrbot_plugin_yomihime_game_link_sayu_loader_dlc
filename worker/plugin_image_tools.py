@@ -351,34 +351,44 @@ async def get_pic(url, size=None):
 
 
 async def _avatar(url):
+    import httpx2
+    from gsuid_core.utils.image.utils import sget
+
     try:
-        _, content = await asyncio.to_thread(_response, url)
-        return _decode(content)
-    except (OSError, TimeoutError):
+        response = await sget(url, use_cache=True)
+        return _decode(response.content)
+    except (httpx2.HTTPError, OSError, TimeoutError):
         return None
+
+
+async def get_qq_avatar(qid=None, avatar_url=None):
+    if qid:
+        avatar_url = f"http://q1.qlogo.cn/g?b=qq&nk={qid}&s=640"
+    elif avatar_url is None:
+        avatar_url = "https://q1.qlogo.cn/g?b=qq&nk=3399214199&s=640"
+    return await _avatar(avatar_url)
+
+
+async def get_qqgroup_avatar(bot_id=None, qid=None, avatar_url=None):
+    if not bot_id or not qid:
+        return None
+    return await _avatar(f"https://q.qlogo.cn/qqapp/{bot_id}/{qid}/100")
 
 
 async def get_event_avatar(ev, avatar_path=None):
     image = None
     if ev.bot_id == "onebot" and ev.at:
-        image = await _avatar(f"http://q1.qlogo.cn/g?b=qq&nk={ev.at}&s=640")
+        image = await get_qq_avatar(ev.at)
     if image is None and "avatar" in ev.sender and ev.sender["avatar"]:
         url = ev.sender["avatar"]
         if url.startswith(("http", "https")):
             image = await _avatar(url)
     if image is None and ev.bot_id == "onebot" and not ev.sender:
-        url = (
-            f"http://q1.qlogo.cn/g?b=qq&nk={ev.user_id}&s=640"
-            if ev.user_id
-            else "https://q1.qlogo.cn/g?b=qq&nk=3399214199&s=640"
-        )
-        image = await _avatar(url)
-    elif image is None and ev.bot_id == "qqgroup" and ev.bot_self_id and ev.user_id:
-        image = await _avatar(
-            f"https://q.qlogo.cn/qqapp/{ev.bot_self_id}/{ev.user_id}/100"
-        )
+        image = await get_qq_avatar(ev.user_id)
+    elif image is None and ev.bot_id == "qqgroup":
+        image = await get_qqgroup_avatar(ev.bot_self_id, ev.user_id)
     if image is None and avatar_path:
-        choices = list(_inside(avatar_path).iterdir())
+        choices = await asyncio.to_thread(list, _inside(avatar_path).iterdir())
         if choices:
             image = _local_image(random.choice(choices))
     return _asset("icon.jpg").convert("RGBA") if image is None else image
@@ -438,6 +448,8 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
         CustomizeImage,
         draw_pic_with_ring,
         get_color_bg,
+        get_qq_avatar,
+        get_qqgroup_avatar,
         get_event_avatar,
         get_avatar_with_ring,
         get_pic,

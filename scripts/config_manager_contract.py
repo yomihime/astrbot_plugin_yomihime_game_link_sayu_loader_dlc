@@ -156,17 +156,20 @@ def config_cases():
     return rows
 
 
-def framework_store():
+def framework_store(*, isolated):
     import gsuid_core.config as framework
 
-    if not hasattr(framework, "plugin_config_store"):
-        return {"available": False}
     store = framework.plugin_config_store
-    if not hasattr(framework, "PluginConfigStore"):
-        return {
-            "available": True,
-            "scope": "current profile (see profile_store_contract.py)",
-        }
+    if isolated:
+        from port_errors import Unsupported
+
+        for view in (store, framework.PluginConfigStore()):
+            try:
+                view.set("contract-config-set", {"priority": 1})
+            except Unsupported:
+                continue
+            raise AssertionError("foreign configuration was writable")
+        return {"available": True, "foreign_write": "denied"}
     key = "contract-config-set"
     path = framework.PLUGINS_CONFIGS_PATH / (key + ".json")
     store.set(key, {"sample": 1})
@@ -232,12 +235,14 @@ def child(work, archive):
     else:
         grant = nullcontext()
     with grant:
-        return {"shared": config_cases(), "framework_store": framework_store()}
+        return {"shared": config_cases(), "framework_store": framework_store(isolated=bool(archive))}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--worker", type=Path)
+    parser.add_argument("--sha256")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compare", type=Path)
     parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
@@ -249,6 +254,8 @@ def main():
             encoding="utf8",
         )
         return
+    from current_reference import COMMIT, copy_reference
+
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         command = [
@@ -264,17 +271,17 @@ def main():
             str(args.output.resolve()),
         ]
         if args.reference:
-            from native_contract import REFERENCE_COMMIT, copy_reference
-
             provenance = {
-                "reference": REFERENCE_COMMIT,
+                "reference": COMMIT,
                 **copy_reference(args.reference, work),
             }
         else:
             from build_local import worker_archive
 
             spec = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
-            blob = worker_archive(spec)
+            blob = args.worker.read_bytes() if args.worker else worker_archive(spec)
+            if args.worker and hashlib.sha256(blob).hexdigest() != args.sha256:
+                parser.error("worker digest mismatch")
             archive = work / "worker.pyz"
             archive.write_bytes(blob)
             provenance = {"worker_sha256": hashlib.sha256(blob).hexdigest()}
@@ -288,6 +295,7 @@ def main():
     )
     if args.compare:
         reference = json.loads(args.compare.read_bytes())
+        assert reference["runtime"]["reference"] == COMMIT
         differences = sorted(
             k
             for k in reference["shared"] | receipt["shared"]

@@ -3,26 +3,35 @@
 import argparse
 import asyncio
 import hashlib
+from io import BytesIO
 import json
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 RECIPIENT = "fixture-room"
+FIXTURE = ROOT / "tests/delivery_fixture/DeliveryFixture/__init__.py"
 
 
 async def targeted_cases(bot, segment):
+    from PIL import Image
+
     await bot.target_send("first", "group", RECIPIENT)
     await bot.target_send(
         [segment.text("second"), segment.file(b"\x00fixture\xff", "sample.bin")],
         "group",
         RECIPIENT,
     )
+    stream = BytesIO()
+    Image.new("RGB", (8, 8), (100, 40, 90)).save(stream, "PNG")
+    await bot.target_send(segment.image(stream.getvalue()), "group", RECIPIENT)
 
 
 def interaction_event(event_type, user="origin-user", text="initial"):
@@ -47,7 +56,7 @@ async def registry_cases(bot, event_type):
 
     def feed(multi):
         registry = multis if multi else singles
-        observed.append([registry.get(bot.session_id) is bot, bot.receive_mode.value])
+        observed.append([registry.get(bot.session_id) is bot, bot.receive_tag, bot.mutiply_tag])
         queue = bot.mutiply_resp if multi else bot.resp
         for text in ("first", "last"):
             queue.append(interaction_event(event_type, "probe", text))
@@ -64,18 +73,16 @@ async def registry_cases(bot, event_type):
     pair = [await bot.receive_mutiply_resp(timeout=2) for _ in range(2)]
     assert [p.text for p in pair] == ["first", "last"] and bot.ev is reply
     assert mapping[bot.temp_gid] == bot.session_id and not bot.mutiply_resp
-    assert observed == [[True, "single"], [True, "multi"]]
+    assert observed == [[True, True, False], [True, False, True]]
     return dict(wakeups=observed, single=reply.text, multi=[p.text for p in pair],
-                current=bot.ev.text, mode=bot.receive_mode.value)
+                current=bot.ev.text, flags=[bot.receive_tag, bot.mutiply_tag])
 
 
 async def interaction_cases(bot, deliver):
     def state():
-        mode = getattr(bot, "receive_mode", None)
         return dict(
-            mode=getattr(mode, "value", None),
-            single=getattr(bot, "receive_tag", None),
-            multi=getattr(bot, "mutiply_tag", None),
+            single=bot.receive_tag,
+            multi=bot.mutiply_tag,
             current=bot.ev.text,
         )
 
@@ -231,6 +238,15 @@ async def native():
             return parts
 
         direct_messages = await direct_cases(direct, MessageSegment, observe_direct)
+        from gsuid_core.server import GsServer
+
+        server = GsServer()
+        entries = server.load_plugin(Path.cwd() / "gsuid_core/plugins/DeliveryFixture")
+        assert len(entries) == 1
+        module = server.cached_import(*entries[0])
+        await module.deliver(direct, direct.ev)
+        command = await observe_direct()
+        assert [part["data"] for part in command] == ["first", "second", "third"]
     finally:
         transport._send_task.cancel()
         await asyncio.gather(transport._send_task, return_exceptions=True)
@@ -240,12 +256,54 @@ async def native():
         "registry": registry,
         "group_other_participant": participant,
         "direct": direct_messages,
+        "command": command,
         "summaries": summaries(message_list_to_str, Message),
     }
 
 
+async def private_command(worker, work):
+    from target_transport import UnsupportedMessage
+
+    namespace = {"__name__": "delivery_worker"}
+    with ZipFile(worker) as bundle:
+        exec(compile(bundle.read("__main__.py"), "worker.pyz/__main__.py", "exec"), namespace)
+    target = work / "plugins/DeliveryFixture/__init__.py"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(FIXTURE.read_bytes())
+    runtime = namespace["Worker"](work / "plugins", work / "data")
+    await runtime.start()
+    try:
+        assert len(runtime.plugin.modules) == 1 and not any(runtime.plugin.modules.values())
+        assert not runtime.plugin.hook_errors
+        event = dict(actor_id="origin-user", adapter_id="astrbot", bot_self_id="fixture",
+                     message_id="first", conversation_kind="direct", group_id="")
+        request = dict(owner_action=True, private_image=True, event=event, capability_id="direct", text="deliver")
+        result = await runtime.handle(request)
+        for overrides in (
+            {"owner_action": False}, {"private_image": False}, {"capability_id": "query"},
+            {"event": dict(event, group_id="room", conversation_kind="group")},
+            {"event": dict(event, message_id="")}, {"text": "foreign"},
+            {"text": "detached"}, {"text": "expired"},
+        ):
+            try:
+                await runtime.handle({**request, **overrides})
+            except UnsupportedMessage:
+                continue
+            raise AssertionError("unbound or expired target delivery accepted")
+        for receiver in ("", None):
+            later = dict(event, message_id="next", bot_self_id=receiver)
+            if receiver is None:
+                del later["bot_self_id"]
+            assert await runtime.handle(dict(request, event=later)) == result
+        assert target.read_bytes() == FIXTURE.read_bytes()
+        return [{"type": "text", "data": part["text"]} for part in result["parts"]]
+    finally:
+        await runtime.plugin.stop()
+
+
 async def loader(worker):
-    sys.path.insert(0, str(worker or ROOT / "worker"))
+    sys.addaudithook(offline)
+    sys.path.insert(0, str(worker))
     from sayu_compat import (
         Bot,
         Event,
@@ -287,7 +345,7 @@ async def loader(worker):
     conversation = Interaction()
     bound = Bot(
         ev=interaction_event(Event),
-        target_transport=BoundTarget("group", RECIPIENT, emit),
+        target_transport=BoundTarget("group", RECIPIENT, emit, images=True),
         interaction=conversation,
     )
     await targeted_cases(bound, MessageSegment)
@@ -313,7 +371,7 @@ async def loader(worker):
             refused.append(name)
         else:
             raise AssertionError(f"unexpected success for {name}")
-    assert not production.messages and not bound.messages and len(frames) == 2
+    assert not production.messages and not bound.messages and len(frames) == 3
     direct = Bot(ev=Event(user_type="direct", user_id="origin-user"))
 
     def as_wire(part):
@@ -329,12 +387,15 @@ async def loader(worker):
         return parts
 
     direct_messages = await direct_cases(direct, MessageSegment, observe_direct)
+    with tempfile.TemporaryDirectory() as folder:
+        command = await private_command(worker, Path(folder))
     return {
         "frames": frames,
         "interactive": responses,
         "registry": registry,
         "group_other_participant": participant,
         "direct": direct_messages,
+        "command": command,
         "summaries": summaries(message_list_to_str, Message),
         "explicitly_unsupported": refused,
     }
@@ -343,7 +404,7 @@ async def loader(worker):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
@@ -354,9 +415,14 @@ def main():
     if args.native_child:
         receipt = asyncio.run(native())
     else:
+        if args.worker is None:
+            parser.error("--worker requires a DeliveryFixture archive with the direct capability")
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             sources = copy_reference(args.reference, work)
+            target = work / "gsuid_core/plugins/DeliveryFixture/__init__.py"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(FIXTURE.read_bytes())
             output = work / "native.json"
             subprocess.run(
                 [
@@ -377,7 +443,7 @@ def main():
         projected = asyncio.run(loader(args.worker))
         differences = [
             key
-            for key in ("frames", "interactive", "registry", "direct", "summaries")
+            for key in ("frames", "interactive", "registry", "direct", "summaries", "command")
             if observed[key] != projected[key]
         ]
         if (
@@ -386,11 +452,10 @@ def main():
         ):
             differences.append("participant_authority")
         receipt = {
-            "reference": REFERENCE_COMMIT,
+            "reference": COMMIT,
+            "fixture_sha256": hashlib.sha256(FIXTURE.read_bytes()).hexdigest(),
             "sources": sources,
-            "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest()
-            if args.worker
-            else None,
+            "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest(),
             "differences": differences,
             "native": observed,
             "loader": projected,

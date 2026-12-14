@@ -2,6 +2,7 @@
 
 import asyncio
 from contextvars import ContextVar
+from importlib import import_module
 from pathlib import Path
 import sys
 import time
@@ -17,6 +18,18 @@ def install_restart(package, runtime):
     from plugin_orm import _boot
     from gsuid_core.logger import logger
     from gsuid_core.i18n import t
+
+    # Both modules contain generation-local state. Never reuse a previous
+    # startup duration or report supervision just because an env var is set.
+    for name in ("gsuid_core.startup_info", "gsuid_core.supervisor"):
+        sys.modules.pop(name, None)
+        import_module(name)
+    supervisor = sys.modules["gsuid_core.supervisor"]
+
+    def is_supervised():
+        return runtime.request_restart is not None and runtime.orm.live()
+
+    supervisor.is_supervised = is_supervised
 
     prefix = "gsuid_core.buildin_plugins.core_command.core_restart"
     root = package(prefix)

@@ -157,6 +157,14 @@ async def deal_ck(bot_id, mes, user_id, mode="PIC", refresh_stoken=True):
     return (picture if mode == "PIC" else message), count
 
 
+async def get_ck_by_all_stoken(bot_id):
+    from plugin_enumeration import owner_inventory
+    from . import _native_owner_refresh
+
+    with owner_inventory(bot_id):
+        return await _native_owner_refresh.get_ck_by_all_stoken(bot_id)
+
+
 async def get_ck_by_stoken(bot_id, user_id):
     from plugin_account_intake import require_account_owner
     from . import _native_owner_refresh

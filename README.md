@@ -14,6 +14,8 @@ Sayu Loader 是 [Yomihime Game Link](https://github.com/yomihime/astrbot_plugin_
 
 账号操作使用私聊 `/ygl <路由> account <上游指令>`。宿主必须为命令提供可信的私聊类型、所有者和对应来源授权。账号记录按插件、平台和用户隔离。账号库为本机明文 SQLite，聊天平台也可能保存输入。请勿在聊天框输入生产凭据。
 
+消息缓存默认关闭。启用 `CacheHours` 后，有个人写入授权的普通私聊可将消息正文、原始消息段及发送者信息缓存在本机明文 SQLite 中。群聊和账号指令不进入该缓存。设回 `0` 会停止缓存和过期清理，已保存的消息不会自动删除。
+
 ## 接口边界
 
 - YGL Core 负责调度和超时。Loader 负责进程启停、重载和故障恢复。结果未知的已发请求不会自动重放。
@@ -27,8 +29,8 @@ Sayu Loader 是 [Yomihime Game Link](https://github.com/yomihime/astrbot_plugin_
 ```powershell
 git clone --no-checkout https://github.com/Genshin-bots/gsuid_core.git .sayu-local/reference
 git -C .sayu-local/reference -c core.autocrlf=false checkout --detach 96cd7353be3100ff982bccc33e554961837c778e
-git clone --no-checkout .sayu-local/reference .sayu-local/gs-66095097/reference
-git -C .sayu-local/gs-66095097/reference -c core.autocrlf=false checkout --detach 66095097a4ff6d8f92d47840d70c241dc49f408e
+git clone --no-checkout .sayu-local/reference .sayu-local/gs-c6d31c1b/reference
+git -C .sayu-local/gs-c6d31c1b/reference -c core.autocrlf=false checkout --detach c6d31c1b594718ed3934ca0c1508093e17b5811d
 
 py -3.12 scripts/prepare.py starrail
 py -3.13 scripts/prepare.py genshin

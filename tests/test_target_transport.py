@@ -1,4 +1,5 @@
 import asyncio
+from io import BytesIO
 import sys
 import unittest
 from pathlib import Path
@@ -10,6 +11,29 @@ from target_transport import BoundTarget
 
 
 class TargetTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_inline_images_require_explicit_support_and_validate_the_entire_frame(self):
+        from PIL import Image
+
+        stream = BytesIO()
+        Image.new("RGB", (6, 5), "blue").save(stream, format="PNG")
+        raw = stream.getvalue()
+        encoded = MessageSegment.image(raw)
+        emit = AsyncMock()
+        plain = BoundTarget("direct", "actor", emit)
+        allowed = BoundTarget("direct", "actor", emit, images=True)
+        with self.assertRaises(UnsupportedMessage):
+            await plain.send("direct", "actor", encoded)
+        for bad in (raw[:15], Message("image", "base64://broken"), Message("image", "link://external"),
+                    Message("image", "file://local"), Message("image", Path("file"))):
+            with self.assertRaises(UnsupportedMessage):
+                await allowed.send("direct", "actor", ["first", encoded, bad])
+        emit.assert_not_awaited()
+        await allowed.send("direct", "actor", ["before", raw, "after"])
+        emit.assert_awaited_once_with([
+            {"type": "text", "data": "before"}, {"type": "image", "data": encoded.data},
+            {"type": "text", "data": "after"},
+        ])
+
     async def test_target_send_preserves_adapter_result_and_metadata(self):
         ev = Event(real_bot_id="adapter", bot_self_id="self", msg_id="original")
         bridge = AsyncMock()

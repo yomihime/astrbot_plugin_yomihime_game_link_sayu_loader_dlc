@@ -63,7 +63,7 @@ DIRECT_ROLE_GETS["sayusr", "sayu_sr_calc_cn"] = (
     "api-takumi.mihoyo.com", "/event/rpgcalc/avatar/detail", "cn", "role",
 )
 for game, application, region, host, path, activity in (
-    ("gs", "hk4e", "cn", "api-takumi.mihoyo.com", "/event/luna", "e202311201442471"),
+    ("gs", "hk4e", "cn", "api-takumi.mihoyo.com", "/event/luna/hk4e", "e202311201442471"),
     ("gs", "hk4e", "os", "sg-hk4e-api.hoyolab.com", "/event/sol", "e202102251931481"),
     ("sr", "hkrpg", "cn", "api-takumi.mihoyo.com", "/event/luna", "e202304121516551"),
     ("sr", "hkrpg", "os", "sg-public-api.hoyolab.com", "/event/luna/os", "e202303301540311"),

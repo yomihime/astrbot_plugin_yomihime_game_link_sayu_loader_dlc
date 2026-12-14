@@ -1,4 +1,4 @@
-"""Inspect plugin-visible names without invoking descriptors or dumping values."""
+"""Inspect names statically, then resolve only explicit lazy imports in a disposable worker."""
 
 import importlib
 import inspect
@@ -33,9 +33,11 @@ def member_status(module, path):
 
 @on_core_start
 async def inspect_surface():
-    expected = json.loads(Path(__file__).with_name("declarations.json").read_bytes())
+    request = json.loads(Path(__file__).with_name("declarations.json").read_bytes())
+    imports = set(request["imports"])
     observations = {}
-    for name, members in expected.items():
+    pending = []
+    for name, members in request["modules"].items():
         try:
             module = importlib.import_module(name)
         except ModuleNotFoundError as exc:
@@ -49,11 +51,27 @@ async def inspect_surface():
                 "error_type": type(exc).__name__,
             }
         else:
+            statuses = {member: member_status(module, member) for member in members}
             observations[name] = {
                 "module": "imported",
-                "members": {
-                    member: member_status(module, member) for member in members
-                },
+                "members": statuses,
+                "dynamic": {},
             }
+            for member, state in statuses.items():
+                if (state == "dynamic_lookup_unchecked" and "." not in member
+                        and f"{name}.{member}" in imports):
+                    pending.append((name, module, member))
+    # Lazy resolution can populate module globals, so finish the entire static
+    # pass first. Attribute availability does not establish callable behavior.
+    for name, module, member in pending:
+        try:
+            value = getattr(module, member)
+        except AttributeError:
+            result = {"status": "missing"}
+        except Exception as exc:
+            result = {"status": "error", "error_type": type(exc).__name__}
+        else:
+            result = {"status": "none" if value is None else "resolved", "callable": callable(value)}
+        observations[name]["dynamic"][member] = result
     output = get_res_path("surface_probe") / "observations.json"
     output.write_text(json.dumps(observations), encoding="utf8")

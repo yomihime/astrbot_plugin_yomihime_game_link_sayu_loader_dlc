@@ -10,6 +10,7 @@ from urllib.request import urlopen
 import zipfile
 
 from image_assets import BASE
+from current_reference import COMMIT, REFERENCE
 from snapshot import zip_entry
 
 HELP = "gsuid_core/help/"
@@ -35,11 +36,11 @@ NOTICE = """# Drawn from Genshin-bots/gsuid_core 96cd7353be3100ff982bccc33e55496
 """
 
 
-def _blob(reference, name, limit):
+def _blob(reference, name, limit, *, base=BASE):
     if reference is not None and Path(reference).is_dir():
         stream = (Path(reference) / name).open("rb")
     else:
-        stream = urlopen(BASE + quote(name), timeout=30)
+        stream = urlopen(base + quote(name), timeout=30)
     with stream:
         data = stream.read(limit + 1)
     if len(data) > limit:
@@ -125,7 +126,12 @@ def verified_help(reference=None):
     result["plugin_help_native/image_helpers.py"] = (
         NOTICE + prelude + "\n\n".join(helpers) + "\n"
     ).encode()
-    files = {"MiSansVF.ttf": inputs[FONT], "ICON.png": inputs["ICON.png"]}
+    emoji = _blob(REFERENCE, "gsuid_core/utils/fonts/TwemojiMozilla-colr.woff2", 510_000,
+                  base=f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/")
+    if hashlib.sha256(emoji).hexdigest() != "0a02a4a678af6af30b7d4ea3a745a0ec68390596ba178eade0432d15a42aa69c":
+        raise ValueError("native emoji font checksum mismatch")
+    files = {"MiSansVF.ttf": inputs[FONT], "ICON.png": inputs["ICON.png"],
+             "TwemojiMozilla-colr.woff2": emoji}
     for kind, tree in TREES.items():
         files.update(_tree_files(reference, kind, tree))
     stream = io.BytesIO()

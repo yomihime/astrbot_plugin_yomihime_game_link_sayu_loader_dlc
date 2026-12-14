@@ -1,4 +1,4 @@
-"""Plugin message and tracking models from GsCore 0.12.2.
+"""Plugin message and tracking models from GsCore 0.12.5.
 
 Field order, defaults and names follow the pinned protocol (GPL-3.0).
 """
@@ -118,7 +118,8 @@ class Message(Struct):
 
 NODE_MARK = "[合并转发]"
 NODE_MAX_DEPTH = 3
-_MEDIA_LABELS = {"image": "[图片]", "record": "[语音]", "video": "[视频]", "file": "[文件]"}
+NODE_MAX_MEDIA = 32
+_MEDIA_LABELS = {"image": "图片", "record": "语音", "video": "视频"}
 
 
 def normalize_node_items(data, depth=0):
@@ -140,20 +141,24 @@ def normalize_node_items(data, depth=0):
     return items
 
 
-def format_node_preview(items, depth=0):
+def format_node_preview(items, depth=0, *, media_ids=None):
     lines = [NODE_MARK]
-    for item in items:
+    for index, item in enumerate(items):
         if item.type == "text" and item.data is not None:
             value = str(item.data).strip()
             if value:
                 lines.append(value)
+        elif item.type is not None and item.type in _MEDIA_LABELS:
+            label = _MEDIA_LABELS[item.type]
+            rid = media_ids.get(index) if depth == 0 and media_ids is not None else None
+            lines.append(f"[{label} {rid}]" if rid else f"[{label}]")
+        elif item.type == "file":
+            lines.append("[文件]")
         elif item.type == "node":
             if depth + 1 < NODE_MAX_DEPTH:
                 lines.append(format_node_preview(normalize_node_items(item.data), depth + 1))
             else:
                 lines.append(NODE_MARK)
-        elif isinstance(item.type, str) and item.type in _MEDIA_LABELS:
-            lines.append(_MEDIA_LABELS[item.type])
     return "\n".join(lines)
 
 
@@ -201,6 +206,7 @@ class Event(MessageReceive):
     regex_dict: dict[str, str] = {}
     meta_event_type: str | None = None
     meta_event_data: dict[str, Any] = {}
+    node_media_ids: dict[int, str] = {}
 
     def _identity(self):
         return (

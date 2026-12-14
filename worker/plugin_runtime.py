@@ -4,16 +4,17 @@ import asyncio
 from contextlib import AsyncExitStack
 import inspect
 import sys
+import time
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 
 from sayu_compat import package
+from plugin_ai import retire_ai
 import plugin_bindings
 import plugin_errors
 from plugin_mys import install_mys
 from plugin_enumeration import install_enumeration
-from plugin_sign import install_sign
 from plugin_gss import install_gss
 from plugin_meta import PackageLayout, install_meta
 from plugin_registry_port import install_registry
@@ -69,26 +70,49 @@ class PluginRuntime:
         self.failed_jobs = set()
 
     def install(self, source, plugin):
+        import plugin_bot_hooks
         from gsuid_core.pool import shutdown_pools
         from plugin_orm import install_orm
         from plugin_record_tasks import install as install_record_tasks
+        from plugin_render import install_render
         from plugin_admin import install_admin
+        from plugin_media import install_media
+        from plugin_handler import install_inbound
         from plugin_subscribe import install_subscribe
 
+        bot = sys.modules["gsuid_core.bot"]
+        bot.BotConnectionState = plugin_bot_hooks.BotConnectionState
+        bot.RecallCapabilityState = plugin_bot_hooks.RecallCapabilityState
+        for name, method in vars(plugin_bot_hooks.Bot).items():
+            if not name.startswith("_"):
+                setattr(bot.Bot, name, method)
         server = package("gsuid_core.server")
         self.web = sys.modules["gsuid_core.app_life"]
+        self.buttons = sys.modules["gsuid_core.utils.plugins_config.button_action"]
+        self.ai = sys.modules["gsuid_core.ai_core"]
+        install_render(package, source, self.data, self.web)
         self.meta = install_meta(package("gsuid_core.meta_plugins"), server, plugin)
         plugin_bindings.install(package, self.data)
         install_mys(package)
-        install_sign(package)
+        # Lazy sign imports capture the current mapped user model and provider.
+        sys.modules.pop("gsuid_core.utils.sign.sign", None)
+        sys.modules.pop("gsuid_core.utils.sign", None)
         install_cache(package)
-        install_backup(package, self.data, plugin)
         self.orm = install_orm(package, self.data, plugin)
+        install_backup(package, self.data, plugin, self.orm)
+        databases = self.orm.databases
+        self.before_hooks.update((
+            Hook(-95, databases.initialize),
+            Hook(-90, databases.create_core_tables),
+            Hook(-80, databases.trans_adapter),
+        ))
+        self.shutdown_hooks.add(Hook(105, self.dispose_plugin_databases))
         # Publish the mapped account classes after this generation installs its ORM.
-        from gsuid_core.utils.api.mys import base_request
+        from gsuid_core.utils.api.mys import base_request, sign_request
         from gsuid_core.utils.database.models import GsUID, GsUser
 
         base_request.GsUID, base_request.GsUser = GsUID, GsUser
+        sign_request.GsUser = GsUser
         install_record_tasks(self.orm)
         self.status = sys.modules["gsuid_core.status.plugin_status"]
         self.enumeration = install_enumeration(
@@ -96,7 +120,7 @@ class PluginRuntime:
             admins=self.inventory_admins, read_rows=self.inventory_reader,
         )
         install_subscribe(package, self.orm)
-        install_admin(package, source, plugin)
+        install_admin(package, source, plugin, self.web)
         self.plugin = plugin
         package("gsuid_core.shutdown").shutdown_event = self.shutdown_event
         self.shutdown_pools = shutdown_pools
@@ -105,13 +129,14 @@ class PluginRuntime:
         from sayu_compat import private_service_registration
 
         from plugin_orm import install_account_facade
+        from plugin_public_api import install_provider_facades
 
         install_account_facade(package, self.orm)
         install_account_services(package, private_service_registration)
+        install_provider_facades()
         from plugin_restart import install_restart
 
         install_restart(package, self)
-        package("plugins", source)
         self.layout = PackageLayout(source, plugin)
         registry, self.registry_scope = install_registry(package, source, plugin)
         self.registry = server.plugin_registry = registry.plugin_registry
@@ -129,14 +154,17 @@ class PluginRuntime:
             setattr(server, "on_core_" + name, self.hook(hooks))
             setattr(server, "core_" + name + "_execute", self.manage_hooks(name, hooks))
         self.aps = install_scheduler(package("gsuid_core.aps"), self.scheduler)
+        self.media = install_media(package, source, self.data, self.web, self.orm.history)
+        install_inbound(sys.modules["gsuid_core.handler"], self.adapters)
 
     def job_error(self, event):
         self.failed_jobs.add(event.job_id)
 
-    @staticmethod
-    def hook(hooks):
-        def decorate(func=None, /, *, priority=0):
+    def hook(self, hooks):
+        def decorate(func=None, /, priority=0):
             def register(callback):
+                if self.web.retired or self.shutdown_event.is_set() or not self.orm.live():
+                    raise Unsupported("lifecycle generation has stopped")
                 hooks.add(Hook(priority, callback))
                 return callback
 
@@ -148,6 +176,8 @@ class PluginRuntime:
         async def execute():
             from service_settings import _grant
 
+            if self.web.retired or self.shutdown_event.is_set():
+                raise Unsupported("lifecycle generation has stopped")
             grant = _grant.get()
             if grant is None or not grant.writable:
                 raise Unsupported("lifecycle callbacks require host management")
@@ -163,8 +193,9 @@ class PluginRuntime:
                 return await callback()
             return await asyncio.to_thread(callback)
 
+        priority = None
         try:
-            for _, group in groupby(sorted(hooks), key=lambda hook: hook.priority):
+            for priority, group in groupby(sorted(hooks), key=lambda hook: hook.priority):
                 tasks = [self.orm.spawn_hook(invoke, hook.func) for hook in group]
                 try:
                     await asyncio.gather(*tasks)
@@ -177,6 +208,9 @@ class PluginRuntime:
                     raise
         except Exception as exc:
             self.hook_errors[name] = type(exc).__name__
+            if name == "start_before" and (priority is None or priority <= -80):
+                # Do not publish a generation that skipped database setup.
+                raise
             logger.exception(exc)
 
     def import_package(self, source, plugin):
@@ -205,11 +239,6 @@ class PluginRuntime:
         entries = server.load_plugin(plugin, dev_mode and path is not None and path.name.endswith("-dev"))
         if not isinstance(entries, list) or not entries:
             raise ImportError(f"missing package initializer for {plugin}")
-        namespace = f"plugins.{plugin}"
-        if namespace not in sys.modules and any(
-            name.startswith(namespace + ".") for name, _, _ in entries
-        ):
-            package(namespace, root)
         for name, path, kind in entries:
             try:
                 server.cached_import(name, path, kind)
@@ -229,13 +258,16 @@ class PluginRuntime:
         flush_loaded_service_settings()
 
     async def start(self, source, plugin):
+        started = time.perf_counter()
         self.install(source, plugin)
         try:
+            self.orm.history.cache.bind_loop(asyncio.get_running_loop())
             async with self.orm.startup():
                 from gsuid_core.gss import load_gss
+                from gsuid_core.startup_info import core_startup_info
 
                 await load_gss()
-                await self.orm.migrate()
+                core_startup_info.duration = round(time.perf_counter() - started, 2)
                 await self.run_hooks("start_before", self.before_hooks)
                 self.scheduler.start()
                 await self.run_hooks("start", self.start_hooks)
@@ -248,16 +280,20 @@ class PluginRuntime:
             if self.scheduler.running:
                 await self.stop()
             else:
-                self.web.retired = True
-                self.orm.retired = True
-                self.orm.databases.retire()
-                self.orm.history.retire()
+                await self._retire()
+                self.shutdown_event.set()
             raise
 
     async def collect_status(self, models=()):
         from plugin_status import collect_status
 
         return await collect_status(self, models)
+
+    async def dispose_plugin_databases(self):
+        if self.shutdown_started:
+            self.orm.databases.close_binds()
+        else:
+            await self.orm.databases.dispose()
 
     async def shutdown_once(self):
         # A supervised restart runs the hooks before returning to the plugin.
@@ -272,6 +308,7 @@ class PluginRuntime:
         if self.shutdown_event.is_set() and self.orm.retired:
             return
         retire(self.orm)
+        self.orm.history.cache.stop()
         self.shutdown_event.set()
         self.status.retired = True
         self.status.plugins_status.clear()
@@ -285,9 +322,31 @@ class PluginRuntime:
             finally:
                 await self.shutdown_once()
         finally:
+            await self._retire()
+
+    async def _retire(self):
+        try:
+            try:
+                await self.orm.history.cache.close()
+            finally:
+                await self._retire_services()
+        finally:
+            self.adapters.imports.retire()
+
+    async def _retire_services(self):
+        self.enumeration.retire()
+        try:
+            try:
+                await self.buttons._close()
+            finally:
+                try:
+                    await self.adapters.retire()
+                finally:
+                    await self.media.close()
+        finally:
             self.web.retired = True
+            retire_ai(self.ai)
             self.error_assets.cleanup()
-            self.adapters.retired = True
             self.shutdown_pools()
             self.adapters.server.is_load = False
             self.orm.retired = True

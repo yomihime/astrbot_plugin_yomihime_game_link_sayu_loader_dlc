@@ -3,6 +3,32 @@
 from plugin_messages import Message
 
 
+def forward_frames(parts, mode):
+    """Split converted nodes before the remaining frame, as in _Bot.target_send."""
+    frames, tail = [], []
+    for part in parts:
+        if "node" not in part or mode == "允许":
+            tail.append(part)
+            continue
+        items = part["node"]
+        if mode == "合并为一条消息":
+            for index, child in enumerate(items):
+                if index:
+                    tail.append({"text": "\n"})
+                tail.append(child)
+        elif mode == "全部拆成单独消息":
+            frames.extend([child] for child in items)
+        elif mode.isdigit():
+            frames.extend([child] for child in items[:int(mode)])
+        elif mode != "禁止(不发送任何消息)":
+            from target_transport import UnsupportedMessage
+
+            raise UnsupportedMessage("unknown forward mode")
+    if tail:
+        frames.append(tail)
+    return frames
+
+
 def without_direct_at(messages, depth=0):
     """The private adapter removes mentions through eight typed node levels."""
     kept = []

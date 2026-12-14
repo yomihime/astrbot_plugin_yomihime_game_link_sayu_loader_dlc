@@ -32,14 +32,70 @@ def _compat_helpers():
     keep = {
         "reset_mihoyo_compat_warnings", "get_core_mihoyo_api", "get_legacy_conflict_provides",
         "_detect_caller_module", "warn_mihoyo_compat", "resolve_mihoyo_symbol",
-        "resolve_mihoyo_sub_symbol",
+        "resolve_mihoyo_sub_symbol", "legacy_pass_config_exists",
+        "register_legacy_mihoyo_compat_on_startup",
+        "register_legacy_mihoyo_compat_on_startup_async",
     }
     nodes = [
         node for node in ast.parse(source).body
         if isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign, ast.AnnAssign))
-        or isinstance(node, ast.FunctionDef) and node.name in keep
+        or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in keep
     ]
+    # Like native, a loaded legacy model module is already sufficient.
+    # Never search for a process-wide SQLite database outside this profile.
+    nodes.extend(ast.parse(
+        "def has_legacy_mihoyo_db_tables() -> bool:\n"
+        "    return _LEGACY_MODELS_MOD in sys.modules\n"
+    ).body)
     return _render("", nodes)
+
+
+def _account_methods(source, digest, public_class, methods, prelude):
+    """Publish the pinned request builders on the worker's transport-aware classes."""
+    raw = verified_source(REFERENCE, "gsuid_core/utils/api/mys/" + source,
+                          digest, commit=COMMIT)
+    cls, = [n for n in ast.parse(raw).body if isinstance(n, ast.ClassDef) and n.name == public_class]
+    selected = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and n.name in methods]
+    if {n.name for n in selected} != methods:
+        raise ValueError("account method set changed")
+    # Keep staticmethod descriptors and annotate each method with its public
+    # class. No raw HTTP clients, signing implementations or login UI are copied.
+    lines = [prelude, "from plugin_mys import " + public_class]
+    for node in selected:
+        name = node.name
+        node.decorator_list, decorators = [], node.decorator_list
+        lines.extend([ast.unparse(node), f"{name}.__qualname__ = '{public_class}.{name}'"])
+        if decorators:
+            if [ast.unparse(d) for d in decorators] != ["staticmethod"]:
+                raise ValueError("unexpected account method wrapper")
+            lines.append(f"{public_class}.{name} = staticmethod({name})")
+        else:
+            lines.append(f"{public_class}.{name} = {name}")
+        lines.append(f"del {name}")
+    return _render("\n".join(lines), [])
+
+
+def verified_account_api():
+    return {
+        "plugin_mys_schema/pass_request.py": _account_methods(
+            "pass_request.py", "bb81c863633873d723dbd9cd1df3b73396408ce3baa7da7815c3741e4b5808e0",
+            "PassMysApi", {"get_upass_link", "get_bbs_upass_link", "get_header_and_vl"},
+            "from typing import Dict, Union\n"
+            "from .base_request import BaseMysApi\n"
+            "from .api import VERIFY, BBS_VERIFY, VERIFICATION, BBS_VERIFICATION\n"
+            "from .tools import get_ds_token",
+        ),
+        "plugin_mys_schema/account_request.py": _account_methods(
+            "account_request.py", "07f8eab5b35f7a07923f2ab7605b82e01361771deaa05ab60365348fad077f6e",
+            "AccountMysApi", {"create_qrcode_url", "create_hyp_qrcode_url", "check_qrcode",
+                              "check_hyp_qrcode", "_extract_exchange_token"},
+            "import random, uuid\nfrom string import ascii_letters, digits\n"
+            "from typing import Dict, Union, cast\nfrom .pass_request import PassMysApi\n"
+            "from .api import EXCHANGE_TOKEN, CREATE_AUTH_TICKET_BY_GAME_BIZ, LOGIN_BY_AUTH_TICKET\n"
+            "from .models import BbsStokenInfo",
+        ),
+    }
 
 
 def verified_cookie_input(reference=REFERENCE):
@@ -113,17 +169,18 @@ def verified_cookie_input(reference=REFERENCE):
         commit=COMMIT,
     ))
     # Follow the new registration function rather than duplicating its keywords.
-    # Global management, bulk refresh and interactive login lack a host grant.
+    # Profile refresh also requires a private inventory lease at invocation.
     register = next(node for node in login.body
                     if getattr(node, "name", None) == "_register_legacy_mihoyo_commands")
     services = [
         node for node in register.body
         if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id in ("sv_core_user_add", "sv_core_user_addck")
+        and node.targets[0].id in ("sv_core_user_config", "sv_core_user_add", "sv_core_user_addck")
     ]
     handlers = [
         node for node in login.body if isinstance(node, ast.AsyncFunctionDef)
-        and node.name in ("_send_help", "send_add_ck_msg", "send_refresh_ck_msg", "send_add_device_msg")
+        and node.name in ("_send_help", "send_add_ck_msg", "send_refresh_ck_msg",
+                          "send_refresh_all_ck_msg", "send_add_device_msg")
     ]
     registrations = [
         node for node in register.body
@@ -132,14 +189,14 @@ def verified_cookie_input(reference=REFERENCE):
         and node.value.args and isinstance(node.value.args[0], ast.Name)
         and node.value.args[0].id in {handler.name for handler in handlers}
     ]
-    if (len(services), len(handlers), len(registrations)) != (2, 4, 4):
+    if (len(services), len(handlers), len(registrations)) != (3, 5, 5):
         raise ValueError("native account intake handlers missing")
     refresh_source = cookie.decode("utf-8")
     refresh = {
         node.name: ast.get_source_segment(refresh_source, node)
         for node in ast.parse(refresh_source).body
         if isinstance(node, ast.AsyncFunctionDef)
-        and node.name in ("get_ck_by_stoken", "refresh_ck_by_uid_list")
+        and node.name in ("get_ck_by_stoken", "get_ck_by_all_stoken", "refresh_ck_by_uid_list")
     }
     account = ast.parse(verified_source(
         reference, BUILTIN + "core_user/__init__.py",
@@ -184,10 +241,13 @@ def verified_cookie_input(reference=REFERENCE):
         ).encode("utf-8"),
         "plugin_cookie_manager/_native_owner_refresh.py": (
             GENERATED
-            + "from gsuid_core.utils.database.models import GsBind\n"
+            + "from typing import List\n"
+            + "from gsuid_core.utils.database.models import GsBind, GsUser\n"
             + "from gsuid_core.utils.error_reply import UID_HINT\n"
             + "from .add_ck import refresh_ck_by_uid_list\n"
             + refresh["get_ck_by_stoken"]
+            + "\n\n"
+            + refresh["get_ck_by_all_stoken"]
             + "\n"
         ).encode("utf-8"),
         "plugin_cookie_manager/_native_cookie_format.py": _render(

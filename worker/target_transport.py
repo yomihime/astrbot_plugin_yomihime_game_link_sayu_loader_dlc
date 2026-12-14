@@ -1,13 +1,47 @@
-"""A target port bound to one recipient by its caller. No host port is installed."""
+"""Delivery to a pre-bound adapter or the owner of a private command result."""
 
+import asyncio
 import base64
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from io import BytesIO
 from typing import Awaitable, Callable
 
 
 class UnsupportedMessage(ValueError):
     """The host cannot deliver this reply without losing content."""
+
+
+_reply = ContextVar("private_command_reply", default=None)
+
+
+@contextmanager
+def private_command_reply(event):
+    """Only the worker request boundary can establish an owner reply route."""
+    key = (event.get("actor_id"), event.get("adapter_id"), event.get("bot_self_id") or "", event.get("message_id"))
+    if (event.get("conversation_kind") != "direct" or event.get("group_id")
+            or not key[0] or not key[1] or not key[3]):
+        raise UnsupportedMessage("incomplete private command route")
+    token = _reply.set((asyncio.current_task(), key))
+    try:
+        yield
+    finally:
+        _reply.reset(token)
+
+
+def current_reply():
+    return _reply.get()
+
+
+def require_private_reply(route, event, kind, recipient):
+    task = asyncio.current_task()
+    if (route is None or route is not _reply.get() or task is None or task is not route[0]
+            or task.cancelling() or kind != "direct" or event.user_type != kind or event.group_id
+            or recipient != route[1][0]
+            or (event.user_id, event.bot_id, event.bot_self_id or "", event.msg_id) != route[1]):
+        raise UnsupportedMessage("target outside the active private command")
 
 
 MAX_FILE_BYTES = 1024 * 1024
@@ -34,20 +68,44 @@ class BoundTarget:
     # The transport selects the actual recipient when constructing this
     # callback. No caller-provided destination is forwarded to it.
     emit: Callable[[list], Awaitable[None]]
+    images: bool = False
 
-    async def send(self, kind, recipient, message):
-        if (kind, recipient) != (self.kind, self.recipient) or not recipient:
-            raise UnsupportedMessage("recipient is outside the bound target")
-        from sayu_compat import Message
+    @staticmethod
+    def prepare(message, *, images=False):
+        """Validate and detach a frame before any delivery in a batch."""
+        from sayu_compat import Message, MAX_INPUT_IMAGE_BYTES, MAX_INPUT_PIXELS, _image_bytes
 
         items = message if isinstance(message, list) else [message]
         if not 1 <= len(items) <= 32:
             raise UnsupportedMessage("invalid targeted message size")
         parts = []
-        text_length = file_bytes = 0
+        text_length = file_bytes = image_bytes = pixels = 0
         for item in items:
-            if isinstance(item, str):
+            if images and (isinstance(item, bytes) or
+                           isinstance(item, str) and item.startswith("base64://")):
+                item = Message("image", item)
+            elif isinstance(item, str):
                 item = Message("text", item)
+            if images and isinstance(item, Message) and item.type == "image":
+                from PIL import Image
+
+                if not isinstance(item.data, (bytes, str)):
+                    raise UnsupportedMessage("expected an inline image")
+                raw = _image_bytes(item.data)
+                image_bytes += len(raw)
+                if image_bytes > MAX_INPUT_IMAGE_BYTES:
+                    raise UnsupportedMessage("target images exceed response limit")
+                try:
+                    with Image.open(BytesIO(raw)) as image:
+                        pixels += image.width * image.height
+                        if pixels > MAX_INPUT_PIXELS or getattr(image, "is_animated", False):
+                            raise UnsupportedMessage("target image exceeds static image limits")
+                        image.load()
+                except (Image.DecompressionBombError, OSError) as exc:
+                    raise UnsupportedMessage("invalid target image") from exc
+                item = Message("image", "base64://" + base64.b64encode(raw).decode("ascii"))
+                parts.append({"type": item.type, "data": item.data})
+                continue
             if not isinstance(item, Message) or not isinstance(item.data, str):
                 raise UnsupportedMessage("unsupported targeted message part")
             if item.type == "text":
@@ -77,4 +135,14 @@ class BoundTarget:
         combined = "".join(p["data"] for p in parts if p["type"] == "text")
         if re.search(r"ygl[scl]1_[0-9a-f]{64}", combined):
             raise UnsupportedMessage("targeted text contains a private reference")
+        return parts
+
+    async def send(self, kind, recipient, message):
+        from sayu_compat import Message
+
+        if (kind, recipient) != (self.kind, self.recipient) or not recipient:
+            raise UnsupportedMessage("recipient is outside the bound target")
+        parts = self.prepare(message, images=self.images)
+        delivered = [Message(part["type"], part["data"]) for part in parts]
         await self.emit(parts)
+        return delivered

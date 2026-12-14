@@ -19,6 +19,20 @@ def install(**kwargs):
 
 
 class EnumerationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stopping_inventory_revokes_a_live_lease_without_revoking_its_successor(self):
+        settings = dict(admins={("admin", "adapter")}, read_rows=lambda _: [])
+        models, first = install(**settings)
+        with binding_scope("admin", "adapter", True, writable=True):
+            with first.delivery():
+                self.assertEqual(await models.GsBind.get_all_data(), [])
+                first.retire()
+                with self.assertRaises(EnumerationUnavailable):
+                    await models.GsBind.get_all_data()
+            replacement, second = install(**settings)
+            first.retire()
+            with second.delivery():
+                self.assertEqual(await replacement.GsBind.get_all_data(), [])
+
     async def test_default_and_ordinary_contexts_never_open_inventory(self):
         with binding_scope("admin", "adapter", True, writable=True):
             public, disabled = install()

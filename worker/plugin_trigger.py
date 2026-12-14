@@ -51,10 +51,13 @@ class TriggerIndex:
     """Keep the native candidate order for stable ties in dispatch_sort_key."""
 
     def __init__(self, routes):
+        self.version = registry_version()
+        self._owners = {}
         self.heads = _Head()
         self.suffixes = {}
         self.fallback = []
         for route in routes:
+            self._owners[route] = route.sv
             head = route.trie_head()
             if (
                 route.type in {"command", "fullmatch", "prefix"}
@@ -74,17 +77,16 @@ class TriggerIndex:
             else:
                 self.fallback.append(route)
 
-    def candidates(self, event):
-        text = event.raw_text.strip(GAPS)
+    def owner_of(self, trigger):
+        return self._owners.get(trigger)
+
+    def candidates(self, ev):
+        text = ev.raw_text.strip(GAPS)
         result = []
         if text:
             pending = [(self.heads, 0)]
-            seen = set()
             while pending:
                 node, pos = pending.pop()
-                if (node, pos) in seen:
-                    continue
-                seen.add((node, pos))
                 result.extend(node.routes)
                 if pos < len(text):
                     if text[pos] in node.children:
@@ -96,7 +98,49 @@ class TriggerIndex:
                             pending.append((node.children[text[pos]], pos + 1))
             result.extend(self.suffixes.get(text[-1], ()))
         result.extend(self.fallback)
-        return dict.fromkeys(result)
+        return result if ev.is_tome else [route for route in result if not route.to_me]
+
+
+def install_index(module, routes, active):
+    """The public index and dispatcher share one cache per worker generation."""
+    from port_errors import Unsupported
+
+    cached = None
+
+    def require_active():
+        if not active():
+            raise Unsupported("trigger registry has retired")
+
+    class PublicIndex(TriggerIndex):
+        def __init__(self):
+            require_active()
+            super().__init__(routes())
+
+        def candidates(self, ev):
+            require_active()
+            return super().candidates(ev)
+
+        def owner_of(self, trigger):
+            require_active()
+            return super().owner_of(trigger)
+
+    def get_trigger_index():
+        nonlocal cached
+        require_active()
+        if cached is None or cached.version != registry_version():
+            cached = PublicIndex()
+        return cached
+
+    def reset_trigger_index():
+        nonlocal cached
+        require_active()
+        cached = None
+
+    PublicIndex.__name__ = PublicIndex.__qualname__ = "TriggerIndex"
+    PublicIndex.__module__ = module.__name__
+    module.TriggerIndex = PublicIndex
+    module.get_trigger_index = get_trigger_index
+    module.reset_trigger_index = reset_trigger_index
 
 
 def literal(keyword):
@@ -138,6 +182,7 @@ class Trigger:
         sv=None,
     ):
         self.type, self.keyword, self.func = type, keyword, func
+        self._head = prefix + keyword
         self.prefix, self.block, self.to_me, self._aside, self.sv = (
             prefix,
             block,
@@ -147,6 +192,13 @@ class Trigger:
         )
         self._literal = re.compile(literal(keyword))
         self._suffix = re.compile(literal(keyword) + r"\Z")
+        self._pattern = None
+        if type == "regex":
+            try:
+                self._pattern = re.compile(keyword)
+            except re.error:
+                # As in Trigger, a malformed expression fails only when evaluated.
+                self._pattern = None
         self._flex = any(
             ch in GAPS for ch in keyword
         ) or self._literal.pattern != re.escape(keyword)
@@ -165,7 +217,7 @@ class Trigger:
 
     @property
     def head(self):
-        return self.prefix + self.keyword
+        return self._head
 
     def trie_head(self):
         return self.head
@@ -208,7 +260,7 @@ class Trigger:
         if mode == "keyword":
             return self.keyword in raw.strip(GAPS)
         if mode == "regex":
-            return bool(re.findall(self.keyword, body))
+            return bool(re.findall(self._pattern or self.keyword, body))
         if mode == "suffix":
             if (
                 raw.startswith(self.prefix)

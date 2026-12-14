@@ -5,6 +5,8 @@ import asyncio
 from contextlib import ExitStack, nullcontext
 from contextvars import copy_context
 import hashlib
+from importlib import import_module
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import subprocess
@@ -67,6 +69,7 @@ VARIANTS = {
     "directory": ("Simple-dev", ["Simple-dev/__init__.py"]),
     "full": ("Full-dev", ["Full-dev/__full__.py", "Full-dev/__init__.py", "Full-dev/sub/__init__.py"]),
     "nested": ("Nest-dev", ["Nest-dev/__nest__.py", "Nest-dev/Nest/__init__.py", "Nest-dev/Nest/sub/__init__.py"]),
+    "parent": ("Outer", ["Outer/__nest__.py", "Outer/__init__.py", "Outer/Outer/__init__.py"]),
 }
 
 
@@ -84,6 +87,10 @@ def stage_variant(source, variant):
             else ""
         )
         callback = ""
+        if variant == "parent":
+            is_initializer = is_initializer and path.parent.parent.name == "Outer"
+            if is_initializer:
+                relative = "from .. import marker as parent_marker\n"
         if is_initializer or variant == "single":
             callback = (
                 "from gsuid_core.sv import SV\n"
@@ -103,6 +110,28 @@ def stage_variant(source, variant):
             "marker = object()\n" + relative + callback,
             encoding="utf8",
         )
+    if variant != "parent":
+        return
+    outer = source / "Outer"
+    for name in ("extra", "empty", "collision"):
+        (outer / name).mkdir()
+    (outer / "extra/__init__.py").write_text("value = 17", encoding="utf8")
+    (outer / "collision.py").touch()
+
+
+def check_intermediate_packages(source, parent):
+    outer = source / "Outer"
+    # Force resolution through the registered root, without PathFinder
+    # discovering these packages from the parent's search path.
+    original, parent.__path__ = parent.__path__, []
+    try:
+        assert import_module("plugins.Outer.extra").value == 17
+        namespace = import_module("plugins.Outer.empty")
+        assert list(namespace.__path__) == [str(outer / "empty")]
+        assert find_spec("plugins.Outer.collision") is None
+    finally:
+        parent.__path__ = original
+    assert find_spec("plugins.Outer.collision").origin == str(outer / "collision.py")
 
 
 def observe_variant(side, worker, source, variant):
@@ -144,7 +173,13 @@ def observe_variant(side, worker, source, variant):
                         return []
                 return [part["text"] for part in parts]
         from gsuid_core.gss import gss
+        from gsuid_core.plugin_package_finder import install_plugin_package_finder
         from gsuid_core.server import should_load_plugin
+
+        install_plugin_package_finder({"plugins": source})
+        registered = list(sys.meta_path)
+        install_plugin_package_finder({"plugins": source})
+        assert sys.meta_path == registered
 
         path = gss.resolve_plugin_path(name)
         assert path is not None
@@ -164,6 +199,8 @@ def observe_variant(side, worker, source, variant):
                 assert gss.cached_import(key, file, kind).marker is loaded.marker
                 if hasattr(loaded, "child_marker"):
                     assert loaded.child_marker is sys.modules[key + ".sub"].marker
+                if variant == "parent":
+                    assert loaded.parent_marker is sys.modules["plugins.Outer"].marker
             result.append({
                 "selected": selected,
                 "declarations": [
@@ -172,10 +209,46 @@ def observe_variant(side, worker, source, variant):
                 "executions": trace.read_text("utf8").splitlines() if trace.exists() else [],
                 "replies": runner.run(send("variantcheck")),
             })
-        assert result[0]["selected"] == (variant != "single") and result[1]["selected"]
+        assert result[0]["selected"] == name.endswith("-dev") and result[1]["selected"]
         assert result[1]["executions"] == result[2]["executions"] and result[1]["executions"]
         for row in result:
             assert row["replies"] == (["variant received"] if row["executions"] else [])
+        if variant == "parent":
+            old_parent = sys.modules["plugins.Outer"]
+            check_intermediate_packages(source, old_parent)
+        if side == "loader":
+            from port_errors import Unsupported
+
+            try:
+                install_plugin_package_finder({"plugins": source.parent})
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("foreign import root registered")
+            runner.run(runtime.stop())
+            assert str(source) not in sys.path
+            assert not any(key.startswith("plugins.") for key in sys.modules)
+            try:
+                install_plugin_package_finder({"plugins": source})
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("retired finder reinstalled")
+            if variant == "parent":
+                sayu_compat.install(name, "vp", data, source_root=source)
+                runtime = PluginRuntime(data)
+                runtime.install(source, name)
+                try:
+                    from gsuid_core.gss import gss as fresh
+
+                    with management_scope(writable=True):
+                        runner.run(fresh.load_plugins(dev_mode=False), context=copy_context())
+                    assert sys.modules["plugins.Outer"] is not old_parent
+                    assert trace.read_text("utf8").splitlines() == result[-1]["executions"] * 2
+                    assert runner.run(send("variantcheck")) == ["variant received"]
+                finally:
+                    runner.run(runtime.stop())
+                assert not any(key.startswith("plugins.") for key in sys.modules)
         return result
 
 
@@ -247,12 +320,162 @@ recommend_plugin = ["tools", {name="optional", default_checked=false}, {id="extr
                 manifest=asdict(manifest), parsed=asdict(parsed), versions=versions)
 
 
-def inspect_compat(name, provider, side):
+def inspect_registration(updates, source, name, side):
+    from dataclasses import asdict
+    from gsuid_core.data_store import RES
+
+    def resolve(path):
+        try:
+            return updates.resolve_plugin_register_name(path)
+        except updates.PluginInstallError as exc:
+            return [type(exc).__name__, str(exc)]
+
+    observed = {"missing": resolve(source / name)}
+    private = Path(RES) / name
+    private.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=private) as temp:
+        root = Path(temp)
+        sample = root / "nested" / "entry" / "__init__.py"
+        sample.parent.mkdir(parents=True)
+        sample.write_text(
+            'raise RuntimeError("must not import")\nsv.Plugins(name=" Registered ")\n',
+            encoding="utf8",
+        )
+        for folder in (root / "tests", sample.parent / "deep", root / ".hidden"):
+            folder.mkdir()
+            (folder / "__init__.py").write_text('Plugins("Ignored")', encoding="utf8")
+        entry = root / "__init__.py"
+        entry.write_text('Plugins("Registered")\nPlugins(dynamic)', encoding="utf8")
+        observed["unique"] = resolve(root)
+        assert observed["unique"] == "Registered"
+        entry.write_text('Plugins("Other")', encoding="utf8")
+        observed["multiple"] = resolve(root)
+        entry.write_text('Plugins(', encoding="utf8")
+        observed["syntax"] = resolve(root)
+        for label in ("missing", "multiple", "syntax"):
+            assert observed[label][0] == "PluginInstallError"
+        if side == "loader":
+            from port_errors import Unsupported
+
+            for outside in (source, source.parent, private, root / ".."):
+                try:
+                    resolve(outside)
+                except Unsupported:
+                    continue
+                raise AssertionError("unscoped registration scan")
+    observed["result"] = asdict(updates.ZipInstallResult(False, "denied"))
+    return observed
+
+
+async def inspect_updates(source, name, side):
+    from unittest.mock import patch
+
+    from gsuid_core.plugin_registry import parse_plugin_manifest_text, plugin_registry
+    from gsuid_core.utils.plugins_update import _plugins as updates, api, install_plan as plans
+
+    assert api.PLUGINS_PATH.resolve() == source.resolve()
+    registration = inspect_registration(updates, source, name, side)
+    updates.plugins_list[name] = {"alias": ["ProbeAlias"]}
+    try:
+        registration["names"] = [
+            await updates.resolve_plugin_name(key)
+            for key in (name.swapcase(), "pROBEalias", "Unregistered")
+        ]
+        assert registration["names"] == [name, name, "Unregistered"]
+        registration["commits"] = [
+            updates.get_plugin_commit(key) for key in (name, "Unregistered")
+        ]
+    finally:
+        del updates.plugins_list[name]
+    assert await updates.check_plugin_exist(name.swapcase()) == source / name
+    assert await updates.check_plugin_exist("core_command") == "❌ 内置插件不可删除！"
+    local = await updates.get_local_plugins_list()
+    assert {Path(item.pop("link")) for item in local.values()} == {source / name}
+    class NoRepository:
+        returncode = 128
+
+        async def communicate(self):
+            return b"", b"not a git repository"
+
+    async def git(*args, **kwargs):
+        assert args == ("git", "rev-parse", "--git-dir") and Path(kwargs["cwd"]) == source / name
+        return NoRepository()
+
+    # Only substitute the external git process. The fixture has no .git,
+    # and native discovery must not walk up to the enclosing checkout.
+    with patch.object(asyncio, "create_subprocess_exec", git):
+        assert await updates.check_plugins(name) is None
+    assert not updates.has_hot_reload_conflict([name], [source / name])
+    assert updates.is_locked_install_failure(updates.InstallResult(1, "", "test (os error 32)"))
+    assert not updates.is_locked_install_failure(updates.InstallResult(1, "", "test (os error 50)"))
+    assert updates.extract_update_failure(["ok", "❌ [自动重载失败] test"]) == "❌ [自动重载失败] test"
+    assert updates.extract_update_failure("✅ done") is None
+    raw = {
+        name: {"link": f"https://github.com/fixture/{name}", "kind": "meta", "provides": "probe_features"},
+        "extra": {"link": "https://github.com/fixture/extra", "branch": "main"},
+        "engine": {"link": "https://github.com/fixture/engine", "branch": "main"},
+    }
+    store = plans.build_store_map_from_raw(raw)
+    assert plans.lookup_store_plugin(store, " PROBE_FEATURES ").id == name
+    plugin_registry.reclassify_with_store(raw, persist=False)
+    assert "extra" in await plans.load_store_map(allow_network=False)
+    requests = []
+
+    async def fetch(repo_url, branch, *, plugin_name, in_store, store_info):
+        assert in_store and repo_url == store_info.link and plugin_name == store_info.id
+        requests.append((plugin_name, branch))
+        manifest = '[project]\nversion="2.1"\n[tool.gsuid]\n'
+        if plugin_name == "extra":
+            manifest += 'require_plugins=["engine"]\n'
+        return parse_plugin_manifest_text(manifest, plugin_name=plugin_name), "remote_toml", None
+
+    options = dict(store_map=store, manifest_fetcher=fetch)
+    remote = await plans.build_install_plan(plugin_id="extra", **options)
+    assert remote.can_install and [dep.id for dep in remote.required] == ["engine"]
+    assert requests[0] == ("extra", "main")
+    directory = await plans.build_plan_from_local_dir(source / name, **options)
+    assert directory.target.installed_version == "1.2.0"
+    installed = await plans.build_installed_plugin_dependencies(name, **options)
+    assert [dep.id for dep in installed.recommended] == ["extra"]
+    reverse = plans.find_plugin_dependents("extra")
+    assert name in reverse.recommended_by
+    gaps = plans.count_plugin_dep_gaps(plugin_registry.get(name))
+    assert gaps == (0, 1)
+    order = plans.topo_sort_plugins(["app", "lib", "base", "cycle", "loop"], {
+        "app": ["lib"], "lib": ["base"], "cycle": ["loop"], "loop": ["cycle"],
+    })
+    assert order == (["base", "lib", "app"], ["cycle", "loop"])
+    item = updates.BundleInstallItem("extra", "target", "install", False, False, "denied")
+    bundle = updates.BundleInstallResult(False, "denied", "extra", False, items=(item,))
+    if side == "loader":
+        from port_errors import Unsupported
+
+        for request in (
+            plans.build_plan_from_local_dir(source.parent, **options),
+            plans.load_store_map(),
+            plans.build_install_plan(plugin_id="extra", store_map=store),
+            updates.check_plugins("../outside"),
+        ):
+            try:
+                await request
+            except Unsupported:
+                continue
+            raise AssertionError("management operation exceeded the local registry")
+    return dict(local=local, registration=registration,
+                status=[updates.check_retcode(code) for code in (0, 1, 200)],
+                remote=plans.install_plan_to_dict(remote), directory=plans.install_plan_to_dict(directory),
+                installed=plans.dependencies_snapshot_to_dict(installed), reverse=plans.dependents_to_dict(reverse),
+                gaps=gaps, order=order, requests=requests, bundle=updates.bundle_result_to_dict(bundle))
+
+
+def inspect_compat(name, provider, side, runner):
     import warnings
+    from importlib import import_module
     from types import ModuleType
     from gsuid_core import meta_plugins as meta
     from gsuid_core.utils import _mihoyo_compat as compat
     from gsuid_core.utils.database import models
+    from gsuid_core.utils.plugins_config import gs_config
 
     assert compat.get_core_mihoyo_api() is None
     compat.reset_mihoyo_compat_warnings()
@@ -263,6 +486,43 @@ def inspect_compat(name, provider, side):
         notices = [x for x in seen if x.category is DeprecationWarning and "core_mihoyo.api.GsUser" in str(x.message)]
         assert len(notices) == 1
     assert "core_mihoyo" in compat.get_legacy_conflict_provides()
+    assert compat.has_legacy_mihoyo_db_tables()
+    assert not compat.legacy_pass_config_exists()
+    compat.register_legacy_mihoyo_compat_on_startup()
+    runner.run(compat.register_legacy_mihoyo_compat_on_startup_async())
+    assert not compat.legacy_pass_config_exists()
+    # Importing the native account request classes can itself read pass_config.
+    # Check the provider-first path before any of those imports.
+    provider.pass_config = object()
+    meta.register_meta_plugin("core_mihoyo", provider, name)
+    try:
+        assert gs_config.pass_config is provider.pass_config
+        assert not compat.legacy_pass_config_exists()
+        assert gs_config._legacy_pass_config is None
+    finally:
+        meta.unregister_meta_plugin(name)
+    readers = {
+        "akashadata": "get_akasha_abyss_info", "ambr": "get_ambr_char_data",
+        "enka": "get_enka_info", "hakush": "get_hakush_weapon_list",
+        "hhw": "get_abyss_review", "minigg": "get_character_info", "mys": "MysApi",
+    }
+    apis = {key: import_module("gsuid_core.utils.api." + key) for key in readers}
+    exports = {}
+    originals = {}
+    for key, module in apis.items():
+        assert not hasattr(module, "fixture_missing")
+        exports[key] = sorted(module.__all__)
+        assert all(getattr(module, symbol) is not None for symbol in exports[key])
+        symbol = readers[key]
+        originals[key] = getattr(module, symbol)
+        assert originals[key] is getattr(module.request, symbol)
+        target = ModuleType(key)
+        setattr(provider, key, target)
+        setattr(provider if key == "mys" else target, symbol, object())
+    provider.mys.models = ModuleType("models")
+    provider.mys.models.MihoyoRole = object()
+    role = apis["mys"].MihoyoRole
+    catalog = apis["hakush"].HAKUSH_BASE
     provider.GsUser = object()
     provider.public = ModuleType("public")
     provider.public.roles = ModuleType("roles")
@@ -279,17 +539,57 @@ def inspect_compat(name, provider, side):
             assert set(sayu_compat.active_account_routes()) == set(private) - login
         assert compat.get_core_mihoyo_api() is provider
         assert models.GsUser is provider.GsUser
+        # The provider changes new lookups, but cannot steal previously
+        # imported account classes from their original declaring module.
+        import pickle
+
+        assert pickle.loads(pickle.dumps(previous)) is previous
+        assert gs_config.pass_config is provider.pass_config
+        for key, symbol in readers.items():
+            target = provider if key == "mys" else getattr(provider, key)
+            assert getattr(apis[key], symbol) is getattr(target, symbol)
+        assert apis["mys"].MihoyoRole is provider.mys.models.MihoyoRole
+        assert apis["hakush"].HAKUSH_BASE == catalog
         result = compat.resolve_mihoyo_sub_symbol(
             __name__, "public.roles", "key", "core_mihoyo.api.public.roles.key", lambda: None
         )
         assert result is provider.public.roles.key
     finally:
         meta.unregister_meta_plugin(name)
-        del provider.GsUser, provider.public
+        del provider.GsUser, provider.public, provider.MysApi, provider.pass_config
+        for key in readers:
+            delattr(provider, key)
     assert models.GsUser is previous and compat.get_core_mihoyo_api() is None
+    assert all(getattr(apis[key], symbol) is originals[key] for key, symbol in readers.items())
+    assert apis["mys"].MihoyoRole is role
+    if side == "loader":
+        from service_settings import management_scope
+        from port_errors import Unsupported
+
+        preview = gs_config.pass_config
+        assert preview is gs_config.pass_config and not compat.legacy_pass_config_exists()
+        try:
+            preview.set_config("MysPass", True)
+        except Unsupported:
+            pass
+        else:
+            raise AssertionError("read-only lookup allowed a configuration change")
+    with management_scope(writable=True) if side == "loader" else nullcontext():
+        config = gs_config.pass_config
+        assert config is gs_config._get_legacy_pass_config()
+        assert config is gs_config.all_config_list[config.config_name]
+        assert config.CONFIG_PATH == gs_config.CONFIGS_PATH / "pass_config.json"
+        assert compat.legacy_pass_config_exists()
+        assert config.get_config("MysPass").data is False
+        assert config.set_config("MysPass", True)
+        compat.register_legacy_mihoyo_compat_on_startup()
+        runner.run(compat.register_legacy_mihoyo_compat_on_startup_async())
+        assert gs_config.pass_config is config
+        assert config.get_config("MysPass").data is True
     if side == "loader":
         assert tuple(sayu_compat.active_account_routes()) == private
-    return {"notices": len(notices), "restored": True, "deadline": compat.MIHOYO_DEPRECATION_DEADLINE}
+    return {"notices": len(notices), "restored": True, "deadline": compat.MIHOYO_DEPRECATION_DEADLINE,
+            "exports": exports, "legacy_config": sorted(config.get_raw_config())}
 
 
 def observe_meta(side, worker, source):
@@ -348,6 +648,7 @@ def observe_meta(side, worker, source):
         assert meta_plugins.require("probe_features") is provider
         assert meta_plugins.import_api(name) is provider
         snapshot = inspect_registry(source, name, provider)
+        snapshot["updates"] = runner.run(inspect_updates(source, name, side))
         meta_plugins.unregister_meta_plugin(name)
         assert (
             name not in meta_plugins.list_meta_plugins()
@@ -359,7 +660,7 @@ def observe_meta(side, worker, source):
         for _ in range(2):
             meta_plugins.remove_meta_register_hook(added)
             meta_plugins.remove_meta_unregister_hook(removed)
-        snapshot["compat"] = inspect_compat(name, provider, side)
+        snapshot["compat"] = inspect_compat(name, provider, side, runner)
         info = server.read_meta_plugin_info(source / name)
         assert gss.bind_loaded_meta_plugin(info, entries) is None
         assert (
@@ -383,6 +684,7 @@ def observe_meta(side, worker, source):
         if side == "loader":
             from port_errors import Unsupported
             from gsuid_core import plugin_registry as registry_api
+            from gsuid_core.utils.plugins_update import _plugins as updates
 
             for read in (
                 lambda: registry_api.read_plugin_manifest(source.parent),
@@ -409,6 +711,16 @@ def observe_meta(side, worker, source):
                         "foreign declaration accepted by provider registry"
                     )
             runner.run(runtime.stop())
+            for stale in (
+                lambda: updates.get_plugin_commit(name),
+                lambda: updates.resolve_plugin_register_name(source / name),
+                lambda: runner.run(updates.resolve_plugin_name(name)),
+            ):
+                try:
+                    stale()
+                except Unsupported:
+                    continue
+                raise AssertionError("retired registry accepted a lookup")
             assert (
                 name not in meta_plugins.list_meta_plugins()
                 and name + ".api" not in sys.modules
@@ -451,9 +763,12 @@ def observe_imports(side, worker, source):
 
             server.BUILDIN_PLUGIN_PATH = Path.cwd() / "empty-builtins"
             server.BUILDIN_PLUGIN_PATH.mkdir()
-        from gsuid_core.server import GsServer
+        from gsuid_core.server import GsServer, get_plugin_import_memory, normalize_name
         from gsuid_core.gss import gss
 
+        names = [normalize_name(key) for key in ("Test._-Package", "plugin_V2", "a.b", "中文")]
+        assert names == ["test-package", "plugin-v2", "a-b", "中文"]
+        assert name not in get_plugin_import_memory()
         with management_scope(writable=True) if side == "loader" else nullcontext():
             loop.run_until_complete(gss.load_plugins(dev_mode=True))
         assert not gss.is_load and not Path("executions").exists()
@@ -473,6 +788,12 @@ def observe_imports(side, worker, source):
             assert runtime.modules == {primary[0]: None, peer[0]: "ValueError"}
 
         initial = sys.modules.pop(primary[0])
+        first_memory = get_plugin_import_memory()
+        assert isinstance(first_memory[name], float)
+        assert first_memory[name] == round(first_memory[name], 2)
+        first_memory.clear()
+        snapshot = get_plugin_import_memory()
+        assert name in snapshot
         assert gss.cached_import(*primary) is initial
         assert primary[0] not in sys.modules and peer[0] not in sys.modules
         try:
@@ -481,16 +802,20 @@ def observe_imports(side, worker, source):
             assert str(exc) == "fixture failure"
         else:
             raise AssertionError("failed module was cached")
+        assert get_plugin_import_memory() == snapshot
         Path("retry").touch()
         restored = gss.cached_import(*peer)
+        final_memory = get_plugin_import_memory()
         assert gss.cached_import(*peer) is restored
+        assert get_plugin_import_memory() == final_memory
+        parent_loaded = f"plugins.{name}" in sys.modules
         if side == "loader":
             from port_errors import Unsupported
 
-            namespace = sys.modules[f"plugins.{name}"]
+            namespace = sys.modules.get(f"plugins.{name}")
             with management_scope(writable=True):
                 runtime.load(source, name)
-            assert sys.modules[f"plugins.{name}"] is namespace
+            assert sys.modules.get(f"plugins.{name}") is namespace
             assert runtime.modules == {primary[0]: None, peer[0]: None}
             for invalid in (
                 (primary[0], peer[1], primary[2]),
@@ -516,6 +841,9 @@ def observe_imports(side, worker, source):
         assert events == [primary[0], peer[0], peer[0], peer[0]]
         return {
             "executions": events,
+            "parent_loaded": parent_loaded,
+            "normalized": names,
+            "memory_owners": sorted(final_memory),
             "class": [GsServer.__module__, GsServer.__qualname__],
         }
     finally:
@@ -523,6 +851,12 @@ def observe_imports(side, worker, source):
 
 
 def observe(side, worker, locks, source):
+    with asyncio.Runner() as runner:
+        runner.get_loop()
+        return observe_layouts(side, worker, locks, source, runner)
+
+
+def observe_layouts(side, worker, locks, source, runner):
     sys.addaudithook(offline)
     if side == "native":
         sys.path.insert(0, str(Path.cwd()))
@@ -539,6 +873,7 @@ def observe(side, worker, locks, source):
         name = lock["package"]
         if side == "loader":
             private = Path.cwd() / "data" / key
+            finders = list(sys.meta_path)
             sayu_compat.install(name, lock["prefix"], private, source_root=source)
             runtime = PluginRuntime(private)
             runtime.install(source, name)
@@ -563,6 +898,8 @@ def observe(side, worker, locks, source):
         if side == "loader":
             assert module_entries(source, name) == [(n, p) for n, p, _ in entries]
             assert server.GsServer.resolve_plugin_path(name) == path
+            runner.run(runtime.stop())
+            assert sys.meta_path == finders
         cases[key] = {
             "owner": name,
             "load_by_mode": modes,

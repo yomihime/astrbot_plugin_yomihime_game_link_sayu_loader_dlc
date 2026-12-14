@@ -5,7 +5,6 @@ from functools import wraps
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 from hashlib import sha256
-from http import HTTPStatus
 import json
 import sys
 
@@ -176,8 +175,7 @@ async def read_image(url, bound, *, use_cache=False, timeout=None):
 @contextmanager
 def aiohttp_reader():
     import aiohttp
-    from aiohttp.base_protocol import BaseProtocol
-    from multidict import CIMultiDict, CIMultiDictProxy
+    from plugin_http_response import received_response
     from yarl import URL
 
     previous = aiohttp.ClientSession._request
@@ -205,32 +203,7 @@ def aiohttp_reader():
         ):
             raise Unsupported("nondefault public attachment request")
         status, body, mime = await read_image(url, bound)
-        loop = asyncio.get_running_loop()
-        req = aiohttp.ClientRequest(method, URL(url), loop=loop, session=session)
-        response = aiohttp.ClientResponse(
-            method,
-            URL(url),
-            writer=None,
-            continue100=None,
-            timer=None,
-            request_info=req.request_info,
-            traces=[],
-            loop=loop,
-            session=session,
-        )
-        response.status = status
-        response.reason = (
-            HTTPStatus(status).phrase if status in HTTPStatus._value2member_map_ else ""
-        )
-        response._headers = CIMultiDictProxy(
-            CIMultiDict({"Content-Type": mime} if mime else {})
-        )
-        response._raw_headers = (
-            ((b"Content-Type", mime.encode("ascii")),) if mime else ()
-        )
-        response.content = aiohttp.StreamReader(BaseProtocol(loop), limit=65536)
-        response.content.feed_data(body)
-        response.content.feed_eof()
+        response = received_response(session, method, URL(url), status, body, mime)
         if check_status:
             response.raise_for_status()
         return response

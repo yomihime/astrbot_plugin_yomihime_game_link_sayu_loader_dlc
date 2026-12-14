@@ -85,6 +85,22 @@ def install_public_api():
         minigg.__all__ = ["request", "exception", "models"]
 
 
+def install_provider_facades():
+    """Publish lazy package exports after binding private transports and schema modules."""
+    for package in ("minigg", "mys"):
+        name = "gsuid_core.utils.api." + package
+        bound = sys.modules.pop(name)
+        facade = import_module(name)
+        # Keep the exact transport implementations in sys.modules. Only public
+        # symbol resolution goes through the registered meta provider.
+        for path in bound.__path__:
+            if path not in facade.__path__:
+                facade.__path__.append(path)
+        if package == "mys":
+            for leaf in ("base_request", "account_request", "bbs_request", "sign_request", "tools"):
+                setattr(facade, leaf, getattr(bound, leaf))
+
+
 def cache_data(function):
     @wraps(function)
     async def wrapped(*args, **kwargs):

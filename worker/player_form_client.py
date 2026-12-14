@@ -114,7 +114,8 @@ def _issued_value(body):
 @contextmanager
 def form_client():
     import aiohttp
-    from multidict import CIMultiDict, CIMultiDictProxy
+    from multidict import CIMultiDict
+    from plugin_http_response import received_response
     from yarl import URL
     from player_http import read_form, request_role_session, request_owner_form
     from plugin_orm_receipts import issuance_scope
@@ -236,35 +237,7 @@ def form_client():
                     digest,
                     deadline_ns,
                 )
-        # Real aiohttp response decoding, release, and request-context semantics.
-        req = aiohttp.ClientRequest(
-            method, url, loop=asyncio.get_running_loop(), session=session
-        )
-        response = aiohttp.ClientResponse(
-            method,
-            url,
-            writer=None,
-            continue100=None,
-            timer=None,
-            request_info=req.request_info,
-            traces=[],
-            loop=asyncio.get_running_loop(),
-            session=session,
-        )
-        response.status = 200
-        response.reason = "OK"
-        response._headers = CIMultiDictProxy(CIMultiDict({"Content-Type": mime}))
-        response._raw_headers = ((b"Content-Type", mime.encode("ascii")),)
-        # The SDK contract exposes complete JSON, so callers can use ordinary
-        # ClientResponse.json/text/read or iterate its in-memory content stream.
-        from aiohttp.base_protocol import BaseProtocol
-
-        protocol = BaseProtocol(asyncio.get_running_loop())
-        stream = aiohttp.StreamReader(protocol, limit=max(65536, len(body) + 1))
-        stream.feed_data(body)
-        stream.feed_eof()
-        response.content = stream
-        return response
+        return received_response(session, method, url, 200, body, mime)
 
     with issuance_scope() as issue:
         aiohttp.ClientSession._request = request

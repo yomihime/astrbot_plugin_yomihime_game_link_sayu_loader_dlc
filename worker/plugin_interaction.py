@@ -5,7 +5,7 @@ No command payload can install this transport or supply the next event.
 """
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -61,6 +61,12 @@ class Conversation:
         self.closed = False
         self.seen = {message_id}
         self.sent = 0
+        self.http = False
+        self.admitted = None
+
+    def waiting(self):
+        # An invocation-local transport pushes directly to accept().
+        return nullcontext()
 
     @contextmanager
     def open(self, event):
@@ -106,19 +112,27 @@ class Conversation:
             raise UnsupportedMessage("empty conversation reply")
         reply.bot_id = message.bot_id
         reply.WS_BOT_ID = ""
+        self.accept_event(reply)
+
+    def accept_event(self, reply):
+        """Route a decoded event from the owner of this adapter conversation."""
+        if self.closed or self.task is None or self.task.cancelling():
+            raise UnsupportedMessage("conversation is closed")
+        if not reply.msg_id or reply.msg_id in self.seen or len(self.seen) > 64:
+            raise UnsupportedMessage("invalid conversation message id")
         who = reply.user_id if reply.user_type == "direct" else reply.group_id
         key = f"{reply.bot_id}%%%{who}%%%{reply.user_id}"
         single = self.waiters.instances.get(key)
         if single and single.receive_tag:
             single.validate_reply(reply)
-            self.seen.add(message.msg_id)
+            self.seen.add(reply.msg_id)
             single.resp.append(reply)
             single.set_event()
             return
         multi = self.waiters.mutiply_instances.get(self.waiters.mutiply_map.get(who))
         if multi and multi.mutiply_tag:
             multi.validate_reply(reply)
-            self.seen.add(message.msg_id)
+            self.seen.add(reply.msg_id)
             multi.mutiply_resp.append(reply)
             multi.set_mutiply_event()
             return
@@ -133,13 +147,14 @@ class Conversation:
         if self.sent >= 64:
             raise UnsupportedMessage("conversation output limit exceeded")
         try:
-            await self.target.send(event.user_type, recipient, list(parts))
+            delivered = await self.target.send(event.user_type, recipient, list(parts))
         except UnsupportedMessage:
             raise
         except Exception as exc:
             raise UnsupportedMessage("conversation delivery failed") from exc
         self.check()
         self.sent += 1
+        return delivered
 
 
 def current_conversation():
@@ -167,6 +182,7 @@ class ReplyState:
         return cls.mutiply_map
 
     def init_replies(self):
+        self._record_followup = None
         self.resp = []
         self.mutiply_resp = []
         self.event = asyncio.Event()
@@ -175,6 +191,11 @@ class ReplyState:
         self._reply_task_id = self.ev.task_id
 
     def validate_reply(self, event):
+        # SDK commands have no group in direct sessions. A follow-up frame
+        # may encode the same absence as either null or the empty string.
+        if (isinstance(event, Event) and event.user_type == self.ev.user_type == "direct"
+                and event.group_id in (None, "") and self.ev.group_id in (None, "")):
+            event.group_id = self.ev.group_id
         if (
             not isinstance(event, Event)
             or not event.user_id or not event.bot_id
@@ -204,6 +225,8 @@ class ReplyState:
             self.resp.clear()
             self.event = asyncio.Event()
             self.validate_reply(reply)
+            if self._record_followup is not None:
+                self._record_followup(reply)
             self.ev = reply
             return reply
 
@@ -214,6 +237,8 @@ class ReplyState:
         self.mutiply_event = asyncio.Event()
         reply = self.mutiply_resp.pop(0)
         self.validate_reply(reply)
+        if self._record_followup is not None:
+            self._record_followup(reply)
         return reply
 
     @contextmanager
@@ -232,7 +257,8 @@ class ReplyState:
         registry[self.session_id] = self
         self._waiting = True
         try:
-            yield
+            with self._interaction.waiting() if isinstance(self._interaction, Conversation) else nullcontext():
+                yield
         finally:
             self.receive_tag = False
             self._waiting = False

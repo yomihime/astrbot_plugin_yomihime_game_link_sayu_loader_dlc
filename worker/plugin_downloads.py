@@ -1,7 +1,9 @@
 """Profile-local downloads from public static origins used by the pinned packages."""
 
 import asyncio
+from datetime import datetime
 from io import BytesIO
+import json
 import os
 import re
 import ssl
@@ -17,6 +19,23 @@ from plugin_resource_mirror import Mirror, segment, settle_thread
 
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_BYTES = 8 * 1024 * 1024
+
+
+def parse_autoindex_names(page: bytes) -> list[str]:
+    from bs4 import BeautifulSoup
+
+    listing = BeautifulSoup(page, "lxml").find("pre")
+    if listing is None:
+        return []
+    names = []
+    for link in listing.find_all("a", href=True):
+        href = link["href"]
+        if isinstance(href, str):
+            path = href.split("?", 1)[0].split("#", 1)[0]
+            name = unquote(path.rsplit("/", 1)[-1])
+            if name not in {"", ".", ".."}:
+                names.append(name)
+    return names
 
 
 def _size(size):
@@ -77,9 +96,11 @@ class Downloads:
         image_origins=(),
         bulk_mirrors=(),
         plugin=None,
+        profile=None,
     ):
         self.root = Path(data_root).resolve()
         self.transport = transport
+        self.profile = profile
 
         self.origins = frozenset(_origin(base) for base in image_origins)
         self.mirror = Mirror(
@@ -143,6 +164,46 @@ class Downloads:
             _size(size)
             return image.resize(size)
         return image
+
+    def _json_target(self, path):
+        if self.profile is None:
+            raise Unsupported("JSON resources require a pinned profile")
+        private = self.root / "resources" / segment(self.profile.PACKAGE)
+        target = self._file(path.parent, path.name, allow_json=True)
+        if not target.is_relative_to(private) or target.suffix.lower() != ".json":
+            raise Unsupported("JSON cache outside plugin resources")
+        return target
+
+    async def get_data_from_url(self, url, path, expire_sec=None):
+        from resource_broker import allowed
+
+        def cached():
+            target = self._json_target(path)
+            try:
+                info = target.stat()
+            except FileNotFoundError:
+                return None
+            if expire_sec is not None:
+                age = datetime.now() - datetime.fromtimestamp(info.st_mtime)
+                if age.total_seconds() >= expire_sec:
+                    return None
+            if info.st_size > MAX_BYTES:
+                raise Unsupported("JSON cache exceeds size limit")
+            return target.read_text(encoding="utf8")
+
+        source = await asyncio.to_thread(cached)
+        if source is not None:
+            return json.loads(source)
+        kind, limit = allowed(url, self.profile)
+        if kind != "json":
+            raise Unsupported("expected a declared public JSON resource")
+        _, body = await self._read(url, limit=min(MAX_BYTES, limit))
+        data = json.loads(body)
+        encoded = json.dumps(data, indent=4, ensure_ascii=False).encode("utf8")
+        if len(encoded) > MAX_BYTES:
+            raise Unsupported("JSON cache exceeds size limit")
+        await settle_thread(self._write, self._json_target(path), encoded)
+        return data
 
     @staticmethod
     def _write(target, data, *, replace=True):
@@ -219,12 +280,15 @@ def install_downloads(package, data_root, *, transport=None):
         plugin=getattr(profile, "PACKAGE", None),
         image_origins=getattr(profile, "PUBLIC_IMAGE_ORIGINS", ()),
         bulk_mirrors=getattr(profile, "PUBLIC_BULK_MIRRORS", ()),
+        profile=profile,
     )
     package("gsuid_core.utils.download_resource")
-    package(
-        "gsuid_core.utils.download_resource.download_core"
-    ).download_all_file = port.mirror.download_all_file
-    package("gsuid_core.utils.download_resource.download_file").download = port.download
+    core = package("gsuid_core.utils.download_resource.download_core")
+    core.download_all_file = port.mirror.download_all_file
+    core.parse_autoindex_names = parse_autoindex_names
+    files = package("gsuid_core.utils.download_resource.download_file")
+    files.download = port.download
+    files.get_data_from_url = port.get_data_from_url
     package(
         "gsuid_core.utils.download_resource.download_image"
     ).get_image = port.get_image

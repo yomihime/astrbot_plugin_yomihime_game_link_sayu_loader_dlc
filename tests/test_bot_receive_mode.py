@@ -133,6 +133,35 @@ class BoundConversationTests(unittest.IsolatedAsyncioTestCase):
     async def emit(self, parts):
         self.frames.append(parts)
 
+    async def test_callback_cancellation_releases_only_the_bound_waiter(self):
+        port, bot = self.pair()
+        with port.open(self.scope):
+            single, multi, groups = bot.get_instances(), bot.get_mutiply_instances(), bot.get_mutiply_map()
+            other = object()
+            single["other"] = other
+
+            @host.modify_func
+            async def interrupted(bot, event):
+                bot.mutiply_tag = True
+                single[bot.session_id] = multi[bot.session_id] = bot
+                groups[bot.temp_gid] = bot.session_id
+                raise asyncio.CancelledError
+
+            with self.assertRaises(asyncio.CancelledError):
+                await interrupted(bot, bot.ev)
+            self.assertEqual(single.pop("other"), other)
+            self.assertEqual((single, multi, groups), ({}, {}, {}))
+
+    async def test_chat_delivery_cannot_grant_moderation_or_recall(self):
+        port, bot = self.pair()
+        with port.open(self.scope):
+            with self.assertRaises(UnsupportedMessage):
+                await bot.ban("actor", "room", 30)
+            with self.assertRaises(UnsupportedMessage):
+                await bot.unsend("msg")
+            await bot.unsend(None)
+            self.assertEqual(self.frames, [])
+
     def pair(self, receiver="instance", **kwargs):
         port = BoundConversation(
             BoundTarget("direct", "actor", self.emit),

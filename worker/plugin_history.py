@@ -1,4 +1,4 @@
-"""The native in-memory history index, scoped to the current delivery and generation."""
+"""History, optional message cache and counters scoped to the delivery and generation."""
 
 import asyncio
 from contextlib import contextmanager
@@ -44,15 +44,27 @@ class HistoryStore:
         self.orm = orm
         self.classes = history.HistoryManager, hub.HistoryHub
         self.partitions = {}
+        self.new_statistics = import_module("gsuid_core.message_history.statistics").new_state
+        self.unbound_statistics = self.new_statistics()
         self.manager, self.hub = _View(self, 0), _View(self, 1)
         self.next_sweep = 0
 
-    def current(self):
+    def statistics(self):
+        if self.partition(allow_unbound=True) is None:
+            return self.unbound_statistics
+        manager, _ = self.current()
+        if "_statistics" not in vars(manager):
+            manager._statistics = self.new_statistics()
+        return manager._statistics
+
+    def partition(self, *, allow_unbound=False):
         if not self.orm.live():
             raise Unsupported("history generation has stopped")
-        task = asyncio.current_task()
         owner = plugin_bindings._current.get()
         lease = _delivery.get()
+        if allow_unbound and lease is None and owner is None:
+            return None
+        task = asyncio.current_task()
         if task is None or task.cancelling():
             raise Unsupported("history requires an active delivery")
         if lease is not None:
@@ -63,6 +75,10 @@ class HistoryStore:
             key = owner.adapter, owner.actor, _rights(owner)
         else:
             raise Unsupported("history requires the active owner task")
+        return key
+
+    def current(self):
+        key = self.partition()
         now = time.monotonic()
         if now >= self.next_sweep:
             cutoff = now - self.classes[0].RETAIN_SECONDS
@@ -94,7 +110,7 @@ class HistoryStore:
         finally:
             _delivery.reset(token)
 
-    def record_inbound(self, event, commands):
+    def record_inbound(self, event):
         owner = plugin_bindings._current.get()
         # A credential-bearing delivery must not become retrievable through
         # the ordinary chat history or a later account operation.
@@ -103,18 +119,99 @@ class HistoryStore:
             return
         from gsuid_core.message_history.inbound import _record_inbound_history
 
-        if _record_inbound_history(event) is not None and any(
+        return _record_inbound_history(event)
+
+    def mark_commands(self, event, commands):
+        if any(
             trigger.type in ("command", "fullmatch", "prefix")
             or (event.text and event.text.strip() in (trigger.head, trigger.keyword))
             for trigger in commands
         ):
             self.manager.mark_command_hit(event, str(event.msg_id) if event.msg_id else None)
 
+    def prepare_commands(self, record, commands):
+        from gsuid_core.ai_core.command_aside.runner import trigger_command_key
+
+        by_route = {route: trigger_command_key(route) for route in commands}
+        if record is not None and by_route:
+            previous = record.metadata.get("command_keys")
+            keys = previous if isinstance(previous, list) else []
+            record.metadata["command_keys"] = list(dict.fromkeys([*keys, *by_route.values()]))
+        return by_route
+
+    @contextmanager
+    def command(self, record, key, bot, event):
+        from gsuid_core.ai_core.command_aside import capture
+        from gsuid_core.message_history.outbound import record_reply
+        from gsuid_core.models import Message
+
+        def segments(parts):
+            for part in parts:
+                if "node" in part:
+                    yield Message("node", list(segments(part["node"])))
+                elif "image" in part:
+                    yield Message("image", "base64://" + part["image"])
+                else:
+                    yield Message("text", part["text"])
+
+        def followup(incoming):
+            self.partition()
+            self.record_inbound(incoming)
+            from gsuid_core.global_val import get_platform_val
+
+            get_platform_val(incoming.real_bot_id, incoming.bot_self_id)["receive"] += 1
+
+        def reply(message, parts, metadata, *, targeted=False):
+            self.partition()
+            capture.note_outbound(message)
+            recipient = event.user_id if event.user_type == "direct" else event.group_id
+            converted = parts if all(isinstance(p, Message) for p in parts) else list(segments(parts))
+            record_reply(event.WS_BOT_ID, message, event.user_type, recipient,
+                         event.real_bot_id, event.bot_self_id, "" if targeted else event.user_id, converted, metadata)
+
+        token = capture.bind_command_key(key) if key else None
+        if record is not None:
+            bot._record_reply = reply
+            bot._record_followup = followup
+        try:
+            yield
+        finally:
+            bot._record_reply = None
+            bot._record_followup = None
+            if token is not None:
+                capture.reset_command_key(token)
+
     def retire(self):
         self.partitions.clear()
 
 
+def install_statistics(module, store):
+    from plugin_segments import _TrafficMap, _TrafficSet
+
+    stats = import_module("gsuid_core.message_history.statistics")
+    for name in ("CoreTraffic", "CoreDataAnalysis", "CoreDataSummary", "BotTraffic",
+                 "AnalysisDirtyKey", "SummaryFingerprint", "TrafficFingerprint", "platform_val"):
+        setattr(module, name, getattr(stats, name))
+    store.orm.partition_models["traffic"] = frozenset({stats.CoreTraffic, stats.CoreDataAnalysis, stats.CoreDataSummary})
+    for name in ("bot_traffic", "bot_summary_saved"):
+        setattr(module, name, _TrafficMap(module, name))
+    for name in ("bot_loaded", "bot_load_failed"):
+        setattr(module, name, _TrafficSet(module, name))
+
+    def scoped(name):
+        @wraps(getattr(store.unbound_statistics, name))
+        async def call(*args, **kwargs):
+            return await getattr(store.statistics(), name)(*args, **kwargs)
+        return call
+
+    for name in ("save_all_global_val", "load_all_global_val", "save_global_val", "rollover_global_val",
+                 "get_sp_val", "save_bot_max_qps", "load_bot_max_qps", "trans_database_to_val"):
+        setattr(module, name, scoped(name))
+
+
 def install_history(orm):
+    from plugin_history_cache import HistoryCache
+
     prefix = "gsuid_core.message_history"
     for key in tuple(sys.modules):
         if key == prefix or key.startswith(prefix + "."):
@@ -126,8 +223,14 @@ def install_history(orm):
     history = import_module(prefix)
     hub = import_module(prefix + ".hub")
     store = HistoryStore(orm, history, hub)
+    store.cache = HistoryCache(store, import_module(prefix + ".cache"))
     history.manager._store = hub._store = orm.history = store
     core._history = store
+    core.global_val._history = store
+    install_statistics(core.global_val, store)
+    traffic = import_module(prefix + ".traffic")
+    core.handler.count_data = traffic.count_data
+    core.global_val.DataType = core.handler.DataType = traffic.DataType
     inbound = import_module(prefix + ".inbound")
     sys.modules["gsuid_core.utils.image.image_tools"].normalize_image_for_history = inbound.normalize_image_for_history
     sys.modules["gsuid_core.handler"]._record_inbound_history = inbound._record_inbound_history

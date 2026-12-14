@@ -32,7 +32,7 @@ def probe_archive(worker=None, expected_digest=None):
     return archive(members)
 
 
-def observe(declarations, interpreter, *, worker=None, expected_digest=None):
+def observe(declarations, interpreter, *, worker=None, expected_digest=None, explicit_imports=()):
     plugin = "surface_probe"
     payload = probe_archive(worker, expected_digest)
     with tempfile.TemporaryDirectory(prefix="sayu-surface-") as tmp:
@@ -45,7 +45,7 @@ def observe(declarations, interpreter, *, worker=None, expected_digest=None):
             target / "__init__.py",
         )
         (target / "declarations.json").write_text(
-            json.dumps(declarations), encoding="utf8"
+            json.dumps({"modules": declarations, "imports": sorted(explicit_imports)}), encoding="utf8"
         )
         worker = work / "worker.pyz"
         worker.write_bytes(payload)

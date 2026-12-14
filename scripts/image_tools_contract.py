@@ -14,9 +14,9 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from build_local import worker_archive  # noqa: E402
+from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
 from image_assets import verified_assets  # noqa: E402
-from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 
 def fingerprint(image):
@@ -32,6 +32,7 @@ def failure(callback):
 
 
 async def compare_cases(kind, work, archive, font_file):
+    import httpx2
     from PIL import Image, ImageFont, __version__
 
     sys.addaudithook(offline)
@@ -64,6 +65,14 @@ async def compare_cases(kind, work, archive, font_file):
             return 404, b"missing"
         return 200, raw
 
+    def respond(request):
+        if request.url.path == "/timeout":
+            calls.append(str(request.url))
+            raise httpx2.ReadTimeout("fixture timeout", request=request)
+        code, data = fetch(str(request.url))
+        return httpx2.Response(code, content=data, request=request)
+
+    transport = httpx2.MockTransport(respond)
     if kind == "native":
         sys.path.insert(0, str(work))
         from gsuid_core.utils.image import image_tools as port
@@ -72,31 +81,20 @@ async def compare_cases(kind, work, archive, font_file):
             code, data = fetch(url)
             return SimpleNamespace(status_code=code, content=data, read=lambda: data)
 
-        class Client:
+        class Client(httpx2.AsyncClient):
             def __init__(self, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                pass
-
-            async def get(self, url):
-                return response(url)
-
-        async def sget(url, **kwargs):
-            return response(url)
+                super().__init__(transport=transport, trust_env=False, **kwargs)
 
         port.get = response
-        port.sget = sget
         port.httpx2.AsyncClient = Client
     else:
         sys.path.insert(0, str(archive))
         from plugin_image_tools import install_image_tools
+        from plugin_image_fetch import install_image_fetch
         from sayu_compat import install, package
 
         install("image_fixture", "", work, source_root=work)
+        install_image_fetch(package, work, transport=transport)
         port = install_image_tools(package, work, work, fetch=fetch)
         from gsuid_core.utils.image import image_tools
 
@@ -182,6 +180,22 @@ async def compare_cases(kind, work, archive, font_file):
     result["avatar-ring"] = fingerprint(
         await port.get_avatar_with_ring(event, 45, bg_color=(50, 80, 20))
     )
+    count = len(calls)
+    for label, read in (
+        ("mention", port.get_qq_avatar("test", "https://fixture.invalid/ignored")),
+        ("sender", port.get_qq_avatar(avatar_url=event.sender["avatar"])),
+        ("group", port.get_qqgroup_avatar("b", "u", "https://fixture.invalid/ignored")),
+        ("missing-bot", port.get_qqgroup_avatar(None, "u")),
+        ("missing-user", port.get_qqgroup_avatar("b", None)),
+    ):
+        image = await read
+        result["cached/" + label] = fingerprint(image) if image is not None else None
+    assert len(calls) == count
+    for name in ("absent", "timeout", "corrupt"):
+        url = "https://fixture.invalid/" + name
+        assert await port.get_qq_avatar(avatar_url=url) is None
+    assert calls.count("https://fixture.invalid/avatar") == 1
+    assert calls.count("https://fixture.invalid/corrupt") == 1
     for name in ("picture", "absent", "failure", "corrupt"):
         for size in (None, (19, 17)):
             try:
@@ -195,7 +209,15 @@ async def compare_cases(kind, work, archive, font_file):
     gaps = {}
     if kind == "loader":
         port = install_image_tools(package, work, work)
+        install_image_fetch(package, work)
         from port_errors import Unsupported
+
+        try:
+            await port.get_qq_avatar(avatar_url="https://fixture.invalid/unpublished")
+        except Unsupported:
+            gaps["avatar_without_authority"] = Unsupported.__name__
+        else:
+            raise AssertionError("missing avatar authority reported as a network error")
 
         for name, fn in (
             (
@@ -222,14 +244,17 @@ async def compare_cases(kind, work, archive, font_file):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--child", choices=("native", "loader"))
-    parser.add_argument("--archive", type=Path)
+    parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--sha256", required=True)
     parser.add_argument("--font", type=Path)
     args = parser.parse_args()
+    if hashlib.sha256(args.archive.read_bytes()).hexdigest() != args.sha256:
+        parser.error("worker hash mismatch")
     if args.child:
         report = asyncio.run(
             compare_cases(args.child, Path.cwd(), args.archive, args.font)
@@ -241,12 +266,7 @@ def main():
             native.mkdir()
             loader.mkdir()
             sources = copy_reference(args.reference.resolve(), native)
-            archive = root / "worker.pyz"
-            archive.write_bytes(
-                worker_archive(
-                    json.loads((ROOT / "profiles/lock.json").read_bytes())["waves"]
-                )
-            )
+            archive = args.archive.resolve()
             with ZipFile(archive) as built:
                 for name, data in verified_assets(args.reference).items():
                     assert built.read(name) == data
@@ -271,6 +291,8 @@ def main():
                         str(output),
                         "--archive",
                         str(archive),
+                        "--sha256",
+                        args.sha256,
                         "--font",
                         str(font),
                     ],
@@ -281,7 +303,7 @@ def main():
                 runs[kind] = json.loads(output.read_bytes())
             expected, observed = [runs[k]["observations"] for k in ("native", "loader")]
             report = {
-                "reference": REFERENCE_COMMIT,
+                "reference": COMMIT,
                 "sources": sources,
                 "worker_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
                 **runs,

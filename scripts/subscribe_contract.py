@@ -154,14 +154,18 @@ def connections(native, frames, kind, recipient, receiver, *sockets):
             def __init__(self, socket):
                 self.bot_id = socket
 
-            async def target_send(self, content, kind, recipient, *args, **kwargs):
+            async def target_send(
+                self, content, kind, recipient, adapter, receiver, message_id="", at_sender=False,
+                sender="", group=None, *args, extra_metadata=None, wait_recall=False,
+                auto_decorate=False, **kwargs,
+            ):
                 parts = content if isinstance(content, list) else [content]
-                assert not args[3] and not kwargs["wait_recall"] and not kwargs["auto_decorate"]
+                assert not at_sender and not wait_recall and not auto_decorate
                 frames.append([self.bot_id, kind, recipient, [
                     {"type": "text", "data": v} if isinstance(v, str)
                     else {"type": v.type, "data": v.data} for v in parts
-                ], dict(adapter=args[0], receiver=args[1], message_id=args[2], sender=args[4],
-                        group=args[5], extra_metadata=kwargs["extra_metadata"])])
+                ], dict(adapter=adapter, receiver=receiver, message_id=message_id, sender=sender,
+                        group=group, extra_metadata=extra_metadata)])
 
         assert not gss.active_bot
         try:
@@ -181,6 +185,59 @@ def connections(native, frames, kind, recipient, receiver, *sockets):
 
         with target_scope(*(route(socket) for socket in sockets)):
             yield
+
+
+async def broadcast_cases(native, denied=None):
+    import pickle
+    from typing import Dict, List, get_type_hints
+    from gsuid_core.models import Message
+    from gsuid_core.subscribe import GroupTask, PrivTask, GsCoreSubscribe, Subscribe
+    from gsuid_core.utils.boardcast.models import BoardCastMsg, BoardCastMsgDict
+    from gsuid_core.utils.boardcast.send_msg import send_board_cast_msg
+
+    for model in (BoardCastMsg, BoardCastMsgDict, GroupTask, PrivTask, GsCoreSubscribe):
+        assert pickle.loads(pickle.dumps(model)) is model
+    assert get_type_hints(BoardCastMsg) == dict(bot_id=str, messages=List[Message])
+    assert get_type_hints(BoardCastMsgDict) == dict(
+        private_msg_dict=Dict[str, List[BoardCastMsg]], group_msg_dict=Dict[str, BoardCastMsg]
+    )
+    common = dict(event=Subscribe, push_message=List[Message])
+    assert get_type_hints(GroupTask) == dict(success=int, fail=int, **common)
+    assert get_type_hints(PrivTask) == dict(im=List[str], **common)
+
+    def packet(text):
+        return BoardCastMsg(bot_id="adapter", messages=[Message("text", text)])
+
+    private = BoardCastMsgDict(private_msg_dict={"actor": [packet("first"), packet("second")]},
+                               group_msg_dict={})
+    group = BoardCastMsgDict(private_msg_dict={}, group_msg_dict={"room": packet("third")})
+    frames = []
+    if not native:
+        from plugin_subscribe import SubscriptionRoute, target_scope
+
+        await denied(send_board_cast_msg(private))
+        with connections(False, frames, "direct", "actor", "self", "one"):
+            await denied(asyncio.create_task(send_board_cast_msg(private)))
+            await denied(send_board_cast_msg(dict(private, group_msg_dict=group["group_msg_dict"])))
+            for other in (dict(packet("wrong"), bot_id="other"), packet("")):
+                await denied(send_board_cast_msg(dict(private, private_msg_dict={"actor": [packet("ok"), other]})))
+            assert not frames
+
+        async def reject(parts, metadata):
+            raise OSError("adapter refused")
+
+        with target_scope(SubscriptionRoute("one", "one", "self", "direct", "actor", reject)):
+            try:
+                await send_board_cast_msg(private)
+            except OSError as exc:
+                assert str(exc) == "adapter refused"
+            else:
+                raise AssertionError("failed broadcast was acknowledged")
+    for kind, recipient, data in (("direct", "actor", private), ("group", "room", group)):
+        with connections(native, frames, kind, recipient, "self", "one", "two"):
+            assert await send_board_cast_msg(data) is None
+    assert [f[3][0]["data"] for f in frames] == ["first", "second"] * 2 + ["third"] * 2
+    return frames
 
 
 async def deliveries(manager, *, native):
@@ -354,6 +411,7 @@ async def child(args):
             results = await cases(gs_subscribe, args.phase)
             results["preferences"] = await preferences(gs_subscribe, args.phase, native=True)
             results["deliveries"] = await deliveries(gs_subscribe, native=True)
+            results["broadcast"] = await broadcast_cases(True)
             results["history"] = await history_cases(gs_subscribe, args.phase, native=True)
             return {"observations": results}
         finally:
@@ -423,6 +481,7 @@ async def child(args):
             else:
                 raise AssertionError("a failed send returned success")
         results["deliveries"] = await deliveries(manager, native=False)
+        results["broadcast"] = await broadcast_cases(False, denied)
     results["preferences"] = await preferences(manager, args.phase, native=False)
     with binding_scope("history-user", "adapter", True, writable=args.phase == "write"):
         results["history"] = await history_cases(manager, args.phase, native=False)
@@ -452,7 +511,7 @@ async def child(args):
         assert not await manager.get_subscribe("test")
         assert not await manager.get_subscribe("local")
         assert not await manager.get_subscribe("主人用户")
-    assert rejected == (22 if args.phase == "write" else 23)
+    assert rejected == (27 if args.phase == "write" else 28)
     await check_delivery_history(orm)
     return {"observations": results, "denied": rejected}
 

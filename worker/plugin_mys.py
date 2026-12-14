@@ -605,6 +605,20 @@ class BaseMysApi(DeviceExchangeMethods):
         game = game_name or "gs"
         module = ROLE_MODULES.get(game)
         target = (base_url or "") + url
+        if method == "POST" and isinstance(data, dict) and "uid" in data:
+            from plugin_sign import is_sign_target, post_sign
+
+            if is_sign_target(target, game):
+                return await post_sign(self, game, target, header, data)
+        if target in {
+            endpoint_schema.CREATE_QRCODE.get(), endpoint_schema.CHECK_QRCODE.get(),
+            endpoint_schema.CREATE_QRCODE_HYP.get(), endpoint_schema.CHECK_QRCODE_HYP.get(),
+            endpoint_schema.VERIFICATION.get(), endpoint_schema.BBS_VERIFICATION.get(),
+            endpoint_schema.VERIFY.get(), endpoint_schema.BBS_VERIFY.get(),
+        }:
+            from port_errors import Unsupported
+
+            raise Unsupported("interactive account requests require a host login transport")
         route = resolve_route(module, target, unsigned=True)
         if route and route[0] in ORDERED_GETS:
             role = params.get(role_parameters(route[0])[0]) if type(params) is dict else None
@@ -870,7 +884,11 @@ class BaseMysApi(DeviceExchangeMethods):
                 proof = header.get("DS")
                 if type(proof) is not _IssuerProofIntent or proof.query is not None or not proof.current():
                     raise Unsupported("activity proof must belong to the current owner")
-            elif header != {"Cookie": row.cookie, "x-rpc-signgame": activity.application}:
+            elif header != {
+                "Cookie": row.cookie, "x-rpc-signgame": activity.application,
+                "Origin": "https://act.mihoyo.com", "Referer": "https://act.mihoyo.com/",
+                "X-Requested-With": "com.mihoyo.hyperion", "User-Agent": self._HEADER["User-Agent"],
+            }:
                 raise Unsupported("invalid activity application")
         if ordered:
             from plugin_role_cookie import ordered_application
@@ -892,7 +910,7 @@ class BaseMysApi(DeviceExchangeMethods):
             elif row.device_info is not None and stored.main_uid is None:
                 application["User-Agent"] = self._device_user_agent(row.device_info, application.get("User-Agent"))
         elif activity and not activity.requires_device:
-            application = {"x-rpc-signgame": activity.application}
+            application = {key: value for key, value in header.items() if key != "Cookie"}
         elif not is_os or fixed:
             # Native endpoint_request merges the caller's application profile
             # into the defaults, then fills device metadata from the role row.
@@ -1289,7 +1307,27 @@ async def _role_card_response(url, params, cookie):
     return await read_account(url, params, params["uid"], cookie)
 
 
-class AccountMysApi(AccountExchangeMethods, BaseMysApi):
+class PassMysApi(BaseMysApi):
+    """Native account verification surface with no implicit external transport."""
+
+    async def _upass(self, header, is_bbs=False):
+        from gsuid_core.utils.plugins_config.gs_config import pass_config
+        from port_errors import Unsupported
+
+        if not pass_config.get_config("_pass_API").data:
+            return ""
+        raise Unsupported("external verification requires a host login transport")
+
+    async def _pass(self, gt, ch, header):
+        from gsuid_core.utils.plugins_config.gs_config import pass_config
+        from port_errors import Unsupported
+
+        if not pass_config.get_config("_pass_API").data:
+            return None, ch
+        raise Unsupported("external verification requires a host login transport")
+
+
+class AccountMysApi(AccountExchangeMethods, PassMysApi):
     """Account operations provided to public MysApi subclasses."""
 
     async def get_authkey_by_cookie(self, uid: str, game_biz="hk4e_cn", server_id="", game_name="gs"):
@@ -1499,8 +1537,6 @@ def install_mys(package):
     ENDPOINTS.update({name: getattr(endpoints, name) for name in ENDPOINTS})
     api.base_request = base = import_module(prefix + ".base_request")
     BaseMysApi.__module__ = base.__name__
-    api.account_request = account = import_module(prefix + ".account_request")
-    AccountMysApi.__module__ = account.__name__
     signing = package(prefix + ".tools")
     signing.mys_version = BaseMysApi.mysVersion
     signing.random_hex, signing.random_text, signing.md5 = random_hex, random_text, md5
@@ -1509,6 +1545,10 @@ def install_mys(package):
     signing.get_ds_token = _query_proof_intent
     signing.get_web_ds_token = _web_proof_intent
     signing.generate_os_ds = _overseas_proof_intent
+    api.pass_request = verification = import_module(prefix + ".pass_request")
+    PassMysApi.__module__ = verification.__name__
+    api.account_request = account = import_module(prefix + ".account_request")
+    AccountMysApi.__module__ = account.__name__
     api.bbs_request = bbs = import_module(prefix + ".bbs_request")
     BBSMysApi.__module__ = bbs.__name__
     api.sign_request = import_module(prefix + ".sign_request")

@@ -18,11 +18,13 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_local import worker_archive  # noqa: E402
-from native_contract import REFERENCE_COMMIT, ROOT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT as REFERENCE_COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference  # noqa: E402
+from native_contract import ROOT, offline  # noqa: E402
 
 PROBE = ROOT / "tests/startup_fixture/startup_probe"
 EXPECTED = [
     ["before", False],
+    ["sync", False],
     ["start", True],
     ["ordinary finished", True],
     ["shutdown", False],
@@ -32,28 +34,28 @@ EXPECTED = [
 async def native():
     sys.addaudithook(offline)
     sys.path.insert(0, str(Path.cwd()))
-    from gsuid_core.utils.database.base_models import init_database
-
-    await init_database()
-    from gsuid_core.app_life import app, lifespan
-    from gsuid_core.server import GsServer
-
-    server = GsServer()
-    [(name, path, kind)] = server.load_plugin(PROBE.name)
-    probe = server.cached_import(name, path, kind)
+    from gsuid_core.core import serve
 
     async def idle():
         pass
 
-    with ExitStack() as stack:
-        for target in (
-            "gsuid_core.utils.playwright_autofix.ensure_chromium",
-            "gsuid_core.webconsole.setup_frontend.setup_frontend_b",
-            "gsuid_core.utils.download_resource.download_core.check_speed",
-        ):
-            stack.enter_context(patch(target, idle))
-        async with lifespan(app):
-            await asyncio.wait_for(probe.finished.wait(), 5)
+    async def run_app(server):
+        # Replace only the network listener and external setup work. Native
+        # discovery and the startup clock run before the ASGI lifespan.
+        app = server.config.app
+        probe, = (mod for name, mod in sys.modules.items() if name.endswith("." + PROBE.name))
+        with ExitStack() as stack:
+            for target in (
+                "gsuid_core.utils.playwright_autofix.ensure_chromium",
+                "gsuid_core.webconsole.setup_frontend.setup_frontend_b",
+                "gsuid_core.utils.download_resource.download_core.check_speed",
+            ):
+                stack.enter_context(patch(target, idle))
+            async with app.router.lifespan_context(app):
+                await asyncio.wait_for(probe.finished.wait(), 10)
+
+    with patch.object(sys, "argv", [sys.argv[0]]), patch("uvicorn.Server.serve", run_app):
+        await serve()
 
 
 def trace(work):
@@ -99,7 +101,7 @@ def loader(work, plugin, exe, env, *, cancel, worker):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--worker", type=Path)
@@ -146,7 +148,8 @@ def main():
             }
             env.update(TMP=str(work), TEMP=str(work), TMPDIR=str(work))
             if key == "native":
-                copy_reference(args.reference.resolve(), work)
+                result["sources"] = copy_reference(args.reference.resolve(), work)
+                assert result["sources"]["verified_blobs"] == MANIFEST_BLOBS
                 shutil.copytree(PROBE, work / "gsuid_core/plugins" / PROBE.name)
                 subprocess.run(
                     [sys.executable, "-IB", "-X", "utf8", __file__, "--native"],
@@ -167,10 +170,9 @@ def main():
                 )
         assert result["native"] == result[PROBE.name]["hooks"] == EXPECTED
         assert result["cancel_probe"]["hooks"] == [
-            EXPECTED[0],
-            EXPECTED[1],
+            *EXPECTED[:3],
             ["peer cancelled", True],
-            EXPECTED[3],
+            EXPECTED[-1],
         ]
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf8")
 

@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 
 from PIL import Image
@@ -40,6 +41,24 @@ class StaticDownloadsTest(IsolatedAsyncioTestCase):
             image_origins=["https://enka.network"],
         )
         self.url = "https://enka.network/ui/fixture.png"
+
+    async def test_json_cache_and_remote_are_confined_independently(self):
+        self.port.profile = SimpleNamespace(
+            PACKAGE="Fixture", PUBLIC_BULK_MIRRORS=("https://mirror.example.test",),
+            STATIC_RESOURCE_DIRECTORIES=("assets",), PUBLIC_IMAGE_ORIGINS=(), STATIC_RESOURCE_URLS=(),
+        )
+        root = self.root / "resources" / "Fixture"
+        root.mkdir(parents=True)
+        url = "https://mirror.example.test/Fixture/assets/item.json"
+        foreign = self.root / "resources" / "other.json"
+        foreign.write_text("{}", encoding="utf8")
+        for path in (foreign, root / "item.png", root / ".." / "other.json"):
+            with self.assertRaises(Unsupported):
+                await self.port.get_data_from_url(url, path)
+        for source in (self.url, url.replace("Fixture", "Other"), url.replace("/assets/", "/%2F/")):
+            with self.assertRaises(Unsupported):
+                await self.port.get_data_from_url(source, root / "item.json")
+        self.assertEqual(self.hits, [])
 
     async def test_image_download_and_existing_cache(self):
         original = await self.port.get_image(self.url, self.root)

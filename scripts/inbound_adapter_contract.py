@@ -13,7 +13,9 @@ import tempfile
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import ROOT, offline  # noqa: E402
 
 
 def segment(kind, data):
@@ -94,6 +96,19 @@ def cases():
             ),
         ),
         "node_existing_reply": frame(("reply", "quoted"), ("node", [])),
+        "node_quoted_duplicates": frame(
+            ("image", "same"), ("reply_id", "previous"), ("image", "link://same"),
+            ("text", "question"), ("image", "remaining"),
+            ("node", [segment("image", "same"), segment("record", "sound"), segment("video", "clip")]),
+        ),
+        "node_replaced": frame(
+            ("node", [segment("video", "discard")]), ("reply_id", "earlier"),
+            ("node", [segment("image", "img_1234567890abcdef"), segment("text", "title"),
+                      *[segment("record", f"voice-{i}") for i in range(37)]]),
+        ),
+        "node_unrelated": frame(
+            ("image", "own"), ("reply", "ordinary reply"), ("node", [segment("image", "own")]),
+        ),
         "meta_role_fallback": frame(
             ("meta-joined", {"user_id": "boss", "group_id": 13}),
             user_id="",
@@ -138,6 +153,14 @@ def snapshot(event, lookup):
             stable = f"{raw[:3]}_{index + 1}"
             aliases[raw] = stable
             resources[stable] = lookup(raw)
+    for index, raw in value["node_media_ids"].items():
+        assert re.fullmatch(r"(img|aud|vid)_[0-9a-f]{16}", raw)
+        stable = f"node_{raw[:3]}_{index}"
+        aliases[raw] = stable
+        resources[stable] = lookup(raw)
+        value["node_media_ids"][index] = stable
+        if value["reply"]:
+            value["reply"] = value["reply"].replace(raw, stable)
     for field in ("image_id", "audio_id", "video_id"):
         if value[field] is not None:
             value[field] = aliases[value[field]]
@@ -172,7 +195,7 @@ async def compare_sdk_text(handler):
             msg_id="invocation",
             user_id="actor",
             user_type=kind,
-            group_id=room,
+            group_id=room or None,
             content=[Message("text", text)],
         )
         native = await handler.msg_process(message)
@@ -287,7 +310,7 @@ if __name__ == "__main__":
         decoder = (worker / "plugin_inbound.py").read_bytes()
     with tempfile.TemporaryDirectory(prefix="sayu-inbound-") as tmp:
         work = Path(tmp)
-        copy_reference(ROOT / ".sayu-local/reference", work)
+        copy_reference(REFERENCE, work)
         sys.path[:0] = [str(work), str(worker)]
         try:
             results = asyncio.run(compare())

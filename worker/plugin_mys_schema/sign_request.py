@@ -1,20 +1,36 @@
-"""Read-only activity queries adapted from GsCore 96cd7353, utils/api/mys/sign_request.py.
+"""Activity requests adapted from GsCore c6d31c1b, utils/api/mys/sign_request.py.
 
 GPL-3.0, see licenses/gsuid_core-COPYING.txt.
 """
 
 from copy import deepcopy
-from typing import Dict, Union, cast
+from typing import Dict, Union, Optional, cast
+from urllib.parse import quote
 
 from plugin_mys import _RequestIdentifier, _compare_role
-from .api import (  # noqa: F401 - public exports
-    SIGN, GS_BASE, SIGN_SR, SIGN_INFO, SIGN_LIST, SIGN_BASE_OS, SIGN_INFO_SR,
-    SIGN_LIST_SR, MONTHLY_AWARD, SIGN_INFO_ZZZ, SIGN_SR_BASE_OS, ApiEndpoint,
-)
-from .bbs_request import BBSMysApi
-from .models import MysSign, SignInfo, SignList, MonthlyAward  # noqa: F401 - public exports
-from .tools import random_hex, generate_os_ds, get_web_ds_token
 
+from .api import (
+    SIGN,
+    GS_BASE,
+    SIGN_PP,
+    SIGN_SR,
+    SIGN_ZZZ,
+    SIGN_INFO,
+    SIGN_LIST,
+    SIGN_BASE_OS,
+    SIGN_INFO_PP,
+    SIGN_INFO_SR,
+    SIGN_LIST_PP,
+    SIGN_LIST_SR,
+    MONTHLY_AWARD,
+    SIGN_INFO_ZZZ,
+    SIGN_LIST_ZZZ,
+    SIGN_SR_BASE_OS,
+    ApiEndpoint,
+)
+from .tools import random_hex, generate_os_ds, get_web_ds_token
+from .models import MysSign, SignInfo, SignList, MonthlyAward
+from .bbs_request import BBSMysApi
 
 _ACT_ID = {
     "gs": {
@@ -39,34 +55,61 @@ _ACT_ID = {
         "prod_gf_jp": "e202406031448091",
         "prod_gf_sg": "e202406031448091",
     },
+    "pp": {
+        "prod_gf_cn": "e202611241658231",
+    },
 }
 
 _GAME_NAME = {
     "gs": "hk4e",
     "sr": "hkrpg",
     "zzz": "zzz",
+    "pp": "hyg",
 }
 
 _BASE_URL = {
     "gs": {"os": SIGN_BASE_OS, "cn": GS_BASE},
     "sr": {"os": SIGN_SR_BASE_OS, "cn": GS_BASE},
     "zzz": {"os": SIGN_BASE_OS, "cn": GS_BASE},
+    "pp": {"os": SIGN_BASE_OS, "cn": GS_BASE},
+}
+
+_SIGN_END_POINT: dict[str, ApiEndpoint] = {
+    "gs": SIGN,
+    "sr": SIGN_SR,
+    "zzz": SIGN_ZZZ,
+    "pp": SIGN_PP,
 }
 
 _SIGN_INFO_END_POINT: dict[str, ApiEndpoint] = {
     "gs": SIGN_INFO,
     "sr": SIGN_INFO_SR,
     "zzz": SIGN_INFO_ZZZ,
+    "pp": SIGN_INFO_PP,
 }
 
 _SIGN_LIST_END_POINT: dict[str, ApiEndpoint] = {
     "gs": SIGN_LIST,
     "sr": SIGN_LIST_SR,
-    "zzz": SIGN_LIST,
+    "zzz": SIGN_LIST_ZZZ,
+    "pp": SIGN_LIST_PP,
 }
+
+_SIGN_ACT_ORIGIN = "https://act.mihoyo.com"
+_SIGN_ACT_REFERER = "https://act.mihoyo.com/"
 
 
 class SignMysApi(BBSMysApi):
+    def _cn_sign_base_header(self, ck: str, game_name: str) -> Dict[str, str]:
+        return {
+            "Cookie": ck,
+            "x-rpc-signgame": _GAME_NAME[game_name],
+            "Origin": _SIGN_ACT_ORIGIN,
+            "Referer": _SIGN_ACT_REFERER,
+            "X-Requested-With": "com.mihoyo.hyperion",
+            "User-Agent": self._HEADER["User-Agent"],
+        }
+
     async def get_sign_list(
         self,
         uid: str,
@@ -81,16 +124,16 @@ class SignMysApi(BBSMysApi):
         ck = await self.get_ck(uid, "OWNER", game_name)
         if ck is None:
             return -51
-        header = deepcopy(self._HEADER_OS) if is_os else {"Cookie": ck}
-        header["Cookie"] = ck
         params = {"act_id": act_id, "lang": "zh-cn"}
 
         if is_os:
+            header = deepcopy(self._HEADER_OS)
+            header["Cookie"] = ck
             header["DS"] = generate_os_ds()
             header["x-rpc-device_id"] = await self.get_user_device_id(uid, game_name)
             header["x-rpc-device_fp"] = await self.get_user_fp(uid, game_name)
         else:
-            header["x-rpc-signgame"] = _GAME_NAME[game_name]
+            header = self._cn_sign_base_header(ck, game_name)
 
         # The list endpoint omits the role on the wire. Retain it for owner comparison.
         with _compare_role(uid, game_name):
@@ -118,8 +161,6 @@ class SignMysApi(BBSMysApi):
         ck = await self.get_ck(uid, "OWNER", game_name)
         if ck is None:
             return -51
-        header = deepcopy(self._HEADER_OS) if is_os else {"Cookie": ck}
-        header["Cookie"] = ck
         params = {
             "act_id": _ACT_ID[game_name][server_id],
             "lang": "zh-cn",
@@ -128,11 +169,13 @@ class SignMysApi(BBSMysApi):
         }
 
         if is_os:
+            header = deepcopy(self._HEADER_OS)
+            header["Cookie"] = ck
             header["DS"] = generate_os_ds()
             header["x-rpc-device_id"] = await self.get_user_device_id(uid, game_name)
             header["x-rpc-device_fp"] = await self.get_user_fp(uid, game_name)
         else:
-            header["x-rpc-signgame"] = _GAME_NAME[game_name]
+            header = self._cn_sign_base_header(ck, game_name)
 
         data = await self._mys_request(
             end_point,
@@ -146,6 +189,68 @@ class SignMysApi(BBSMysApi):
         if isinstance(data, Dict):
             data = cast(SignInfo, data["data"])
         return data
+
+    async def mys_sign(
+        self,
+        uid: str,
+        game_name: str = "gs",
+        header: Optional[Dict[str, str]] = None,
+    ) -> Union[MysSign, int]:
+        is_os = self.check_os(uid, game_name)
+        server_id = self.get_server_id(uid, game_name)
+        base_url = _BASE_URL[game_name]["os" if is_os else "cn"]
+        end_point = _SIGN_END_POINT[game_name].get(is_os)
+        data = {
+            "act_id": _ACT_ID[game_name][server_id],
+            "lang": "zh-cn",
+            "uid": uid,
+            "region": server_id,
+        }
+
+        ck = await self.get_ck(uid, "OWNER", game_name)
+        if ck is None:
+            return -51
+
+        if is_os:
+            req_header = deepcopy(self._HEADER_OS)
+            req_header["Cookie"] = ck
+            req_header["DS"] = generate_os_ds()
+        else:
+            req_header = deepcopy(self._HEADER)
+            req_header["Cookie"] = ck
+            req_header["x-rpc-device_id"] = await self.get_user_device_id(uid, game_name)
+            req_header["x-rpc-device_fp"] = await self.get_user_fp(uid, game_name)
+            req_header["x-rpc-platform"] = "2"
+            req_header["x-rpc-client_type"] = "5"
+            req_header["X-Requested-With"] = "com.mihoyo.hyperion"
+            req_header["Origin"] = _SIGN_ACT_ORIGIN
+            req_header["Referer"] = _SIGN_ACT_REFERER
+            req_header["DS"] = get_web_ds_token(True)
+            req_header["x-rpc-signgame"] = _GAME_NAME[game_name]
+
+            main_uid = await self.get_uid(uid, game_name)
+            from gsuid_core.utils.database.models import GsUser
+
+            dfp = await GsUser.get_user_attr_by_uid(main_uid, "device_info", game_name)
+            brand, model_name, _, _ = self._parse_device_info(dfp or "OnePlus/PHK110/OP2020L1")
+            req_header["x-rpc-device_model"] = model_name
+            req_header["x-rpc-device_name"] = quote(f"{brand} {model_name}")
+
+        if header:
+            req_header.update(header)
+
+        res = await self._mys_request(
+            url=end_point,
+            method="POST",
+            header=req_header,
+            data=data,
+            base_url=base_url,
+            game_name=game_name,
+        )
+
+        if isinstance(res, Dict):
+            res = cast(MysSign, res["data"])
+        return res
 
     async def get_award(self, uid) -> Union[MonthlyAward, int]:
         server_id = self.RECOGNIZE_SERVER.get(str(uid)[0])

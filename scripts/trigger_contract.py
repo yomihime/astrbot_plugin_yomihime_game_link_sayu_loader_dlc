@@ -5,6 +5,7 @@ import asyncio
 from itertools import product
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,16 @@ async def compare():
     from plugin_messages import Event as WorkerEvent
 
     stats = {}
+    assert native.gap_chars() == loader.gap_chars()
+    for module, event in ((native, Event), (loader, WorkerEvent)):
+        invalid = module.Trigger("regex", "[", None, "qx")
+        assert not invalid.check_command(event(raw_text="ignored"))
+        try:
+            invalid.check_command(event(raw_text="qx test"))
+        except re.error:
+            pass
+        else:
+            raise AssertionError("invalid regex must fail when evaluated")
     for mode in (
         "command",
         "fullmatch",
@@ -99,9 +110,10 @@ async def compare():
 
     def routes(module):
         return [
-            module.Trigger(kind, keyword, None, prefix)
+            module.Trigger(kind, keyword, None, prefix, to_me=directed)
             for kind, keyword in entries
             for prefix in ("", "qx")
+            for directed in (True, False)
         ]
 
     native_routes, local_routes = routes(native), routes(loader)
@@ -110,17 +122,13 @@ async def compare():
         reference = trigger_index.TriggerIndex()
     index = loader.TriggerIndex(local_routes)
     count = 0
-    for head, gap, tail in product(
-        ("", " ", "qx", "qx\u3000"), ("", " ", "\t", "\u00a0"), ("", " body", "图A")
+    for head, gap, tail, directed in product(
+        ("", " ", "qx", "qx\u3000"), ("", " ", "\t", "\u00a0"), ("", " body", "图A"), (True, False)
     ):
-        e = Event(raw_text=head + "图" + gap + "A" + tail, is_tome=True)
+        e = Event(raw_text=head + "图" + gap + "A" + tail, is_tome=directed)
 
         def ordered(candidates):
-            return [
-                (t.type, t.prefix, t.keyword)
-                for t in dict.fromkeys(candidates)
-                if t.check_command(e)
-            ]
+            return [(t.type, t.prefix, t.keyword, t.to_me, t.check_command(e)) for t in candidates]
 
         expected, actual = (
             ordered(reference.candidates(e)),
@@ -139,20 +147,21 @@ def main():
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from native_contract import copy_reference, REFERENCE_COMMIT
+    from current_reference import copy_reference, COMMIT, MANIFEST_BLOBS
 
     if args.child:
         counts = asyncio.run(compare())
         args.output.write_text(
             json.dumps(
-                {"reference": REFERENCE_COMMIT, "matched_observations": counts},
+                {"reference": COMMIT, "matched_observations": counts},
                 indent=2,
             ),
             encoding="utf8",
         )
         return
     with tempfile.TemporaryDirectory(prefix="sayu-triggers-") as tmp:
-        copy_reference(args.reference.resolve(), Path(tmp))
+        sources = copy_reference(args.reference.resolve(), Path(tmp))
+        assert sources["verified_blobs"] == sources["manifest_blobs"] == MANIFEST_BLOBS
         subprocess.run(
             [
                 sys.executable,

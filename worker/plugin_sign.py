@@ -1,42 +1,43 @@
-"""Scope framework sign-result handling to an explicit, live owner transport."""
+"""Transport and task boundaries for the framework's account activity helpers."""
 
+import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-import json
 
 import plugin_bindings
-from plugin_mys import BaseMysApi, _account
 from port_errors import Unsupported
 
 
 @dataclass
 class _SignGrant:
     owner: object
-    account: object
     uid: str
     game: str
     transport: object
-    mark_invalid: object
+    authorize: object
     active: bool = True
 
 
 _current = ContextVar("sayu_sign_grant", default=None)
 
 
+def _owner():
+    owner = plugin_bindings._current.get()
+    if (not owner or not owner.active or not owner.account_records or not owner.writable
+            or owner.task is not asyncio.current_task()):
+        raise Unsupported("private account operation required")
+    return owner
+
+
 @contextmanager
-def sign_scope(uid, game, transport, *, mark_invalid=None):
+def sign_scope(uid, game, transport, *, authorize):
+    """Allow a controlled service in tests. No live sign POST is authorized."""
     from httpx2 import MockTransport
 
-    if not isinstance(transport, MockTransport):
+    if type(transport) is not MockTransport or not callable(authorize):
         raise Unsupported("only an in-memory sign transport is available")
-    owner = plugin_bindings._current.get()
-    account = _account(uid, game)
-    if not owner or not owner.active or not owner.writable or account is None:
-        raise Unsupported(
-            "a private owner session is required to issue a sign transport"
-        )
-    grant = _SignGrant(owner, account, uid, game, transport, mark_invalid)
+    grant = _SignGrant(_owner(), uid, game, transport, authorize)
     token = _current.set(grant)
     try:
         yield
@@ -45,114 +46,71 @@ def sign_scope(uid, game, transport, *, mark_invalid=None):
         _current.reset(token)
 
 
-def _authority(uid, game):
+def owner_batch():
+    from plugin_enumeration import owner_inventory
+
+    return owner_inventory(_owner().adapter)
+
+
+async def drain_batch(*batch):
+    # Native daily_sign awaits each user before scheduling the next one.
+    if len(batch) > 1:
+        raise Unsupported("parallel account actions require independent grants")
+    for operation in batch:
+        await operation
+
+
+def is_sign_target(target, game):
+    from gsuid_core.utils.api.mys.sign_request import _BASE_URL, _SIGN_END_POINT
+
+    if game not in _SIGN_END_POINT:
+        return False
+    endpoint = _SIGN_END_POINT[game]
+    return any(
+        path and target == _BASE_URL[game][region] + path
+        for region, path in (("cn", endpoint.cn), ("os", endpoint.os))
+    )
+
+
+async def post_sign(api, game, target, header, data):
+    from httpx2 import AsyncClient
+    from gsuid_core.utils.api.mys.sign_request import _ACT_ID, _BASE_URL, _SIGN_END_POINT
+    from gsuid_core.utils.database.models import GsUser
+    from plugin_mys import _IssuerProofIntent, _WebProofIntent, _decode_response
+
     grant = _current.get()
-    if (
-        grant is None
-        or not grant.active
-        or grant.uid != uid
-        or grant.game != game
-        or grant.owner is not plugin_bindings._current.get()
-        or grant.account is not _account(uid, game)
-    ):
-        raise Unsupported(
-            "account-changing sign-in requires a dedicated transport grant"
-        )
-    return grant
-
-
-class SignWireBase(BaseMysApi):
-    async def _mys_request(
-        self,
-        url,
-        method="GET",
-        header=None,
-        params=None,
-        data=None,
-        *,
-        base_url,
-        game_name,
-    ):
-        from httpx2 import AsyncClient
-
-        issued = _current.get()
-        if issued is None:
-            raise Unsupported("sign transport unavailable")
-        grant = _authority(issued.uid, game_name)
-        if method not in {"GET", "POST"}:
-            raise Unsupported("unapproved sign request method")
-        headers = dict(header or {})
-        account = grant.account
-        if headers.get("Cookie") != account.cookie:
-            raise Unsupported("sign request owner mismatch")
-        uid = (params or data or {}).get("uid")
-        if uid is not None:
-            if uid != grant.uid:
-                raise Unsupported("sign request owner mismatch")
-            if account.device_id:
-                headers.setdefault("x-rpc-device_id", account.device_id)
-            if account.fp:
-                headers.setdefault("x-rpc-device_fp", account.fp)
-        target = base_url + url
-        if "DS" in headers:
-            if account.authorize is None:
-                raise Unsupported("sign request issuer is unavailable")
-            supplied = account.authorize(
-                method, target, dict(params or {}), data, headers.pop("DS"), "", data
-            )
-            header_value = next(
-                (v for k, v in (supplied or {}).items() if k.lower() == "ds"), None
-            )
-            if not header_value:
-                return -51
-            headers["DS"] = header_value
-        async with AsyncClient(
-            transport=grant.transport,
-            follow_redirects=False,
-            trust_env=False,
-            timeout=10,
-        ) as client:
-            async with client.stream(
-                method, target, params=params, json=data, headers=headers
-            ) as response:
-                buf = bytearray()
-                async for part in response.aiter_bytes(chunk_size=65536):
-                    if len(buf) + len(part) > 512 * 1024:
-                        raise Unsupported("oversized sign response")
-                    buf.extend(part)
-        result = json.loads(buf)
-        code = result.get("retcode", result.get("code", 0))
-        return code if code else result
-
-
-async def sign_error(uid, retcode, game_name="gs"):
-    from gsuid_core.utils.error_reply import get_error
-
-    # The worker cannot invalidate shared credentials; this side effect, where
-    # supported, is owned by the caller's ephemeral sign operation.
-    if retcode in (10001, -100) and _account(uid, game_name) is not None:
-        invalidate = _authority(uid, game_name).mark_invalid
-        if invalidate is None:
-            raise Unsupported("private sign status callback unavailable")
-        await invalidate(uid, game_name)
-    return f"[{game_name}] 签到失败!{get_error(retcode)}"
-
-
-async def sign_in(uid: str, game_name: str = "gs") -> str:
-    from gsuid_core.utils.api.mys_api import mys_api
-
-    # Match native validation before resolving any private account.
-    mys_api.check_os(uid, game_name)
-    if game_name not in {"gs", "sr", "zzz"}:
-        raise KeyError(game_name)
-    if await mys_api.get_ck(uid, "OWNER", game_name) is None:
-        return await sign_error(uid, -51, game_name)
-    _authority(uid, game_name)
-    from plugin_sign_result import sign_in as format_result
-
-    return await format_result(uid, game_name)
-
-
-def install_sign(package):
-    package("gsuid_core.utils.sign")
-    package("gsuid_core.utils.sign.sign").sign_in = sign_in
+    if (not grant or not grant.active or grant.owner is not _owner()
+            or grant.game != game or grant.uid != data.get("uid")):
+        raise Unsupported("account-changing sign-in requires a dedicated transport grant")
+    uid = grant.uid
+    overseas = api.check_os(uid, game)
+    region = api.get_server_id(uid, game)
+    base = _BASE_URL[game]["os" if overseas else "cn"]
+    if target != base + _SIGN_END_POINT[game].get(overseas) or data != {
+        "uid": uid, "region": region, "act_id": _ACT_ID[game][region], "lang": "zh-cn",
+    }:
+        raise Unsupported("invalid activity target")
+    headers = dict(header)
+    proof = headers.pop("DS", None)
+    if type(proof) is not (_IssuerProofIntent if overseas else _WebProofIntent) or not proof.current():
+        raise Unsupported("activity proof is outside the current owner")
+    main_uid = await api.get_uid(uid, game)
+    row = await GsUser.select_data_by_uid(main_uid, game)
+    if row is None or not row.cookie or headers.get("Cookie") != row.cookie:
+        raise Unsupported("activity credential differs from the selected role")
+    if overseas:
+        headers["x-rpc-device_id"] = await api.get_user_device_id(uid, game)
+        headers["x-rpc-device_fp"] = await api.get_user_fp(uid, game)
+    if row.device_info is not None and main_uid == uid:
+        headers["User-Agent"] = api._device_user_agent(row.device_info, headers.get("User-Agent"))
+    headers["DS"] = grant.authorize("POST", target, "os" if overseas else "web")
+    if not headers["DS"]:
+        raise Unsupported("missing activity authorization")
+    async with AsyncClient(transport=grant.transport, follow_redirects=False, trust_env=False) as client:
+        async with client.stream("POST", target, json=data, headers=headers) as response:
+            buf = bytearray()
+            async for part in response.aiter_bytes(chunk_size=65536):
+                if len(buf) + len(part) > 512 * 1024:
+                    raise Unsupported("oversized sign response")
+                buf.extend(part)
+    return _decode_response(bytes(buf), complete_json=True)

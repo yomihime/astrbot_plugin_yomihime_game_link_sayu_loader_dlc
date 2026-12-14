@@ -15,6 +15,20 @@ from contract_inventory import (
 
 
 class ContractInventoryTests(unittest.TestCase):
+    def test_current_refresh_keeps_both_handler_comparisons(self):
+        index = current_probes()
+        for name in ("utils.cookie_manager.add_ck.get_ck_by_stoken",
+                     "utils.cookie_manager.add_ck.refresh_ck_by_uid_list",
+                     "buildin_plugins.core_command.user_login.send_refresh_ck_msg"):
+            symbol = "gsuid_core." + name
+            paths = index[symbol]
+            self.assertEqual(paths, ["scripts/account_refresh_contract.py",
+                                     "scripts/mys_domestic_enrollment_contract.py"])
+            record = contract_record(symbol, "AsyncFunctionDef", ast.parse("async def f(): pass").body[0], paths)
+            annotate_current(record)
+            self.assertEqual([item["probe"] for item in record["behavior_samples"]], paths)
+            self.assertIn("rejects", record["behavior_samples"][0]["scope_and_gap"])
+
     def test_supervised_recycle_does_not_imply_host_or_shell_control(self):
         index = current_probes()
         prefix = "gsuid_core.buildin_plugins.core_command.core_restart.restart."
@@ -22,12 +36,24 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertNotIn(prefix + "get_restart_command", index)
         for path in ("app_life", "web_app"):
             self.assertEqual(index["gsuid_core." + path + ".app"], ["scripts/app_life_contract.py"])
-    def test_history_and_subscription_samples_exclude_unobserved_cache(self):
+    def test_persistent_cache_has_its_own_probe_separate_from_in_memory_delivery(self):
         index = current_probes()
         for name in ("utils.database.models.Subscribe.send", "message_history.manager.HistoryManager.get_before",
                      "message_history.hub.HistoryHub.subscribe"):
             self.assertEqual(index["gsuid_core." + name], ["scripts/subscribe_contract.py"])
-        self.assertNotIn("gsuid_core.message_history.cache.enqueue", index)
+        for name in ("enqueue", "query_messages", "CoreMessageCacheSession.rebuild"):
+            self.assertEqual(index["gsuid_core.message_history.cache." + name], ["scripts/history_cache_contract.py"])
+
+    def test_counter_queries_distinguish_memory_and_persistent_storage(self):
+        probes = current_probes()
+        traffic = "scripts/traffic_contract.py"
+        self.assertEqual(probes["gsuid_core.global_val.get_global_val"], ["scripts/message_contract.py", traffic])
+        self.assertEqual(probes["gsuid_core.global_val.rollover_global_val"], [traffic])
+        symbol = "gsuid_core.global_val.get_global_val"
+        row = contract_record(symbol, "AsyncFunctionDef", ast.parse("async def f(): pass").body[0], probes[symbol])
+        self.assertIn("rollover", row["behavior_samples"][-1]["scope_and_gap"])
+        self.assertEqual(probes["gsuid_core.utils.database.global_val_models.CoreDataAnalysis.get_daily_command_totals"],
+                         [traffic])
 
     def test_database_samples_do_not_imply_an_unrestricted_engine(self):
         index = current_probes()

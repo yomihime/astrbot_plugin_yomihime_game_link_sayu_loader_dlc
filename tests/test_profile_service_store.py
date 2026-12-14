@@ -32,6 +32,30 @@ class ProfileStoreTests(unittest.TestCase):
         self.store = plugin_config_store
         self.assertIs(self.store.get_all(), config_plugins)
 
+    def test_independent_store_shares_authority_but_not_dirty_or_retired_state(self):
+        from gsuid_core.config import PluginConfigStore
+
+        with management_scope(writable=True):
+            self.store.set("probe", {"priority": 5})
+            self.store.save_all()
+            other = PluginConfigStore()
+            self.store.get("probe")["priority"] = 7
+            self.assertEqual(other.get("probe")["priority"], 5)
+            other.set("probe", {"priority": 3})
+            other.save_dirty()
+            self.assertEqual(PluginConfigStore().get("probe")["priority"], 3)
+            with self.assertRaises(RuntimeError):
+                self.store.save_all()
+            with self.assertRaises(Unsupported):
+                other.set("foreign", {"enabled": True})
+        with self.assertRaises(Unsupported):
+            other.save_all()
+        self.install()
+        with management_scope(writable=True):
+            for action in (other.get_all, other.save_dirty, PluginConfigStore):
+                with self.assertRaises(Unsupported):
+                    action()
+
     def test_routing_uses_the_active_projection_and_declared_role(self):
         plugin = loader.Plugins("probe", force_prefix=["cp"])
         service = loader.SV("test")
@@ -53,10 +77,15 @@ class ProfileStoreTests(unittest.TestCase):
         with management_scope(writable=True):
             config = self.store.get("probe")
             config["sv"]["test"]["enabled"] = False
+            service.set(priority=14)
+            self.assertTrue(service.enabled)
+            self.assertFalse(config["sv"]["test"]["enabled"])
+            self.assertEqual(dispatch("cpshow"), [{"text": "visible"}])
+            service.disable()
             self.assertFalse(service.enabled)
             with self.assertRaises(loader.NoMatch):
                 dispatch("cpshow")
-            service.set(priority=14, enabled=True)
+            service.enable()
             self.assertEqual(config["sv"]["test"]["priority"], 14)
             self.assertEqual(dispatch("cpshow"), [{"text": "visible"}])
             plugin.set(enabled=False, is_lazy=False)
@@ -64,11 +93,85 @@ class ProfileStoreTests(unittest.TestCase):
             self.store.set(
                 "probe", {"enabled": True, "sv": {"admins": {"enabled": True}}}
             )
-            self.assertTrue(plugin.enabled)
+            self.assertFalse(plugin.enabled)
+            with self.assertRaises(loader.NoMatch):
+                dispatch("cpshow")
+            plugin.set(enabled=True)
+            self.assertEqual(dispatch("cpshow"), [{"text": "visible"}])
             with self.assertRaises(loader.NoMatch):
                 dispatch("cprestricted")
             self.assertEqual(restricted.pm, 0)
-            self.assertEqual(service.priority, 5)
+            self.assertEqual(service.priority, 14)
+
+    def test_argument_edits_are_checked_and_detached_on_close(self):
+        raw = {"priority": 2, "sv": {"test": {"enabled": True}}, "prefix": ["old"]}
+        with management_scope(writable=True):
+            self.store.set("probe", raw)
+            view = self.store.get("probe")
+            nested = view["sv"]["test"]
+            prefixes = view["prefix"]
+            raw["sv"]["test"]["enabled"] = False
+            self.assertFalse(nested["enabled"])
+            nested["priority"] = 11
+            self.assertEqual(raw["sv"]["test"]["priority"], 11)
+            raw["prefix"].append("next")
+            prefixes.append("extra")
+            self.assertEqual(raw["prefix"], ["old", "next", "extra"])
+            raw["priority"] = True
+            with self.assertRaises(ValueError):
+                self.store.save_all()
+            raw["priority"] = 8
+            raw["sv"]["test"]["pm"] = 0
+            with self.assertRaises(Unsupported):
+                self.store.save_all()
+            del raw["sv"]["test"]["pm"]
+            self.assertFalse((self.root / "services.sqlite3").exists())
+            raw["sv"]["test"] = {"priority": 16}
+            nested["priority"] = 17
+            self.assertEqual(view["sv"]["test"]["priority"], 16)
+            raw["priority"] = 12
+        raw["priority"] = 19
+        raw["prefix"].clear()
+        self.assertEqual(view["priority"], 12)
+        self.assertIs(prefixes, view["prefix"])
+        self.assertEqual(prefixes, ["old", "next", "extra"])
+        with management_scope(writable=True):
+            self.store.save_dirty()
+        self.install()
+        self.assertEqual(self.store.get("probe")["priority"], 12)
+
+    def test_invalid_last_write_revokes_captured_scope(self):
+        raw = {"priority": 5}
+        with self.assertRaises(Unsupported), management_scope(writable=True):
+            self.store.set("probe", raw)
+            view = self.store.get("probe")
+            saved_grant = copy_context()
+            raw.update(priority=8, pm=0)
+        self.assertEqual(view["priority"], 5)
+        with self.assertRaises(Unsupported):
+            saved_grant.run(view.update, priority=12)
+
+    def test_raw_route_replacement_takes_effect_on_new_service_only(self):
+        plugin = loader.Plugins("probe", prefix=["old"], force_prefix=["forced"])
+        first = loader.SV("first")
+        with management_scope(writable=True):
+            view = self.store.get("probe")
+            view.update(prefix=["next"], force_prefix=["ignored"], enabled=False)
+            view["sv"]["first"].update(enabled=False, priority=18)
+            self.assertTrue(plugin.enabled)
+            self.assertEqual(plugin.prefixes, ("old", "forced"))
+            self.assertIs(loader.SV("first"), first)
+            self.assertTrue(plugin.enabled)
+            self.assertIs(loader.SV("second").plugins, plugin)
+            self.assertFalse(plugin.enabled)
+            self.assertEqual(plugin.prefixes, ("next", "forced"))
+            self.assertTrue(first.enabled)
+            self.assertEqual(first.priority, 5)
+            self.store.save_all()
+        self.install()
+        reloaded = loader.SV("first")
+        self.assertFalse(reloaded.enabled)
+        self.assertEqual(reloaded.priority, 18)
 
     def test_unknown_or_foreign_fields_are_rejected_atomically(self):
         with management_scope(writable=True):

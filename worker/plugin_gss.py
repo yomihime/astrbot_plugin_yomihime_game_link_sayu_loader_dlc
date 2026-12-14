@@ -4,10 +4,50 @@ import asyncio
 import importlib.util
 import inspect
 from pathlib import Path
+import re
 import sys
+import time
 from types import MappingProxyType
 
 from port_errors import Unsupported
+
+
+def normalize_name(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+class _Connection:
+    """Connection identity retained across short host adapter outages."""
+
+    def __init__(self, bot_id):
+        self.bot_id = bot_id
+        self.bot = None
+        self._disconnected_at = None
+
+    def _bind(self, transport):
+        from plugin_adapter_log import GsLogger
+
+        self.bot = transport
+        self.logger = GsLogger(self.bot_id, transport)
+        self._disconnected_at = None
+
+    def _unbind(self):
+        self.bot = self.logger.bot = None
+        self._disconnected_at = time.time()
+
+    def get_connection_state(self, now=None, timeout=300.0):
+        from plugin_bot_hooks import BotConnectionState
+
+        if self.bot is not None:
+            return BotConnectionState.CONNECTED
+        if self._disconnected_at is None or (time.time() if now is None else now) - self._disconnected_at > timeout:
+            return BotConnectionState.EXPIRED
+        return BotConnectionState.RETAINED
+
+    connection_state = property(get_connection_state)
+
+    async def target_send(self, *args, **kwargs):
+        raise Unsupported("adapter registration does not authorize targeted delivery")
 
 
 class _ServerRegistry:
@@ -42,6 +82,12 @@ class _ServerRegistry:
             *(self.send(message, name) for name in tuple(self._sockets))
         )
 
+    async def connect(self, websocket, bot_id):
+        raise Unsupported("only the host can attach an adapter")
+
+    async def disconnect(self, bot_id, websocket=None):
+        raise Unsupported("only the host can disconnect an adapter")
+
 
 class AdapterRegistry:
     """Only a host-owned connection can register a live transport; package code gets a view."""
@@ -49,23 +95,92 @@ class AdapterRegistry:
     def __init__(self, server):
         self.server = server
         self.retired = False
+        self._callbacks = set()
+        self.inflight = {}
 
-    async def attach(self, bot_id, bot, transport):
+    def _cancel_inbound(self, transport):
+        tasks = {task for socket, task in self.inflight.values()
+                 if socket is transport and task is not asyncio.current_task()}
+        for task in tasks:
+            task.cancel()
+        return tasks
+
+    async def attach(self, bot_id, transport):
+        from plugin_bot_hooks import BotConnectionState
+
+        if self.retired:
+            raise Unsupported("adapter generation has stopped")
+        await transport.accept()
+        if self.retired:
+            await transport.close(code=1001)
+            raise Unsupported("adapter generation stopped during handshake")
+        bot = self.server._bots.get(bot_id)
+        if bot is None or bot.connection_state is BotConnectionState.EXPIRED:
+            bot = _Connection(bot_id)
+        elif bot.bot is not None and bot.bot is not transport:
+            self._cancel_inbound(bot.bot)
+        bot._bind(transport)
         self.server._bots[bot_id] = bot
         self.server._sockets[bot_id] = transport
         tasks = []
         for callback in tuple(self.server.bot_connect_def):
             if inspect.iscoroutinefunction(callback):
-                tasks.append(callback())
+                task = asyncio.create_task(callback())
+                self._callbacks.add(task)
+                task.add_done_callback(self._callbacks.discard)
+                tasks.append(task)
             else:
-                callback()
+                try:
+                    callback()
+                except Exception:
+                    self._report_failure("Adapter connection callback failed")
         if tasks:
-            await asyncio.gather(*tasks)
+            try:
+                await asyncio.gather(*tasks)
+            except Exception:
+                self._report_failure("Adapter connection callback failed")
+        return bot
 
-    def detach(self, bot_id, transport):
-        if self.server._sockets.get(bot_id) is transport:
-            self.server._sockets.pop(bot_id)
-            self.server._bots.pop(bot_id)
+    @staticmethod
+    def _report_failure(message):
+        from plugin_logger import logger
+
+        logger.error(message)
+
+    async def detach(self, bot_id, transport):
+        if self.server._sockets.get(bot_id) is not transport or transport is None:
+            return
+        self._cancel_inbound(transport)
+        try:
+            await transport.close(code=1001)
+        except Exception:
+            self._report_failure("Adapter close failed")
+        finally:
+            # A new connection can win while the old transport is closing.
+            if self.server._sockets.get(bot_id) is transport:
+                self.server._sockets.pop(bot_id)
+                self.server._bots[bot_id]._unbind()
+
+    async def retire(self):
+        self.retired = True
+        sockets = tuple(self.server._sockets.values())
+        pending = {task for transport in sockets for task in self._cancel_inbound(transport)}
+        self.server._sockets.clear()
+        for bot in self.server._bots.values():
+            if bot.bot is not None:
+                bot._unbind()
+        self.server._bots.clear()
+        self.server.bot_connect_def.clear()
+        callbacks = self._callbacks - {asyncio.current_task()}
+        for task in callbacks:
+            task.cancel()
+        if callbacks or pending:
+            await asyncio.gather(*callbacks | pending, return_exceptions=True)
+        for transport in sockets:
+            try:
+                await transport.close(code=1001)
+            except Exception:
+                self._report_failure("Adapter close failed")
 
 
 def load_entry(name, path):
@@ -90,6 +205,10 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
     declarations = {}
     modules = {}
     importing = set()
+    import_memory = {}
+
+    def get_plugin_import_memory():
+        return {name: round(mb, 2) for name, mb in import_memory.items()}
 
     def require_load():
         grant = _grant.get()
@@ -127,13 +246,12 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
 
                     discover_and_register_plugin_locales(layout.root, layout.owner)
                 source = layout.root.parent
-                if str(source) not in sys.path:
-                    sys.path.append(str(source))
+                registry.imports.add_path(source)
                 for name, path, kind in entries:
                     declarations[name] = (path, kind)
                     parent = path.parent.parent
-                    if parent.is_relative_to(source) and str(parent) not in sys.path:
-                        sys.path.append(str(parent))
+                    if parent.is_relative_to(source):
+                        registry.imports.add_path(parent)
             return entries
 
         def cached_import(self, module_name, filepath, _type):
@@ -155,9 +273,21 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
                     raise Unsupported("already imported module belongs to another source")
                 if getattr(spec, "_initializing", False):
                     return sys.modules[module_name]
+                modules[module_name] = sys.modules[module_name]
+                return modules[module_name]
+            import psutil
+
+            process = psutil.Process()
+            before = process.memory_info().rss
             importing.add(module_name)
             try:
                 module = load_entry(module_name, path)
+                parts = module_name.split(".")
+                owner = parts[1] if len(parts) > 1 and parts[0] in ("plugins", "buildin_plugins") else (
+                    path.stem if _type == "single" else path.parent.stem
+                )
+                delta = (process.memory_info().rss - before) / (1024 * 1024)
+                import_memory[owner] = import_memory.get(owner, 0.0) + delta
                 modules[module_name] = module
                 return module
             finally:
@@ -189,6 +319,11 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
     GsServer.__qualname__ = "GsServer"
     instance = GsServer()
     registry = AdapterRegistry(instance)
+    if layout is not None:
+        from plugin_package_finder import ProfileImports
+
+        registry.imports = ProfileImports(package, layout)
+        server_module.install_plugin_package_finder = registry.imports.install_plugin_package_finder
 
     async def load_gss(dev_mode=False):
         if not instance.is_load:
@@ -200,6 +335,8 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
             remove_repeat_job()
 
     server_module.GsServer = GsServer
+    server_module.normalize_name = normalize_name
+    server_module.get_plugin_import_memory = get_plugin_import_memory
     module = package("gsuid_core.gss")
     module.gss, module.load_gss = instance, load_gss
     return registry

@@ -5,11 +5,12 @@ Conversion is separate from permission to send a segment on an adapter.
 """
 
 from base64 import b64decode
+from collections.abc import MutableMapping, MutableSet
 from copy import deepcopy
 import json
 from pathlib import Path
 import re
-from typing import TypedDict
+from typing import Dict, Tuple, TypedDict
 
 from plugin_messages import Button, ButtonList, Message
 from port_errors import Unsupported
@@ -95,19 +96,95 @@ def _load_templates(module, resource):
     }
 
 
-def merge_dict(dict1, dict2):
-    result = dict1.copy()
-    for key, value in dict2.items():
-        old = result.get(key)
-        if isinstance(old, (int, float)) and isinstance(value, (int, float)):
-            value += old
-        elif isinstance(old, dict) and isinstance(value, dict):
-            value = merge_dict(old, value)
-        result[key] = value
-    return result
+class PlatformVal(TypedDict):
+    receive: int
+    send: int
+    command: int
+    image: int
+    user_count: int
+    group_count: int
+    group: Dict[str, Dict[str, int]]
+    user: Dict[str, Dict[str, int]]
+
+
+def _merge_counts(left, right):
+    counts = {key: dict(commands) for key, commands in left.items()}
+    for key, commands in right.items():
+        target = counts.setdefault(key, {})
+        for name, value in commands.items():
+            target[name] = target.get(name, 0) + value
+    return counts
+
+
+def merge_dict(dict1: PlatformVal, dict2: PlatformVal) -> PlatformVal:
+    return PlatformVal(
+        receive=dict1["receive"] + dict2["receive"],
+        send=dict1["send"] + dict2["send"],
+        command=dict1["command"] + dict2["command"],
+        image=dict1["image"] + dict2["image"],
+        user_count=dict1["user_count"] + dict2["user_count"],
+        group_count=dict1["group_count"] + dict2["group_count"],
+        group=_merge_counts(dict1["group"], dict2["group"]),
+        user=_merge_counts(dict1["user"], dict2["user"]),
+    )
+
+
+class _TrafficView:
+    """Resolve imported counters in the current history partition on each operation."""
+
+    def __init__(self, module, name):
+        self.module = module
+        self.name = name
+        self.unbound = {}
+
+    def _current(self):
+        store = self.module._history
+        if store is None:
+            return self.unbound
+        return getattr(store.statistics(), self.name)
+
+    def __iter__(self):
+        return iter(self._current())
+
+    def __len__(self):
+        return len(self._current())
+
+    def copy(self):
+        return self._current().copy()
+
+    def __deepcopy__(self, memo):
+        return deepcopy(self._current(), memo)
+
+
+class _TrafficMap(_TrafficView, MutableMapping):
+    def __getitem__(self, key):
+        return self._current()[key]
+
+    def __setitem__(self, key, value):
+        self._current()[key] = value
+
+    def __delitem__(self, key):
+        del self._current()[key]
+
+
+class _TrafficSet(_TrafficView, MutableSet):
+    _from_iterable = staticmethod(set)
+
+    def __contains__(self, item):
+        return item in self._current()
+
+    def add(self, item):
+        self._current().add(item)
+
+    def discard(self, item):
+        self._current().discard(item)
 
 
 def _install_counts(module):
+    module.PlatformVal = PlatformVal
+    module.GlobalVal = Dict[str, PlatformVal]
+    module.BotVal = Dict[str, module.GlobalVal]
+    module.BotKey = Tuple[str, str]
     module.platform_val = dict(
         receive=0,
         send=0,
@@ -118,7 +195,19 @@ def _install_counts(module):
         group={},
         user={},
     )
-    module.bot_val = {}
+    module._history = None
+    module.bot_val = _TrafficMap(module, "bot_val")
+    module.bot_dirty = _TrafficMap(module, "bot_dirty")
+
+    def mark_command_dirty(bot_id, bot_self_id, data_type, target_id, command_name):
+        keys = module.bot_dirty.setdefault(bot_id, {}).setdefault(bot_self_id, set())
+        keys.add((data_type, target_id, command_name))
+
+    def clear_runtime_global_val():
+        if module._history is not None:
+            return module._history.statistics().clear_runtime_global_val()
+        module.bot_val.clear()
+        module.bot_dirty.clear()
 
     def get_platform_val(bot_id, bot_self_id):
         if bot_id is None or bot_self_id is None:
@@ -134,6 +223,8 @@ def _install_counts(module):
 
     async def get_global_val(bot_id, bot_self_id, day=None):
         if day or bot_id is None or bot_self_id is None:
+            if module._history is not None:
+                return await module._history.statistics().get_global_val(bot_id, bot_self_id, day)
             raise Unsupported(
                 "historical and database-wide traffic require host statistics"
             )
@@ -142,6 +233,8 @@ def _install_counts(module):
     module.merge_dict = merge_dict
     module.get_global_val = get_global_val
     module.get_platform_val = get_platform_val
+    module.mark_command_dirty = mark_command_dirty
+    module.clear_runtime_global_val = clear_runtime_global_val
 
 
 async def check_same_buttons(a, b):

@@ -565,9 +565,10 @@ class RoleSessionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.fetch.assert_not_called()
         self.fetch.return_value = SimpleNamespace(
             status_code=200, headers={"Content-Type": "application/json"},
-            final_url="https://api-takumi.mihoyo.com/event/luna/home", body=b"{}",
+            final_url="https://api-takumi.mihoyo.com/event/luna/hk4e/home", body=b"{}",
         )
         self.assertIn("body", await self.reader.reply(frame))
+        self.assertEqual(self.fetch.await_args.args[0].path, "/event/luna/hk4e/home")
         self.assertEqual(self.fetch.await_args.args[0].query, tuple(fields.items()))
         self.assertEqual(self.fetch.await_args.kwargs["expected"].role_id, frame["role_id"])
 

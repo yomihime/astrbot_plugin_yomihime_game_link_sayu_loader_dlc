@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import SQLModel
 
 import plugin_orm as orm
@@ -42,6 +42,7 @@ class DatabaseScope:
         base.core_db = api.core_db
         base.DatabaseBind = api.DatabaseBind
         base.async_maker = api.core_db.async_maker
+        base.init_database = self.init_database
         base.is_live_sqlite = api.is_registered_live_sqlite
         base.is_live_sqlite_sidecar = api.is_registered_live_sqlite_sidecar
         base._session_wrapper = orm.session_decorator
@@ -58,10 +59,59 @@ class DatabaseScope:
 
     def publish_api(self, startup):
         startup.exec_list = self.primary.migrations
+        startup.ensure_core_database_tables = self.ensure_core_database_tables
+        startup.create_core_tables = self.create_core_tables
+        startup.trans_adapter = self.trans_adapter
+        startup.run_migration_statements = self.api.run_migration_statements
         startup.has_pending_plugin_databases = self.pending
         startup.prepare_registered_plugin_databases = self.prepare
         startup.init_plugin_databases = self.initialize
         startup.dispose_plugin_databases = self.dispose
+
+    async def init_database(self):
+        # The worker installs the managed engine before importing any plugin.
+        core = self.resolve().database
+        if not core.initialized or core.engine is None or core.async_maker is None:
+            raise Unsupported("core database is unavailable")
+
+    async def ensure_core_database_tables(self):
+        self.lifecycle()
+        await self.primary.migrate(statements=(), cascade=False)
+        for bind in self.targets(None):
+            if bind.initialized:
+                await bind.create_tables()
+
+    async def create_core_tables(self):
+        self.lifecycle()
+        from gsuid_core.utils._mihoyo_compat import register_legacy_mihoyo_compat_on_startup_async
+
+        await register_legacy_mihoyo_compat_on_startup_async()
+        await self.ensure_core_database_tables()
+
+    async def run_migration_statements(self, maker, statements):
+        self.lifecycle()
+        if not isinstance(maker, SessionFactory) or maker.bind.async_maker is not maker:
+            raise Unsupported("migrations require a registered session factory")
+        store = self.resolve(bind=maker.bind)
+        if maker.store is not store:
+            raise Unsupported("expired migration session factory")
+        pending = tuple(statements)
+        if not pending:
+            return
+        access = store.access()
+        for path in (access.path, *store.owner_files()):
+            access.path = store.path(path.name)
+            async with store.connection_engine(access) as engine:
+                factory = async_sessionmaker(engine, expire_on_commit=False)
+                await self.api._execute_migrations(factory, pending)
+                access.check()
+
+    async def trans_adapter(self):
+        core = self.primary.database
+        await self.run_migration_statements(core.async_maker, core.exec_list)
+        for bind in self.targets(None):
+            if bind.initialized:
+                await bind.run_migrations()
 
     def targets(self, plugin_name):
         if not self.primary.live():
@@ -79,8 +129,11 @@ class DatabaseScope:
 
     async def dispose(self):
         self.lifecycle()
+        self.close_binds()
+
+    def close_binds(self):
         for bind in self.targets(None):
-            await bind.dispose()
+            bind._close()
 
     async def prepare(self, plugin_name=None):
         self.lifecycle()
@@ -208,6 +261,8 @@ class ScopedDatabase:
 
     async def init(self):
         scope = self._scope
+        if self.is_core and self is scope.primary.database:
+            return await scope.init_database()
         scope.lifecycle()
         if self.initialized:
             scope.resolve(bind=self)
@@ -245,6 +300,9 @@ class ScopedDatabase:
 
     async def dispose(self):
         self._scope.lifecycle()
+        self._close()
+
+    def _close(self):
         if self.is_core:
             raise Unsupported("only the runtime can dispose the core database")
         store = self._scope.stores.pop(self, None)
@@ -257,7 +315,7 @@ class ScopedDatabase:
         if not self.initialized:
             raise RuntimeError(f"DatabaseBind({self.name}) 尚未初始化，无法建表")
         store = self._scope.resolve(bind=self)
-        await store.migrate(statements=())
+        await store.migrate(statements=(), cascade=False)
         self._created_tables.update(self.metadata.tables)
 
     async def run_migrations(self):
@@ -268,7 +326,7 @@ class ScopedDatabase:
             return
         if not self.initialized:
             raise RuntimeError(f"DatabaseBind({self.name}) 尚未初始化，无法执行迁移")
-        await self._scope.resolve(bind=self).migrate(create=False, statements=pending)
+        await self._scope.run_migration_statements(self.async_maker, pending)
         self._applied_migrations.update(pending)
 
     @asynccontextmanager

@@ -17,6 +17,7 @@ from plugin_runtime import PluginRuntime
 from plugin_bindings import binding_scope
 from resource_httpx import stream_scope
 from service_settings import management_scope
+from target_transport import private_command_reply
 from worker_architecture import (
     configure_worker_architecture,
     UnsupportedWindowsArchitecture,
@@ -98,6 +99,8 @@ class Worker:
         nonce = request.get("player_invocation")
         with (
             conversation.open(event) if conversation is not None else nullcontext(),
+            private_command_reply(event) if owner_action and event.get("message_id") and conversation is None
+            else nullcontext(),
             form_client() if remote else nullcontext(),
             management_scope(),
             stream_scope(),
@@ -177,17 +180,20 @@ async def serve(output):
             {"error": error_code(exc), "phase": "startup", "type": type(exc).__name__},
         )
         return
-    send(
-        output,
-        {
-            "ready": not worker.plugin.shutdown_started,
-            "mode": RUNTIME_MODE,
-            "failed_modules": sum(
-                error is not None for error in worker.plugin.modules.values()
-            ),
-        },
-    )
     try:
+        # An immediate scheduler job can already be awaiting shutdown hooks.
+        # Publish readiness only after it has also published the recycle marker.
+        async with worker.plugin.delivery_gate:
+            send(
+                output,
+                {
+                    "ready": not worker.plugin.shutdown_started,
+                    "mode": RUNTIME_MODE,
+                    "failed_modules": sum(
+                        error is not None for error in worker.plugin.modules.values()
+                    ),
+                },
+            )
         if worker.reads is not None:
             worker.reads.start()
         while True:

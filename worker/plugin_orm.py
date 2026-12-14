@@ -115,6 +115,7 @@ class Access:
     role: str | None = None
     profile_write: str | None = None
     subscription: bool = False
+    push_settings: bool = False
     write_caller: asyncio.Task | None = None
     revoked: bool = False
     cleanup: Cleanup | None = None
@@ -124,6 +125,7 @@ class Access:
     issuance: object | None = None
     nested_read: object | None = None
     immediate: bool = False
+    partition: str | None = None
 
     def live(self):
         if self.revoked or not self.root.live():
@@ -142,6 +144,10 @@ class Access:
         if self.startup:
             if _boot.get() is not self.origin or not self.origin.writable:
                 raise Unsupported("database startup grant expired")
+        elif self.partition == "messages" and self.origin is self.root.history.cache.batch:
+            # The background writer owns only its already-admitted batch.
+            if plugin_bindings._current.get() is not None:
+                raise Unsupported("cache writer cannot borrow a delivery")
         elif (
             plugin_bindings._current.get() is not (
                 self.origin.delivery if isinstance(self.origin, RecordOwner) else self.origin
@@ -287,7 +293,7 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
                 bound_args.apply_defaults()
             values = bound_args.arguments
         access = runtime.access(read_only, self, function, values)
-        if not access.startup:
+        if not access.startup and not access.partition:
             if values is None:
                 values = signature.bind(self, None, *args, **kwargs).arguments
             _validate_values(access.origin, values)
@@ -345,7 +351,7 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
                         inserted = watch_enrollment(session, self, access.root.derived_mapping, access.issuance)
                     if access.record is not None:
                         access.record.observe(session)
-                    if not access.startup:
+                    if not access.startup and not access.partition:
 
                         @event.listens_for(session.sync_session, "before_flush")
                         def validate_rows(sync_session, flush_context, instances):
@@ -459,6 +465,7 @@ class PluginORM:
         self.profile_writes = {}
         self.subscription_model = None
         self.subscription_write = None
+        self.push_models = {}
         self.bindings = {}
         self.bind_tables = set()
         self.accounts = {}
@@ -479,6 +486,7 @@ class PluginORM:
         self.native_user_reads = ()
         self.index_model = None
         self.index_reads = {}
+        self.partition_models = {}
 
     def live(self):
         if self.retired:
@@ -515,6 +523,8 @@ class PluginORM:
         self.path("schema.sqlite3")
         self.root.mkdir(parents=True, exist_ok=True)
         with _startup_scope(grant) as boot:
+            for partition in self.partition_models:
+                self.publish_partition_schema(partition)
             yield self
             boot.require()
             await self.reconcile_owner_schemas()
@@ -536,11 +546,57 @@ class PluginORM:
 
         return asyncio.create_task(run())
 
+    def partition_access(self, partition, owner, read_only):
+        # The native API can aggregate multiple bot IDs. Its entire database
+        # here belongs to one delivery partition, including the permission set.
+        if partition == "messages":
+            key, grant = self.history.cache.authorize(read_only)
+        elif owner is None:
+            grant = _boot.get()
+            if self.history.partition(allow_unbound=True) is not None or grant is None:
+                raise Unsupported("statistics require a private owner or plugin startup")
+            grant.require()
+            key = None
+        else:
+            key = self.history.partition()
+            if not owner.active or owner.task is not asyncio.current_task():
+                raise Unsupported("statistics require the active private owner")
+            if not read_only and not (owner.writable or owner.preferences):
+                raise Unsupported("statistics write requires a private storage grant")
+            grant = owner
+        name = "lifecycle" if key is None else hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
+        path = self.path(f"{partition}-{name}.sqlite3")
+        if partition == "messages" and read_only and owner is not None and path.exists():
+            self.history.cache.watch(key)
+        if not path.exists():
+            template = self.path(f"{partition}-empty.sqlite3")
+            if read_only:
+                path = template
+            else:
+                self.clone_schema(template, path)
+        return Access(self, path, not read_only, key is None, grant, asyncio.current_task(), partition=partition)
+
     def access(self, read_only=False, model=None, function=None, values=None):
         if not self.live():
             raise Unsupported("database generation has stopped")
+        partition = next((name for name, models in self.partition_models.items()
+                          if isinstance(model, type) and model in models), None)
+        if partition is None and isinstance(model, type) and model.__module__ in (
+            "gsuid_core.message_history.cache", "gsuid_core.utils.database.global_val_models",
+        ):
+            raise Unsupported("inactive history model")
+        bound = _bound.get()
+        if bound is not None and (partition or bound[1].partition):
+            previous = bound[1]
+            previous.check()
+            if partition != previous.partition or (not read_only and not previous.writable):
+                raise Unsupported("history stores require independent transactions")
+            # A budgeted upsert runs its chunks on the managed write task.
+            return previous
         task = asyncio.current_task()
         owner = plugin_bindings._current.get()
+        if partition:
+            return self.partition_access(partition, owner, read_only)
         from plugin_orm_models import Cache
 
         cache = isinstance(model, type) and issubclass(model, Cache)
@@ -651,6 +707,15 @@ class PluginORM:
             account = account_columns(model.__table__)
             if account is None:
                 raise Unsupported(ACCOUNT_ERROR)
+        # Push stores per-role preferences, not a destination or permission to
+        # send. Only the private account command owns a subscription event.
+        push_settings = not owner.writable and isinstance(model, type) and model in self.push_models
+        if push_settings:
+            account = self.push_models[model]
+            if account is None:
+                raise Unsupported("invalid private push settings model")
+            if not read_only and not (owner.preferences and owner.account_records and owner.subscription_event):
+                raise Unsupported("push settings require the private account command")
         if model is self.profile_model and not owner.writable and not read_only:
             profile_write = self.profile_writes.get(function)
             if profile_write:
@@ -690,7 +755,7 @@ class PluginORM:
         return Access(
             self, path, write, False, owner, task, preference, binding, account, cache,
             role=role, cleanup=cleanup, record=record, touch=touch, derived=derived, issuance=issuance,
-            profile_write=profile_write, subscription=subscription,
+            profile_write=profile_write, subscription=subscription, push_settings=push_settings,
             cache_operation=cache_operation, cache_user=cache_user, cache_sources=cache_sources,
             nested_read=self.index_reads.get(function) if borrowed and model is self.index_model else None,
         )
@@ -717,6 +782,24 @@ class PluginORM:
             access.path = self.path(path.name)
             async with self.connection_engine(access) as db, db.begin() as conn:
                 await conn.run_sync(lambda sync: reconcile(sync.exec_driver_sql, schema, models))
+
+    def publish_partition_schema(self, partition):
+        from sqlalchemy.schema import CreateIndex, CreateTable
+
+        empty = self.path(f"{partition}-empty.sqlite3")
+        fd, name = tempfile.mkstemp(dir=self.root)
+        os.close(fd)
+        try:
+            dialect = SQLiteDialect_aiosqlite()
+            with closing(sqlite3.connect(name)) as db, db:
+                for model in sorted(self.partition_models[partition], key=lambda m: m.__tablename__):
+                    table = model.__table__
+                    db.execute(str(CreateTable(table).compile(dialect=dialect)))
+                    for index in sorted(table.indexes, key=lambda i: i.name):
+                        db.execute(str(CreateIndex(index).compile(dialect=dialect)))
+            os.replace(name, empty)
+        finally:
+            Path(name).unlink(missing_ok=True)
 
     def publish_empty_schema(self):
         # Plugin startup may seed records in its own store. A new actor inherits
@@ -809,6 +892,14 @@ class PluginORM:
             connect_args={"cached_statements": 0},
         )
         rejected = []
+        if access.startup:
+            @event.listens_for(db.sync_engine, "handle_error")
+            def check_authorization(context):
+                # Native migrations recover from SQLAlchemy errors. A refused
+                # operation is a host policy failure, never a duplicate column.
+                if rejected:
+                    raise Unsupported("SQL operation outside the plugin database grant")
+
         # SQLite calls its authorizer on a driver thread. Capture the worker
         # invocation here, before crossing that boundary.
         protected = self.derived_mapping if issuance_scoped() and not access.startup else None
@@ -834,13 +925,16 @@ class PluginORM:
                     access.startup or first not in {"_sayu_migrations", "sqlite_master"}
                 )
             elif action in _SCHEMA:
-                allowed = access.startup and access.writable
+                allowed = access.startup and access.writable and not access.partition
             if access.preference and (action in _DML or action == sqlite3.SQLITE_READ):
                 allowed = permits(
                     access.preference, action, first, second, database, trigger
                 )
             if action in _DML or action == sqlite3.SQLITE_READ:
-                if not access.startup and (first or "").casefold() in {"coregroup", "coretag"}:
+                if access.partition:
+                    allowed = (allowed and database == "main" and not trigger
+                               and any(first == m.__tablename__ for m in self.partition_models[access.partition]))
+                elif not access.startup and (first or "").casefold() in {"coregroup", "coretag"}:
                     allowed = False
                 elif access.cache_operation:
                     allowed = maintenance_permits(access, action, first, second, database, trigger)
@@ -915,7 +1009,8 @@ class PluginORM:
             if access.binding:
                 connection.run_async(lambda driver: guard_bind(driver, access))
             if (access.account and access.role is None and access.touch is None
-                    and access.derived is None and not access.profile_write and not access.subscription):
+                    and access.derived is None and not access.profile_write and not access.subscription
+                    and not access.push_settings):
                 connection.run_async(lambda driver: guard_account(driver, access))
                 if access.issuance and access.writable:
                     connection.run_async(lambda driver: preserve_enrollment_keys(driver, access.account[0], self.derived_mapping))
@@ -928,7 +1023,8 @@ class PluginORM:
             if explicit_begin:
                 conn.exec_driver_sql("BEGIN IMMEDIATE" if access.immediate else "BEGIN")
             if (access.role is not None or access.touch is not None or access.cache_operation
-                    or access.cache_sources or access.derived or access.profile_write or access.subscription):
+                    or access.cache_sources or access.derived or access.profile_write or access.subscription
+                    or access.push_settings):
                 # Validate legacy schema and row ownership against the snapshot used by
                 # the actual role method. The trusted setup itself installs TEMP triggers.
                 async def guard_transaction(driver):
@@ -1013,6 +1109,7 @@ class PluginORM:
         bind = sys.modules["gsuid_core.utils.database.base_models"].Bind
         user = sys.modules["gsuid_core.utils.database.base_models"].User
         cache = sys.modules["gsuid_core.utils.database.base_models"].Cache
+        push = sys.modules["gsuid_core.utils.database.base_models"].Push
         independent = self.database is not None and not self.database.is_core
         tables = set(self.database.metadata.tables.values()) if independent else {model.__table__ for model in (
             models.Subscribe, models.CoreUser, accounts.GsPush, models.CoreGroup, models.CoreTag
@@ -1024,6 +1121,7 @@ class PluginORM:
         cleanups = {}
         records = {}
         touches = {}
+        push_models = {}
         while todo:
             cls = todo.pop()
             if cls in seen:
@@ -1039,11 +1137,13 @@ class PluginORM:
                     ambiguous.add(physical_name)
                 mapped_names.add(physical_name)
             if table is not None and (
-                independent or cls in (accounts.GsUser, accounts.GsUID, accounts.GsCache)
+                independent or cls in (accounts.GsUser, accounts.GsUID, accounts.GsCache, accounts.GsPush)
                 or cls.__module__.startswith(prefix)
                 or cls.__module__ in (self.plugin, "plugins." + self.plugin)
             ):
                 tables.add(table)
+                if issubclass(cls, push):
+                    push_models[cls] = table
                 if issubclass(cls, cache):
                     self.cache_tables.add(table.name.casefold())
                 if is_role_record(cls, table, base_model):
@@ -1067,6 +1167,14 @@ class PluginORM:
                     self.preferences[cls] = (table.name, columns)
         reserved = self.account_tables | self.bind_tables | ambiguous | {
             models.Subscribe.__table__.name.casefold(), models.CoreUser.__table__.name.casefold()
+        }
+        self.push_models = {
+            model: account_columns(table) if (
+                table.name.casefold() not in reserved and "bot_id" in table.c
+                and not table.c.bot_id.nullable
+                and any(key == "uid" or key.endswith("_uid") for key in table.c.keys())
+            ) else None
+            for model, table in push_models.items()
         }
         self.credential_caches = {
             model
@@ -1116,7 +1224,7 @@ class PluginORM:
         }
         return sorted(tables, key=lambda t: t.name)
 
-    async def migrate(self, *, create=True, statements=None):
+    async def migrate(self, *, create=True, statements=None, cascade=True):
         access = self.access()
         if not access.startup:
             raise Unsupported("schema migration requires plugin startup")
@@ -1198,7 +1306,7 @@ class PluginORM:
             for key, count in counts.items():
                 self.report[key] += count
             self.report["files"] += 1
-        if self.databases is not None and not independent:
+        if cascade and self.databases is not None and not independent:
             await self.databases.setup()
         return dict(self.report)
 
@@ -1233,10 +1341,13 @@ def install_orm(package, data_root, plugin):
     )
     base = package("gsuid_core.utils.database.base_models")
     for name in ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push"):
-        setattr(base, name, getattr(native, name))
+        model = getattr(native, name)
+        model.__module__ = base.__name__
+        setattr(base, name, model)
     base.with_session = with_session
     base.with_read_session = with_read_session
     base.with_session_budget = with_session_budget
+    base._UPSERT_CHUNK = native._UPSERT_CHUNK
     from plugin_db_budget import DatabaseWriteTimeout
 
     base.DatabaseWriteTimeout = DatabaseWriteTimeout
@@ -1267,12 +1378,10 @@ def install_orm(package, data_root, plugin):
     base.get_simple_schema_info = reflect_schema(native.get_simple_schema_info)
     _runtime.databases.publish_api(package("gsuid_core.utils.database.startup"))
     models = sys.modules["gsuid_core.utils.database.models"]
-    for model in (GsUser, GsUID, GsCache, GsPush, CoreGroup, CoreTag):
+    for model in (GsUser, GsUID, GsCache, GsPush, CoreGroup, CoreTag, Subscribe, CoreUser):
         model.__module__ = models.__name__
         setattr(models, model.__name__, model)
     GsUser.get_random_cookie = classmethod(get_random_cookie)
-    models.Subscribe = Subscribe
-    models.CoreUser = CoreUser
     _runtime.account_models = models
     return _runtime
 
@@ -1285,8 +1394,13 @@ def install_account_facade(package, orm):
     models = sys.modules["gsuid_core.utils.database.models"]
     legacy = package("gsuid_core.utils.database._legacy_mihoyo_models")
     names = ("GsBind", "GsCache", "GsPush", "GsUID", "GsUser")
+    legacy.__all__ = list(names)
     for name in names:
-        setattr(legacy, name, vars(models).pop(name))
+        model = vars(models).pop(name)
+        # Pickle resolves the declaring module, not the public lookup that
+        # can change when an account provider becomes active.
+        model.__module__ = legacy.__name__
+        setattr(legacy, name, model)
     # Startup migrations and owner checks must always use our mapped tables.
     orm.account_models = legacy
 

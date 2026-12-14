@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/routing_fixture"
 NAME = "routing_probe"
 sys.path.insert(0, str(ROOT / "scripts"))
-from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 
 @asynccontextmanager
@@ -366,7 +367,7 @@ def main():
                 plugin_root = work / "plugins"
                 if mode == "native":
                     report["manifest"] = copy_reference(
-                        (args.reference or ROOT / ".sayu-local/reference").resolve(),
+                        (args.reference or REFERENCE).resolve(),
                         work,
                     )
                     plugin_root = work / "gsuid_core/plugins"

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mys_ledger_contract import Ledger, SEED, GAMES
+from current_reference import COMMIT, verified_cases
 from mys_role_card_contract import application_constants
 import mys_package_session_fixture as session
 from player_delivery_contract import ROOT, add_core_archive_options, check
@@ -24,7 +25,7 @@ from player_delivery_contract import ROOT, add_core_archive_options, check
 
 STAGES = ("success", "refusal", "malformed", "reopened")
 RESOURCES = {
-    ("genshin", False): ("api-takumi.mihoyo.com", "luna", "e202311201442471"),
+    ("genshin", False): ("api-takumi.mihoyo.com", "luna/hk4e", "e202311201442471"),
     ("genshin", True): ("sg-hk4e-api.hoyolab.com", "sol", "e202102251931481"),
     ("starrail", False): ("api-takumi.mihoyo.com", "luna", "e202304121516551"),
     ("starrail", True): ("sg-public-api.hoyolab.com", "luna/os", "e202303301540311"),
@@ -47,7 +48,11 @@ class Activity(Ledger):
         if self.forward_role:
             self.query.update(uid=self.test_uid, region=self.region)
         self.constants = application_constants(True) if overseas else {
-            "x-rpc-signgame": "hk4e" if key == "genshin" else "hkrpg"
+            "x-rpc-signgame": "hk4e" if key == "genshin" else "hkrpg",
+            "Origin": "https://act.mihoyo.com",
+            "Referer": "https://act.mihoyo.com/",
+            "X-Requested-With": "com.mihoyo.hyperion",
+            "User-Agent": application_constants(False)["User-Agent"],
         }
         self.source = f"sayu_{self.prefix}_{operation}_{'os' if overseas else 'cn'}"
         self.command = f"fixtureactivity {operation} {self.prefix} {self.test_uid}"
@@ -103,6 +108,9 @@ class Activity(Ledger):
 def native_main():
     import upstream_account_contract as contract
 
+    if "--current" not in sys.argv:
+        sys.argv.append("--current")
+
     def scenarios(key, stored):
         runpy.run_path(str(SEED))
         cases = [Activity(key, not stored, operation) for operation in ("info", "home")]
@@ -137,7 +145,7 @@ def main():
     parser.add_argument("--operation", choices=("info", "home"), required=True)
     args = parser.parse_args()
     raw = args.native.read_bytes()
-    rows = {r["case"]: r for r in json.loads(raw)["cases"]}
+    rows = {r["case"]: r for r in verified_cases(raw, args.profile)}
     overseas = rows[args.operation + "-success"]["http_details"][0]["overseas"]
     case = Activity(args.profile, overseas, args.operation)
     case.expected = {}
@@ -160,7 +168,7 @@ def main():
     args.source = case.source
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
         report = asyncio.run(check(args, Path(folder), case))
-    report.update(native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
+    report.update(reference=COMMIT, native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
                   core_archive=args.core_archive_sha256)
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
 

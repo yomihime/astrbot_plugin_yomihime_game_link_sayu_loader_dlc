@@ -11,7 +11,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 
 def index(entries):
@@ -25,13 +26,14 @@ def index(entries):
     return ("".join(rows) + "</pre><hr></body>\n</html>").encode()
 
 
-async def observe(mode):
+async def observe(mode, worker):
     import httpx2
 
     work = Path.cwd()
     sys.addaudithook(offline)
     base = "https://mirror.example.test"
-    prefix = "/Fixture/assets/"
+    plugin = "DatabaseFixture"
+    prefix = f"/{plugin}/assets/"
     calls = []
     files = {"item.json": b'{"test":1}', "sub/entry.json": b"[1,2]"}
     missing = False
@@ -47,6 +49,8 @@ async def observe(mode):
             return httpx2.Response(
                 200, content=b"<html>missing directory listing</html>"
             )
+        if phase == "json":
+            return httpx2.Response(200, content=content_json)
         if path == "":
             content = index([("item.json", len(files["item.json"])), ("sub/", "-")])
         elif path == "sub/":
@@ -60,7 +64,6 @@ async def observe(mode):
     transport = httpx2.MockTransport(sender)
     if mode == "native":
         sys.path.insert(0, str(work))
-        from gsuid_core.utils.download_resource.download_core import download_all_file
 
         class Client(httpx2.AsyncClient):
             def __init__(self, *a, **kw):
@@ -68,13 +71,19 @@ async def observe(mode):
 
         httpx2.AsyncClient = Client
     else:
-        sys.path.insert(0, str(ROOT / "worker"))
-        from plugin_downloads import Downloads
+        sys.path.insert(0, str(worker))
+        import game_profile
+        from plugin_downloads import install_downloads
+        from sayu_compat import package
 
-        port = Downloads(
-            work, plugin="Fixture", bulk_mirrors=(base,), transport=transport
-        )
-        download_all_file = port.mirror.download_all_file
+        assert game_profile.PACKAGE == plugin
+        game_profile.PUBLIC_BULK_MIRRORS = (base,)
+        game_profile.STATIC_RESOURCE_DIRECTORIES = ("assets",)
+        package("gsuid_core")
+        package("gsuid_core.utils")
+        port = install_downloads(package, work, transport=transport)
+    from gsuid_core.utils.download_resource.download_core import download_all_file, parse_autoindex_names
+    from gsuid_core.utils.download_resource.download_file import get_data_from_url
     cache = work / "private"
     report = {}
 
@@ -105,7 +114,7 @@ async def observe(mode):
         error = None
         try:
             assert (
-                await download_all_file("Fixture", {"assets": cache}, URL=base) is None
+                await download_all_file(plugin, {"assets": cache}, URL=base) is None
             )
         except Exception as exc:
             error = type(exc).__name__
@@ -119,6 +128,32 @@ async def observe(mode):
             "no_index",
         }
         assert all(len(e["item_sha256"]) == 64 for e in evidence["failures"])
+    phase = "json"
+    names = parse_autoindex_names(index([
+        ("child/", "-"), ("path/foo%20bar.json?key=1", 1), ("a.json#fragment", 2),
+        ("%2e%2e", 4), ("a.json", 2),
+    ]))
+    assert names == ["foo bar.json", "a.json", "a.json"]
+    assert parse_autoindex_names(b"<a href='ignore'>skip</a>") == []
+    target = work / "resources" / plugin / "catalog.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    url = base + prefix + "catalog.json"
+    calls.clear()
+    content_json = '{"name":"初始"}'.encode()
+    assert await get_data_from_url(url, target) == {"name": "初始"}
+    content_json = b"[1,2]"
+    assert await get_data_from_url(url, target) == {"name": "初始"}
+    assert await get_data_from_url(url, target, 3600) == {"name": "初始"}
+    assert await get_data_from_url(url, target, 0) == [1, 2]
+    content_json = b"{malformed"
+    try:
+        await get_data_from_url(url, target, -1)
+    except json.JSONDecodeError:
+        assert await get_data_from_url(url, target) == [1, 2]
+    else:
+        raise AssertionError("invalid refresh accepted")
+    assert calls == ["catalog.json"] * 3
+    report[phase] = dict(names=names, calls=calls, cache=target.read_text("utf8"), error=None)
     return report
 
 
@@ -126,14 +161,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("loader", "native"))
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
+    parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if hashlib.sha256(args.worker.read_bytes()).hexdigest() != args.sha256:
+        parser.error("worker hash mismatch")
     if args.mode:
-        report = asyncio.run(observe(args.mode))
+        report = asyncio.run(observe(args.mode, args.worker.resolve()))
     else:
-        report = {"reference": REFERENCE_COMMIT}
+        report = {"reference": COMMIT, "worker_sha256": args.sha256}
         with tempfile.TemporaryDirectory(prefix="sayu-resources-") as temp:
             for mode in ("native", "loader"):
                 work = Path(temp) / mode
@@ -150,6 +189,10 @@ def main():
                         __file__,
                         "--mode",
                         mode,
+                        "--worker",
+                        str(args.worker.resolve()),
+                        "--sha256",
+                        args.sha256,
                         "--output",
                         str(output),
                     ],

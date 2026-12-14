@@ -24,6 +24,31 @@ class _Lease:
     authority: object
     owner: plugin_bindings.Owner
     active: bool = True
+    snapshot: dict | None = None
+
+
+@contextmanager
+def owner_inventory(bot_id):
+    """Validate the whole batch before the first exchange, without lending another user's grant."""
+    lease = _current.get()
+    if lease is None:
+        raise EnumerationUnavailable("profile refresh requires an administrator inventory lease")
+    authority = lease.authority
+    authority.require_delivery()
+    owner = lease.owner
+    if not owner.account_records or owner.adapter != bot_id or lease.snapshot is not None:
+        raise EnumerationUnavailable("profile refresh outside the current private account")
+    snapshot = {}
+    for table in ("bindings", "users"):
+        rows = tuple(dict(row) for row in authority._read_rows(table))
+        if any((row.get("bot_id"), row.get("user_id")) != (bot_id, owner.actor) for row in rows):
+            raise EnumerationUnavailable("cross-owner refresh requires independent account grants")
+        snapshot[table] = rows
+    lease.snapshot = snapshot
+    try:
+        yield
+    finally:
+        lease.snapshot = None
 
 
 class ProfileInventory:
@@ -31,6 +56,11 @@ class ProfileInventory:
         self._admins = frozenset(admins)
         self._read_rows = read_rows
         self._generation = object()
+
+    def retire(self):
+        global _installed
+        if _installed is self._generation:
+            _installed = None
 
     def _owner(self):
         owner = plugin_bindings._current.get()
@@ -77,6 +107,9 @@ class ProfileInventory:
     def _authorized_records(self, table):
         from plugin_status_inventory import active_snapshot
 
+        lease = _current.get()
+        if lease is not None and lease.snapshot is not None:
+            return self.require_delivery().snapshot[table]
         view = active_snapshot()
         if view is not None:
             return view.records(self, table)

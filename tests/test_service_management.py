@@ -19,6 +19,58 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(folder.name)
         host.install("Example", "ex", self.root, runtime_mode="package")
 
+    async def test_saved_decorator_and_service_index_do_not_cross_reload(self):
+        from gsuid_core.sv import SL, SV, get_plugin_prefixs
+
+        service = SV("old")
+        late = service.on_command("late")
+        host.install("Example", "ex", self.root, runtime_mode="package")
+        host.SV("new")
+        self.assertNotIn("new", SL.lst)
+        self.assertNotIn("new", [s.name for services in SL.detail_lst.values() for s in services])
+        with self.assertRaises(Unsupported):
+            get_plugin_prefixs(plugin_name="Example")
+        with self.assertRaises(Unsupported):
+            late(self.asyncTearDown)
+        self.assertFalse(host.registered_triggers())
+
+    async def test_force_cannot_drop_existing_declaration_restrictions(self):
+        from gsuid_core.sv import Plugins, SL
+
+        owner = Plugins("Example", pm=2, bot_white_list=["receiver"])
+        for options in ({}, {"pm": 2}, {"pm": 6, "bot_white_list": ["receiver"]}):
+            with self.assertRaises(Unsupported):
+                Plugins("Example", force=True, **options)
+            self.assertIs(SL.plugins["Example"], owner)
+        fresh = Plugins("Example", force=True, pm=2, bot_white_list=["receiver"])
+        self.assertIsNot(fresh, owner)
+        self.assertEqual(fresh, owner)
+        self.assertIs(SL.plugins["Example"], fresh)
+
+    async def test_index_excludes_private_handlers_and_rejects_retired_access(self):
+        from gsuid_core.trigger_index import get_trigger_index, reset_trigger_index
+        from gsuid_core.models import Event
+
+        regular = host.SV("public")
+
+        @regular.on_keyword("test", prefix=False)
+        async def handler(bot, event):
+            await bot.send("seen")
+
+        with host.private_service_registration("reserved"):
+            private = host.SV("private")
+            private.on_keyword("test", prefix=False)(handler)
+            self.assertIsNone(get_trigger_index().owner_of(private.TL["keyword"]["test"]))
+        index = get_trigger_index()
+        event = Event(raw_text="test", is_tome=True)
+        self.assertEqual([index.owner_of(t) for t in index.candidates(event)], [regular])
+        self.assertIsNone(index.owner_of(private.TL["keyword"]["test"]))
+        host.install("Example", "ex", self.root, runtime_mode="package")
+        for action in (get_trigger_index, reset_trigger_index, lambda: index.candidates(event),
+                       lambda: index.owner_of(regular.TL["keyword"]["test"])):
+            with self.assertRaises(Unsupported):
+                action()
+
     async def test_passive_listener_has_separate_event_and_cannot_block_command(self):
         service = host.SV("listening")
         tasks = []

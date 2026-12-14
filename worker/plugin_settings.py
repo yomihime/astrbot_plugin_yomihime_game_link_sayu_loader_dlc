@@ -155,12 +155,14 @@ def _assign(item, value):
     return True
 
 
-def configuration_type(root, plugin=None, *, registry=None):
+def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
     root = Path(root).resolve()
     instances = {} if registry is None else registry
     lock = RLock()
 
     def checked(path):
+        if lifetime is not None:
+            lifetime()
         resolved = Path(path).resolve()
         if not resolved.is_relative_to(root) or resolved == root:
             raise ValueError("configuration path outside plugin data")
@@ -365,7 +367,7 @@ def configuration_type(root, plugin=None, *, registry=None):
     return StringConfig
 
 
-def configuration_manager_type(root, string_config):
+def configuration_manager_type(root, string_config, *, lifetime=None):
     root = Path(root).resolve()
     lock = RLock()
 
@@ -382,6 +384,8 @@ def configuration_manager_type(root, string_config):
             return self._base_path / f"{config_name}.json"
 
         def _file(self, name):
+            if lifetime is not None:
+                lifetime()
             if (
                 not name
                 or name in {".", ".."}
@@ -402,6 +406,8 @@ def configuration_manager_type(root, string_config):
             return path
 
         def _list_configs(self):
+            if lifetime is not None:
+                lifetime()
             base = self._base_path.resolve()
             if not base.is_relative_to(root):
                 raise ValueError("configuration set outside private profile")
@@ -440,6 +446,10 @@ def configuration_manager_type(root, string_config):
 
         def get_all_configs(self):
             return {name: self.get_config(name) for name in self.list_available()}
+
+        def get_config_dict(self, config_name):
+            config = self.get_config(config_name)
+            return {key: config.get_config(key).data for key in self._config_template}
 
         def exists(self, config_name):
             return self._file(config_name).is_file()
@@ -523,19 +533,34 @@ def install_settings(package, data_root, plugin):
     models = package("gsuid_core.utils.plugins_config.models")
     vars(models).update(MODELS)
     module = package("gsuid_core.utils.plugins_config.gs_config")
+    module.GsDivider = schema.GsDivider
     registry = {}
-    module.StringConfig = configuration_type(data_root, plugin, registry=registry)
-    module.ConfigSetManager = configuration_manager_type(data_root, module.StringConfig)
+    generation = sys.modules["gsuid_core.app_life"]
+
+    def check_generation():
+        if generation.retired or sys.modules.get(module.__name__) is not module:
+            raise Unsupported("configuration generation has retired")
+
+    def check_actions():
+        check_generation()
+        _check_write()
+
+    module._check_actions = check_actions
+    module.StringConfig = configuration_type(data_root, plugin, registry=registry, lifetime=check_generation)
+    module.ConfigSetManager = configuration_manager_type(data_root, module.StringConfig, lifetime=check_generation)
     module.all_config_list = MappingProxyType(registry)
     module.reconcile_config = reconcile_config
     install_builtin_configs(namespace, module)
+    sys.modules.pop(namespace.__name__ + ".button_action", None)
+    namespace.button_action = import_module(namespace.__name__ + ".button_action")
 
 
 def install_builtin_configs(namespace, module):
-    # Declarative schemas from GsCore 96cd7353, distributed under GPL-3.0.
+    # Declarative schemas from GsCore, distributed under GPL-3.0.
     # File operations stay in this profile's translated RES and CONFIGS_PATH.
     from gsuid_core.data_store import CONFIGS_PATH, RES
 
+    module.CONFIGS_PATH, module.RES = CONFIGS_PATH, RES
     definitions = (
         ("core_plugins_config", "GsCore", "config_default", "CONIFG_DEFAULT", "core_config"),
         ("pic_upload_config", "GsCore图片上传", "pic_server_config", "PIC_UPLOAD_CONIFG", "pic_upload_config"),
@@ -546,7 +571,7 @@ def install_builtin_configs(namespace, module):
         ("database_config", "GsCore数据库配置", "database_config", "DATABASE_CONIFG", "database_config"),
         ("message_cache_config", "GsCore消息缓存", "message_cache_config", "MESSAGE_CACHE_CONIFG", "message_cache_config"),
         ("status_config", "GsCore状态配置", "status_config", "STATUS_CONIFG", "status_config"),
-        ("pass_config", "GsCore验证配置", "pass_config", "PASS_CONIFG_DEFAULT", "pass_config"),
+        ("backup_config", "GsCore备份配置", "backup_config", "BACKUP_CONFIG", "backup_config"),
         ("bm_config", "GsCore按钮和MD配置", "buttons_and_markdown_config", "BM_CONIFG_DEFAULT", "bm_config"),
     )
     with management_scope(writable=True):
@@ -557,11 +582,61 @@ def install_builtin_configs(namespace, module):
             template = getattr(import_module(name), export)
             setattr(module, export, template)
             final = CONFIGS_PATH / (filename + ".json")
-            paths = final if attr in {"pass_config", "bm_config"} else [RES / final.name, final]
+            paths = final if attr == "bm_config" else [RES / final.name, final]
             config = module.StringConfig(title, paths, template)
             config.plugin_name = None
             setattr(module, attr, config)
-        module.pass_config.migrate_from(module.core_plugins_config)
         module.pic_upload_config.migrate_from(module.core_plugins_config)
         module.bm_config.migrate_from([module.core_plugins_config, module.sp_config])
         module.sp_config.migrate_from(module.core_plugins_config)
+        _install_pass_config(namespace, module)
+
+
+def _install_pass_config(namespace, module):
+    """Resolve the provider on every access, without creating a legacy file on import."""
+    name = namespace.__name__ + ".pass_config"
+    sys.modules.pop(name, None)
+    template = import_module(name).PASS_CONIFG_DEFAULT
+    path = module.CONFIGS_PATH / "pass_config.json"
+    module._legacy_pass_config = None
+    lock = RLock()
+    preview = None
+
+    def legacy():
+        nonlocal preview
+        with lock:
+            if sys.modules.get(module.__name__) is not module:
+                raise Unsupported("configuration generation has retired")
+            if module._legacy_pass_config is not None:
+                return module._legacy_pass_config
+            # Reading a previously unused setting does not confer management
+            # rights. Re-read from disk before publishing a writable instance.
+            if not _writable() and preview is not None:
+                return preview
+            obj = module.StringConfig("GsCore验证配置", path, template)
+            obj.plugin_name = None
+            if _writable():
+                obj.migrate_from(module.core_plugins_config)
+                module._legacy_pass_config = obj
+                preview = None
+            else:
+                preview = obj
+            return obj
+
+    def resolve(attr):
+        if attr != "pass_config":
+            raise AttributeError(f"module {module.__name__!r} has no attribute {attr!r}")
+        if sys.modules.get(module.__name__) is not module:
+            raise Unsupported("configuration generation has retired")
+        if "gsuid_core.meta_plugins" not in sys.modules:
+            return legacy()
+        from gsuid_core.utils._mihoyo_compat import resolve_mihoyo_symbol
+
+        return resolve_mihoyo_symbol(
+            module.__name__, attr, "core_mihoyo.api.pass_config", legacy
+        )
+
+    module._get_legacy_pass_config = legacy
+    module.__getattr__ = resolve
+    if path.is_file() or template.keys() & module.core_plugins_config.get_raw_config().keys():
+        legacy()

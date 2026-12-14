@@ -281,6 +281,8 @@ def probes_by_symbol():
             "utils.api.mys.base_request.BaseMysApi._mys_req_get",
         ],
         "account_refresh_contract": [
+            "utils.cookie_manager.add_ck.get_ck_by_all_stoken",
+            "buildin_plugins.core_command.user_login.send_refresh_all_ck_msg",
             "utils.cookie_manager.add_ck.get_ck_by_stoken",
             "utils.cookie_manager.add_ck.refresh_ck_by_uid_list",
             "buildin_plugins.core_command.user_login.send_refresh_ck_msg",
@@ -793,17 +795,263 @@ def current_probes():
     card = "scripts/upstream_account_contract.py"
     enrollment = "scripts/mys_domestic_enrollment_contract.py"
     database = "scripts/database_bind_contract.py"
+    traffic = "scripts/traffic_contract.py"
+    archive = "scripts/history_cache_contract.py"
+    resources = "scripts/resource_download_contract.py"
+    target = "scripts/target_contract.py"
+    drawing = "scripts/image_tools_contract.py"
     stored = "scripts/stored_user_contract.py"
+    push = "scripts/push_model_contract.py"
     subscription = "scripts/subscribe_contract.py"
     lifecycle = "scripts/worker_restart_contract.py"
+    surface = "scripts/plugin_surface_contract.py"
+    settings = "scripts/config_contract.py"
+    ai = "scripts/ai_contract.py"
     web = "scripts/app_life_contract.py"
+    sign = "scripts/sign_contract.py"
     groups = (
+        ("utils.sign.sign", sign, "sign_in sign_error single_daily_sign daily_sign"),
+        ("utils.api.mys.sign_request.SignMysApi", sign, "get_sign_info get_sign_list mys_sign"),
+        ("sv.SV", "scripts/service_contract.py", "set enable disable"),
+        ("sv.Plugins", "scripts/service_contract.py", "set"),
+        ("global_val", "scripts/message_contract.py", "merge_dict get_global_val get_platform_val"),
+        ("models", "scripts/message_contract.py", (
+            "Event Message MessageReceive MessageSend NODE_MAX_MEDIA format_node_preview normalize_node_items"
+        )),
+        ("handler", "scripts/inbound_adapter_contract.py", "decode_inbound_frame msg_process"),
+        ("handler", surface, "count_data set_handle"),
+        ("sv.SV", surface, "on_meta"),
+        ("global_val", surface, "mark_command_dirty get_platform_val"),
+        ("global_val", traffic, (
+            "get_global_val get_platform_val mark_command_dirty load_all_global_val "
+            "save_all_global_val save_global_val rollover_global_val "
+            "get_sp_val trans_database_to_val clear_runtime_global_val save_bot_max_qps load_bot_max_qps"
+        )),
+        ("utils.database.global_val_models", traffic, (
+            "CoreTraffic CoreDataSummary CoreDataAnalysis CoreDataSummary.get_all_bots "
+            "CoreDataAnalysis.get_daily_command_totals CoreDataAnalysis.sum_user_commands_between "
+            "CoreDataAnalysis.calculate_dashboard_metrics CoreDataAnalysis.upsert_command_counts"
+        )),
+        ("utils.database.global_val_models", surface, (
+            "DataType Uuid4CandidateRow AnalysisRemainRow collect_uuid4_analysis_ids "
+            "is_uuid4_command_name aggregate_remain_rows merge_type_aggs_to_patches"
+        )),
+        ("config.SelectOption", surface, "resolve"),
+        ("config.CoreConfig", "scripts/core_config_log_contract.py",
+         "get_config set_config lazy_set_config lazy_write_config update_config write_config"),
+        ("config.PluginConfigStore", "scripts/profile_store_contract.py",
+         "get_all get set mark_dirty save save_dirty save_all"),
+        ("message_history.manager", surface, "register_node_media node_items_to_history"),
+        ("message_history.cache", archive, (
+            "cache_hours cache_enabled bind_loop payload_from_record enqueue purge_expired "
+            "query_messages query_session_stats fetch_latest_rows cache_size CoreMessageCache "
+            "CoreMessageCache.batch_insert CoreMessageCache.select_recent CoreMessageCache.select_expired_sessions "
+            "CoreMessageCache.select_latest_by_ids CoreMessageCache.count_all CoreMessageCache.purge_before "
+            "CoreMessageCache.clear_all CoreMessageCache.to_chat_message CoreMessageCacheSession "
+            "CoreMessageCacheSession.bump CoreMessageCacheSession.select_stats CoreMessageCacheSession.rebuild"
+        )),
+        ("message_history.manager.HistoryManager", surface, (
+            "resolve_resource_fallback attach_visual_digest lookup_visual_digests find_by_msg_id"
+        )),
+        ("ai_core.history_format", surface, (
+            "history_to_prompt history_to_messages outbound_history_fields is_persona_speech "
+            "extract_thread_handles note_thread_handle note_thread_handles_in_text noted_thread_handles "
+            "remember_silence_handles"
+        )),
+        ("ai_core.agent_run.support", surface, "turn_reply_metadata"),
+        ("ai_core.command_aside.capture", surface, "begin_capture end_capture current_command_key reply_shape note_outbound"),
+        ("ai_core.persona.speaking_ctx", surface, "set_speaking_persona reset_speaking_persona get_speaking_persona"),
+        ("ai_core.outbound", surface, "set_outbound_image_label reset_outbound_image_label get_outbound_image_label"),
+        ("ai_core.configs.task_kinds", ai, (
+            "AITaskKind register_ai_task_kind get_ai_task_kind list_ai_task_kinds is_fast_task_kind "
+            "capability_agent_task_kind parent_task_kind"
+        )),
+        ("ai_core.configs.provider_config_manager", ai, (
+            "get_provider_config provider_manager list_available_provider_configs is_provider_type"
+        )),
+        ("ai_core.configs.models", ai, (
+            "parse_provider_config_name format_provider_config_name normalize_provider_config_name "
+            "to_thinking_level to_request_method normalize_gemini_base_url provider_config_exists "
+            "get_task_model_overrides save_task_model_overrides save_task_model_graph get_task_model_graph "
+            "sync_saved_graph_slot list_active_provider_config_refs resolve_task_route get_config_name_for_task "
+            "get_2nd_config_name_for_task get_max_concurrency_for_config get_model_config_by_full_name "
+            "get_model_config_for_task get_model_fingerprint_for_task get_provider_for_task"
+        )),
+        ("utils.backup.backup_files", "scripts/backup_files_contract.py", "backup_file clear_path_all_file"),
+        ("server", registry, "get_plugin_import_memory normalize_name GsServer.cached_import"),
+        ("plugin_package_finder", registry, "install_plugin_package_finder"),
+        ("server.GsServer", "scripts/gss_contract.py", "on_bot_connect send broadcast"),
+        ("utils.plugins_config.button_action", settings, (
+            "ButtonReport ButtonReport.update ButtonReport.state register_config_button "
+            "running_task start_button read_button"
+        )),
+        ("utils.plugins_config.gs_config", settings, (
+            "ConfigSetManager.get_config ConfigSetManager.get_config_dict "
+            "StringConfig.set_button_state StringConfig.set_config StringConfig.get_config "
+            "StringConfig.get_raw_config StringConfig.migrate_from StringConfig.__init__ "
+            "core_plugins_config pic_upload_config send_pic_config log_config pic_gen_config "
+            "sp_config database_config message_cache_config status_config bm_config backup_config"
+        )),
+        ("utils.secret_mask", settings, (
+            "is_secret_key_name looks_masked mask_secret_value mask_mapping unmask_against"
+        )),
+        ("utils.cookie_manager.add_ck", "scripts/account_refresh_contract.py",
+         "get_ck_by_all_stoken get_ck_by_stoken refresh_ck_by_uid_list"),
+        ("buildin_plugins.core_command.user_login", "scripts/account_refresh_contract.py",
+         "send_refresh_all_ck_msg send_refresh_ck_msg"),
+        ("handler", surface, "get_user_pml msg_process RM handle_event handle_meta_event run_inbound_event"),
+        ("utils.zip_safe", surface, "UnsafeArchiveError stream_to_file extract_zip_safe single_root remove_tree"),
+        ("utils.colortext.color", surface, "Color ConvertableColor check_if_color"),
+        ("utils.colortext.ColorText", surface, "ColorText ColorTextGroup TextBuffer split_ctg split_ep"),
+        ("utils.api.mys.pass_request.PassMysApi", surface, "_pass _upass"),
+        ("utils.api.mys.pass_request", surface, "BaseMysApi"),
+        ("utils.api.mys.sign_request", surface, "GsUser"),
+        ("utils.api.mys.account_request.AccountMysApi", surface, "_extract_exchange_token"),
+        ("utils.cooldown", surface, "CooldownTracker CooldownTracker.is_on_cooldown"),
+        ("utils.resource_manager", surface, "RM ResourceManager"),
+        ("utils.resource_manager.ResourceManager", surface, (
+            "register register_audio register_video register_file unregister has peek get_raw get resource_count "
+            "start_cleanup_loop stop_cleanup_loop pin_group_image count_pinned_groups"
+        )),
+        ("utils.message", surface, "send_diff_msg send_msg_to_master"),
+        ("utils.image.qrcode", surface, "make_qrcode"),
+        ("utils.image.image_tools", drawing, (
+            "crop_center_img easy_alpha_composite draw_text_by_line CustomizeImage draw_pic_with_ring "
+            "get_color_bg get_event_avatar get_avatar_with_ring get_qq_avatar get_qqgroup_avatar get_pic"
+        )),
+        ("utils.image.utils", drawing, "sget"),
+        ("utils.image.image_tools", surface, (
+            "change_ev_image_to_bytes image_to_base64 normalize_image_to_url_or_data get_font_x "
+            "shift_image_hue easy_paste"
+        )),
+        ("utils.image.image_io", surface, (
+            "provider_prefers_binary_image image_bytes_to_provider_part to_provider_image_content "
+            "adapt_messages_images_for_model "
+            "decode_local_or_inline_image_bytes reencode_image normalize_inline_image bytes_to_data_uri "
+            "slice_large_image_for_vision not_image_error_message"
+        )),
+        ("sv", surface, (
+            "Plugins.__eq__ Plugins.__hash__ Plugins.__new__ SV.__new__ SV._on "
+            "get_plugin_prefix get_plugin_prefixs get_plugin_force_prefix get_plugin_force_prefixs "
+            "get_plugin_available_prefix"
+        )),
+        ("ai_core.hooks.registry", surface, (
+            "on_agent_hook hooks_for hooks_registered hook_count list_hooks drop_hooks_for_module drop_hooks_for_kit"
+        )),
+        ("ai_core.hooks.dispatch", surface, "hooks_enabled should_fire fire_hooks"),
+        ("ai_core.hooks.points", surface, "AgentHookPoint HOOK_POINT_SPECS spec_for"),
+        ("ai_core.hooks.models", surface, "HookRegistration.matches HookCapabilityError AgentHookContext"),
+        ("ai_core.hooks.models.AgentHookContext", surface, (
+            "user_id group_id bot_id bot_self_id spec set_context_block stash_retrieved set_intent "
+            "set_has_actionable append_user_hint hint_text ensure_tools drop_tools abort silence"
+        )),
+        ("ai_core.hooks.markers", surface, "is_hook_hint format_hint"),
+        ("ai_core.kits", surface, "load_enabled_kits unload_all_kits"),
+        ("ai_core.kits.registry", surface, (
+            "get_kit register_agent_kit enable_kit disable_kit disable_slot list_kits slot_health "
+            "occupants_of kits_for_slot resolve_slot_config clear_kits KitSlotError"
+        )),
+        ("ai_core.kits.base", surface, "AgentKit.unregister KIT_SLOTS join_named_blocks is_known_block"),
+        ("ai_core.kits.compose", surface, "compose_dynamic_context join_blocks"),
+        ("webconsole", surface, "PageSchema GsAdminModel site"),
+        ("webconsole.mount_app", surface, (
+            "UserDatabase GroupDatabase SubscribeAdmin get_legacy_mihoyo_admins __getattr__ "
+            "Site.register_admin Site.unregister_plugin_admins"
+        )),
+        ("ai_core.resource", ai, "relative_session_log_path MEM_DB_URL AI_SESSION_LOGS_PATH"),
+        ("ai_core.configs.ai_config", ai, "ai_config"),
+        ("ai_core.models", ai, "KnowledgePoint ImageEntity ToolContext"),
+        ("ai_core.register", ai, "ai_tools ai_entity ai_image ai_alias get_all_tools get_aliases_for_scope"),
+        ("ai_core.rag", ai, "query_knowledge"),
+        ("ai_core.rag.knowledge", ai, "sync_knowledge"),
+        ("ai_core.register", surface, (
+            "on_ai_register has_pending_ai_register_hooks run_ai_register_hooks "
+            "unregister_ai_register_hooks_of_plugin run_tool_check_func add_manual_knowledge "
+            "update_manual_knowledge delete_manual_knowledge get_manual_entity get_manual_entities"
+        )),
+        ("ai_core.tool_health", surface, (
+            "record_tool_failure is_tool_frozen get_tool_health_snapshot record_tool_success"
+        )),
+        ("ai_core.entity_index", surface, (
+            "register_entity_surface lookup_surface EntityRef.canonical_for EntityRef.is_ambiguous "
+            "find_entities_in_text get_entity_index clear_entity_index"
+        )),
+        ("ai_core.schema_brief", surface, "make_schema_brief"),
+        ("ai_core.rag.embedding_registry", surface, (
+            "EmbeddingProviderEntry register_embedding_provider get_external_provider "
+            "list_external_providers list_embedding_providers"
+        )),
+        ("ai_core.rag.embedding.base.EmbeddingProvider", surface, "embed embed_single supports"),
+        ("ai_core.rag.embedding.factory", surface, "get_embedding_provider reset_embedding_provider"),
+        ("ai_core.rag.embedding.openai.OpenAIEmbeddingProvider", surface, (
+            "dimension max_input_tokens supported_modalities"
+        )),
+        ("ai_core.rag.base", surface, (
+            "get_dimension get_strict_dimension ensure_embedding_dimension get_point_id calculate_hash "
+            "init_embedding_model"
+        )),
+        ("utils.plugins_update._plugins", registry, (
+            "check_plugin_exist check_plugins get_local_plugins_list has_hot_reload_conflict "
+            "InstallResult is_locked_install_failure extract_update_failure check_retcode "
+            "BundleInstallItem BundleInstallResult bundle_result_to_dict "
+            "resolve_plugin_name get_plugin_commit resolve_plugin_register_name "
+            "PluginInstallError ZipInstallResult"
+        )),
+        ("utils.plugins_update.install_plan", registry, (
+            "lookup_store_plugin build_store_map_from_raw load_store_map topo_sort_plugins "
+            "build_install_plan build_plan_from_local_dir build_installed_plugin_dependencies "
+            "find_plugin_dependents count_plugin_dep_gaps install_plan_to_dict dependencies_snapshot_to_dict "
+            "dependents_to_dict dep_to_dict target_to_dict"
+        )),
+        ("utils.plugins_update.git_mirror", surface, (
+            "build_mirror_url detect_mirror get_all_plugins_git_info get_available_mirrors "
+            "get_current_mirror_config get_current_mirror_mode get_plugin_git_info get_remote_url "
+            "set_all_plugins_mirror set_all_plugins_mirror_detailed set_plugin_mirror set_plugin_mirror_detail"
+        )),
+        ("utils.html_render", surface, (
+            "init_html_fontconfig register_html_font get_registered_html_fonts unregister_html_fonts "
+            "render_html_to_bytes render_md_to_bytes render_text_to_bytes"
+        )),
+        ("utils.html_render.table_rewrite", surface, "rewrite_tables_for_takumi"),
+        ("utils.html_render.mermaid_ink", surface, "adapt_mermaid_svg"),
+        ("utils.html_render.im_templates", surface, " ".join(
+            prefix + card + "_card" for prefix in ("", "render_")
+            for card in "summary ranking comparison quote metrics notice steps code weather news board".split()
+        )),
+        ("trigger", "scripts/trigger_contract.py", (
+            "gap_chars dispatch_sort_key Trigger.check_command Trigger.get_command "
+            "Trigger.gap_positions Trigger.trie_head"
+        )),
+        ("trigger_index", lifecycle, (
+            "TriggerIndex TriggerIndex.candidates TriggerIndex.owner_of get_trigger_index reset_trigger_index"
+        )),
+        ("trigger", lifecycle, "bump_registry_version registry_version"),
+        ("sv", lifecycle, "modify_func"),
+        ("sv.SV", lifecycle, (
+            "on_command on_prefix on_fullmatch on_keyword on_suffix on_regex on_message on_meta on_file"
+        )),
+        ("bot", lifecycle, "BotConnectionState RecallCapabilityState"),
+        ("bot", target, "message_list_to_str"),
+        ("bot.Bot", target, (
+            "send target_send receive_resp receive_mutiply_resp get_instances get_mutiply_instances "
+            "get_mutiply_map set_event set_mutiply_event wait_for_key"
+        )),
+        ("bot.Bot", lifecycle, (
+            "reset_text_stream enqueue_text_delta flush_text_delta take_unsent_suffix "
+            "discard_streamed_preview commit_streamed_history ban unsend"
+        )),
         ("buildin_plugins.core_command.core_restart.restart", lifecycle, (
             "restart_genshinuid restart_guard_path record_restart_and_allow "
             "parse_restart_timestamps filter_restart_timestamps"
         )),
         ("utils.database.models", lifecycle, "GsBind GsUser GsUID GsPush GsCache"),
+        ("utils.database._legacy_mihoyo_models", push, "GsBind GsCache GsUID GsUser GsPush"),
+        ("utils.database.base_models.Push", push, "select_data_by_uid"),
+        ("utils.database.config_switch", push, "set_database_value"),
         ("server", lifecycle, "on_core_start on_core_shutdown"),
+        ("supervisor", lifecycle, "is_supervised normalize_exit_code should_respawn RESTART_EXIT_CODE"),
+        ("startup_info", "scripts/startup_order_contract.py", "CoreStartupInfo core_startup_info"),
+        ("server", "scripts/startup_order_contract.py", "on_core_start_before core_start_before_execute"),
         ("app_life", web, "app"),
         ("web_app", web, "app"),
         ("web_cors_middleware", web, (
@@ -813,6 +1061,9 @@ def current_probes():
         ("utils.image.utils", web, "sget"),
         ("status.plugin_status", web, "register_status"),
         ("utils.database.models.Subscribe", subscription, "ensure_owner send"),
+        ("subscribe", subscription, "GroupTask PrivTask GsCoreSubscribe"),
+        ("utils.boardcast.models", subscription, "BoardCastMsg BoardCastMsgDict"),
+        ("utils.boardcast.send_msg", subscription, "send_board_cast_msg"),
         ("subscribe.GsCoreSubscribe", subscription, (
             "add_subscribe get_subscribe delete_subscribe update_subscribe_message "
             "update_subscribe_data muti_task _to_dict"
@@ -830,9 +1081,11 @@ def current_probes():
         ("message_history.segments", subscription, "segments_from_event segments_from_messages segments_preview"),
         ("message_history.hub", subscription, "get_history_hub"),
         ("message_history.hub.HistoryHub", subscription, "bind_loop subscribe unsubscribe publish"),
+        ("utils.download_resource.download_core", resources, "parse_autoindex_names download_all_file"),
+        ("utils.download_resource.download_file", resources, "get_data_from_url"),
         ("utils.database.bind", database, (
             "register_plugin_database unregister_plugin_database get_database_bind "
-            "iter_database_binds iter_live_sqlite_paths is_registered_live_sqlite_sidecar"
+            "iter_database_binds iter_live_sqlite_paths is_registered_live_sqlite_sidecar run_migration_statements"
         )),
         ("utils.database.bind.DatabaseBind", database, (
             "make_base_model belongs_to_plugin has_pending_tables has_pending_migrations needs_setup "
@@ -841,9 +1094,16 @@ def current_probes():
         )),
         ("utils.database.models.CoreGroup", database, "update_group_counts"),
         ("utils.api.utils", database, "cache_data"),
-        ("utils.database.startup", database,
-         "prepare_registered_plugin_databases has_pending_plugin_databases"),
-        ("utils.backup.hints", database, "register_backup_path unregister_backup_paths hint_for"),
+        ("utils.database.base_models", database, "init_database"),
+        ("utils.database.startup", database, (
+            "prepare_registered_plugin_databases has_pending_plugin_databases init_plugin_databases "
+            "ensure_core_database_tables create_core_tables trans_adapter dispose_plugin_databases"
+        )),
+        ("utils.backup.hints", database, (
+            "register_backup_path unregister_backup_paths hint_for hints_under get_backup_hints "
+            "merge_backup_dir apply_default_hints ensure_default_backup_hints"
+        )),
+        ("utils.backup.backup_core", database, "resolve_backup_src backup_dir_covers_path"),
         ("utils.database.base_models.Bind", database,
          "insert_uid switch_uid_by_game get_uid_list_by_game"),
         ("utils.database.base_models.BaseIDModel", database, "batch_insert_data_with_update"),
@@ -885,19 +1145,27 @@ def current_probes():
         )),
         ("utils._mihoyo_compat", registry, (
             "get_core_mihoyo_api get_legacy_conflict_provides resolve_mihoyo_symbol "
-            "resolve_mihoyo_sub_symbol reset_mihoyo_compat_warnings warn_mihoyo_compat"
+            "resolve_mihoyo_sub_symbol reset_mihoyo_compat_warnings warn_mihoyo_compat "
+            "legacy_pass_config_exists has_legacy_mihoyo_db_tables register_legacy_mihoyo_compat_on_startup "
+            "register_legacy_mihoyo_compat_on_startup_async"
         )),
+        ("utils.plugins_config.gs_config", registry, "_get_legacy_pass_config pass_config"),
         ("utils._mihoyo_compat", card, "ensure_legacy_mihoyo_tables"),
+        *((f"utils.api.{name}", registry, "__getattr__")
+          for name in ("akashadata", "ambr", "enka", "hakush", "hhw", "minigg", "mys")),
         ("utils.database._legacy_mihoyo_models", card, "GsBind GsUser"),
         ("utils.image.image_tools", card, "get_v4_footer add_footer"),
         ("buildin_plugins.core_command.core_user", card, "send_bind_card"),
         ("buildin_plugins.core_command.core_user.draw_user_card", card,
          "get_user_card get_keys get_class_name get_status_bool"),
     )
-    return {
-        f"gsuid_core.{module}.{name}": [path]
-        for module, path, names in groups for name in names.split()
-    }
+    probes = {}
+    for module, path, names in groups:
+        for name in names.split():
+            paths = probes.setdefault(f"gsuid_core.{module}.{name}", [])
+            if path not in paths:
+                paths.append(path)
+    return probes
 
 
 def proof_index():
@@ -907,14 +1175,47 @@ def proof_index():
 
 # These are the observed limits of each probe, not blanket claims about a module.
 PROBE_LIMITS = {
+    "history_cache": (
+        "Opt-in private non-account deliveries. Raw segments, queue writes, pagination, "
+        "session summaries, explicit expiration, disabled retention and reopen. No shared console history."
+    ),
+    "traffic": (
+        "Private command summaries, deltas, rollover, aggregates and traffic across restart. "
+        "No host-wide dashboard or autonomous collection."
+    ),
+    "backup_files": (
+        "Private resource copies, same-day replacement, exact date expiry and glob cleanup. "
+        "Logical live databases and physical owner files are outside this file grant."
+    ),
+    "plugin_surface": (
+        "Local resource archives, color text, account type hierarchy, token projection and disabled verification. "
+        "QR image and offline model message conversion. No master configured. "
+        "No login transport or interactive verification. "
+        "Message roles with empty host lists, inline media, memory references and eviction. "
+        "Host-bound adapter events, HTTP direct replies, slot contention, meta events and dialogue history. "
+        "No YGL raw receiver or arbitrary platform delivery. "
+        "Pinned group media after eviction. Extra owner isolation is Loader-only. No remote image fetch. "
+        "Service prefix keywords, forced identity refresh and command declaration. "
+        "Agent hook filtering, capability checks, composition and slot replacement with AI disabled. "
+        "Plugin admin page registration, removal and local model aliases without a WebConsole server. "
+        "AI-off registration, manual records, check callbacks, entity binding and local embedding plugin. "
+        "Mirror classification and non-Git snapshots only. Template markup and decoded image pixels, "
+        "local fonts, CSS and Markdown. No Git writes, network rendering, model service or platform delivery."
+    ),
     "worker_restart": (
         "0.12.5 supervised startup and scheduler requests only, without notification. "
         "Three isolated interpreters per side, matching shutdown order, rate guard and legacy model resolution. "
+        "Trigger index, direct callbacks, default Bot stream hooks and adapter arguments. "
         "No restart of AstrBot, custom shell command or platform delivery."
+    ),
+    "resource_download": (
+        "Offline public mirror, nested indexes, file changes, errors and JSON expiry. "
+        "Loader reads declared static resources only and confines JSON caching to the plugin directory."
     ),
     "database_bind": (
         "GsCore 0.12.5 private SQLite binds. Registration, independent same-name tables, startup, "
-        "late migrations, savepoints, timeout rollback, explicit sessions, role and credential reads, reopen. "
+        "hook order, per-statement migration recovery, late binds, backup selection, savepoints, "
+        "timeout rollback, explicit sessions, role and credential reads, reopen. "
         "Public JSON cache reopen and Loader-only private cache isolation. "
         "Loader uses logical paths and private owner files. Only managed session factory contexts. "
         "No external DSN, unrestricted engine or backup export."
@@ -933,7 +1234,8 @@ PROBE_LIMITS = {
     "orm": "Compared private SQLite models and sessions. Ordered UID lists and role switching were exercised on the pinned WavesBind model, including legacy lists and empty selections. Owner data stays partitioned by actor and adapter.",
     "cache": "Compared built-in and plugin-defined User and Cache policies across reopen. --selection-only checks owner and role isolation, callback order and arguments, deferred writes, errors on either side of the first write savepoint, uniqueness failures and retained rows. Cache methods delegating through super are exercised. Custom SQL inside cache callbacks and writes from account query hooks remain unverified.",
     "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
-    "image_tools": "Compared fixed drawing inputs, pixels and exceptions. Inputs and rendered surfaces are bounded.",
+    "image_tools": "Fixed drawing inputs, pixels, exceptions and cached avatars via controlled HTTP. "
+                   "Live URLs still require media authority.",
     "image_io": "Compared inline references, image types, encoder bytes, frames, cursor positions and errors. Remote and filesystem reads are outside this probe.",
     "mys_exchange_arguments": "Canonical and versioned full_sk, domestic and overseas single-reference results, domestic default ticket and authority errors. The full versioned header requires separate authority.",
     "mys_multi_exchange": (
@@ -960,7 +1262,11 @@ PROBE_LIMITS = {
     "mys_account": "Isolated credentials and controlled HTTP. No production login, signing issuer or service acceptance.",
     "player_delivery": "Original handlers with a private CoreRuntime grant, SQLite and a cooperating loopback issuer. The live scheduler host has no such player issuer. Standalone overseas Star Rail signing remains unavailable.",
     "mys_read_error": "Owner's read-only GET, connection refusal, malformed response, ordered messages, and no-Bot failure. Uncertain requests are not replayed.",
-    "account_refresh": "Original owner handler, target lists, missing and malformed credentials, persisted rows and reopening without an issuer. The domestic enrollment and overseas multi-exchange probes compare authorized refreshes separately.",
+    "account_refresh": (
+        "Owner refresh, missing and malformed credentials, stored rows and reopen. "
+        "Bulk refresh covers empty and single-owner inventory only. Multi-owner writes are denied. "
+        "The SDK issuer rejects the matching native request on first load and reopen. No live exchange."
+    ),
     "account_enumeration": "Compared raw lists with a private administrator grant. Ordinary production chat cannot enumerate.",
     "upstream_account": "Original chat callbacks on synthetic inputs. --binding-card compares registered private cards, model fields, footer pixels and GsPush field errors. Shared-role reads retain owner isolation. --account-status also compares callback replacement, ordered badges and registered account counters on explicit read-only snapshots. No production administrator inventory.",
     "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
@@ -989,7 +1295,7 @@ PROBE_LIMITS = {
     "ai": "Disabled registry, resource directory layout, and seeded string helper samples. Enabled providers and live model calls remain open.",
     "app_life": "In-process ASGI and QR form behavior. Public HTTP exposure and real accounts remain open.",
     "shutdown_event": "Same plugin completed background work at shutdown across two native lifespans and two worker generations.",
-    "sign": "Controlled external HTTP and synthetic account data. Real account actions remain untested.",
+    "sign": "Stored owner sessions, expiry, single renewal, failure status, reopen, private and group summaries, and one-owner daily inventory. POST uses an isolated transport. No live account actions or challenge service.",
     "mys_bbs": "Controlled public post and collection responses. The Loader test injects a web proof issuer and omits native mobile headers. Production signing and endpoint acceptance remain open.",
     "genshin_role_records": "Original overseas Genshin and Star Rail handlers with synthetic enrollment, fixed role authorization and a loopback TLS publisher. Star Rail compares the application and device for index, challenge and rogue_tourn. Repeated Genshin index reads revalidate across calls. Domestic and custom devices remain open.",
     "pool": "Generation-owned thread executor. Isolated subprocess execution remains open.",
@@ -1010,12 +1316,19 @@ PROBE_LIMITS = {
     "sv_routing": "Compared prefix resolution, registration snapshots, registry versions and authorized route settings across two generations. Shared cross-plugin dispatch is native-only.",
     "binding": "Compared isolated UID lists, mutations, Cookie field selection, region precedence and local account-derived IDs. GsBind checks include insertion, group reads after reopen, and distinct mapped columns with an explicit profile inventory grant (--only-distinct). Other models and production inventory grants are outside the distinct comparison.",
     "binding_upsert": "Compared GsBind conflict targets, selected columns, chunk commits, cancellation and restart. Explicit IDs require an existing binding owned by the current user and adapter.",
-    "config": "Compared profile-local configuration loading, types and persistence. Other managers require separate probes.",
+    "config": "Profile-local settings and button callbacks, progress, failure and interruption. No WebConsole server.",
     "config_manager": "Compared profile-local config sets, file operations and cache identity. Shared host ACL is separate.",
-    "profile_store": "Compared local service switches, priority, deferred writes and migration. Input aliasing and live routing updates differ.",
-    "target": "Controlled adapter, ordered frames and invocation-scoped waiter registries. Cross-actor replies and live host delivery remain open.",
+    "profile_store": "Profile-local switches, priority, deferred writes, migration and registration. Mutable arguments are shared only within an authorized write scope. ACL fields remain restricted.",
+    "target": "Controlled adapter, ordered text/file/image frames and invocation-scoped waiter registries. "
+              "Current private command replies only on the worker result path. No live cross-actor grant.",
     "adapter_log": "Four native wire levels, connection replacement and native error behavior. The local adapter retains level counts only.",
-    "package_discovery": "Compared ordered discovery, circular imports, failure and retry, startup flag timing and provider rebind. The variant probe exercises a single file and simple, full and nested development directories. It compares relative imports, cache identity and a registered chat reply through mode changes. Only the pinned profile and provisioned dependencies participate.",
+    "package_discovery": (
+        "Discovery order, circular imports, retry, startup flags, provider binding and legacy settings. "
+        "The meta probe checks package exports and symbol identity before registration, "
+        "while a provider is active and after removal. No external service requests. "
+        "The variant probe covers file and directory layouts, relative imports, cache "
+        "identity and chat replies through mode changes in a single profile."
+    ),
     "gss": "Compared sync and async connection callbacks, one-target send, a missing target and broadcast with two in-memory adapters. Disconnect retention differs. Live host adapter connections remain unverified.",
     "startup_order": "Compared the scheduler state in startup and shutdown hooks. The worker withholds ready until startup completes.",
     "binding_snapshot": "Compared committed UID reads while a second SQLite connection holds a write transaction, and after commit or rollback.",
@@ -1071,13 +1384,19 @@ def contract_record(symbol, kind, node, probe):
 
 
 CURRENT_LIMITS = {
+    "scripts/ai_contract.py": (
+        "AI disabled. Profile-local provider settings, task registration, graph persistence, "
+        "routing and configuration fingerprints. No credential or model service."
+    ),
+    "scripts/message_contract.py": "Event and message fields, nested forward normalization and indexed previews.",
     "scripts/app_life_contract.py": (
         "0.12.5 in-process ASGI alias, router and static requests, empty CORS list, QR bytes, "
         "status replacement and controlled image responses. No listener or live authentication."
     ),
     "scripts/subscribe_contract.py": (
         "0.12.5 private subscription operations, receiver selection, stale connection writeback and reopen. "
-        "In-memory records, paging and events in a single owner partition. Controlled adapter only. "
+        "In-memory records, paging and events in a single owner partition. Broadcast requires "
+        "pre-bound routes to one destination and surfaces delivery errors. Controlled adapter only. "
         "No global history, persistent history cache, AI inbox or live platform delivery."
     ),
     "scripts/mys_domestic_enrollment_contract.py": (
@@ -1086,8 +1405,20 @@ CURRENT_LIMITS = {
         "No real device, issuer or game credentials."
     ),
     "scripts/package_discovery_contract.py": (
-        "--meta only. Local manifest, loaded provider, hooks and model symbol resolution. "
+        "--variant parent checks intermediate packages, import precedence and generation cleanup. "
+        "--imports covers generation-local module caching, RSS attribution and name normalization. "
+        "--meta covers local manifests, provider hooks, model resolution, legacy configuration and "
+        "dependency plans with a supplied manifest fetcher and controlled external Git status. "
         "No cross-profile loading, package installation or remote catalog."
+    ),
+    "scripts/push_model_contract.py": (
+        "Private role settings only. --commands dispatches the same bind, switch, read and removal "
+        "plugin across process generations. --builtin-only checks model identities and owner isolation. "
+        "--config-switch uses the original Star Rail Push model. No scheduled delivery."
+    ),
+    "scripts/gss_contract.py": (
+        "Memory adapters only. Connection callbacks, send and broadcast, retained connection "
+        "identities, expiry, overlapping reconnect and shutdown. No host platform registration."
     ),
     "scripts/upstream_account_contract.py": (
         "--binding-card only. Synthetic role writes, repeated table readiness, card pixels and "
@@ -1197,13 +1528,16 @@ def main():
         from surface_observation import observe
 
         digest, observations = observe(
-            declarations, args.observe_loader, worker=args.worker, expected_digest=args.worker_sha256
+            declarations, args.observe_loader, worker=args.worker, expected_digest=args.worker_sha256,
+            explicit_imports=[symbol for symbol, consumers_ in uses.items() if consumers_],
         )
         for module, name, record in records:
             observation = observations[module]
             state = observation["module"]
             if state == "imported" and name:
                 state = observation["members"][name]
+                if name in observation["dynamic"]:
+                    record["explicit_lookup"] = observation["dynamic"][name]
             record.update(worker_lookup=state, probe_worker_sha256=digest)
             if args.worker:
                 record["source_worker_sha256"] = args.worker_sha256

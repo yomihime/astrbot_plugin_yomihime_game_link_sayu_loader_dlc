@@ -11,10 +11,11 @@ from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 
-def observe(mode):
+def observe(mode, worker):
     sys.addaudithook(offline)
     work = Path.cwd()
     if mode == "native":
@@ -24,7 +25,7 @@ def observe(mode):
 
         rebuild, ctx = CoreConfig, nullcontext
     else:
-        sys.path.insert(0, str(ROOT / "worker"))
+        sys.path.insert(0, str(worker))
         from plugin_core_config import install_core_config
         from plugin_logger import install_logger
         from port_errors import Unsupported
@@ -32,10 +33,8 @@ def observe(mode):
 
         module, log = ModuleType("config"), ModuleType("logger")
 
-        def rebuild():
-            return install_core_config(module, work)
-
-        core_config = rebuild()
+        core_config = install_core_config(module, work)
+        rebuild = module.CoreConfig
         CONFIG_DEFAULT = module.CONFIG_DEFAULT
         diag = install_logger(log, core_config, source_root=work)
         logger = log.logger
@@ -73,6 +72,12 @@ def observe(mode):
         ]
         core_config.lazy_write_config()
         results["lazy"].append(rebuild().get_config("LANGUAGE"))
+        core_config.lazy_set_config("command_start", ["!", "!!"])
+        core_config.lazy_set_config("enable_empty_start", False)
+        results["prefix"] = [rebuild().get_config("command_start")]
+        core_config.lazy_write_config()
+        restored = rebuild()
+        results["prefix"].extend([restored.get_config("command_start"), restored.get_config("enable_empty_start")])
     if mode == "native":
         log_history.clear()
     bound = logger.bind(category="fixture")
@@ -144,17 +149,23 @@ def observe(mode):
 
 
 def main():
+    import hashlib
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("native", "loader"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
+    parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
+    if hashlib.sha256(args.worker.read_bytes()).hexdigest() != args.sha256:
+        parser.error("worker digest mismatch")
     if args.mode:
-        result = observe(args.mode)
+        result = observe(args.mode, args.worker)
     else:
-        result = {"reference": REFERENCE_COMMIT}
+        result = {"reference": COMMIT, "worker_sha256": args.sha256}
         with tempfile.TemporaryDirectory(prefix="sayu-config-log-") as tmp:
             for mode in ("loader", "native"):
                 work = Path(tmp) / mode
@@ -171,6 +182,10 @@ def main():
                         __file__,
                         "--mode",
                         mode,
+                        "--worker",
+                        str(args.worker.resolve()),
+                        "--sha256",
+                        args.sha256,
                         "--output",
                         str(output),
                     ],

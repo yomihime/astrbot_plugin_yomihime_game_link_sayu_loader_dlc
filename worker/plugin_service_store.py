@@ -27,12 +27,65 @@ _SERVICE_FIELDS = {"enabled", "priority"}
 _PLUGIN_FIELDS = _SERVICE_FIELDS.union(ROUTING_FIELDS)
 
 
-class _TextList(MutableSequence):
-    """List-valued routing settings retain the grant check after a caller keeps a reference."""
+class _Borrowed:
+    """Mirror plain input containers only for the lifetime of their writer."""
+
+    _source = _writer = None
+
+    def _borrow(self, source):
+        grant = self._store._grant.get()
+        if grant is not None and grant.writable:
+            self._store._authorize()
+            self._writer, self._source = grant, source
+            grant.references.append(self)
+
+    def _refresh(self):
+        self._store._check_active()
+        if self._writer is not None and self._store._grant.get() is self._writer:
+            with self._store.lock:
+                self._store._authorize()
+                self._read_source()
+
+    def _finish(self):
+        with self._store.lock:
+            try:
+                self._store._check_active()
+            except RestrictedConfiguration:
+                # A retired generation no longer owns any writable state.
+                return
+            self._refresh()
+
+    def _detach(self):
+        self._writer = self._source = None
+
+    def _before_write(self):
+        self._store._authorize()
+        if self._writer is not self._store._grant.get():
+            self._writer = self._source = None
+        self._refresh()
+
+
+class _TextList(_Borrowed, MutableSequence, list):
+    """Expose a JSON-compatible list without giving list descriptors write authority.
+
+    The MutableSequence methods operate on the checked values. The built-in
+    list storage is a projection for codecs which read list storage directly.
+    Never persist or expand routes from that projection.
+    """
 
     def __init__(self, store, items):
         self._store = store
         self._items = self._validated(items)
+        self._publish()
+
+    def _publish(self):
+        list.__init__(self, self._items)
+        if self._source is not None:
+            self._source[:] = self._items
+
+    def _read_source(self):
+        self._items = self._validated(self._source)
+        list.__init__(self, self._items)
 
     @staticmethod
     def _validated(items):
@@ -43,35 +96,58 @@ class _TextList(MutableSequence):
         return list(items)
 
     def __len__(self):
-        self._store._check_active()
+        self._refresh()
         return len(self._items)
 
+    def __iter__(self):
+        self._refresh()
+        return iter(self._items)
+
     def __getitem__(self, index):
-        self._store._check_active()
+        self._refresh()
         return self._items[index]
 
     def __setitem__(self, index, value):
         with self._store.lock:
-            self._store._authorize()
+            self._before_write()
             if isinstance(index, slice):
                 self._items[index] = self._validated(value)
             else:
                 self._items[index] = self._validated([value])[0]
+            self._publish()
 
     def __delitem__(self, index):
         with self._store.lock:
-            self._store._authorize()
+            self._before_write()
             del self._items[index]
+            self._publish()
 
     def insert(self, index, value):
         with self._store.lock:
-            self._store._authorize()
+            self._before_write()
             self._items.insert(index, self._validated([value])[0])
+            self._publish()
 
     def extend(self, values):
         with self._store.lock:
-            self._store._authorize()
+            self._before_write()
             self._items.extend(self._validated(values))
+            self._publish()
+
+    def sort(self, *, key=None, reverse=False):
+        with self._store.lock:
+            self._before_write()
+            ordered = sorted(self._items, key=key, reverse=reverse)
+            self._store._authorize()
+            self._items[:] = ordered
+            self._publish()
+
+    def __imul__(self, factor):
+        with self._store.lock:
+            self._before_write()
+            self._items *= factor
+            self._publish()
+            return self
 
     def copy(self):
         return list(self)
@@ -87,6 +163,9 @@ class _TextList(MutableSequence):
     def __eq__(self, other):
         return self.copy() == (other.copy() if isinstance(other, _TextList) else other)
 
+    def __ne__(self, other):
+        return not self == other
+
     def __add__(self, other):
         return self.copy() + list(other)
 
@@ -95,30 +174,71 @@ class _TextList(MutableSequence):
 
 
 class _StoreInterface:
-    """Public store methods share the profile's persistence and active routing state."""
+    """The methods available on both the live store and independently opened caches."""
 
-    __slots__ = (
-        "get",
-        "get_all",
-        "set",
-        "mark_dirty",
-        "save",
-        "save_dirty",
-        "save_all",
-    )
+    __slots__ = ("_store",)
 
-    def __init__(self, store):
-        for key in self.__slots__:
-            setattr(self, key, getattr(store, key))
+    def get(self, plugin_name):
+        return self._store.get(plugin_name)
+
+    def get_all(self):
+        return self._store.get_all()
+
+    def set(self, plugin_name, data):
+        self._store.set(plugin_name, data)
+
+    def mark_dirty(self, plugin_name):
+        self._store.mark_dirty(plugin_name)
+
+    def save(self, plugin_name):
+        self._store.save(plugin_name)
+
+    def save_dirty(self):
+        self._store.save_dirty()
+
+    def save_all(self):
+        self._store.save_all()
 
 
-class _View(MutableMapping):
+class _View(_Borrowed, MutableMapping):
     def __init__(self, store, path, values):
         if not isinstance(values, Mapping):
             raise TypeError("plugin and service configurations must be mappings")
         self._store = store
         self._path = path
         self._items = {key: self._field(key, value) for key, value in values.items()}
+
+    def _borrow(self, source):
+        super()._borrow(source)
+        if self._source is not None:
+            for key, item in self._items.items():
+                self._link(item, source[key])
+
+    @staticmethod
+    def _link(item, raw):
+        if (isinstance(item, _View) and type(raw) is dict) or (
+            isinstance(item, _TextList) and type(raw) is list
+        ):
+            item._borrow(raw)
+
+    def _read_source(self):
+        # A retained child stays live until its container is replaced. Validate
+        # all new fields before publishing any of them to the checked view.
+        updated = {}
+        for key, raw in self._source.items():
+            previous = self._items.get(key)
+            if (
+                isinstance(previous, _Borrowed)
+                and previous._source is raw
+                and raw is not None
+            ):
+                updated[key] = previous
+            else:
+                updated[key] = self._field(key, raw)
+        for key, item in updated.items():
+            if item is not self._items.get(key):
+                self._link(item, self._source[key])
+        self._items = updated
 
     def _field(self, key, value):
         path = self._path
@@ -152,7 +272,7 @@ class _View(MutableMapping):
         return _View(self._store, (*path, key), value)
 
     def __getitem__(self, key):
-        self._store._check_active()
+        self._refresh()
         if not self._path:
             self._store._check_plugin(key)
         elif len(self._path) in (1, 3):
@@ -166,11 +286,11 @@ class _View(MutableMapping):
         return self._items[key]
 
     def __iter__(self):
-        self._store._check_active()
+        self._refresh()
         return iter(tuple(self._items))
 
     def __len__(self):
-        self._store._check_active()
+        self._refresh()
         return len(self._items)
 
     def __setitem__(self, key, value):
@@ -184,28 +304,35 @@ class _View(MutableMapping):
 
     def update(self, *args, **kwargs):
         with self._store.lock:
-            self._store._authorize()
-            batch = {
-                key: self._field(key, value)
-                for key, value in dict(*args, **kwargs).items()
-            }
-            self._items.update(batch)
-            self._store._sync_targets()
+            self._before_write()
+            self._put(dict(*args, **kwargs), borrow=True)
+
+    def _put(self, values, *, borrow=False):
+        batch = {key: self._field(key, value) for key, value in values.items()}
+        if borrow or self._source is not None:
+            for key, item in batch.items():
+                self._link(item, values[key])
+        self._items.update(batch)
+        if self._source is not None:
+            self._source.update(values)
 
     def __delitem__(self, key):
         with self._store.lock:
-            self._store._authorize()
+            self._before_write()
             self[key]
             del self._items[key]
-            self._store._sync_targets()
+            if self._source is not None:
+                del self._source[key]
 
     def clear(self):
         with self._store.lock:
-            self._store._authorize()
+            self._before_write()
             self._items.clear()
-            self._store._sync_targets()
+            if self._source is not None:
+                self._source.clear()
 
     def _snapshot(self):
+        self._refresh()
         return {
             k: v._snapshot() if isinstance(v, (_View, _TextList)) else v
             for k, v in self._items.items()
@@ -258,8 +385,31 @@ class ProfileServiceStore:
                 "service mutation requires an active management scope"
             )
 
-    def public_view(self):
-        return _StoreInterface(self)
+    def publish(self, module):
+        owner = self
+
+        class IndependentCache(ProfileServiceStore):
+            def _check_active(self):
+                owner._check_active()
+                super()._check_active()
+
+            def _authorize(self):
+                owner._authorize()
+
+        class PluginConfigStore(_StoreInterface):
+            __slots__ = ()
+
+            def __init__(self):
+                # Native construction reads the persisted profile, never the
+                # pending mutations or routing objects of the live singleton.
+                owner._check_active()
+                self._store = IndependentCache(owner._root, owner.name, owner._grant)
+
+        PluginConfigStore.__module__, PluginConfigStore.__qualname__ = module.__name__, "PluginConfigStore"
+        module.PluginConfigStore = PluginConfigStore
+        live = PluginConfigStore.__new__(PluginConfigStore)
+        live._store = self
+        module.plugin_config_store = live
 
     def _database_path(self):
         for suffix in ("-journal", "-wal", "-shm"):
@@ -446,30 +596,14 @@ class ProfileServiceStore:
         if grant is not None and grant.writable:
             self.save_all()
 
-    def _sync_targets(self):
-        plugin = self._all._items.get(self.name, {})
-        services = plugin.get("sv", {})
-        for (kind, name), (target, enabled, priority) in self._targets.items():
-            value = plugin if kind == "plugin" else services.get(name, {})
-            target.enabled = value.get("enabled", enabled)
-            target.priority = value.get("priority", priority)
-            if kind == "plugin":
-                target._routing = {
-                    key: value.get(key, default)
-                    for key, default in target._routing_defaults.items()
-                }
-
     @staticmethod
     def _restore_routing(target, node):
         raw_prefix = node.get("prefix", target._routing_defaults["prefix"])
         if isinstance(raw_prefix, str):
-            node._items["prefix"] = node._field(
-                "prefix", [raw_prefix] if raw_prefix else []
-            )
+            node._put({"prefix": [raw_prefix] if raw_prefix else []})
         if "allow_empty_prefix" in node and node["allow_empty_prefix"] is None:
-            node._items["allow_empty_prefix"] = not any(
-                (*node.get("prefix", ()), *node.get("force_prefix", ()))
-            )
+            empty = not any((*node.get("prefix", ()), *node.get("force_prefix", ())))
+            node._put({"allow_empty_prefix": empty})
         target._routing = {
             key: node.get(key, default)
             for key, default in target._routing_defaults.items()
@@ -480,28 +614,36 @@ class ProfileServiceStore:
             self._check_active()
             if kind == "plugin":
                 self._check_plugin(target.name)
-            self._targets[kind, target.name] = target, target.enabled, target.priority
+            self._targets[kind, target.name] = target
             top = self._all._items.setdefault(self.name, _View(self, (self.name,), {}))
             node = top
             if kind == "service":
                 plugin_target = self._targets.get(("plugin", self.name))
                 if plugin_target is not None:
-                    self._restore_routing(plugin_target[0], top)
-                services = top._items.setdefault(
-                    "sv", _View(self, (self.name, "sv"), {})
-                )
-                node = services._items.setdefault(
-                    target.name, _View(self, (self.name, "sv", target.name), {})
-                )
+                    # SV registration reinitializes Plugins from the cache.
+                    # It does not reinitialize previously constructed services.
+                    for key in ("alias", "force_prefix"):
+                        if top.get(key) is not plugin_target._routing[key]:
+                            top._put({key: getattr(plugin_target, key)})
+                    self._restore_routing(plugin_target, top)
+                    plugin_target.enabled = top.get("enabled", True)
+                    plugin_target.priority = top.get("priority", 5)
+                if "sv" not in top:
+                    top._put({"sv": {}})
+                services = top["sv"]
+                if target.name not in services:
+                    services._put({target.name: {}})
+                node = services[target.name]
             else:
                 for key, default in target._routing_defaults.items():
                     if key not in node or (
                         declared and key in ("force_prefix", "alias")
                     ):
-                        node._items[key] = node._field(key, default)
+                        node._put({key: default})
                 self._restore_routing(target, node)
             for key in ("enabled", "priority"):
-                node._items.setdefault(key, node._field(key, getattr(target, key)))
+                if key not in node:
+                    node._put({key: getattr(target, key)})
             self._dirty = True
             target.enabled = node["enabled"]
             target.priority = node["priority"]
@@ -509,7 +651,7 @@ class ProfileServiceStore:
     def update(self, kind, target, changes, is_lazy=True):
         with self.lock:
             self._authorize()
-            if self._targets.get((kind, target.name), (None,))[0] is not target:
+            if self._targets.get((kind, target.name)) is not target:
                 raise RestrictedConfiguration(
                     "service does not belong to the active profile"
                 )
@@ -525,6 +667,13 @@ class ProfileServiceStore:
                 else top.setdefault("sv", {}).setdefault(target.name, {})
             )
             node.update(changes)
+            # Direct dictionary edits only affect the cache. Plugins.set and
+            # SV.set project exactly the fields supplied to that one target.
+            for key in changes:
+                if key in ROUTING_FIELDS:
+                    target._routing[key] = node[key]
+                else:
+                    setattr(target, key, node[key])
             self._dirty = True
             if not is_lazy:
                 self.save(self.name)

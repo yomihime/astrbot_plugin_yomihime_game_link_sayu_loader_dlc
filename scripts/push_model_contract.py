@@ -13,28 +13,42 @@ import tempfile
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_local import ROOT, worker_archive
-from native_contract import REFERENCE_COMMIT, copy_reference, offline
+from build_local import ROOT, worker_archive  # noqa: E402
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 PLUGIN = "StarRailUID"
 MODEL = "StarRailUID/StarRailUID/utils/database/model.py"
 UID = "100000081"
+FIXTURE = ROOT / "tests/push_fixture/PushFixture/__init__.py"
 
 
 async def builtin_settings(mode, phase, scope):
     import pickle
-    from gsuid_core.utils.database import models
+    from gsuid_core.utils.database import _legacy_mihoyo_models, base_models, models
     from gsuid_core.utils.database.base_models import Push
     from gsuid_core.utils.database.config_switch import set_database_value
 
     table = models.GsPush
     assert table.__bases__ == (Push,)
     paths = {}
-    for name in ("GsPush", "GsCache", "GsUID", "GsUser"):
+    names = ["GsBind", "GsCache", "GsPush", "GsUID", "GsUser"]
+    assert _legacy_mihoyo_models.__all__ == names
+    for name in names:
         cls = getattr(models, name)
-        assert cls.__module__ == models.__name__
+        assert cls is getattr(_legacy_mihoyo_models, name)
+        assert cls.__module__ == _legacy_mihoyo_models.__name__
         assert pickle.loads(pickle.dumps(cls)) is cls
         paths[name] = cls.__module__
+    for module, exported in (
+        (models, ("Subscribe", "CoreUser", "CoreGroup", "CoreTag")),
+        (base_models, ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push")),
+    ):
+        for name in exported:
+            cls = getattr(module, name)
+            assert cls.__module__ == module.__name__
+            assert pickle.loads(pickle.dumps(cls)) is cls
+            paths[name] = cls.__module__
 
     async def read():
         row = await table.select_data_by_uid("settings-role")
@@ -65,9 +79,25 @@ async def builtin_settings(mode, phase, scope):
     if mode == "loader" and phase == "seed":
         from port_errors import Unsupported
 
+        with scope(write=True):
+            for attempt in (
+                table.update_data_by_data({"uid": "settings-role"}, {"bot_id": "foreign"}),
+                table.full_insert_data(bot_id="foreign", uid="foreign-role"),
+                asyncio.create_task(table.delete_row(uid="settings-role")),
+            ):
+                try:
+                    await attempt
+                except Unsupported:
+                    pass
+                else:
+                    raise AssertionError("push mutation escaped the owner or task")
+            assert await read() == row
+            assert await table.select_data_by_uid("foreign-role") is None
         for actor, adapter in (("other", "adapter"), ("current", "other")):
-            with scope(actor, adapter):
+            with scope(actor, adapter, write=True):
                 assert await read() is None
+                assert await table.update_data_by_uid("settings-role", adapter, resin_value=99) == 0
+                assert (await read())["resin_value"] == 99
         with scope():
             try:
                 await change("宝钱")
@@ -77,6 +107,71 @@ async def builtin_settings(mode, phase, scope):
                 raise AssertionError("read-only delivery changed push settings")
             assert await read() == row
     return result
+
+
+async def commands(mode, phase, archive):
+    sys.addaudithook(offline)
+    work = Path.cwd()
+    if mode == "native":
+        sys.path.insert(0, str(work))
+        import gsuid_core.handler
+        from gsuid_core.models import Message, MessageReceive
+        from gsuid_core.server import GsServer
+        from gsuid_core.utils.database import base_models as base
+        from gsuid_core.utils.database.models import GsBind, GsPush
+        from plugin_surface_contract import native_frames
+
+        await base.init_database()
+        async with base.engine.begin() as conn:
+            for model in (GsBind, GsPush):
+                await conn.run_sync(model.__table__.create, checkfirst=True)
+        server = GsServer()
+        entry, = server.load_plugin(work / "gsuid_core/plugins/PushFixture")
+        server.cached_import(*entry)
+
+        async def invoke(actor, text):
+            event = MessageReceive(bot_id="adapter", bot_self_id="receiver", user_id=actor, user_type="direct",
+                                   user_pm=6, msg_id=text, content=[Message("text", text)])
+            frames = await native_frames(gsuid_core, event)
+            return [part["data"] for frame in frames for part in frame["content"]]
+
+    else:
+        sys.path.insert(0, str(archive))
+        namespace = {"__name__": "settings_worker"}
+        with ZipFile(archive) as bundle:
+            exec(compile(bundle.read("__main__.py"), "worker.pyz/__main__.py", "exec"), namespace)
+        worker = namespace["Worker"](work / "plugins", work / "data")
+        await worker.start()
+        assert len(worker.plugin.modules) == 1 and not any(worker.plugin.modules.values())
+
+        async def invoke(actor, text, *, capability="account"):
+            event = dict(actor_id=actor, adapter_id="adapter", bot_self_id="receiver",
+                         message_id=text, conversation_kind="direct", group_id="")
+            result = await worker.handle(dict(owner_action=True, private_image=True, event=event,
+                                              capability_id=capability, text=text))
+            return [part["text"] for part in result["parts"]]
+
+    try:
+        actions = ("remember", "inspect") if phase == "seed" else ("inspect", "forget", "inspect")
+        if mode == "loader" and phase == "reopen":
+            from port_errors import Unsupported
+
+            try:
+                await invoke("actor", "forget", capability="direct")
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("ordinary command could delete private settings")
+        actual = [await invoke("actor", text) for text in actions]
+        expected = [["on/140"], ["on/140"]] if phase == "seed" else [["on/140"], ["removed"], ["unbound"]]
+        assert actual == expected, actual
+        assert await invoke("peer", "inspect") == ["unbound"]
+        return actual
+    finally:
+        if mode == "native":
+            await base.engine.dispose()
+        else:
+            await worker.plugin.stop()
 
 
 async def check(mode, phase, archive, config_switch=False, builtin_only=False):
@@ -112,7 +207,7 @@ async def check(mode, phase, archive, config_switch=False, builtin_only=False):
                 actor,
                 adapter,
                 True,
-                writable=write,
+                subscription_event=("receiver", "message") if write else None,
                 uid_write=True,
                 preferences=True,
                 account_records=True,
@@ -282,19 +377,26 @@ async def check(mode, phase, archive, config_switch=False, builtin_only=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--builtin-only", action="store_true", help="compare the built-in GsPush table and public account model identities")
-    parser.add_argument("--config-switch", action="store_true", help="also exercise the pinned field-hint helper")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--builtin-only", action="store_true", help="compare built-in GsPush and account model identities")
+    modes.add_argument("--config-switch", action="store_true", help="also exercise the pinned field-hint helper")
+    modes.add_argument("--commands", action="store_true", help="dispatch the same private role settings plugin")
     parser.add_argument("--worker", type=Path)
+    parser.add_argument("--worker-sha256")
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--child", choices=("native", "loader"))
     parser.add_argument("--phase", choices=("seed", "reopen"))
     parser.add_argument("--libraries", type=Path)
     args = parser.parse_args()
-    if args.child:
+    if args.worker and hashlib.sha256(args.worker.read_bytes()).hexdigest() != args.worker_sha256:
+        parser.error("worker digest mismatch")
+    if args.child and args.commands:
+        report = asyncio.run(commands(args.child, args.phase, args.worker))
+    elif args.child:
         if args.child == "native" and not args.builtin_only:
             # This plugin imports fastapi-amis-admin, which needs the plugin's
             # pinned FastAPI version on both sides of the offline comparison.
@@ -303,7 +405,11 @@ def main():
     else:
         lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
         report = {"reference": REFERENCE_COMMIT}
-        if not args.builtin_only:
+        if args.commands:
+            lock = dict(package="PushFixture", prefix="fixture", module_id="sayusr")
+            source = FIXTURE.read_bytes()
+            report["fixture_sha256"] = hashlib.sha256(source).hexdigest()
+        elif not args.builtin_only:
             snapshot = ROOT / ".sayu-local/runtime" / f"{PLUGIN}-{lock['snapshot_sha256']}.zip"
             assert hashlib.sha256(snapshot.read_bytes()).hexdigest() == lock["snapshot_sha256"]
             with ZipFile(snapshot) as z:
@@ -333,7 +439,8 @@ def main():
                 if mode == "native":
                     copy_reference(args.reference.resolve(), work)
                 if not args.builtin_only:
-                    target = work / ("gsuid_core/plugins" if mode == "native" else "plugins") / MODEL
+                    filename = "PushFixture/__init__.py" if args.commands else MODEL
+                    target = work / ("gsuid_core/plugins" if mode == "native" else "plugins") / filename
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(source)
                 report[mode] = []
@@ -350,6 +457,7 @@ def main():
                             mode,
                             *(["--config-switch"] if args.config_switch else []),
                             *(["--builtin-only"] if args.builtin_only else []),
+                            *(["--commands"] if args.commands else []),
                             "--libraries",
                             libraries,
                             "--phase",
@@ -358,6 +466,8 @@ def main():
                             str(out),
                             "--worker",
                             str(archive),
+                            "--worker-sha256",
+                            report["worker_sha256"],
                         ],
                         cwd=work,
                         timeout=60,

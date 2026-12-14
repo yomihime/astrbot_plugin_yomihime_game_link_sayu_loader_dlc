@@ -53,7 +53,8 @@ async def observe(side, phase, worker):
 
         def owner(actor, adapter):
             return binding_scope(
-                actor, adapter, True, writable=True, account_records=True
+                actor, adapter, True, preferences=True, uid_write=True, account_records=True,
+                subscription_event=("receiver", "message"),
             )
 
     seen = {}
