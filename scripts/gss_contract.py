@@ -58,6 +58,23 @@ async def exercise(server, module, attach, detach):
     a, b = LocalAdapter(), LocalAdapter()
     bot = await attach(a, key)
     await attach(b, "adapter-b")
+    assert isinstance(bot, module._Bot)
+    assert module._Bot(_id="unattached").connection_state == "expired"
+    assert bot.connection_state is module.BotConnectionState.CONNECTED
+    assert bot.recall_capability_state == "probing"
+    receipt = SimpleNamespace(type="recall_message_id", data={"echo": "unknown", "id": 41})
+    control = [bot.resolve_recall(SimpleNamespace(content=parts))
+               for parts in ([], [receipt], [receipt, receipt])]
+    assert control == [False, True, False]
+    event = asyncio.Event()
+    bot.set_shutdown_event(event)
+    assert bot._shutdown_event is event
+    pending = asyncio.create_task(event.wait())
+    bot._add_bg_task(pending)
+    finished = asyncio.create_task(asyncio.sleep(0))
+    bot._add_bg_task(finished)
+    await finished
+    assert finished not in bot.bg_tasks and pending in bot.bg_tasks
     assert bot.bot is a and bot.bot_id == key and bot.logger.bot is a
     await server.send("only-a", key)
     await server.send("unroutable", "missing")
@@ -68,6 +85,8 @@ async def exercise(server, module, attach, detach):
               "callbacks": trace.copy(), "frames": [a.frames, b.frames]}
     states = [bot.connection_state]
     await detach(key, a)
+    assert pending.cancelled() and not bot.bg_tasks
+    result.update(control=control, recall=bot.recall_capability_state, background_cancelled=pending.cancelled())
     assert a.closed == [1001] and key not in server.active_ws
     assert server.active_bot[key] is bot and bot.bot is None
     stamp = bot._disconnected_at
@@ -137,6 +156,15 @@ async def loader(worker):
         return await registry.attach(key, sock)
 
     result = await exercise(server, fixture, attach, registry.detach)
+    raw = server.active_bot["adapter-a"]
+    target = ("group", "room", "adapter", "receiver")
+    for operation in (raw.target_send("forbidden", *target),
+                      raw.ban("actor", "room", 10, *target), raw.unsend("msg", *target)):
+        try:
+            await operation
+        except Unsupported:
+            continue
+        raise AssertionError("adapter registration granted a control or delivery operation")
     rejected = LocalAdapter()
     for action in (server.connect(rejected, "untrusted"), server.disconnect("adapter-a")):
         try:
@@ -156,7 +184,10 @@ async def loader(worker):
     live = LocalAdapter()
     connection = asyncio.create_task(attach(live, "adapter-a"))
     await asyncio.wait_for(started.wait(), 5)
+    background = asyncio.create_task(asyncio.Event().wait())
+    server.active_bot["adapter-a"]._add_bg_task(background)
     await registry.retire()
+    assert background.cancelled()
     await asyncio.gather(connection, return_exceptions=True)
     assert connection.cancelled()
     assert live.closed == [1001] and not server.active_bot and not server.active_ws

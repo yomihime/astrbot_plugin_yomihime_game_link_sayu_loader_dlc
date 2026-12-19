@@ -21,10 +21,11 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
+from current_reference import COMMIT, verified_cases
 import mys_package_session_fixture as session
 from mys_role_card_contract import application_constants
 from mys_multi_exchange_contract import document_lines
-from player_delivery_contract import ROOT, add_core_archive_options, check
+from player_delivery_contract import ROOT, add_core_archive_options, check, private_text
 
 SEED = ROOT / "tests/player_fixture/cn_note_seed.py"
 OWNER_CASES = ("first", "repeat", "refused", "recovered")
@@ -95,6 +96,29 @@ class Ledger:
 
     def observe_route(self, outcome):
         self.route = outcome.output
+
+    @property
+    def delivery_count(self):
+        return len(getattr(self, "deliveries", self.messages))
+
+    def delivered_text(self, result, before):
+        """Read the plugin text after checking the active SDK's delivery path."""
+        assert result.status.value == "success"
+        assert self.route.status.value == "sent" and self.route.receipt is not None
+        if hasattr(result, "command_reply"):
+            # player_delivery_contract already matched every part to the adapter chain.
+            assert len(self.deliveries) == before + 1
+            return private_text(result)
+        assert result.document.privacy.value == "private"
+        (rendered,) = self.messages[before:]
+        prefix = f"Sayu Loader\n{self.key}\n"
+        assert rendered.text.startswith(prefix) and not rendered.resource_ids
+        return rendered.text[len(prefix):]
+
+    async def command_text(self, command, text, who="alice"):
+        before = self.delivery_count
+        result = await command(text, who)
+        return self.delivered_text(result, before)
 
     def response(self):
         self.reads += 1
@@ -203,21 +227,20 @@ class Ledger:
 
     async def check_restart(self, command, enable, login, binding, digest):
         async def compare(name, who="alice"):
-            before = len(self.messages)
+            before = self.delivery_count
             result = await command(self.command, who)
             if not self.texts[name]:
+                # Core hides the handled result for a private command.
                 assert result is None and self.route.status.value == "no_output"
-                assert self.route.receipt is None and len(self.messages) == before
+                assert self.route.receipt is None and self.delivery_count == before
                 return
-            assert result.status.value == "success", (name, result.status.value)
-            assert result.document.privacy.value == "private"
-            assert self.route.status.value == "sent" and self.route.receipt is not None
-            (rendered,) = self.messages[before:]
-            assert rendered.text == f"Sayu Loader\n{self.key}\n{self.texts[name]}"
-            assert not rendered.resource_ids
+            assert self.delivered_text(result, before) == self.texts[name], name
 
         seed = await command(self.seed)
-        assert document_lines(seed.document) == ["synthetic record inserted"]
+        if hasattr(seed, "command_reply"):
+            assert private_text(seed) == "synthetic record inserted"
+        else:
+            assert document_lines(seed.document) == ["synthetic record inserted"]
         await enable(False)
         self.seeding = False
         await enable(True)
@@ -274,10 +297,14 @@ def main():
     parser.add_argument("--core-commit", required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=GAMES, required=True)
+    parser.add_argument("--current", action="store_true", help="Require the current pinned native receipt")
     args = parser.parse_args()
     raw = args.native.read_bytes()
-    rows = {r["case"]: r for r in json.loads(raw)["cases"]}
+    cases = verified_cases(raw, args.profile) if args.current else json.loads(raw)["cases"]
+    rows = {r["case"]: r for r in cases}
     case = Ledger(args.profile, rows["first"]["http_details"][0]["overseas"])
+    if args.current:
+        case.native_reference = COMMIT
     case.texts = {}
     for index, name in enumerate((*OWNER_CASES, "other"), 1):
         row = rows[name]

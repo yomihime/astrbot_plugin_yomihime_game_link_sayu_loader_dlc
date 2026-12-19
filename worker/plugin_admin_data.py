@@ -9,29 +9,6 @@ import plugin_orm
 from port_errors import Unsupported
 
 
-def _collect_admin_models():
-    from gsuid_core.utils.database import admin_api as api
-    from gsuid_core.webconsole.mount_app import site
-
-    groups, seen = {}, set()
-    for plugin, pages in site.plugins_page.items():
-        for page in pages:
-            model = getattr(page, "model", None)
-            if model is None:
-                continue
-            name = getattr(model, "__tablename__", model.__name__)
-            if name in seen:
-                continue
-            seen.add(name)
-            title = getattr(getattr(page, "page_schema", None), "label", name)
-            groups.setdefault(plugin, []).append(
-                api.DatabaseTableInfo(
-                    name, title, api._extract_columns_from_model(model), model
-                )
-            )
-    return groups
-
-
 def _authority():
     # Management cannot be inferred from an account, UID or preference grant.
     # Check before resolving a table or resuming a partially consumed stream.

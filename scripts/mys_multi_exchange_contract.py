@@ -32,7 +32,7 @@ from mys_native_enrollment import (
     FixtureResponse,
 )
 from mys_package_session_fixture import ACCOUNT, UID, account_response
-from native_contract import REFERENCE_COMMIT
+from current_reference import COMMIT as REFERENCE_COMMIT
 import player_delivery_contract as delivery
 import upstream_account_contract as upstream
 
@@ -237,6 +237,21 @@ def document_lines(document, *, require_text=False):
         elif require_text:
             raise ValueError("unexpected preference response block")
     return lines
+
+
+def result_text(result, *, separator="\n"):
+    """Keep original text intact for command replies and read historical SDK tables separately."""
+    if hasattr(result, "command_reply"):
+        return delivery.private_text(result)
+    return separator.join(document_lines(result.document, require_text=True))
+
+
+def note_fingerprints(note):
+    assert note["parts"] and all("text" in part for part in note["parts"])
+    text = "".join(part["text"] for part in note["parts"])
+    normalized = text.replace("\n", "").strip()
+    assert normalized
+    return {"note_text_sha256": sha(normalized), "note_raw_sha256": sha(text)}
 
 
 async def native_handler(libraries, game, kind, values):
@@ -498,15 +513,11 @@ async def native_handler(libraries, game, kind, values):
         )
         (row,) = enrolled_rows(work, game)
         check_row(row, "A", "onebot", values, kind)
-        text = (
-            "".join(p.get("text", "") for p in note["parts"]).replace("\n", "").strip()
-        )
-        assert text
         return {
             "calls": calls,
             "rows": 1,
             **refresh,
-            "note_text_sha256": sha(text),
+            **note_fingerprints(note),
             **({"preferences": observed} if steps else {}),
             **({"note_sequence": note_sequence} if note_sequence else {}),
         }
@@ -520,8 +531,7 @@ async def native_handler(libraries, game, kind, values):
     )
     (row,) = enrolled_rows(work, game)
     keys = check_row(row, "A", "onebot", values, kind)
-    pieces = "".join(p.get("text", "") for p in note["parts"]).replace("\n", "").strip()
-    assert pieces and len([p for p in enroll["parts"] if "image_bytes" in p]) == 1
+    assert len([p for p in enroll["parts"] if "image_bytes" in p]) == 1
     return {
         "calls": calls,
         "owner_rows_after_each_event": owner_counts,
@@ -529,7 +539,7 @@ async def native_handler(libraries, game, kind, values):
         "cookie_fields": keys,
         "rows": 1,
         "session_fields": ["stuid", "stoken", "mid"],
-        "note_text_sha256": sha(pieces),
+        **note_fingerprints(note),
         "intake_images": 1,
         **({"intake_image": next(p["pixels"] for p in enroll["parts"] if "pixels" in p)}
            if values.get("check_intake_image") else {}),
@@ -567,6 +577,7 @@ def native_main():
 
 
 class Multiple:
+    native_reference = REFERENCE_COMMIT
     worker_script = str(Path(__file__).resolve())
 
     def __init__(self, args, root, values):
@@ -590,7 +601,7 @@ class Multiple:
         self.initial_digest = sha(secrets.token_hex(20))
 
     async def observe_result(self, services, context, result):
-        if not self.values.get("check_intake_image") or result.document is None:
+        if not self.values.get("check_intake_image") or hasattr(result, "command_reply") or result.document is None:
             return
         from yomihime_game_link_sdk import CacheVisibility
 
@@ -809,7 +820,7 @@ class Multiple:
             assert [tuple(r) for r in reads] == (
                 [] if self.refuse_refresh else [("material", CARD), ("resource", CARD)]
             )
-            text = "\n".join(document_lines(reply.document, require_text=True))
+            text = result_text(reply)
             tables = counts([self.owner_database("alice")[0]])
             assert original[step]["text"] == sha(text) and original[step]["tables"] == tables
             assert self.rows("alice") == [original[step]["cookie_fields"]] and not self.rows("bob")
@@ -839,6 +850,7 @@ class Multiple:
         for step in ("refusal", "refresh", "reopened"):
             assert "error" not in original.get(step, {}), original[step]
         assert original["reopened"]["note_text_sha256"] == original["note_text_sha256"]
+        assert original["reopened"]["note_raw_sha256"] == original["note_raw_sha256"]
         prefix = GAMES[game][0]
         for actor in ("alice", "bob"):
             assert (
@@ -925,12 +937,19 @@ class Multiple:
             calls(),
             receipt_lengths,
         )
-        assert [b.kind for b in result.document.ordered_blocks] == [
-            "image"
-        ] and calls() == [CARD]
+        assert calls() == [CARD]
+        if hasattr(result, "command_reply"):
+            from mys_reference_contract import private_frame_image
+
+            image_bytes = private_frame_image(result)
+            if self.values.get("check_intake_image"):
+                intake_image = pixel_signature(image_bytes)
+        else:
+            (block,) = result.document.ordered_blocks
+            assert block.kind == "image"
+            if self.values.get("check_intake_image"):
+                intake_image = self.intake_images[block.asset_id]
         if self.values.get("check_intake_image"):
-            block, = result.document.ordered_blocks
-            intake_image = self.intake_images[block.asset_id]
             assert intake_image == original["intake_image"], ("role enrollment image", intake_image, original["intake_image"])
         assert self.rows("alice") == [original["cookie_fields"]] and not self.rows(
             "bob"
@@ -970,10 +989,15 @@ class Multiple:
         before_note = len(calls())
         with setup:
             note = await command(prefix + "当前状态")
-        text = document_lines(note.document)
-        match = (
-            sha("".join(text).replace("\n", "").strip()) == original["note_text_sha256"]
-        )
+        if hasattr(note, "command_reply"):
+            if note.status.value == "success":
+                match = sha(delivery.private_text(note)) == original["note_raw_sha256"]
+            else:
+                assert note.status.value == "error" and note.command_reply is None and note.document is None
+                match = False
+        else:
+            text = "".join(document_lines(note.document))
+            match = sha(text.replace("\n", "").strip()) == original["note_text_sha256"]
         # A deployment may separately require a trusted device-bearing application profile.
         note_reads = calls()[before_note:]
         requested_note = self.note in note_reads
@@ -993,7 +1017,7 @@ class Multiple:
                     await enable(False)
                     await enable(True)
                 reply = await command(text)
-                content = "\n".join(document_lines(reply.document, require_text=True))
+                content = result_text(reply)
                 actual = dict(
                     text_sha256=sha(content),
                     **preference_values([self.owner_database("alice")[0]], game),
@@ -1015,7 +1039,7 @@ class Multiple:
                 self.refuse_note = label == "refused_note"
                 before = len(calls())
                 reply = await command(prefix + "当前状态")
-                body = "\n".join(document_lines(reply.document, require_text=True))
+                body = result_text(reply)
                 assert calls()[before:] == [self.note], label
                 assert self.rows("alice") == [
                     current_keys
@@ -1033,7 +1057,7 @@ class Multiple:
                 before = len(self.peer.receipts), len(self.accepted)
                 summary = await command("core刷新CK")
                 assert summary.status.value == "success"
-                text = "\n".join(document_lines(summary.document, require_text=True))
+                text = result_text(summary)
                 assert sha(text) == original["reopened"]["mapped_refresh"]
                 assert before == (len(self.peer.receipts), len(self.accepted))
                 assert self.rows("alice") == [current_keys]
@@ -1235,6 +1259,7 @@ def main():
             )
             assert "error" not in native, native
             assert native["reopened"]["note_text_sha256"] == native["note_text_sha256"]
+            assert native["reopened"]["note_raw_sha256"] == native["note_raw_sha256"]
             report = {
                 "native": native,
                 "reference": REFERENCE_COMMIT,

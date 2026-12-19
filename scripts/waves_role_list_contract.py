@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import upstream_account_contract as original
 from fixture_role_ids import OTHER_ROLE, PRIMARY_ROLE
-from player_delivery_contract import check, offline_worker
+from player_delivery_contract import add_paired_options, check, offline_worker
 
 PATH = "/gamer/role/list"
 NEXT = "/aki/roleBox/requestToken"
@@ -267,6 +267,7 @@ def main():
     if sys.argv[1:2] == ["--worker-child"]:
         return observed_worker(*sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
+    add_paired_options(parser)
     for key in ("core", "native", "package", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--sha256", required=True)
@@ -278,6 +279,7 @@ def main():
         scenario = Scenario(work, json.loads(args.native.read_bytes()))
         report = asyncio.run(check(args, work, scenario))
     report["native_sha256"] = sha256(args.native.read_bytes()).hexdigest()
+    report.update(core=args.core_commit, core_archive_sha256=args.core_archive_sha256)
     args.output.write_text(json.dumps(report, indent=2), "utf8")
 
 

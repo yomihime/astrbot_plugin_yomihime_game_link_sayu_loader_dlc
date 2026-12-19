@@ -11,39 +11,76 @@ from port_errors import Unsupported
 
 def install_registry(package, source, owner):
     from gsuid_core import data_store
+    from service_settings import _active_profile as profile
 
     scope = package("gsuid_core._registry_scope")
     root = Path(source).resolve()
     library = Path(__file__).parent / "registry_api"
     cache = data_store.PLUGIN_STORE_INDEX_CACHE_PATH
     resources = Path(data_store.RES).absolute() / owner
-    permitted = {root / owner, root / (owner + ".py")}
+    permitted = (root / owner, root / (owner + ".py"))
     scope.CORE_PATH = library
     scope.PLUGINS_PATH = root
+    scope.plugin_key = owner.lower()
     scope.retired = False
 
     def check(*paths):
-        if scope.retired:
+        if scope.retired or sys.modules.get(scope.__name__) is not scope:
             raise Unsupported("plugin registry generation has stopped")
         for path in paths:
-            if path == library or path == library / "buildin_plugins":
-                continue
-            resolved = Path(path).resolve()
-            if resolved != Path(path).absolute() or (resolved != root and resolved not in permitted):
+            path = Path(path).absolute()
+            if path not in permitted or path.resolve() != path:
                 raise Unsupported("plugin registry outside this profile")
-            if resolved.is_dir():
-                for child in ("pyproject.toml", "__meta_plugin__.py", "__init__.py", ".git"):
-                    entry = resolved / child
-                    if entry.resolve() != entry:
+            if path == permitted[1] and path.exists() and not path.is_file():
+                raise Unsupported("expected a single-file plugin")
+            if path.is_dir():
+                for child in ("pyproject.toml", "__meta_plugin__.py", "__init__.py", ".git",
+                              "__full__.py", "__nest__.py", "ICON.png", owner.removesuffix("-dev")):
+                    entry = path / child
+                    if entry.resolve() != entry or (entry.is_file() and entry.stat().st_nlink != 1):
                         raise Unsupported("linked plugin metadata")
 
+    def manage():
+        check()
+        if profile is None:
+            raise Unsupported("plugin changes require a managed profile")
+        profile._authorize()
+
+    def roots(plugins_path, buildin_path, core_path):
+        check()
+        if (plugins_path, buildin_path, core_path) != (root, library / "buildin_plugins", library):
+            raise Unsupported("plugin search roots outside this generation")
+
+    def entries(base):
+        # Never list a shared source directory, even for an exact name lookup.
+        check()
+        if base != root:
+            return ()
+        return tuple(path for path in permitted if path.exists())
+
+    def candidate(base, name):
+        check()
+        if base == root:
+            for path in permitted:
+                if name.lower() == path.name.lower():
+                    check(path)
+                    return path
+        return None
+
+    def check_seed(entries):
+        for item in entries:
+            check(item.path)
+            if item.scope != "plugin" or item.name != owner or item.key != owner.lower():
+                raise Unsupported("plugin snapshot outside this generation")
+
     def check_cache(path):
-        if scope.retired or path != cache or path.resolve() != cache or path.is_symlink():
+        check()
+        if (path != cache or path.resolve() != cache or path.is_symlink()
+                or (path.is_file() and path.stat().st_nlink != 1)):
             raise Unsupported("plugin store cache outside this generation")
 
     def archive_path(value):
-        if scope.retired:
-            raise Unsupported("plugin registry generation has stopped")
+        check()
         path = Path(value).absolute()
         if (path.drive.startswith("\\\\") or path == resources or not path.is_relative_to(resources)
                 or ".." in path.parts or path.resolve() != path):
@@ -83,7 +120,12 @@ def install_registry(package, source, owner):
     scope.walk_registration = walk_registration
     scope.archive_path = archive_path
     scope.check = check
+    scope.manage = manage
     scope.check_cache = check_cache
+    scope.roots = roots
+    scope.entries = entries
+    scope.candidate = candidate
+    scope.check_seed = check_seed
     for name in tuple(sys.modules):
         if (name in {"gsuid_core.plugin_registry", "gsuid_core.utils.plugins_update", "gsuid_core.utils.zip_safe"}
                 or name.startswith(("gsuid_core.plugin_registry.", "gsuid_core.utils.plugins_update."))):

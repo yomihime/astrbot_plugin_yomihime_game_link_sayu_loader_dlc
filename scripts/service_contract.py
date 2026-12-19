@@ -29,7 +29,6 @@ async def probe(mode, phase, work):
 
         await init_database()
         from gsuid_core.server import GsServer
-        from gsuid_core.handler import _sv_authorized
         from gsuid_core.config import plugin_config_store
 
         manage = nullcontext
@@ -53,6 +52,61 @@ async def probe(mode, phase, work):
         PluginRuntime(work / "data").import_package(source, NAME)
 
     plugin = importlib.import_module(f"plugins.{NAME}")
+    from gsuid_core.handler import _check_command, _extract_meta_segment, _sv_authorized
+    from gsuid_core.models import Event, Message, MessageReceive
+
+    async def handler_checks():
+        meta = Message("meta-poke", {"user_id": "actor"})
+        frame = MessageReceive(content=[Message("text", "body")])
+        assert _extract_meta_segment(frame) is None
+        frame.content.extend([meta, Message("meta-other")])
+        assert _extract_meta_segment(frame) is meta
+
+        service, owner = plugin.moderated, plugin.plugin
+        event = Event(
+            raw_text="spact",
+            bot_self_id="receiver",
+            user_type="group",
+            user_id="actor",
+            group_id="room",
+            user_pm=2,
+            is_tome=True,
+        )
+        trigger = service.TL["fullmatch"]["spact"]
+        matches = {}
+        await _check_command(trigger, 8, Event(raw_text="other"), matches)
+        assert not matches
+        await _check_command(trigger, 4, event, matches)
+        assert matches == {trigger: 4}
+        assert not _sv_authorized(service, event, 6)
+
+        observed = []
+        for acl, item in (
+            (service.black_list, "actor"),
+            (owner.black_list, "room"),
+            (owner.white_list, "elsewhere"),
+            (owner.white_list, ""),
+            (owner.bot_white_list, "other"),
+            (owner.bot_white_list, "receiver"),
+            (owner.bot_black_list, "receiver"),
+            (owner.bot_black_list, ""),
+        ):
+            acl.append(item)
+            try:
+                allowed = _sv_authorized(service, event, 2)
+                if mode == "loader":
+                    try:
+                        reply = await loader.dispatch_event(event, mapped=True)
+                    except loader.NoMatch:
+                        assert not allowed
+                    else:
+                        assert allowed and reply == [{"text": "granted"}]
+                observed.append(allowed)
+            finally:
+                acl.pop()
+        expected = [False, False, False, True, False, True, False, True]
+        assert observed == (expected if owner.enabled else [False] * len(expected))
+        return observed
 
     async def snapshot():
         allowed = []
@@ -92,8 +146,6 @@ async def probe(mode, phase, work):
                     allowed.append(False)
                 else:
                     allowed.append(True)
-        from gsuid_core.models import Event
-
         identity_matrix = []
         for pm, user, group, area, addressed in [
             (2, "actor", "room", "group", True),
@@ -125,6 +177,7 @@ async def probe(mode, phase, work):
                     accepted = reply == [{"text": "granted"}]
             identity_matrix.append(accepted)
         return {
+            "live_acl": await handler_checks(),
             "identity_matrix": identity_matrix,
             "registered": registered,
             "allowed": allowed,

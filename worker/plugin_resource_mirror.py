@@ -9,7 +9,9 @@ import ssl
 from time import monotonic
 from html.parser import HTMLParser
 import json
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
+from typing import Dict, Optional
 from urllib.parse import quote, unquote, urlsplit
 
 from port_errors import OfflineNetwork, StartupTransferLimit, Unsupported
@@ -97,6 +99,7 @@ class _Batch:
     prefix: str
     base: str
     requested_roots: int
+    destinations: dict = field(default_factory=dict)
     pending: list = field(default_factory=list)
     entries: int = 0
     pages: int = 0
@@ -137,10 +140,21 @@ class Mirror:
         self._selected = None
         self._speed_result = None
         self._short_budget = None
+        self._core = SimpleNamespace()
+        self._active = port._active
         self.batches = deque(maxlen=32)
         self.batch_outcomes = Counter()
         self.startup_outcomes = Counter()
         self.demand = None
+
+    def install(self, core):
+        self._core = core
+        core.global_tag, core.global_url = "", ""
+        core.NOW_SPEED_TEST = False
+        core.find_fastest_url = self.find_fastest_url
+        core.check_speed = self.check_speed
+        core.download_atag_file = self.download_atag_file
+        core.download_all_file = self.download_all_file
 
     def diagnostics(self):
         return {
@@ -172,6 +186,7 @@ class Mirror:
     async def _resource(self, stage, url, limit):
         from httpx2 import RequestError
 
+        self._active()
         try:
             code, data = await self.port._read(url, limit=limit)
         except OfflineNetwork:
@@ -191,6 +206,7 @@ class Mirror:
                 cause = cause.__cause__
             self._failed(stage, url, "unreachable")
             return None
+        self._active()
         if code in (401, 403, 407):
             self._failed(stage, url, "http_denied", code)
             raise PermissionError("static resource request was denied")
@@ -215,7 +231,8 @@ class Mirror:
             return None
         return monotonic() - start
 
-    async def find_fastest_url(self, urls):
+    async def find_fastest_url(self, urls: Dict[str, str]):
+        self._active()
         if not urls:
             # Native constructs a thread pool with len(urls) workers.
             raise ValueError("at least one mirror is required")
@@ -240,17 +257,23 @@ class Mirror:
         usable = ((elapsed, node) for elapsed, node in zip(rows, candidates.values()) if elapsed is not None)
         return min(usable, key=lambda item: item[0], default=(None, ("", "")))[1]
 
-    async def check_speed(self):
+    async def check_speed(self) -> tuple[str, str]:
         from resource_broker import CLIENT
 
         async with self._selection_lock:
+            self._active()
             budget = CLIENT.budget if CLIENT is not None else None
             if self._speed_result is None or (
                 self._short_budget is not None and self._short_budget is not budget
             ):
                 # Publish only after success. A failed or cancelled leader
                 # releases the lock so the next caller can retry.
-                result = await self.find_fastest_url(dict(_DEFAULT_NODES))
+                self._core.NOW_SPEED_TEST = True
+                try:
+                    result = await self.find_fastest_url(dict(_DEFAULT_NODES))
+                finally:
+                    self._core.NOW_SPEED_TEST = False
+                self._core.global_tag, self._core.global_url = result
                 self._selected = result[1] or None
                 self._speed_result = result
                 # A startup-only deadline can be shorter than a normal probe.
@@ -261,15 +284,87 @@ class Mirror:
         await self.check_speed()
         return self._selected
 
-    async def download_all_file(self, plugin_name, EPATH_MAP, URL=None, TAG=None):
+    def _check_index(self, url):
+        from resource_broker import allowed
+
+        if (
+            self.port.profile is not None
+            and allowed(url, self.port.profile)[0] != "index"
+        ):
+            raise Unsupported("undeclared resource index")
+
+    async def download_atag_file(
+        self,
+        PLUGIN_RES: str,
+        endpoint: str,
+        EPATH_MAP: Dict[str, Path],
+        client,
+        TAG: str,
+        plugin_name: str,
+    ):
+        """Sync a single approved index, including the native immediate-child form."""
+        from httpx import AsyncClient as LegacyClient
+        from httpx2 import AsyncClient
+        from resource_broker import CLIENT
+
+        self._active()
+        # A caller's session must never supply headers, redirects, auth or a
+        # network transport. Use only the worker broker or the test transport.
+        if not isinstance(client, (AsyncClient, LegacyClient)) or client.is_closed:
+            raise Unsupported("an open resource client is required")
+        if self.port.transport is None and CLIENT is None:
+            raise Unsupported("single-index download requires the resource broker")
+        owner = segment(self.owner)
+        base = next(
+            (
+                root
+                for root in (*DEFAULT_MIRRORS, *self.bases)
+                if PLUGIN_RES in (root + "/" + owner, root + "/" + quote(owner))
+            ),
+            None,
+        )
+        if base is None or plugin_name != owner:
+            raise Unsupported("unapproved resource mirror or namespace")
+        if not isinstance(endpoint, str) or endpoint.startswith("/"):
+            raise Unsupported("invalid mirror endpoint")
+        route = endpoint.removesuffix("/")
+        encoded = "/".join(quote(segment(part)) for part in route.split("/"))
+        self._check_index(f"{base}/{quote(owner)}/{encoded}/")
+        if endpoint in EPATH_MAP:
+            folder = EPATH_MAP[endpoint]
+        else:
+            parent, sep, leaf = route.rpartition("/")
+            if not sep:
+                raise Unsupported("unmapped resource index")
+            if parent not in EPATH_MAP:
+                return
+            folder = self.port.directory(EPATH_MAP[parent]) / leaf
+        await self._sync(plugin_name, {route: folder}, base, EPATH_MAP)
+
+    async def download_all_file(
+        self,
+        plugin_name: str,
+        EPATH_MAP: Dict[str, Path],
+        URL: Optional[str] = None,
+        TAG: Optional[str] = None,
+    ):
+        await self._sync(plugin_name, EPATH_MAP, URL, EPATH_MAP)
+
+    async def _sync(self, plugin_name, roots, origin, destinations):
         from resource_broker import CLIENT, transfer_window
 
-        base = (URL or "").rstrip("/")
+        self._active()
+        base = (origin or "").rstrip("/")
         prefix = "/" + quote(segment(self.owner)) + "/"
         startup = CLIENT is not None and CLIENT.budget is not None
-        batch = _Batch(deque(), prefix, base, len(EPATH_MAP))
+        batch = _Batch(deque(), prefix, base, len(roots))
         try:
-            endpoints = self._endpoints(plugin_name, EPATH_MAP, base)
+            if len(destinations) > 64:
+                raise _CapacityLimit("root_limit")
+            # A direct index call visits only one root, but its recursive
+            # children can still have explicit paths in the original mapping.
+            batch.destinations = dict(destinations)
+            endpoints = self._endpoints(plugin_name, roots, base)
             batch.roots.extend(endpoints)
             if self.demand is not None:
                 self.demand.declare(endpoints, base)
@@ -319,8 +414,9 @@ class Mirror:
         if base and base not in (*DEFAULT_MIRRORS, *self.bases):
             self._failed("authorization", "", "origin_denied")
             raise Unsupported("unapproved resource mirror")
-        if len(EPATH_MAP) > 64:
-            raise _CapacityLimit("root_limit")
+        # All automatic mirrors share the same directory grants. Validate the
+        # route before speed probes, then check the selected URL in _index.
+        origin = base or DEFAULT_MIRRORS[0]
         endpoints = []
         for endpoint, folder in EPATH_MAP.items():
             try:
@@ -332,8 +428,9 @@ class Mirror:
                 ):
                     raise Unsupported("invalid mirror endpoint")
                 route = "/".join(
-                    quote(segment(p)) for p in endpoint.rstrip("/").split("/")
+                    quote(segment(p)) for p in endpoint.removesuffix("/").split("/")
                 )
+                self._check_index(f"{origin}/{quote(plugin_name)}/{route}/")
                 path.mkdir(parents=True, exist_ok=True)
             except (PermissionError, Unsupported, OSError) as exc:
                 label = quote(endpoint, safe="") if isinstance(endpoint, str) else ""
@@ -394,8 +491,11 @@ class Mirror:
         # directories draw on the shared child-page allowance.
         if depth > 3 or (depth and batch.child_pages >= 32):
             raise _CapacityLimit("directory_limit")
+        self._active()
+        self._check_index(url)
         if depth:
             batch.child_pages += 1
+            folder.mkdir(parents=True, exist_ok=True)
         listing = await self._resource("index", url, 256 * 1024)
         if listing is None:
             batch.failed_reads += 1
@@ -414,7 +514,6 @@ class Mirror:
         if not page.done:
             self._failed("index", url, "incomplete_index")
             raise ValueError("incomplete static resource index")
-        folder.mkdir(parents=True, exist_ok=True)
         if len(page.entries) > 1024:
             raise _CapacityLimit("entry_limit")
         return [(url, folder, depth, href, length) for href, length in page.entries]
@@ -427,9 +526,13 @@ class Mirror:
         if batch.entries >= 1024:
             raise _CapacityLimit("entry_limit")
         if directory and length == "-":
-            return [
-                (child + "/", self.port.directory(folder / name), depth + 1, None, None)
-            ]
+            # In the native recursion the child endpoint includes the final
+            # slash. An explicit mapping wins over the parent's default path.
+            endpoint = unquote(url.removeprefix(batch.base + batch.prefix)) + href
+            destination = self.port.directory(
+                batch.destinations.get(endpoint, folder / name)
+            )
+            return [(child + "/", destination, depth + 1, None, None)]
         if directory or not length.isascii() or not length.isdecimal():
             return
         size = int(length)
@@ -464,6 +567,7 @@ class Mirror:
             raise
 
     async def _publish(self, target, data, batch, *, replace):
+        self._active()
         if not await asyncio.to_thread(self.port._write, target, data, replace=replace):
             self.counts["unchanged"] += 1
             return

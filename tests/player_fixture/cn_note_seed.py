@@ -44,6 +44,14 @@ async def initial_fingerprint(bot, ev):
         role = {"uid" if game == "gs" else "sr_uid": uid}
         await GsUser.full_insert_data(user_id=ev.user_id, bot_id=ev.bot_id, cookie="", **role)
         return await bot.send("role only")
+    if action in ("shared", "legacy"):
+        from gsuid_core.utils.api.mys.base_request import LEGACY_SHARED_FAKE_FP
+
+        await GsUser.update_data_by_uid_without_bot_id(
+            uid, game, device_id=NOTE_DEVICE, fp=LEGACY_SHARED_FAKE_FP,
+            device_info=NOTE_PROFILE if action == "shared" else None,
+        )
+        return await bot.send(action)
     if action == "authorize":
         result = await mys_api.get_authkey_by_cookie(uid, game_name=game)
     elif action == "inspect":
@@ -51,6 +59,8 @@ async def initial_fingerprint(bot, ev):
     else:
         result = sha256((await mys_api.get_user_fp(uid, game)).encode()).hexdigest()
     row = await GsUser.select_data_by_uid(uid, game)
+    if action in ("retained", "migrated"):
+        assert row.device_id == NOTE_DEVICE
     state = None if row is None else [
         sha256(row.fp.encode()).hexdigest() if row.fp else None,
         row.device_id is None, row.stoken is None, not row.cookie,

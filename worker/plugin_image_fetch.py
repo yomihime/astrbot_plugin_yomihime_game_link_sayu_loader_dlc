@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 
+from plugin_data_store import storage_lifetime
 from port_errors import Unsupported
 
 
@@ -17,6 +18,7 @@ def install_image_fetch(package, data_root, *, transport=None, published=None):
     from PIL import Image
     from sayu_compat import MAX_INPUT_IMAGE_BYTES, MAX_INPUT_PIXELS
 
+    check = storage_lifetime()
     if transport is None and published is not None:
 
         class ImageTransport(httpx2.AsyncBaseTransport):
@@ -43,6 +45,7 @@ def install_image_fetch(package, data_root, *, transport=None, published=None):
     cache = root / "resources" / "IMAGE_CACHE" / "sget"
 
     def cached_path(url):
+        check()
         path = cache / (hashlib.sha256(url.encode("utf8")).hexdigest() + ".bin")
         if path.resolve() != path or (
             path.exists() and (not path.is_file() or path.stat().st_nlink != 1)
@@ -70,6 +73,7 @@ def install_image_fetch(package, data_root, *, transport=None, published=None):
             pending = Path(stream.name)
         try:
             pending.write_bytes(content)
+            check()
             os.replace(pending, path)
         finally:
             pending.unlink(missing_ok=True)
@@ -77,9 +81,11 @@ def install_image_fetch(package, data_root, *, transport=None, published=None):
     async def sget(url, use_cache=False):
         from linked_media_reader import attachment, read_image
 
+        check()
         bound = attachment(url)
         if bound is not None:
             status, body, mime = await read_image(url, bound, use_cache=use_cache)
+            check()
             response = httpx2.Response(
                 status, content=body, headers={"Content-Type": mime} if mime else {},
                 request=httpx2.Request("GET", url),
@@ -88,6 +94,7 @@ def install_image_fetch(package, data_root, *, transport=None, published=None):
             return response
         if use_cache:
             hit = await asyncio.to_thread(read_cache, url)
+            check()
             if hit is not None:
                 return httpx2.Response(
                     200, content=hit, request=httpx2.Request("GET", url)
@@ -125,8 +132,10 @@ def install_image_fetch(package, data_root, *, transport=None, published=None):
             # transport timing (the same Response property then raises).
             if hasattr(response, "_elapsed"):
                 result.elapsed = response.elapsed
+        check()
         if use_cache:
             await asyncio.to_thread(write_cache, url, result.content)
+            check()
         return result
 
     async def download_pic_to_image(url):

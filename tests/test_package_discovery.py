@@ -43,6 +43,8 @@ class PackageDiscoveryTests(unittest.TestCase):
         registry.register_meta_plugin("library", provider, "Example")
         with self.assertRaises(Unsupported):
             registry.register_meta_plugin("library", provider, "Foreign")
+        with self.assertRaises(Unsupported):
+            registry.register_meta_plugin("library", ModuleType("plugins.Foreign.api"), "Example")
         collision = ModuleType("occupied.api")
         sys.modules["occupied.api"] = collision
         self.addCleanup(sys.modules.pop, "occupied.api")
@@ -53,6 +55,8 @@ class PackageDiscoveryTests(unittest.TestCase):
         registry.retire()
         registry.retire()
         self.assertEqual(calls, [("library", "Example")])
+        sys.modules["Example.api"] = ModuleType("plugins.Example.api")
+        self.addCleanup(sys.modules.pop, "Example.api")
         self.assertIsNone(registry.import_api("Example"))
 
     def test_precedence_and_marker(self):

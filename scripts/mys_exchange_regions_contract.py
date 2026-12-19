@@ -32,7 +32,7 @@ from mys_exchange_arguments_contract import Arguments
 from mys_package_session_fixture import ACCOUNT, UID
 from mys_reference_contract import sha
 from mys_reference_oracle import fingerprint, TICKET, TICKET_CN
-from player_delivery_contract import add_core_archive_options, check, offline_worker
+from player_delivery_contract import add_core_archive_options, check, offline_worker, private_text
 
 BASE_BLOB = "040b26008d0c1b57797a4d9770baa2bef8d05db8"
 BUSINESS_CODES = {
@@ -419,9 +419,7 @@ class Regions(Arguments):
                         ["status", "exchange"] if zone in submissions else []
                     ), record
                 if delivered:
-                    assert [b.text for b in result.document.ordered_blocks] == [
-                        native_projections[case]
-                    ]
+                    assert private_text(result) == native_projections[case]
                 observed[case] = record
             self.live_origins["cn"].unconfirmed = True
             _, repeat = await run("unconfirmed")

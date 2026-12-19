@@ -17,7 +17,8 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mys_account_contract import Capture, COOKIE, DEVICE, FP, UID
-from native_contract import REFERENCE_COMMIT, copy_reference, offline
+from current_reference import COMMIT as REFERENCE_COMMIT, copy_reference
+from native_contract import offline
 
 
 PREFIX = "gsuid_core.utils.api.mys."
@@ -160,9 +161,11 @@ async def child(mode, reference, worker):
             from gsuid_core.utils.database import base_models as db
 
             await db.init_database()
+            from gsuid_core.utils._mihoyo_compat import ensure_legacy_mihoyo_tables
             from gsuid_core.utils.database.startup import create_core_tables
 
             await create_core_tables()
+            await ensure_legacy_mihoyo_tables()
             stack.enter_context(capture.native_transport())
         else:
             sys.path.insert(0, str(worker))

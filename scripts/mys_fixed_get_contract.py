@@ -94,18 +94,11 @@ class FixedGet(Ledger):
             if index == 2:
                 await enable(False)
                 await enable(True)
-            before = len(self.messages)
-            result = await command(self.command)
-            assert result.status.value == "success", result.status.value
-            assert result.document.privacy.value == "private"
-            assert self.route.status.value == "sent" and self.route.receipt is not None
-            (rendered,) = self.messages[before:]
-            assert rendered.text == f"Sayu Loader\n{self.key}\n{self.text}" and not rendered.resource_ids
+            assert await self.command_text(command, self.command) == self.text
             assert self.reads == index
             assert [r[0] for r in self.peer.receipts] == ["material", "resource"] * index
         if self.forward_proof:
-            assert (await command(self.command, "bob")).status.value == "success"
-            assert self.messages[-1].text == "Sayu Loader\ngenshin\n-51"
+            assert await self.command_text(command, self.command, "bob") == "-51"
         assert (await command("fixture-revoke")).status.value == "success"
         assert (await command(self.command)).status.value == "error"
         assert len(self.peer.receipts) == 4

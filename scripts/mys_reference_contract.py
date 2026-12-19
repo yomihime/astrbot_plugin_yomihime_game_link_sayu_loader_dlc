@@ -16,12 +16,21 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mys_package_session_fixture import ACCOUNT, UID, account_response
 from mys_role_card_contract import application_constants
-from player_delivery_contract import check
+from player_delivery_contract import add_core_archive_options, check, private_text
 from mys_reference_oracle import NativeExchange, fingerprint
 
 
 def sha(value):
     return hashlib.sha256(value.encode("utf8")).hexdigest()
+
+
+def private_frame_image(result):
+    """Read the single image directly from a private command reply."""
+    assert result.status.value == "success" and result.privacy.value == "private"
+    assert result.document is None
+    ((part,),) = result.command_reply.frames
+    assert part.kind == "image" and type(part.data) is bytes and part.data
+    return part.data
 
 
 def registered_fixture_device(account, rejected=False):
@@ -155,7 +164,10 @@ class Scenario:
                 resource_reads=0, owner_rows=0, other_rows=0,
             )
         assert result.status.value == "success", ("intake", result.status.value, getattr(result.error, "code", None))
-        assert [b.kind for b in result.document.ordered_blocks] == ["image"]
+        if hasattr(result, "command_reply"):
+            private_frame_image(result)
+        else:
+            assert [b.kind for b in result.document.ordered_blocks] == ["image"]
         assert self.rows("alice") == [True] and not self.rows("bob")
         projections = self.profile / "exchange-projections.jsonl"
         observed = [json.loads(row) for row in projections.read_text().splitlines()]
@@ -165,15 +177,20 @@ class Scenario:
         assert self.rows("alice") == [True]
         reply = await call(self.prefix + "当前状态")
         assert reply.status.value == "success", ("daily", reply.status.value, getattr(reply.error, "code", None))
-        pieces = []
-        for block in reply.document.ordered_blocks:
-            if block.kind == "text":
-                pieces.append(block.text)
-            elif block.kind == "table":
-                pieces.extend([*block.columns, *(str(cell) for row in block.rows for cell in row)])
-        text = "".join(pieces)
-        native = "".join(part.get("text", "") for part in self.original["parts"]).replace("\n", "").strip()
-        assert text.strip() == native
+        if hasattr(reply, "command_reply"):
+            text = private_text(reply)
+            (native,) = self.original["parts"]
+            assert text == native["text"]
+        else:
+            pieces = []
+            for block in reply.document.ordered_blocks:
+                if block.kind == "text":
+                    pieces.append(block.text)
+                elif block.kind == "table":
+                    pieces.extend([*block.columns, *(str(cell) for row in block.rows for cell in row)])
+            text = "".join(pieces)
+            native = "".join(part.get("text", "") for part in self.original["parts"]).replace("\n", "").strip()
+            assert text.strip() == native
         assert peer.receipts[-1] == ("resource", self.path, (("role_id", UID), ("server", self.region)))
         if self.game == "starrail":
             intent = json.loads((self.profile / "signature-boundary.json").read_bytes())
@@ -236,6 +253,7 @@ def main():
     p.add_argument("--expect-exchange-denied", action="store_true",
                    help="Require the newer worker to reject a static-reference grant")
     p.add_argument("--core-commit", required=True, help="Full Git commit of the clean Core checkout")
+    add_core_archive_options(p)
     p.add_argument("--reference-source", type=Path, required=True, help="Pinned source used only for method comparison")
     p.add_argument("--profile", choices=("genshin", "starrail"), required=True)
     p.add_argument("--kind", choices=("ticket", "session"), required=True)
@@ -248,7 +266,15 @@ def main():
         root = Path(directory)
         result = asyncio.run(check(args, root, Scenario(args, root)))
     result["core_commit"] = core_head
-    result["sdk_services_sha256"] = hashlib.sha256((args.core / "yomihime_game_link_sdk/services.py").read_bytes()).hexdigest()
+    if args.core_archive_sha256:
+        from zipfile import ZipFile
+
+        with ZipFile(args.core_archive) as core:
+            services = core.read("yomihime_game_link_sdk/services.py")
+        result["core_archive_sha256"] = args.core_archive_sha256
+    else:
+        services = (args.core / "yomihime_game_link_sdk/services.py").read_bytes()
+    result["sdk_services_sha256"] = hashlib.sha256(services).hexdigest()
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8")
 
 

@@ -172,8 +172,10 @@ class CommandDialogue:
         if (
             type(nonce) is not str or not re.fullmatch("[0-9a-f]{32}", nonce)
             or not callable(write) or not event.get("bot_self_id")
-            or not event.get("message_id") or event.get("conversation_kind") != "direct"
-            or event.get("group_id") or not event.get("actor_id") or not event.get("adapter_id")
+            or not event.get("message_id")
+            or event.get("conversation_kind") not in ("direct", "group")
+            or bool(event.get("group_id")) != (event["conversation_kind"] == "group")
+            or not event.get("actor_id") or not event.get("adapter_id")
         ):
             raise UnsupportedMessage("invalid dialogue authority")
         self.nonce, self.write, self.io_lock = nonce, write, io_lock
@@ -207,28 +209,36 @@ class CommandDialogue:
 
     async def ask(self, bot, timeout):
         from sayu_compat import command_event, dispatch_event
+        from sayu_api.replies import ordered_frames
 
         self.check()
         bot.validate_reply(bot.ev)
         if (
             bot.ev.msg_id not in self.seen
-            or bot.ev.user_type != "direct" or bot.ev.group_id
+            or bot.ev.user_type != self.event["conversation_kind"]
+            or (bot.ev.group_id or "") != (self.event.get("group_id") or "")
             or bot.ev.bot_id != self.event["adapter_id"]
             or bot.ev.bot_self_id != self.event["bot_self_id"]
             or bot.ev.user_id != self.event["actor_id"]
             or type(timeout) not in (int, float) or not 0 <= timeout <= 300
-            or any(part.keys() != {"text"} for part in bot.messages)
         ):
-            raise UnsupportedMessage("expected an owner text prompt")
-        prompt = "\n".join(part["text"] for part in bot.messages)
-        if len(prompt) > 2048:
-            raise UnsupportedMessage("oversized owner prompt")
+            raise UnsupportedMessage("unexpected command prompt")
+        route = bot._reply_route
+        prompt = ordered_frames(route, bot.messages)
+        if prompt is None:
+            if any(part.keys() != {"text"} for part in bot.messages):
+                raise UnsupportedMessage("unsupported prompt")
+            prompt = "\n".join(part["text"] for part in bot.messages)
+            if len(prompt) > 2048:
+                raise UnsupportedMessage("oversized command prompt")
         async with self.io_lock:
             self.check()
             self.sequence += 1
             bot.messages.clear()
+            if route is not None:
+                route.frames = []
             self.write({"ask": prompt, "timeout": timeout, "invocation": self.nonce, "seq": self.sequence})
-            reading = asyncio.create_task(asyncio.to_thread(sys.stdin.buffer.readline, 262144))
+            reading = asyncio.create_task(asyncio.to_thread(sys.stdin.buffer.readline, 6 * 1024 * 1024))
             try:
                 raw = await asyncio.shield(reading)
             except asyncio.CancelledError:
@@ -248,15 +258,22 @@ class CommandDialogue:
         if answer.keys() == {"invocation", "seq", "timeout"} and answer["timeout"] is True:
             self.sent += 1
             return False
+        attachments = answer.pop("attachments", ())
+        sender = answer.pop("sender", {})
         if (
             answer.keys() != {"invocation", "seq", "message_id", "text"}
+            or type(sender) is not dict or sender.keys() - {"sender_name", "group_role", "text_offset"}
             or type(answer["message_id"]) is not str
             or not re.fullmatch("[0-9a-f]{24}", answer["message_id"])
-            or type(answer["text"]) is not str or not answer["text"].strip()
+            or type(answer["text"]) is not str or not (answer["text"].strip() or attachments)
             or len(answer["text"]) > 16384
         ):
             raise UnsupportedMessage("invalid dialogue message")
-        event = command_event(answer["text"], **{**self.event, "message_id": answer["message_id"]})
+        original = {k: v for k, v in self.event.items() if k not in ("group_role", "sender_name", "text_offset")}
+        event = command_event(
+            answer["text"], attachments=attachments,
+            **{**original, **sender, "message_id": answer["message_id"]},
+        )
         await dispatch_event(event, mapped=False, reply_to=self)
         if bot.receive_tag:
             confirm_followup(event)

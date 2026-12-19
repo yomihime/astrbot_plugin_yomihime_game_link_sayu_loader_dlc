@@ -19,7 +19,7 @@ import mys_game_cookie_contract as direct
 from mys_game_cookie_contract import ACCOUNT, PLUGIN, GameCookie, command_text, digest
 from mys_reference_contract import registered_fixture_device
 from mys_role_card_contract import application_constants
-from player_delivery_contract import ROOT, add_core_archive_options, check
+from player_delivery_contract import ROOT, add_core_archive_options, check, private_text
 
 ENDPOINT = "https://passport-api.mihoyo.com/account/ma-cn-session/app/getTokenByGameToken"
 CASES = (("first", "start"), ("reopen", "start"), ("rejected", "expired"), ("next", "again"))
@@ -233,9 +233,8 @@ class GameSession(GameCookie):
                 assert denied.status.value == "error" and denied.document is None
                 assert self.role_reads == 0
             reply = await command(row["input"])
-            assert reply.status.value == "success" and reply.document.privacy.value == "private"
-            (block,) = reply.document.ordered_blocks
-            assert row["parts"] == [{"text": block.text}] and block.text == "projection " + digest(encoded(result(value)))
+            text = private_text(reply)
+            assert row["parts"] == [{"text": text}] and text == "projection " + digest(encoded(result(value)))
             if label == "reopen":
                 assert self.live.actions == [("status", "session"), ("exchange", "session")]
         assert self.issued == ["start", "expired", "again"]
@@ -257,9 +256,8 @@ class GameSession(GameCookie):
                 await enable(False)
                 await enable(True)
             reply = await command(row["input"], "alice" if actor == "A" else "bob")
-            assert reply.status.value == "success" and reply.document.privacy.value == "private"
-            (block,) = reply.document.ordered_blocks
-            assert row["parts"] == [{"text": block.text}] and block.text == "projection " + digest(encoded(expected))
+            text = private_text(reply)
+            assert row["parts"] == [{"text": text}] and text == "projection " + digest(encoded(expected))
         assert self.role_reads == len(self.peer.application_receipts) == 1
         assert self.live.actions == (
             [("status", "session"), ("exchange", "session")] * 3

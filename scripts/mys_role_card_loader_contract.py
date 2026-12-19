@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mys_role_card_contract import (
     DEFAULT_GAME, account_test_device, application_constants, device_boundary_case, header_observation, role_cases,
 )
-from player_delivery_contract import ROOT, check
+from player_delivery_contract import ROOT, check, private_text
 
 
 @dataclass
@@ -81,18 +81,27 @@ class Scenario:
         assert self.arrivals == ["login"] and not self.resource_headers
         if self.name == DEFAULT_GAME:
             seed = await command(f"rolefixture {self.account} {zone} seed_device")
-            assert seed.status.value == "success" and any(
-                block.kind == "text" and "role fixture confirmed stored device" in block.text
-                for block in seed.document.ordered_blocks
-            )
+            if hasattr(seed, "command_reply"):
+                assert private_text(seed) == "role fixture confirmed stored device"
+            else:
+                assert seed.status.value == "success" and any(
+                    block.kind == "text" and "role fixture confirmed stored device" in block.text
+                    for block in seed.document.ordered_blocks
+                )
         result = await command(f"rolefixture {self.account} {zone} {self.name}")
         if self.name == DEFAULT_GAME:
             code = result.error.code.value if result.error else None
             if (result.status.value, code) != ("error", "unsupported"):
                 # Frozen negative controls can return a business code. Expose only
                 # whether it was the known -51, never the payload or error text.
-                blocks = getattr(result.document, "ordered_blocks", ())
-                minus_51 = any(b.kind == "text" and "role-result=-51" in b.text for b in blocks)
+                if getattr(result, "command_reply", None) is not None:
+                    minus_51 = any(
+                        part.kind == "text" and "role-result=-51" in part.data
+                        for frame in result.command_reply.frames for part in frame
+                    )
+                else:
+                    blocks = getattr(result.document, "ordered_blocks", ())
+                    minus_51 = any(b.kind == "text" and "role-result=-51" in b.text for b in blocks)
                 raise AssertionError((self.name, result.status.value, code, minus_51, self.arrivals))
             assert self.arrivals == ["login"] and not self.resource_headers
             assert len(peer.receipts) == before
@@ -100,9 +109,13 @@ class Scenario:
                         after_login_tls_arrivals=[], native_headers=self.native_headers,
                         stored_device_verified=True, native_equivalent=False, worker=binding[2], package=digest)
         assert result.status.value == "success", (self.name, result.status.value)
-        blocks = result.document.ordered_blocks
-        texts = [block.text for block in blocks if block.kind == "text"]
-        raw, = [value for value in texts if "role-result=" in value]
+        if hasattr(result, "command_reply"):
+            raw = private_text(result)
+            assert raw.startswith("role-result=")
+        else:
+            blocks = result.document.ordered_blocks
+            texts = [block.text for block in blocks if block.kind == "text"]
+            raw, = [value for value in texts if "role-result=" in value]
         value = json.loads(raw.split("role-result=", 1)[1])
         assert value == self.expected
         path = "/game_record/card/wapi/getGameRecordCard"

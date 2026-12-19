@@ -231,6 +231,10 @@ async def run(mode, worker):
             return await read()
 
         class Outbox(list):
+            def extend(self, frame):
+                for part in frame:
+                    self.append(part)
+
             def append(self, part):
                 super().append(part)
                 exchange.order.append(part["text"])

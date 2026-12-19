@@ -226,6 +226,8 @@ class MetaRegistry(importlib.abc.MetaPathFinder):
 
     def register_meta_plugin(self, provides, module, plugin_name):
         self.check_owner(plugin_name)
+        if not isinstance(module, ModuleType) or not module.__name__.startswith(f"plugins.{self.owner}."):
+            raise Unsupported("infrastructure module belongs to another profile")
         roots = [plugin_name]
         if provides != plugin_name and provides.isidentifier() and (provides not in sys.modules or provides in self.aliases):
             roots.append(provides)
@@ -290,6 +292,8 @@ class MetaRegistry(importlib.abc.MetaPathFinder):
     def import_api(self, package):
         # Looking up an optional provider must not execute an unregistered
         # package's initializer or trigger a disk import.
+        if self.retired:
+            return None
         module = sys.modules.get(package + ".api")
         if isinstance(module, ModuleType):
             return module

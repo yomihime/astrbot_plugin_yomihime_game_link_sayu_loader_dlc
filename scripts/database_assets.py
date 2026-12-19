@@ -2,7 +2,9 @@
 
 import ast
 
-NOTICE = '# Genshin-bots/gsuid_core 66095097, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n'
+from current_reference import COMMIT
+
+NOTICE = f'# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n'
 
 
 def _module(nodes, name):

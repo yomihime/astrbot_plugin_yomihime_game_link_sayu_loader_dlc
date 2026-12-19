@@ -21,6 +21,32 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def private_text(result):
+    """Read a single private text part from the actual command result."""
+    assert result.status.value == "success" and result.privacy.value == "private"
+    if hasattr(result, "command_reply"):
+        assert result.document is None
+        ((part,),) = result.command_reply.frames
+        assert part.kind == "text" and isinstance(part.data, str)
+        return part.data
+    assert result.document.privacy.value == "private"
+    (part,) = result.document.ordered_blocks
+    return part.text
+
+
+def check_command_frames(outcome, deliveries, actor):
+    """Require the adapter event to contain the original frames in order."""
+    result = outcome.result
+    assert result.privacy.value == "private" and result.document is None
+    assert outcome.output.status.value == "sent" and outcome.output.receipt is not None
+    frames = result.command_reply.frames
+    assert frames and len(deliveries) == len(frames)
+    for frame, (target, message) in zip(frames, deliveries, strict=True):
+        assert target == f"test-platform-1:FriendMessage:{actor}"
+        assert all(p.kind in ("image", "text") for p in frame)
+        assert list(message.chain) == [p.data for p in frame]
+
+
 def account_tables(profile):
     """Compare every stored field locally, returning only row counts in reports."""
     snapshot = {}
@@ -133,6 +159,12 @@ def offline_worker(archive, source, data):
 def add_core_archive_options(parser):
     parser.add_argument("--core-archive", type=Path, help="Run Core and its SDK from this frozen ZIP")
     parser.add_argument("--core-archive-sha256", help="Expected SHA-256 of the complete Core ZIP")
+
+
+def add_paired_options(parser, *, require_commit=False):
+    add_core_archive_options(parser)
+    parser.add_argument("--core-commit", required=require_commit)
+    parser.add_argument("--current", action="store_true", help="Require the current pinned native receipt")
 
 
 def core_test_root(args, root):
@@ -305,11 +337,15 @@ async def check(args, root, scenario=None):
             **policy_options,
         )
     cookie = f"account_id={ACCOUNT};cookie_token={COOKIE}"
-    native = json.loads(args.native.read_bytes())
-    from current_reference import COMMIT, MANIFEST_BLOBS
+    raw = args.native.read_bytes()
+    native = json.loads(raw)
+    from current_reference import COMMIT, MANIFEST_BLOBS, verified_cases
     from native_contract import REFERENCE_COMMIT
 
-    reference = getattr(scenario, "native_reference", REFERENCE_COMMIT)
+    requested = COMMIT if getattr(args, "current", False) else REFERENCE_COMMIT
+    reference = getattr(scenario, "native_reference", requested)
+    if requested == COMMIT or reference == COMMIT:
+        verified_cases(raw, args.profile)
     counts = {REFERENCE_COMMIT: 1592, COMMIT: MANIFEST_BLOBS}
     assert native["reference"] == reference
     assert native["snapshot"] == binding[4]
@@ -420,14 +456,16 @@ async def check(args, root, scenario=None):
         key = secrets.token_bytes(32)
         context = cards = None
         port = getattr(scenario, "message_port", _MessagePort())
-        if getattr(scenario, "command_images", False):
+        typed = hasattr(sdk, "CommandReply")
+        if typed or getattr(scenario, "command_images", False):
             from tests.host.test_astrbot_runtime import _Context, _MessageChain
             from ygl_test_subject.adapters.astrbot.message_port import AstrBotMessagePort
             from ygl_test_subject.presentation.command_card import CommandCardRenderer
             from ygl_test_subject.yomihime_game_link_sdk.contexts import InvocationOrigin
 
             context = _Context()
-            scenario.deliveries = context.calls
+            if scenario is not None:
+                scenario.deliveries = context.calls
             cards = CommandCardRenderer()
             port = AstrBotMessagePort(
                 context, image_factory=bytes, plain_factory=str, chain_factory=_MessageChain,
@@ -493,9 +531,12 @@ async def check(args, root, scenario=None):
             event.sender = event.conversation = who
             if bot_self_id is not None:
                 event.get_self_id = lambda: bot_self_id
+            before = len(context.calls) if typed else 0
             outcome = await core.invoke_command(
                 owner, capability, {"text": text}, ingress=ingress.make(event)
             )
+            if typed and getattr(outcome.result, "command_reply", None) is not None:
+                check_command_frames(outcome, context.calls[before:], who)
             if hasattr(scenario, "observe_route"):
                 scenario.observe_route(outcome)
             return outcome.result

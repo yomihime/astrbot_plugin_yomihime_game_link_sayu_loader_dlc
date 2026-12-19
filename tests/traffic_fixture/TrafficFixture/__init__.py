@@ -7,10 +7,54 @@ from sqlalchemy.exc import IntegrityError
 
 from gsuid_core import global_val as counts
 from gsuid_core.global_val import bot_loaded, bot_traffic, bot_val
+from gsuid_core.server import on_core_start_before
+from gsuid_core.utils.database import startup
+from gsuid_core.utils.database.auth_models import WebUser
 from gsuid_core.utils.database.global_val_models import CoreDataAnalysis, CoreDataSummary, CoreTraffic, DataType
+
+observed = {}
+ADDRESS = "operator@example.invalid"
+RANDOM_NAME = "7effb158-b831-44de-826a-37375a8212ab"
+
+
+@on_core_start_before(priority=-70)
+async def seed():
+    startup.import_database_models()
+    await CoreDataAnalysis.upsert_command_counts([
+        CoreDataAnalysis(
+            data_type=DataType.USER, target_id="probe", date=date.today(),
+            bot_id="fixture", bot_self_id="one", command_name=RANDOM_NAME, command_count=3,
+        ),
+    ])
+    observed["before"] = len(await CoreDataAnalysis.select_rows(command_name=RANDOM_NAME))
+    assert observed["before"] == 1
+
+
+@on_core_start_before(priority=-55)
+async def inspect_tables():
+    assert not await CoreDataAnalysis.select_rows(command_name=RANDOM_NAME)
+    assert await startup.purge_uuid4_command_stats() is None
+    entry = await WebUser.get_user_by_email(ADDRESS)
+    observed["reopened"] = entry is not None
+    if entry is None:
+        entry = await WebUser.create_user(ADDRESS, "before", "fixture")
+        assert entry.role == "user" and entry.avatar is None
+    else:
+        assert entry.name == "after" and entry.password_hash == "changed"
+    observed["changes"] = [
+        await WebUser.update_name(ADDRESS, "middle"),
+        await WebUser.update_user_info(ADDRESS, name="after"),
+        await WebUser.update_password(ADDRESS, "changed"),
+        await WebUser.update_avatar(ADDRESS, "https://example.invalid/sample.png"),
+        await WebUser.update_name("absent@example.invalid", "missing"),
+    ]
+    entry = await WebUser.get_user_by_email(ADDRESS)
+    assert entry.password_hash == "changed" and entry.name == "after" and entry.avatar.endswith("sample.png")
+    observed["role"] = entry.role
 
 
 async def exercise(reopen):
+    assert observed["reopened"] is reopen and observed["role"] == "user"
     today = date.today()
     yesterday = today - timedelta(days=1)
     key = ("fixture", "one")
@@ -44,6 +88,7 @@ async def exercise(reopen):
     totals = await CoreDataAnalysis.get_daily_command_totals(today, today)
     assert totals == {today.isoformat(): 2 * expected}
     result = dict(
+        startup=observed,
         live=deepcopy(await counts.get_global_val(*key, day=0)),
         rolled=await counts.get_sp_val(*key, yesterday),
         traffic=bot_traffic.copy(), loaded=sorted(bot_loaded), duplicate=duplicate,

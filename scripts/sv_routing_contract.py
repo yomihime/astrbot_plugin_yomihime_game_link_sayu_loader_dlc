@@ -240,6 +240,53 @@ async def phase(work, worker, reload):
                 },
             )
             await competition()
+            from gsuid_core.sv import SL
+            from gsuid_core.trigger_index import reset_trigger_index
+
+            with grant():
+                f.plugin.set(prefix=["prior"])
+                f.redeclare()
+                assert f.plugin.priority == 2 and f.plugin.prefix == ["temporary"]
+                assert plugin_config_store.get(NAME)["prefix"] == ["prior"]
+            await check("redeclared", {"temporaryduring": [], "bare": []})
+            with grant():
+                assert f.restore_owner().plugins is f.plugin
+                assert f.plugin.priority == 0 and f.plugin.prefix == ["prior"]
+            await check(
+                "restored_owner", {"temporaryduring": ["during"], "priorduring": []}
+            )
+            with grant():
+                replacement = f.replace_plugin()
+            await check(
+                "service_owners",
+                {
+                    "prioroldowner": ["original"],
+                    "nextoldowner": [],
+                    "priornewowner": [],
+                    "nextnewowner": ["replacement"],
+                },
+            )
+            with grant():
+                replacement.set(enabled=False)
+            # GsCore checks the original decorator's owner only. The host also
+            # enforces revocation on the active package. Keep this difference
+            # visible and verify both owners again after the revocation ends.
+            disabled = {text: await send(text) for text in ("prioroldowner", "nextnewowner")}
+            assert disabled == {
+                "prioroldowner": [] if worker else ["original"], "nextnewowner": []
+            }, disabled
+            special["replacement_disabled"] = disabled
+            with grant():
+                replacement.set(enabled=True)
+            await check("replacement_restored", {
+                "prioroldowner": ["original"], "nextnewowner": ["replacement"],
+            })
+            with grant():
+                del SL.lst["a"]
+            await check("removed_before_rebuild", {"prioroldowner": [], "bare": []})
+            with grant():
+                reset_trigger_index()
+            await check("service_removed", {"prioroldowner": [], "bare": []})
             return {"shared": shared, "backend_specific": special}
 
         await check(

@@ -1,4 +1,4 @@
-"""Compare plugin resource paths, disabled AI declarations and public string helpers."""
+"""Compare plugin AI declarations, local trigger replay and helpers without a model."""
 
 import argparse
 import asyncio
@@ -8,12 +8,17 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+from ai_local_checks import (  # noqa: E402
+    control_directives, display_times, embedding_scores, local_content, local_profiles, local_scope, mcp_declarations,
+    multimodal_formats, protocol_content,
+)
 from build_local import worker_archive  # noqa: E402
 from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
 from native_contract import offline  # noqa: E402
@@ -37,11 +42,16 @@ def model_settings():
         assert providers.is_provider_type(provider)
         config = providers.get_provider_config(provider, name)
         assert config.set_config("model_name", "local-example")
-        assert config.set_config("max_concurrency", 3)
+        limits = config.get_config("max_concurrency")
+        assert limits.max_value == 32 and 32 in limits.options
+        assert config.set_config("max_concurrency", 32)
+        assert models.get_max_concurrency_for_config(key) == 32
+        forwarding = config.get_config("forward_end_user_id")
+        assert forwarding.data == "off" and config.get_config("end_user_id_salt").secret
         assert models.provider_config_exists(key)
         assert models.get_model_config_by_full_name(key) is config
         configs[provider] = [providers.list_available_provider_configs(provider),
-                             models.get_max_concurrency_for_config(key)]
+                             models.get_max_concurrency_for_config(key), limits.options, forwarding.options]
     assert not models.provider_config_exists("openai++../fixture")
     try:
         models.parse_provider_config_name("unknown++demo")
@@ -75,6 +85,13 @@ def model_settings():
     changed = models.get_task_model_graph()
     assert not changed.nodes[0].secondary
     assert models.save_task_model_graph(None) and models.get_task_model_graph() is None
+    normalized = [models.normalize_gemini_base_url(url) for url in (
+        models.GEMINI_OFFICIAL_BASE_URL + "/v1beta/models/",
+        "  https://example.invalid/Path/V1alpha/Models/ ",
+        "https://example.invalid/proxy/v1/", "https://example.invalid/v1beta/keep/",
+    )]
+    assert normalized == ["", "https://example.invalid/Path", "https://example.invalid/proxy",
+                          "https://example.invalid/v1beta/keep"]
     return dict(
         name=models.normalize_provider_config_name("fixture"), rejected=rejected,
         kinds=[k.id for k in tasks.list_ai_task_kinds()], providers=configs,
@@ -82,8 +99,128 @@ def model_settings():
         graph=asdict(saved), changed=asdict(changed),
         levels=[models.to_thinking_level(s) for s in ("enable", "disable", "auto", "adaptive", "low", "max")],
         methods=[models.to_request_method(s) for s in ("chat_completions", "responses", "invalid")],
-        base=models.normalize_gemini_base_url(models.GEMINI_OFFICIAL_BASE_URL + "/"),
+        base=normalized,
     )
+
+
+async def local_declarations():
+    sys.path.insert(0, str(ROOT / "tests/ai_fixture/plugins"))
+    import fixture
+    from gsuid_core.ai_core import agent_node as nodes, trigger_bridge as bridge
+    from gsuid_core.ai_core.agent_node import registry
+    from gsuid_core.ai_core.memory import ScopeType, make_scope_key, memory_config
+    from gsuid_core.ai_core.memory.scope import self_scope_key, scope_key_for_conversation
+    from gsuid_core.ai_core.mcp import parse_mcp_tool_id, format_mcp_tool_id
+    from gsuid_core.models import Event, Message
+
+    sent = []
+
+    class LocalBot:
+        bot_self_id = "local"
+
+        async def send(self, reply, **kwargs):
+            sent.append(str(reply))
+
+        reply = send_option = receive_resp = send
+
+    bot = LocalBot()
+    assert bridge.ai_return("ordinary") is None
+    await fixture.sample(bot, Event(text="ordinary"))
+    assert len(sent) == 4 and sent[1:] == ["reply", "choices", "prompt"]
+    assert "first ordinary" not in str(sent)
+    ordinary = sent.copy()
+    assert bridge._AI_CALL_CONTEXT.get() is None
+    assert not bridge._MCP_TRIGGER_REGISTRY
+
+    async def replay(word):
+        return await bridge.run_trigger_via_mockbot(bot, Event(text=word), fixture.sample)
+
+    pair = await asyncio.gather(replay("one"), replay("two"))
+    for word, output in zip(("one", "two"), pair):
+        assert output.splitlines() == [
+            "first " + word, "second " + word, f"local {word} [at消息]", "reply", "choices", "prompt",
+        ]
+
+    async def failing(proxy, ev):
+        bridge.ai_return("discard me")
+        raise ValueError("test")
+
+    async def nested(proxy, ev):
+        assert isinstance(proxy, bridge.MockBot)
+        bridge.ai_return("outer")
+        try:
+            await bridge.run_trigger_via_mockbot(proxy, ev, failing)
+        except ValueError as exc:
+            assert str(exc) == "test"
+        else:
+            raise AssertionError("replay swallowed an exception")
+        await proxy.reply("done")
+
+    assert await bridge.run_trigger_via_mockbot(bot, Event(), nested) == "outer\ndone"
+    assert bridge._AI_CALL_CONTEXT.get() is None
+
+    async def media(proxy, ev):
+        await proxy.send([b"local", Message("record", b"sound"), Message("video", b"video"),
+                          Message("file", "fixture.txt|YQ==")])
+
+    hints = await bridge.run_trigger_via_mockbot(bot, Event(), media)
+    ids = re.findall(r"(?:img|aud|vid|fil)_[0-9a-f]{16}", hints)
+    assert len(set(ids)) == 4
+    extra = {"source": "mcp_server"}
+    summary = await bridge.run_trigger_via_mockbot(bot, Event(), media, extra)
+    assert len(extra["mcp_image_ids"]) == 1 and extra["mcp_image_ids"][0].startswith("img_")
+    assert "img_" not in summary and "YQ==" not in summary
+    assert sent == ordinary
+
+    node = nodes.get_node("reports")
+    assert node is fixture.node and node.plugin == "fixture"
+    assert nodes.get_node("absent") is None
+    nodes.register_agent_node(nodes.AgentNode("charts", "图表生成", "First", plugin="fixture"))
+    replacement = nodes.AgentNode("charts", "图表生成", "Final", plugin="fixture", match_keywords=["daily report"],
+                                  prompt_builder=lambda: "custom", boundary_override="local")
+    nodes.register_agent_node(replacement)
+    assert nodes.list_nodes(include_persona=True) == [node, replacement]
+    matches = [nodes.resolve_node(hint, default="charts") for hint in (
+        "REPORTS", "daily report", "code", "unicode", "https://example.invalid/report", "", "missing"
+    )]
+    assert matches == ["reports", "charts", "reports", "", "", "charts", ""]
+    packs = nodes.list_static_packs()
+    packs["reports"].clear()
+    assert nodes.resolve_pack_tool_names(["reports", nodes.DYNAMIC_PACK, "unknown", "reports"]) == ["chart", "summary"]
+    assert nodes.has_dynamic_pack([nodes.DYNAMIC_PACK])
+    policies = []
+    for raw in ([], ["*", "!fixture"], ["fixture"], ["all"]):
+        scope = nodes.ToolScope.from_spec(raw)
+        policies.append([scope.plugin_enabled("fixture"), scope.plugin_enabled("core"), scope.is_open])
+        assert nodes.parse_enabled_tools_spec(raw) == nodes.parse_capability_agent_spec(raw)
+    task_prompt = nodes.compose_task_prompt(replacement)
+    assert task_prompt.startswith("custom\n\nlocal")
+    scope_keys = [make_scope_key(kind, "  local ", " second ") for kind in ScopeType]
+    scope_keys.extend([self_scope_key(" ", " "), scope_key_for_conversation(None, "user"),
+                       scope_key_for_conversation("room", "user")])
+    tool_id = format_mcp_tool_id("local", "one - two")
+    assert parse_mcp_tool_id(tool_id) == ("local", "one - two")
+    try:
+        parse_mcp_tool_id("invalid")
+    except ValueError as exc:
+        invalid_id = str(exc)
+    else:
+        raise AssertionError("malformed tool id accepted")
+    observation = dict(
+        scope_keys=scope_keys, window=memory_config.window_max_messages,
+        tool_id=tool_id, invalid_id=invalid_id,
+        ordinary=ordinary, pair=pair, media=re.sub(r"_[0-9a-f]{16}", "_ID", hints), mcp=summary,
+        node=asdict(node), matches=matches, policies=policies, packs=nodes.list_static_packs(),
+        owners=registry.owning_nodes_of_tools(["summary", "unknown"]),
+        task=task_prompt, default=nodes.compose_plain_session_prompt(node),
+        roster=nodes.format_capability_roster(), catalog=nodes.tool_catalog(),
+        defaults=nodes.get_tool_scope(None).is_open,
+    )
+    assert nodes.unregister_agent_node("reports")
+    assert not nodes.unregister_agent_node("reports")
+    assert nodes.unregister_nodes_of_plugin("fixture") == 1
+    assert not nodes.list_nodes()
+    return observation
 
 
 async def observe(kind, archive):
@@ -113,6 +250,7 @@ async def observe(kind, archive):
     assert flag.data is False
     with management_scope(writable=True) if kind == "loader" else nullcontext():
         settings = model_settings()
+        times = display_times()
     calls = []
 
     async def original(ctx: ToolContext, key: str):
@@ -160,7 +298,16 @@ async def observe(kind, archive):
         helpers.append(type(exc).__name__)
     helpers.append(md5("空目录"))
     observation = {
+        "local": await local_declarations(),
+        "profiles": local_profiles(),
+        "content": local_content(),
+        "control": control_directives(),
+        "multimodal": multimodal_formats(),
+        "protocol": protocol_content(),
+        "scope": local_scope(),
         "model_settings": settings,
+        "display": times,
+        "embedding": embedding_scores(),
         "resource_directories": paths,
         "relative_paths": [
             resource.relative_session_log_path(resource.AI_SESSION_LOGS_PATH / "fixture" / "session.json"),
@@ -182,11 +329,27 @@ async def observe(kind, archive):
         "sync": await sync_knowledge(),
         "query": await query_knowledge("example", limit=2, plugin_filter=["fixture"]),
     }
+    with management_scope(writable=True) if kind == "loader" else nullcontext():
+        observation["mcp"] = mcp_declarations()
     if kind == "loader":
         from importlib import import_module
 
+        from gsuid_core.ai_core import agent_node as nodes, trigger_bridge as bridge
+        from gsuid_core.ai_core import capability_agents as agents, mcp, multimodal, time_display
+        from gsuid_core.ai_core.rag.embedding.local import LocalEmbeddingProvider, resolve_fastembed_model_spec
+        from gsuid_core.ai_core.mcp.mcp_tools_config import mcp_tools_config
         from gsuid_core.ai_core.configs import models, task_kinds
         from port_errors import Unsupported
+
+        for attempt in (
+            lambda: LocalEmbeddingProvider("minishlab/blink-multilingual-64M-int8", "."),
+            lambda: resolve_fastembed_model_spec("unlisted-model"),
+        ):
+            try:
+                attempt()
+            except Unsupported:
+                continue
+            raise AssertionError("host embedding access was not denied")
 
         try:
             models.save_task_model_overrides({})
@@ -194,8 +357,76 @@ async def observe(kind, archive):
             pass
         else:
             raise AssertionError("configuration write outside management scope")
-        await runtime.stop()
-        for action in (task_kinds.list_ai_task_kinds, models.get_task_model_graph):
+        for register_node in (nodes.register_agent_node, agents.register_capability_agent):
+            for invalid in ({"source": "builtin"}, {"plugin": "foreign"}, {"source": "mcp"}):
+                try:
+                    register_node(nodes.AgentNode("other", "Foreign", "", **invalid))
+                except Unsupported:
+                    continue
+                raise AssertionError("cross-plugin AI node registered")
+        assert not nodes.list_nodes()
+        try:
+            mcp_tools_config.set_config("websearch_mcp_tool_id", "other - tool")
+        except Unsupported:
+            pass
+        else:
+            raise AssertionError("tool configuration writable outside management scope")
+        assert mcp.get_mcp_tool_id_optional("websearch_mcp_tool_id") == "local - find_book"
+        for key in ("MCPClient", "MCPConfigManager", "call_mcp_tool_checked", "get_mcp_server"):
+            assert not hasattr(mcp, key)
+        for key in ("upload_media_for_task", "extract_frames_ffmpeg", "transcribe_audio",
+                    "video_bytes_to_openai_content", "image_bytes_to_provider_part"):
+            assert key not in multimodal.__all__ and not hasattr(multimodal, key)
+        assert set(multimodal.gemini_files.__all__) == {"GEMINI_FILE_URI_PREFIX", "is_gemini_file_uri"}
+        assert set(multimodal.openai_files.__all__) == {
+            "OpenAIChatVideoUrlPart", "OpenAIVideoInputFormat", "VideoDeliveryMode",
+            "parse_video_part_extra", "openai_chat_video_url_part", "video_delivery_mode", "video_filename",
+        }
+        try:
+            multimodal.decode_local_or_inline_image_bytes(Path.cwd().parent / "outside.png")
+        except Unsupported:
+            pass
+        else:
+            raise AssertionError("multimodal image access escaped the plugin boundary")
+        for resolve in (nodes.get_tool_scope, nodes.persona_capability_spec):
+            try:
+                resolve("host")
+            except Unsupported:
+                continue
+            raise AssertionError("named persona acquired a fallback scope")
+        nodes.register_agent_node(nodes.AgentNode("retire", "Fixture", "private"))
+        scope = nodes.ToolScope.from_spec(["fixture"])
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def suspended(proxy, ev):
+            bridge.ai_return("before stop")
+            entered.set()
+            await resume.wait()
+
+        pending = asyncio.create_task(bridge.run_trigger_via_mockbot(None, None, suspended))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            await runtime.stop()
+        finally:
+            resume.set()
+        try:
+            await pending
+        except Unsupported:
+            pass
+        else:
+            raise AssertionError("retired AI replay returned a result")
+        assert not nodes.registry._NODES
+        for action in (
+            task_kinds.list_ai_task_kinds, models.get_task_model_graph, nodes.list_nodes,
+            agents.export_all_profiles_as_dto, time_display.display_tz,
+            lambda: agents.register_capability_agent(nodes.AgentNode("old", "Old", "")),
+            lambda: mcp.build_mcp_arguments("websearch_mcp_tool_id", {}),
+            lambda: mcp_tools_config.get_config("websearch_mcp_tool_id"),
+            lambda: multimodal.decode_local_or_inline_image_bytes(b"old"),
+            lambda: multimodal.video_delivery_mode(supports_video=True, supports_image=True, provider="openai"),
+            lambda: nodes.register_tool_pack("old", []), lambda: bridge.ai_return("old"),
+            lambda: scope.tool_enabled("old"),
+        ):
             try:
                 action()
             except Unsupported:
@@ -203,6 +434,17 @@ async def observe(kind, archive):
             raise AssertionError("retired AI registry accessible")
         next_data = Path.cwd() / "next-data"
         install("fixture", "", next_data)
+        fresh = import_module("gsuid_core.ai_core.agent_node")
+        assert not fresh.list_nodes() and "reports" not in fresh.list_static_packs()
+        fresh_mcp = import_module("gsuid_core.ai_core.mcp")
+        assert fresh_mcp.get_mcp_tool_id_optional("websearch_mcp_tool_id") == ""
+        assert "MCP_HTTP_TRANSPORTS" not in vars(mcp)
+        try:
+            getattr(mcp, "MCP_HTTP_TRANSPORTS")
+        except Unsupported:
+            pass
+        else:
+            raise AssertionError("retired MCP package resolved a new generation's lazy export")
         next_resources = import_module("gsuid_core.ai_core.resource")
         assert next_resources is not resource
         for name in paths:

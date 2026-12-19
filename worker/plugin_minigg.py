@@ -38,6 +38,9 @@ class MiniggNotFoundError(Exception):
 
 
 CN = APILanguages.CHS
+MINIGG_AUDIO_URL = "https://genshin.minigg.cn/"
+MINIGG_URL = "https://info.minigg.cn"
+MINIGG_MAP_URL = "https://map.minigg.cn/map/get_map"
 MAX_BYTES = 8 * 1024 * 1024
 FUNCTIONS = (
     "get_map_data",
@@ -52,7 +55,10 @@ FUNCTIONS = (
     "get_talent_info",
     "get_others_info",
 )
-REQUEST_EXPORTS = (*FUNCTIONS, "minigg_request", "APILanguages", "MiniggNotFoundError")
+REQUEST_EXPORTS = (
+    *FUNCTIONS, "minigg_request", "APILanguages", "MiniggNotFoundError",
+    "MINIGG_AUDIO_URL", "MINIGG_URL", "MINIGG_MAP_URL",
+)
 _CACHE_LOCKS = WeakValueDictionary()
 
 
@@ -206,7 +212,7 @@ class MiniGG:
             status, body = await get_catalog(selector)
         else:
             response, body = await self._get(
-                "https://info.minigg.cn/" + endpoint.lstrip("/"), params, 1.3
+                MINIGG_URL + "/" + endpoint.lstrip("/"), params, 1.3
             )
             status = response.status_code
         try:
@@ -227,7 +233,7 @@ class MiniGG:
 
     async def get_map_data(self, resource_name, map_id, is_cluster=False):
         response, body = await self._get(
-            "https://map.minigg.cn/map/get_map",
+            MINIGG_MAP_URL,
             {
                 "resource_name": resource_name,
                 "map_id": map_id,
@@ -244,7 +250,7 @@ class MiniGG:
             "Audio API is already deprecated.", DeprecationWarning, stacklevel=2
         )
         response, body = await self._get(
-            "https://genshin.minigg.cn/",
+            MINIGG_AUDIO_URL,
             {"characters": name, "audioid": audio_id, "language": language},
             None,
         )
@@ -347,6 +353,9 @@ def install_minigg(package, data_root):
         request.MiniggNotFoundError
     ) = MiniggNotFoundError
     request.APILanguages = APILanguages
+    request.MINIGG_AUDIO_URL = MINIGG_AUDIO_URL
+    request.MINIGG_URL = MINIGG_URL
+    request.MINIGG_MAP_URL = MINIGG_MAP_URL
     profile = Path(data_root).resolve()
     resources = profile / "resources"
     if resources.resolve() != resources:

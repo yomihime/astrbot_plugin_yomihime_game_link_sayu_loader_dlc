@@ -5,19 +5,25 @@ import base64
 import inspect
 import re
 import sys
+from collections.abc import Mapping
 from enum import StrEnum
 
 from plugin_adapter_log import GsLogger, LocalLogAdapter
 from plugin_interaction import Conversation, ReplyState
+from .replies import append_segment, check_frames, decorate
 from .segments import MessageSegment, _image_bytes
 from plugin_messages import Button, Event, Message
 from plugin_outbound import forward_frames, without_direct_at
 from plugin_user_language import bot_get_lang, bot_t
-from target_transport import UnsupportedMessage, require_private_reply
+from target_transport import UnsupportedMessage, require_reply
 
 _MAX_TEXT = 4096
 _MAX_PARTS = 32
 _adapter_log = LocalLogAdapter()
+
+
+def adapter_log():
+    return _adapter_log
 
 
 def adapter_log_counts():
@@ -84,6 +90,7 @@ class Bot(ReplyState):
         self.session_id = f"{self.bid}%%%{self.temp_gid}%%%{self.uid}"
         self._target_transport = target_transport
         self._reply_route = None
+        self._retired = False
         self._dispatched = False
         self._record_reply = None
         self._interaction = interaction
@@ -105,6 +112,16 @@ class Bot(ReplyState):
     def logger(self):
         return self.bot.logger if self.bot is not None else self._local_logger
 
+    @property
+    def _delegates_delivery(self):
+        # A registered adapter supplies identity and connection state. The
+        # current conversation still owns the only authorized reply channel.
+        return (
+            self.bot is not None
+            and self.bot is not getattr(self._interaction, "connection", None)
+            and self.bot is not getattr(self._reply_route, "connection", None)
+        )
+
     async def ban(self, user_id, group_id, duration, target_type=None, target_id=None):
         if self.ev.task_event is not None:
             return
@@ -124,7 +141,7 @@ class Bot(ReplyState):
         )
 
     async def unsend(self, message_id, target_type=None, target_id=None):
-        if message_id is None or self.ev.task_event is not None:
+        if message_id is None or message_id == [] or self.ev.task_event is not None:
             return
         if self.bot is None:
             raise UnsupportedMessage("recall requires an authorized adapter")
@@ -160,8 +177,10 @@ class Bot(ReplyState):
         send_source_group=None,
         wait_recall=False,
     ):
+        if self._retired:
+            raise UnsupportedMessage("command has ended")
         self.delivery_attempted = True
-        if self.bot is not None:
+        if self._delegates_delivery:
             return await self.bot.target_send(
                 message,
                 target_type,
@@ -175,22 +194,22 @@ class Bot(ReplyState):
                 wait_recall=wait_recall,
             )
         if self._reply_route is not None:
-            require_private_reply(self._reply_route, self.ev, target_type, target_id)
+            require_reply(self._reply_route, self.ev, target_type, target_id)
             if (
-                send_source_group
-                or wait_recall
-                or (sender_id and sender_id != target_id)
+                (send_source_group and send_source_group != self.ev.group_id)
+                or (sender_id and sender_id != self.ev.user_id)
             ):
                 raise UnsupportedMessage("target metadata or recall unsupported")
-            return await self.send(message, at_sender=at_sender)
+            return await self._send(
+                message, bool(at_sender and sender_id), None, wait_recall, targeted=True
+            )
         if at_sender or sender_id or send_source_group or wait_recall:
             raise UnsupportedMessage("target metadata or recall unsupported")
         if isinstance(self._interaction, Conversation):
             target = self._interaction.target
             if (target_type, target_id) != (target.kind, target.recipient):
                 raise UnsupportedMessage("recipient is outside the active conversation")
-            await self._send_interactive(message, message, None, targeted=True)
-            return
+            return await self._send(message, False, None, False, targeted=True)
         if self._target_transport is None:
             raise UnsupportedMessage("host target delivery unavailable")
         await self._target_transport.send(target_type, target_id, message)
@@ -317,18 +336,21 @@ class Bot(ReplyState):
             kind = "image"
 
         if kind == "text" and isinstance(value, str):
-            if not value.strip():
+            # Ordered replies can carry spacing between segments. Legacy
+            # document blocks each require their own visible text.
+            ordered = self._reply_route is not None and self._reply_route.ordered
+            if not value or (not ordered and not value.strip()):
                 return
             if re.search(r"ygl[scl]1_[0-9a-f]{64}", value):
                 raise UnsupportedMessage(
                     "host credential references cannot be exported"
                 )
             self.text_size += len(value)
-            if self.text_size > _MAX_TEXT:
+            if self.text_size > (16384 if ordered else _MAX_TEXT):
                 raise UnsupportedMessage("text exceeds response limit")
             output.append({"text": value})
         elif kind == "image":
-            raw = _image_bytes(value)
+            raw = _image_bytes(value, animated=bool(self._reply_route and self._reply_route.ordered))
             self.image_size += len(raw)
 
             from sayu_compat import MAX_INPUT_IMAGE_BYTES
@@ -336,6 +358,8 @@ class Bot(ReplyState):
             if self.image_size > MAX_INPUT_IMAGE_BYTES:
                 raise UnsupportedMessage("images exceed response limit")
             output.append({"image": base64.b64encode(raw).decode("ascii")})
+        elif depth == 0 and self._reply_route is not None:
+            append_segment(self._reply_route, self.ev, kind, value, output)
         else:
             raise UnsupportedMessage("unsupported message segment")
 
@@ -349,28 +373,32 @@ class Bot(ReplyState):
             and extra_metadata.get("speech_channel", "command") == "command"
         )
 
-    def _count_send(self, images, frames):
+    def _count_send(self, frames):
         if self._dispatched:
             from gsuid_core.global_val import get_platform_val
 
             counters = get_platform_val(self.ev.real_bot_id, self.ev.bot_self_id)
-            counters["image"] += images
             counters["send"] += frames
 
     async def _send_interactive(self, original, message, metadata, *, targeted=False):
         delivered = await self._interaction.send(self.ev, message)
         if self._record_reply is not None:
             self._record_reply(original, delivered, metadata, targeted=targeted)
-        self._count_send(sum(part.type == "image" for part in delivered), 1)
+        self._count_send(1)
 
     async def send(
         self, message, at_sender=False, extra_metadata=None, wait_recall=False
     ):
+        return await self._send(message, at_sender, extra_metadata, wait_recall, targeted=False)
+
+    async def _send(self, message, at_sender, extra_metadata, wait_recall, *, targeted):
+        if self._retired:
+            raise UnsupportedMessage("command has ended")
         self.delivery_attempted = True
         original = message
         ev = self.ev
-        decorate = self._should_auto_decorate(extra_metadata)
-        if self.bot is not None:
+        automatic = not targeted and self._should_auto_decorate(extra_metadata)
+        if self._delegates_delivery:
             return await self.bot.target_send(
                 message,
                 ev.user_type,
@@ -385,28 +413,29 @@ class Bot(ReplyState):
                 ev.task_event,
                 extra_metadata=extra_metadata,
                 wait_recall=wait_recall,
-                auto_decorate=decorate,
-                quote_msg_id=ev.msg_id if decorate else "",
+                auto_decorate=automatic,
+                quote_msg_id=ev.msg_id if automatic else "",
             )
-        if decorate and ev.user_type == "group":
-            from gsuid_core.utils.plugins_config.gs_config import sp_config
-
-            # YGL's current result schema cannot express mention or reply
-            # segments. Never acknowledge a stripped command response.
-            if (
-                (ev.user_id or "").strip()
-                and sp_config.get_config("ReplyWithMention").data
-                or (ev.msg_id or "").strip()
-                and sp_config.get_config("ReplyWithQuote").data
-            ):
-                raise UnsupportedMessage(
-                    "host cannot deliver configured group reply segments"
-                )
-        if wait_recall or (extra_metadata and self._record_reply is None):
-            raise UnsupportedMessage("host reply metadata or recall unavailable")
-        if at_sender and self.ev.user_id and self.ev.user_type != "direct":
+        route = self._reply_route
+        if route is not None:
+            require_reply(route, ev, ev.user_type, ev.group_id or ev.user_id)
+        if wait_recall and not (route and route.ordered and route.connection):
+            raise UnsupportedMessage("host recall capability is unknown")
+        if extra_metadata and (
+            not isinstance(extra_metadata, Mapping)
+            or not (self._record_reply or self._dispatched and route and route.ordered)
+        ):
+            raise UnsupportedMessage("host reply metadata unavailable")
+        if at_sender and self.ev.user_id and self.ev.user_type != "direct" and not (
+            route and route.ordered
+        ):
             raise UnsupportedMessage("host reply cannot mention the sender")
-        if isinstance(message, list) and all(isinstance(item, str) for item in message):
+        if self._dispatched:
+            adapter = sys.modules["gsuid_core.bot"]
+            message = await adapter.convert_message(message, ev.real_bot_id, ev.bot_self_id)
+            if ev.real_bot_id in adapter.enable_markdown_platform:
+                message = await adapter.to_markdown(message, None, ev.real_bot_id)
+        elif isinstance(message, list) and all(isinstance(item, str) for item in message):
             message = MessageSegment.node(message)
         if self.ev.user_type == "direct":
             parts = message if isinstance(message, (list, tuple)) else [message]
@@ -418,7 +447,7 @@ class Bot(ReplyState):
                 else:
                     message.append(part)
         if isinstance(self._interaction, Conversation):
-            await self._send_interactive(original, message, extra_metadata)
+            await self._send_interactive(original, message, extra_metadata, targeted=targeted)
             return
         outgoing = []
         previous = self.part_count, self.text_size, self.image_size
@@ -430,20 +459,39 @@ class Bot(ReplyState):
                 else "允许"
             )
             frames = forward_frames(outgoing, mode)
+            decorate(frames, route, ev, explicit=at_sender, automatic=automatic)
+            if route is not None and route.ordered:
+                # A forward may become separate frames or one joined frame.
+                # Only the final frame boundaries determine whether it is empty.
+                for frame in frames:
+                    if not any(
+                        part.get("text", "").strip() or part.keys() & {"image", "audio", "video", "file", "node"}
+                        for part in frame
+                    ):
+                        raise UnsupportedMessage("empty command frame")
+                    if any(
+                        "text" in child and not child["text"].strip()
+                        for part in frame for child in part.get("node", ())
+                    ):
+                        raise UnsupportedMessage("empty forward entry")
+                check_frames([*route.frames, *frames])
             if outgoing and self._record_reply is not None:
-                self._record_reply(original, outgoing, extra_metadata)
-            images = sum("image" in part for part in outgoing)
-            images += sum(
-                "image" in child for part in outgoing for child in part.get("node", ())
-            )
-            self._count_send(images, len(frames))
+                self._record_reply(original, outgoing, extra_metadata, targeted=targeted)
+            # The conversion step owns image counts, even when a later
+            # forward policy splits, collapses or suppresses the message.
+            self._count_send(len(frames))
             if outgoing and not frames:
                 self.delivery_attempted = False
         except Exception:
             self.part_count, self.text_size, self.image_size = previous
             raise
+        if route is not None and route.ordered:
+            route.frames.extend(frames)
         for frame in frames:
             self.messages.extend(frame)
+        # The SDK exposes no platform recall IDs. The native adapter returns
+        # an empty list on an opt-in send once lack of receipts is known.
+        return [] if wait_recall else None
 
     async def send_option(
         self,
@@ -462,6 +510,11 @@ class Bot(ReplyState):
             return
         if reply is None:
             reply = "请在60秒内做出选择..."
+        if self._dispatched:
+            adapter = sys.modules["gsuid_core.bot"]
+            if self.ev.real_bot_id in adapter.enable_buttons_platform:
+                raise UnsupportedMessage("interactive buttons require an adapter button port")
+            reply = await adapter.convert_message(reply, self.bot_id, self.bot_self_id)
         # The native text-only adapter prints action data only on explicit fallback.
         if not unsuported_platform:
             await self.send(reply, at_sender)
@@ -477,6 +530,7 @@ class Bot(ReplyState):
         if isinstance(reply, list) and all(isinstance(item, str) for item in reply):
             reply = MessageSegment.node(reply)
         await self.send(
-            [reply, MessageSegment.text(f"\n{command_tips}\n" + sep.join(choices))],
+            [*(reply if isinstance(reply, list) else [reply]),
+             MessageSegment.text(f"\n{command_tips}\n" + sep.join(choices))],
             at_sender,
         )

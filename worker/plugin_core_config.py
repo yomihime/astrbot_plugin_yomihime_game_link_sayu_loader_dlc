@@ -6,8 +6,9 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence, Tuple, Union
 
+from plugin_data_store import storage_lifetime
 from port_errors import Unsupported
 from service_settings import _grant
 
@@ -188,7 +189,19 @@ class ProfileConfig:
 
 
 def install_core_config(module, data_root, plugin_store=None):
+    check_generation = storage_lifetime()
     module.CONFIG_PATH = Path(data_root).resolve() / "resources" / "config.json"
+    # Type declarations describe the native keys. Reading or writing a protected
+    # setting still goes through ProfileConfig's permission checks.
+    module.Choice = Union[str, Tuple[str, str]]
+    module.STR_CONFIG = Literal["HOST", "PORT", "WS_TOKEN", "REGISTER_CODE", "LANGUAGE"]
+    module.INT_CONFIG = Literal["misfire_grace_time", "web_max_sessions"]
+    module.LIST_CONFIG = Literal[
+        "superusers", "masters", "command_start", "TRUSTED_IPS",
+        "framework_aliases", "web_cors_origins",
+    ]
+    module.DICT_CONFIG = Literal["sv", "log"]
+    module.BOOL_CONFIG = Literal["enable_empty_start", "ENABLE_HTTP"]
     module.CONFIG_DEFAULT = deepcopy(DEFAULTS)
     module.SelectOption = SelectOption
     module.CORE_CONFIG = deepcopy(DEFAULTS)
@@ -206,6 +219,10 @@ def install_core_config(module, data_root, plugin_store=None):
     class CoreConfig(ProfileConfig):
         def __init__(self):
             super().__init__(data_root, plugin_store)
+
+        def _check_active(self):
+            check_generation()
+            super()._check_active()
 
     CoreConfig.__module__, CoreConfig.__qualname__ = module.__name__, "CoreConfig"
     module.CoreConfig = CoreConfig

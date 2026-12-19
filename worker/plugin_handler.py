@@ -144,6 +144,8 @@ def install_inbound(handler, registry):
         check()
         if not handler.IS_HANDDLE:
             return
+        if not http and ws.resolve_recall(frame):
+            return
         event = msg_process(frame, EventResources())
         event.WS_BOT_ID = ws.bot_id
         meta = event.meta_event_type is not None
@@ -160,6 +162,7 @@ def install_inbound(handler, registry):
                         actor_id=event.user_id, message_id=event.msg_id,
                         conversation_kind=event.user_type, group_id=event.group_id)
         dialogue = _Dialogue(target, event, check, http and not meta, conversations, key)
+        dialogue.connection = ws
         if not dialogue.http:
             dialogue.admitted = admitted
         previous = None if meta else conversations.get(key)

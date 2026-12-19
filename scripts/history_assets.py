@@ -6,7 +6,7 @@ from textwrap import indent
 from current_reference import COMMIT, REFERENCE
 from sign_assets import verified_source
 
-LICENSE = "# Genshin-bots/gsuid_core c6d31c1b, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
+LICENSE = "# Genshin-bots/gsuid_core dc76579f, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
 DIGESTS = {
     "global_val": "7b23605d7d320a671b16c303d88579c61239265c83b2b160ec76a392c2d8030f",
     "bot": "0c30e423bf45136105102820f0d5e44b6e34b5f1285f6c501132d429285f3311",
@@ -17,8 +17,8 @@ DIGESTS = {
     "message_history/manager": "94119819f43a626c8e184963b7ed8fa2d334045943d2e0f743360e59c1790df2",
     "message_history/cache": "166387223efa3783a55b79023a594c98cda23832c8b30424782beebbe0e34f79",
     "utils/image/image_tools": "482b90c61ba786af5b31adf4e4de6f361aeebd88ab04db6ab3c90d53af90812b",
-    "ai_core/memory/privacy": "692f6a993a90baf889f0083c63eed774ea2d4ae6953d6d7528914c57202b79d7",
-    "handler": "1202c2738fd4c44f3913c086d731f36260453985fac3d28390e2b3d348d02370",
+    "ai_core/memory/privacy": "4bcd63d4d5951d182d964b0d6a718c0e9715b7b1512d60bc15893f13c82941b4",
+    "handler": "280e32572f98360e3c91e52fc588770b0756c5b26c5ddce9bccbea7b768339e5",
     "utils/database/models": "4cbcd3da0c1f5d97e2647f3a47aa364d83b9e6711ad33c48fe79158e91a5bf11",
     "utils/database/global_val_models": "3ce17580d8e780cbe940c6ff18bc2226142b1686f5ce2a77ec033de2be3b4ed4",
 }

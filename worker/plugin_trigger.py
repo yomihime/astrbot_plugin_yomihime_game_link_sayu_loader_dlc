@@ -199,7 +199,7 @@ class Trigger:
             except re.error:
                 # As in Trigger, a malformed expression fails only when evaluated.
                 self._pattern = None
-        self._flex = any(
+        self._flex_gap = any(
             ch in GAPS for ch in keyword
         ) or self._literal.pattern != re.escape(keyword)
 
@@ -223,12 +223,12 @@ class Trigger:
         return self.head
 
     def gap_positions(self):
-        if self._flex and self.head:
+        if self._flex_gap and self.head:
             return frozenset(range(len(self.head) + 1))
         return frozenset([len(self.prefix)]) if self.prefix else frozenset()
 
-    def _body(self, raw):
-        text = raw.strip(GAPS)
+    def _after_prefix(self, msg):
+        text = msg.strip(GAPS)
         return (
             text[len(self.prefix) :].lstrip(GAPS)
             if text.startswith(self.prefix)
@@ -254,7 +254,14 @@ class Trigger:
             return True
         if mode == "prefix" and raw.startswith(self.head):
             return bool(raw[len(self.head) :].lstrip(GAPS))
-        body = self._body(raw)
+        if (
+            mode == "suffix"
+            and raw.startswith(self.prefix)
+            and raw.endswith(self.keyword)
+            and raw != self.head
+        ):
+            return True
+        body = self._after_prefix(raw)
         if body is None:
             return False
         if mode == "keyword":
@@ -262,18 +269,12 @@ class Trigger:
         if mode == "regex":
             return bool(re.findall(self._pattern or self.keyword, body))
         if mode == "suffix":
-            if (
-                raw.startswith(self.prefix)
-                and raw.endswith(self.keyword)
-                and raw != self.head
-            ):
-                return True
-            if not self.prefix and not self._flex and raw[:1] not in GAPS:
+            if not self.prefix and not self._flex_gap and raw[:1] not in GAPS:
                 return False
             return bool(self._suffix.search(body) and not self._literal.fullmatch(body))
         if mode not in {"fullmatch", "command", "prefix"}:
             return False
-        if not self.prefix and not self._flex and raw and raw[0] not in GAPS:
+        if not self.prefix and not self._flex_gap and raw and raw[0] not in GAPS:
             if mode == "fullmatch":
                 return raw == self.head
             if mode == "command":
@@ -287,7 +288,7 @@ class Trigger:
         return bool(tail) if mode == "prefix" else True
 
     async def get_command(self, msg):
-        body = self._body(msg.raw_text)
+        body = self._after_prefix(msg.raw_text)
         if body is None:
             body = msg.raw_text
         if self.type == "regex":

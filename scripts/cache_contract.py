@@ -15,7 +15,8 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_local  # noqa: E402
-from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 
 async def check_replacement_row(users, scope, uid):
@@ -452,9 +453,11 @@ async def exercise(mode, archive, legacy, selection_phase=None):
 
             for entry in gss.load_plugin(source / "Fixture"):
                 gss.cached_import(*entry)
+        from gsuid_core.utils._mihoyo_compat import ensure_legacy_mihoyo_tables
         from gsuid_core.utils.database import startup
 
         await startup.create_core_tables()
+        await ensure_legacy_mihoyo_tables()
 
         def scope(*args, **kwargs):
             return nullcontext()
@@ -677,7 +680,7 @@ async def exercise(mode, archive, legacy, selection_phase=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--reference", type=Path, default=build_local.LOCAL / "reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--child", choices=("native", "loader"))

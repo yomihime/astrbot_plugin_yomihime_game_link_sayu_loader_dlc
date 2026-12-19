@@ -474,6 +474,54 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.api.get_server_id("500000001"), "cn_qd01")
 
+    async def test_stored_session_requires_one_unchanged_owner_through_delivery(self):
+        from player_http import MissingPlayerAuthority
+
+        row = SimpleNamespace(
+            id=7, uid=self.uid, region="cn_gf01", mys_id="700000007", cookie=None,
+            stoken="local-session", device_id="fixture", fp="fixture", device_info=None,
+        )
+        users = SimpleNamespace(
+            get_gameid_name=Mock(return_value="uid"),
+            select_data_by_uid=AsyncMock(return_value=row),
+            select_rows=AsyncMock(),
+        )
+        models = SimpleNamespace(
+            GsUser=users, GsUID=SimpleNamespace(get_main_uid=AsyncMock(return_value=self.uid)),
+        )
+        request = AsyncMock(return_value=b'{"retcode":0,"data":"local"}')
+
+        async def read():
+            return await self.api.endpoint_request(
+                mys.endpoint_schema.WIDGET_RESIN, self.uid, params={"game_id": 2},
+                ds_mode="web", cookie_type="stoken",
+            )
+
+        with (
+            binding_scope("actor", "adapter", True, account_records=True),
+            patch.object(mys, "_owner_models", return_value=models),
+            patch("player_http.has_player_lease", return_value=True),
+            patch("player_http.read_account", request),
+        ):
+            users.select_rows.return_value = [row, row]
+            with self.assertRaises(MissingPlayerAuthority):
+                await read()
+            request.assert_not_awaited()
+
+            changed = SimpleNamespace(**(vars(row) | {"fp": "rotated"}))
+            users.select_rows.side_effect = [[row], [changed]]
+            with self.assertRaises(MissingPlayerAuthority):
+                await read()
+            request.assert_awaited_once()
+
+            users.select_rows.side_effect = None
+            users.select_rows.return_value = [row]
+            self.assertEqual(await read(), {"retcode": 0, "data": "local"})
+            self.assertEqual(request.await_count, 2)
+            self.assertEqual(
+                request.await_args.args[1], {"role_id": self.uid, "server": row.region, "game_id": 2}
+            )
+
     async def test_domestic_profile_rechecked_after_read(self):
         from port_errors import Unsupported
 

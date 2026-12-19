@@ -4,7 +4,7 @@ import json
 import pkgutil
 import re
 from enum import Enum
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 
 
@@ -119,13 +119,15 @@ class Catalog:
         parts = key.split(".", 2)
         return parts[1] if len(parts) == 3 and parts[0] == "log" and parts[1] else None
 
+    @cached_property
+    def _emoji(self):
+        # Plugins may add module names. Never mutate the shared asset cache.
+        return dict((self.framework or _framework())["emoji"])
+
     def emoji_for_log_key(self, key):
-        self._ready()
         module = self.log_module_of_key(key)
         if module:
-            return self.framework["emoji"].get(
-                module.lower(), self.framework["emoji"]["misc"]
-            )
+            return self._emoji.get(module.lower()) or self._emoji.get("misc")
         return None
 
     def ensure_log_emoji(self, key, text):
@@ -213,10 +215,26 @@ class Catalog:
         return len(self.keys.get(plugin_name, ()))
 
 
+def export_log_emoji(module, get_emoji):
+    # Source-only diagnostics can install modules without bundled locale assets.
+    previous = vars(module).get("__getattr__")
+
+    def resolve(name):
+        if name == "LOG_MODULE_EMOJI":
+            module.LOG_MODULE_EMOJI = get_emoji()
+            return module.LOG_MODULE_EMOJI
+        if previous:
+            return previous(name)
+        raise AttributeError(name)
+
+    module.__getattr__ = resolve
+
+
 def install_i18n(module, *, source_root=None, read_language=_configured_language):
     catalog = Catalog(source_root or Path.cwd(), read_language=read_language)
     module.Lang = Lang
     module.DEFAULT_LANG = DEFAULT_LANG
+    export_log_emoji(module, lambda: catalog._emoji)
     for name in vars(Catalog):
         if not name.startswith("_"):
             setattr(module, name, getattr(catalog, name))

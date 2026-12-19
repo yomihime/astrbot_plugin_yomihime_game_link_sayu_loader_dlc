@@ -76,6 +76,7 @@ class PluginRuntime:
         from plugin_record_tasks import install as install_record_tasks
         from plugin_render import install_render
         from plugin_admin import install_admin
+        from plugin_dependencies import install_dependency_checks
         from plugin_media import install_media
         from plugin_handler import install_inbound
         from plugin_subscribe import install_subscribe
@@ -102,9 +103,11 @@ class PluginRuntime:
         install_backup(package, self.data, plugin, self.orm)
         databases = self.orm.databases
         self.before_hooks.update((
+            Hook(-100, databases.move_database),
             Hook(-95, databases.initialize),
             Hook(-90, databases.create_core_tables),
             Hook(-80, databases.trans_adapter),
+            Hook(-60, databases.purge_uuid4_command_stats),
         ))
         self.shutdown_hooks.add(Hook(105, self.dispose_plugin_databases))
         # Publish the mapped account classes after this generation installs its ORM.
@@ -139,12 +142,19 @@ class PluginRuntime:
         install_restart(package, self)
         self.layout = PackageLayout(source, plugin)
         registry, self.registry_scope = install_registry(package, source, plugin)
-        self.registry = server.plugin_registry = registry.plugin_registry
-        server.PluginKindMeta = registry.PluginKindMeta
-        server.read_meta_plugin_info = registry.read_meta_plugin_info
+        self.registry = registry.plugin_registry
+        for name in (
+            "PluginScope", "PluginDepSpec", "PluginKindMeta", "max_min_version", "plugin_registry",
+            "plugin_alias_keys", "scan_disk_plugins", "read_plugin_manifest", "is_valid_plugin_entry",
+            "read_meta_plugin_info", "compare_plugin_version", "is_loadable_plugin_dir",
+        ):
+            setattr(server, name, getattr(registry, name))
+        server.PLUGIN_PATH = self.registry.plugins_path
+        server.BUILDIN_PLUGIN_PATH = self.registry.buildin_path
         self.adapters = install_gss(
             package, server, layout=self.layout, import_profile=self.import_profile
         )
+        install_dependency_checks(server, self.layout, self.registry_scope)
         for name, hooks in (
             ("start_before", self.before_hooks),
             ("start", self.start_hooks),
@@ -156,6 +166,9 @@ class PluginRuntime:
         self.aps = install_scheduler(package("gsuid_core.aps"), self.scheduler)
         self.media = install_media(package, source, self.data, self.web, self.orm.history)
         install_inbound(sys.modules["gsuid_core.handler"], self.adapters)
+        from sayu_api.exports import bind_runtime
+
+        bind_runtime()
 
     def job_error(self, event):
         self.failed_jobs.add(event.job_id)
@@ -224,14 +237,18 @@ class PluginRuntime:
         self.import_profile(False)
 
     def import_profile(self, dev_mode):
+        from gsuid_core.server import refresh_installed_dependencies
         from sayu_compat import flush_loaded_service_settings
+        from service_settings import management_scope
 
+        refresh_installed_dependencies()
         layout = self.layout
         plugin = layout.owner
         root = layout.root
         server = self.adapters.server
         record = self.registry.refresh_entry_sync(plugin)
-        self.registry.seed_sync([record] if record is not None else [])
+        with management_scope(writable=True):
+            self.registry.seed_sync([record] if record is not None else [])
         path = layout.resolve_plugin_path(plugin)
         if path is not None and not layout.should_load_plugin(path, dev_mode):
             flush_loaded_service_settings()
@@ -251,7 +268,8 @@ class PluginRuntime:
             else:
                 self.modules[name] = None
         errors = [self.modules[name] for name, _, _ in entries if self.modules[name]]
-        self.registry.mark_load_result(plugin, "failed" if errors else "loaded", errors[0] if errors else None)
+        with management_scope(writable=True):
+            self.registry.mark_load_result(plugin, "failed" if errors else "loaded", errors[0] if errors else None)
         info = sys.modules["gsuid_core.server"].read_meta_plugin_info(root)
         if info:
             server.bind_loaded_meta_plugin(info, entries)
@@ -273,7 +291,7 @@ class PluginRuntime:
                 if not any(error is None for error in self.modules.values()):
                     raise ImportError("no plugin entry point loaded")
                 await self.run_hooks("start_before", self.before_hooks)
-                self.scheduler.start()
+                await self.aps.start_scheduler()
                 await self.run_hooks("start", self.start_hooks)
                 # Only enter apps materialized by this generation's plugin.
                 # FastAPI merges router lifespan handlers on include_router.
@@ -346,7 +364,12 @@ class PluginRuntime:
                 try:
                     await self.adapters.retire()
                 finally:
-                    await self.media.close()
+                    try:
+                        await self.media.close()
+                    finally:
+                        close = vars(self.web).get("_close_day_store")
+                        if close is not None:
+                            await asyncio.to_thread(close)
         finally:
             self.web.retired = True
             retire_ai(self.ai)

@@ -17,7 +17,8 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_local import worker_archive  # noqa: E402
-from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 PLUGIN = "XutheringWavesUID"
 
@@ -425,17 +426,14 @@ async def account_rows(*, native=False):
                 ds_mode="none",
             )
 
-        try:
-            await query()
-        except IndexError:
-            assert not capture.calls
-        else:
-            raise AssertionError("malformed device data did not raise the native error")
+        # The current device parser fills in missing OS and build fields.
+        short_device = await query()
+        assert short_device == capture.payload and capture.device_headers == [DEVICE]
         await GsUser.update_data_by_uid_without_bot_id(
             uid, device_info="fixture/model/os/build"
         )
         external = await query()
-        assert len(capture.calls) == 1
+        assert len(capture.calls) == 2
         await GsUser.update_data_by_uid_without_bot_id(uid, device_id=None)
         if not native:
             denied = await mys_api.endpoint_request(
@@ -462,7 +460,7 @@ async def account_rows(*, native=False):
             else:
                 raise AssertionError("stored account lacked its fingerprint issuer")
             assert (await GsUser.select_data_by_uid(uid)).device_id is None
-            assert len(capture.calls) == 1
+            assert len(capture.calls) == 2
             await GsUser.update_data_by_uid_without_bot_id(uid, fp=FP)
         assert await query() == capture.payload
         saved_device = (await GsUser.select_data_by_uid(uid)).device_id
@@ -470,8 +468,8 @@ async def account_rows(*, native=False):
         assert await query() == capture.payload
         await GsUser.update_data_by_uid_without_bot_id(uid, device_id="")
         assert await query() == capture.payload
-    assert external == capture.payload and len(capture.calls) == 4
-    assert capture.device_headers == [DEVICE, saved_device, saved_device, ""]
+    assert external == capture.payload and len(capture.calls) == 5
+    assert capture.device_headers == [DEVICE, DEVICE, saved_device, saved_device, ""]
     assert capture.calls[0]["method"] == "GET"
     assert capture.calls[0]["owner_cookie"] and not capture.calls[0]["signed"]
     assert capture.calls[0]["query"] == {"role_id": uid, "server": "cn_gf01"}
@@ -502,7 +500,7 @@ async def account_rows(*, native=False):
         "wire": capture.calls[0],
         "stored_device_header_first_reuse_empty": True,
         "application_headers": application,
-        "malformed_device": "IndexError",
+        "short_device": short_device,
         "response": external,
     }
 
@@ -746,10 +744,12 @@ async def child(kind, source, worker):
         from gsuid_core.utils.database import base_models as base
 
         await base.init_database()
+        from gsuid_core.utils._mihoyo_compat import ensure_legacy_mihoyo_tables
         from gsuid_core.utils.database import startup
 
         models = load_models(source)
         await startup.create_core_tables()
+        await ensure_legacy_mihoyo_tables()
         await startup.trans_adapter()
         await models._waves_auto_migrate()
         return {
@@ -1146,7 +1146,7 @@ def main():
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

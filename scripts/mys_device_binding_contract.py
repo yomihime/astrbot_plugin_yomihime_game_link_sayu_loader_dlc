@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE
 from mys_device_contract import ACCOUNT, TOKEN, Device, message, native_main
 from current_reference import COMMIT as REFERENCE_COMMIT, verified_cases
-from player_delivery_contract import ROOT, add_core_archive_options, check
+from player_delivery_contract import ROOT, add_core_archive_options, check, private_text
 
 
 def device_command(prefix, camel=False):
@@ -122,20 +122,24 @@ class Binding(Device):
                 await authorize("shared")
             if label in ("saved", "reopened", "both", "profile_check"):
                 await restart()
-            count, before = len(self.messages), len(self.calls)
+            before = len(self.calls)
+            count = len(getattr(self, "deliveries", self.messages))
             result = await command(text, "alice" if actor == "A" else "bob")
-            assert result.status.value == "success" and result.document.privacy.value == "private", label
             assert self.route.status.value == "sent" and self.route.receipt is not None
-            (rendered,) = self.messages[count:]
             reply, requests = self.expected[label]
-            assert rendered.text == f"Sayu Loader\n{self.key}\n" + reply, label
+            if hasattr(result, "command_reply"):
+                assert len(self.deliveries) == count + 1
+                assert private_text(result) == reply, label
+            else:
+                assert result.status.value == "success" and result.document.privacy.value == "private", label
+                (rendered,) = self.messages[count:]
+                assert rendered.text == f"Sayu Loader\n{self.key}\n" + reply, label
             assert self.calls[before:] == requests, label
 
         # Prove this exact session can reuse the confirmed result before
         # changing any sibling. A denied Cookie selector proves nothing here.
         before = len(self.calls)
-        assert (await command(message("session"))).status.value == "success"
-        assert self.messages[-1].text.endswith(json.dumps([{"retcode": 0}, True]))
+        assert private_text(await command(message("session"))).endswith(json.dumps([{"retcode": 0}, True]))
         assert len(self.calls) == before
         for action in ("subject", "different", "missing"):
             assert (await command(message(action))).status.value == "success", action
@@ -150,8 +154,7 @@ class Binding(Device):
         before = len(self.calls)
         assert (await command(message("session"))).status.value == "error"
         assert self.calls[before:] == [["device_login", 0]]
-        assert (await command(message("both"))).status.value == "success"
-        assert self.messages[-1].text.endswith("\ntwo roles matched")
+        assert private_text(await command(message("both"))) == "two roles matched"
 
         # A lost confirmation must not become an upstream success message.
         # The upstream implementation has already written the local row by then.
@@ -165,8 +168,7 @@ class Binding(Device):
             reply = await command(device_command("core设备登陆"))
             assert reply.status.value == "error"
             assert len(self.calls) == start + 1 and self.calls[-1] == ["device_login", 0]
-            assert (await command(message("both"))).status.value == "success"
-            assert self.messages[-1].text.endswith("\ntwo roles matched")
+            assert private_text(await command(message("both"))) == "two roles matched"
         return dict(
             package=package, worker=binding[2], snapshot=binding[4],
             matched=[step[0] for step in CASES], profile=self.key,

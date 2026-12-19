@@ -43,7 +43,20 @@ def verify_versions(exe, inputs):
     )
 
 
-def verify_environment(exe, inputs):
+_WORKER_IMPORTS = """
+import sys
+sys.path.insert(0, sys.argv[1])
+# Import the common worker modules without starting a generation or loading
+# user code. The remaining imports are deferred until service installation,
+# opening the asynchronous database and importing the first plugin.
+import images, plugin_inbound, plugin_runtime, plugin_orm
+from httpx2 import AsyncBaseTransport
+from psutil import Process
+import aiosqlite, greenlet
+"""
+
+
+def verify_environment(exe, inputs, *, worker=False):
     subprocess.run([str(exe), "-I", "-m", "pip", "--isolated", "check"], check=True)
     # These upstream imports use APIs whose version constraints in wheel
     # metadata alone do not guarantee compatibility (notably PageSchema).
@@ -67,8 +80,13 @@ def verify_environment(exe, inputs):
         for row in inputs.decode().splitlines()
     }
     checks = [statement for package, statement in probes.items() if package in packages]
+    if worker:
+        checks.append(_WORKER_IMPORTS)
     if checks:
-        subprocess.run([str(exe), "-IB", "-c", "\n".join(checks)], check=True)
+        command = [str(exe), "-IB", "-c", "\n".join(checks)]
+        if worker:
+            command.append(str(Path(__file__).resolve().parents[1] / "worker"))
+        subprocess.run(command, check=True)
 
 
 def python_path(env):
@@ -99,13 +117,13 @@ def selected(directory, requirements, *, record=None):
     return exe, record
 
 
-def prepare_environment(directory, requirements):
+def prepare_environment(directory, requirements, *, worker=False):
     inputs = requirements.read_bytes()
     base = [str(Path(sys._base_executable).resolve()), sys.version]
     try:
         exe, record = selected(directory, inputs)
         if record["base"] == base:
-            verify_environment(exe, inputs)
+            verify_environment(exe, inputs, worker=worker)
             return exe
     except (RuntimeError, subprocess.CalledProcessError):
         pass
@@ -139,7 +157,7 @@ def prepare_environment(directory, requirements):
             ],
             check=True,
         )
-        verify_environment(exe, inputs)
+        verify_environment(exe, inputs, worker=worker)
         verify_versions(exe, inputs)
         record = {
             "environment": env.name,

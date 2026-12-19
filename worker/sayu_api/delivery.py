@@ -8,7 +8,7 @@ from plugin_bindings import binding_scope
 from port_errors import Unsupported
 from resource_httpx import stream_scope
 from service_settings import management_scope
-from target_transport import private_command_reply
+from target_transport import command_reply
 
 
 @contextmanager
@@ -38,14 +38,27 @@ def delivery_scope(
             "interactive account delivery requires a private account command"
         )
     dialogue = request.get("dialogue_invocation")
-    if dialogue is not None and (not owner or remote or conversation is not None):
-        raise Unsupported("interactive prompts require a bound private command")
+    public = (
+        request.get("public_command") is True
+        and request["private_image"] is False
+        and capability == "query"
+        and event.get("conversation_kind") in ("direct", "group")
+        and bool(event.get("actor_id") and event.get("adapter_id") and event.get("message_id"))
+        and bool(event.get("group_id")) == (event["conversation_kind"] == "group")
+    )
+    ordered = request.get("ordered_reply") is True
+    if (request.get("attachments") or event.keys() & {"sender_name", "group_role", "text_offset"}) and not ordered:
+        raise Unsupported("command metadata requires a bound host input")
+    if (dialogue is not None or ordered) and (
+        not (owner or public) or remote or conversation is not None
+    ):
+        raise Unsupported("interactive replies require a bound command")
 
     with ExitStack() as stack:
         if conversation is not None:
             stack.enter_context(conversation.open(event))
-        elif owner and event.get("message_id"):
-            stack.enter_context(private_command_reply(event))
+        elif (owner or public) and event.get("message_id"):
+            stack.enter_context(command_reply(event, ordered=ordered))
         if remote:
             from player_form_client import form_client
 

@@ -4,12 +4,8 @@ import asyncio
 import base64
 
 from .. import _api_v2 as ygl
-from .anonymous_sources import PROFILE_MODULES
 from .player_sources import FORM_CAPABILITY
-
-
-class UnsupportedProjection(ValueError):
-    pass
+from .replies import UnsupportedProjection, command_reply
 
 
 def text_blocks(parts, subject):
@@ -238,8 +234,17 @@ class Command:
                 request,
                 revision=revision,
                 owner_context=context if owner_command else None,
-                invocation_context=context if module.key in PROFILE_MODULES else None,
+                invocation_context=context,
             )
+            if "frames" in reply:
+                if reply.keys() != {"frames"} or self.capability_id == FORM_CAPABILITY:
+                    raise UnsupportedProjection()
+                return ygl.CapabilityResult(
+                    "sayu-command",
+                    ygl.ResultStatus.SUCCESS,
+                    command_reply=command_reply(reply["frames"], context),
+                    privacy=privacy,
+                )
             if "handled_no_output" in reply:
                 status = getattr(ygl.ResultStatus, "HANDLED_NO_OUTPUT", None)
                 if (

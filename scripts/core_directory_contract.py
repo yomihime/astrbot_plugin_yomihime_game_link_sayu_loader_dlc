@@ -1,30 +1,12 @@
 """Compare the native CoreUser directory in two isolated database generations."""
 
-import ast
 import asyncio
-from hashlib import sha256
 from pathlib import Path
 import sys
-from typing import Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_contract import offline
 from user_language_contract import main
-
-
-async def update_group_counts(users, groups):
-    # Use the original management callback without starting unrelated cron jobs.
-    path = Path.cwd().parent / "native/gsuid_core/buildin_plugins/core_command/core_status/__init__.py"
-    raw = path.read_bytes()
-    assert sha256(raw).hexdigest() == "1e411a1108b5c8ab5f98d082072c89b5eca00ee35e5f9f8e724c6cbe17b44874"
-    functions = [
-        node for node in ast.parse(raw).body
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "count_group_user"
-    ]
-    assert len(functions) == 1 and not functions[0].decorator_list
-    scope = dict(CoreUser=users, CoreGroup=groups, Sequence=Sequence)
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), scope)
-    await scope["count_group_user"]()
 
 
 async def directory(phase):
@@ -45,7 +27,7 @@ async def directory(phase):
             assert await CoreUser.insert_user(adapter, user, group, name, None) == 1
         assert await CoreUser.set_user_lang("reader", "local", "ja") == 0
         assert await CoreUser.clean_repeat_user() == 0
-        await update_group_counts(CoreUser, CoreGroup)
+        await CoreGroup.update_group_counts()
     rows = await CoreUser.get_all_user()
     assert all(isinstance(r, CoreUser) for r in rows)
     assert len(rows) == 5 and [r.id for r in rows] == [r.id for r in await CoreUser.get_all_data()]

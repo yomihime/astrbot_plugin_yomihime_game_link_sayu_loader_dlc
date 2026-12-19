@@ -55,6 +55,7 @@ def declare():
         __tablename__ = "entry"
         value: str
 
+    register_tables(first, second, Entry)
     assert Roles.__db_bind__ is first and OtherRoles.__db_bind__ is second
     assert "roles" not in db.core_db.metadata.tables
     assert Roles.__table__ is not OtherRoles.__table__
@@ -73,6 +74,81 @@ def declare():
     ])
     assert first.has_pending_tables() and first.has_pending_migrations() and first.needs_setup()
     return first, second, Roles, OtherRoles, Session, Entry, invalid
+
+
+def register_tables(first, second, entry):
+    from gsuid_core.utils.database.base_models import BaseIDModel
+    from gsuid_core.webconsole.mount_app import GsAdminModel, PageSchema, site
+
+    def item(base):
+        class InventoryItem(base, table=True):
+            value: str
+
+        return InventoryItem
+
+    class Left(first.make_base_model(), table=True):
+        __tablename__ = "item_note"
+        value: str
+
+    class Right(second.make_base_model(), table=True):
+        __tablename__ = "item_note"
+        value: str
+
+    class LeftPage(GsAdminModel):
+        model = Left
+        page_schema = PageSchema(label="Notes", icon="sample")
+
+    class RightPage(GsAdminModel):
+        model = Right
+
+    class PrivatePage(GsAdminModel):
+        model = item(second.make_base_model())
+
+    class CorePage(GsAdminModel):
+        model = item(BaseIDModel)
+
+    class EntryPage(GsAdminModel):
+        model = entry
+
+    site.register_admin(LeftPage, PrivatePage, LeftPage, EntryPage, RightPage, CorePage)
+
+
+async def managed_tables(reopen):
+    from gsuid_core.utils.database import admin_api as api, csv_import as csv
+
+    plugin = api.get_plugin_databases("DatabaseFixture")
+    tables = [(t.table_name, t.table_title) for t in plugin.tables]
+    assert tables == [
+        ("profile:item_note", "Notes"), ("other:inventoryitem", "other:inventoryitem"),
+        ("entry", "entry"), ("other:item_note", "other:item_note"), ("inventoryitem", "inventoryitem"),
+    ], tables
+    assert api.get_table_info("item_note") is None
+    assert await api.create_record("item_note", {"value": "wrong"}) is None
+    rows = {}
+    for key in ("profile:item_note", "other:item_note", "inventoryitem", "other:inventoryitem"):
+        if not reopen:
+            assert (await api.create_record(key, {"value": "new"}))["id"] == 1
+            assert (await api.update_record(key, 1, {"value": "saved"}))["value"] == "saved"
+            raw = f"id,value\n1,{key}\n2,tmp\n".encode()
+            if key.endswith(":item_note"):
+                # Native merge uses the lower-cased class name for metadata lookup.
+                try:
+                    await csv.import_table_csv(key, raw, "merge", key)
+                except csv.CsvImportError as exc:
+                    assert exc.key.endswith(".table_not_found")
+                else:
+                    raise AssertionError("merge accepted an unmapped class name")
+                result = await csv.import_table_csv(key, raw, "replace", key)
+                assert (result.inserted, result.deleted) == (2, 1)
+            else:
+                result = await csv.import_table_csv(key, raw, "merge", key)
+                assert (result.inserted, result.updated) == (1, 1)
+            assert await api.delete_record(key, 2)
+        rows[key] = (await api.get_table_data(key)).items
+        assert rows[key] == [{"id": 1, "value": key}]
+        data = b"".join([part async for part in api.iter_table_csv(key)])
+        assert data == api.CSV_BOM + f"id,value\n1,{key}\n".encode()
+    return dict(tables=tables, rows=rows)
 
 
 @on_core_start_before(priority=-96)
@@ -222,13 +298,18 @@ async def directory(reopen):
 async def exercise(models, reopen):
     from sqlalchemy import text
     from gsuid_core.utils.database import iter_live_sqlite_paths
-    from gsuid_core.utils.database.base_models import is_live_sqlite_sidecar
+    from gsuid_core.utils.database.base_models import (
+        get_all_table_ddl, get_simple_schema_info, is_live_sqlite_sidecar,
+    )
 
     first, second, Roles, OtherRoles, Session, Entry, invalid = models
     assert all(b.initialized and not b.needs_setup() for b in (first, second))
     assert len(first.exec_list) == 1 and len(iter_live_sqlite_paths()) == 3
     assert is_live_sqlite_sidecar(Path(str(first.db_path) + "-wal"))
     assert first.owned_write_session() is None
+    tables = sorted(await get_all_table_ddl(first.engine))
+    assert tables == sorted(await get_simple_schema_info(first.engine))
+    assert tables == ["credential", "entry", "item_note", "roles"]
 
     @first.with_read_session
     async def values(cls, session):
@@ -291,7 +372,8 @@ async def exercise(models, reopen):
     assert roles == ["222", "111"] and other == ["333"]
     assert await values(None) == ["updated", "explicit", "maker"]
     return dict(roles=roles, independent=other, session_read=True, values=await values(None),
-                registration_errors=invalid, index=True, reopened=reopen, late_migration=True)
+                registration_errors=invalid, index=True, reopened=reopen, late_migration=True,
+                managed=await managed_tables(reopen), schema=tables)
 
 
 MODELS = declare()

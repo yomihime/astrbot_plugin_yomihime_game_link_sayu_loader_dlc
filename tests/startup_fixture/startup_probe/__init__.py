@@ -2,7 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 
-from gsuid_core.aps import scheduler
+from gsuid_core.aps import scheduler, start_scheduler
 from gsuid_core.data_store import get_res_path
 from gsuid_core.server import on_core_shutdown, on_core_start, on_core_start_before
 from gsuid_core.startup_info import CoreStartupInfo, core_startup_info
@@ -36,6 +36,13 @@ assert on_core_start_before(before, 4) is before
 @on_core_start_before(priority=1)
 def sync_before():
     record("sync")
+
+
+@on_core_start_before(priority=5)
+async def start_early():
+    if (Path(__file__).parent / "manual-start").is_file():
+        await start_scheduler()
+        record("manually started")
 
 
 @on_core_start

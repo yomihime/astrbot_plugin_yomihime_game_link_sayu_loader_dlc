@@ -5,7 +5,26 @@ import ast
 from current_reference import COMMIT, REFERENCE
 from sign_assets import verified_source
 
-LICENSE = b"# Genshin-bots/gsuid_core c6d31c1b, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
+LICENSE = f"# Genshin-bots/gsuid_core {COMMIT[:8]}, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n".encode()
+
+
+def _planning_api(source, names, imports, filename):
+    """Extract declarations only. The Host exclusively owns process creation."""
+    declarations = {}
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.FunctionDef):
+            name = node.name
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            name = getattr(node.targets[0], "id", None)
+        else:
+            continue
+        if name in names:
+            declarations[name] = ast.unparse(node)
+    if declarations.keys() != names:
+        raise ValueError(f"incomplete planning API in {filename}")
+    code = imports + "\n\n" + "\n\n".join(declarations.values()) + "\n"
+    compile(code, filename, "exec")
+    return LICENSE + code.encode()
 
 
 def verified_bot_hooks():
@@ -65,12 +84,27 @@ def verified_lifecycle():
         REFERENCE, "gsuid_core/supervisor.py",
         "77145a9b80b99082b74b280745ee7ee0f4f98d8a7037a3740df36541caa47e0a", commit=COMMIT,
     )
-    # Expose policy predicates. The host exclusively owns process creation.
-    policy = "\n".join(ast.unparse(node) for node in ast.parse(supervisor).body
-                       if (isinstance(node, ast.FunctionDef) and node.name in {"normalize_exit_code", "should_respawn"})
-                       or (isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "RESTART_EXIT_CODE"))
+    server = verified_source(
+        REFERENCE, "gsuid_core/server.py",
+        "1466c2f4faa39d761b6505b4eb36c0bbd0dfbad33da21981a7f1d50a8b496c1b", commit=COMMIT,
+    )
+    policy = _planning_api(
+        supervisor,
+        {
+            "normalize_exit_code", "should_respawn", "RESTART_EXIT_CODE",
+            "SUPERVISED_ENV_KEY", "DEP_SYNC_TRIED_ENV_KEY", "RESPAWN_DELAY_SECONDS",
+            "PENDING_DEP_SYNC_FILE", "worker_command", "dependency_sync_command",
+        },
+        "import os, shutil, sys\nfrom collections.abc import Mapping, Sequence",
+        "lifecycle_ports/supervisor.py",
+    )
+    dependency_plan = _planning_api(
+        server, {"package_index_url", "build_dep_install_cmd"},
+        "import os, shutil, sys", "plugin_dependency_plan.py",
+    )
     return {"plugin_bot_hooks.py": verified_bot_hooks(),
             "plugin_restart_guard.py": LICENSE + guard.encode(),
             "lifecycle_ports/startup_info.py": LICENSE + startup,
-            "lifecycle_ports/supervisor.py": LICENSE + policy.encode(),
+            "lifecycle_ports/supervisor.py": policy,
+            "plugin_dependency_plan.py": dependency_plan,
             "lifecycle_ports/web_cors_middleware.py": LICENSE + cors}

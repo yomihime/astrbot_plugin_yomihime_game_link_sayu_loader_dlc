@@ -4,16 +4,17 @@ from functools import cache
 from importlib import import_module
 from inspect import signature
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import pkgutil
 import sys
 from tempfile import TemporaryDirectory
 from threading import RLock
-from typing import List, TypedDict
+from typing import List, Optional, TypedDict
 from zipfile import ZipFile
 
 from PIL import Image, ImageFont
 
+from plugin_data_store import storage_lifetime
 from port_errors import Unsupported
 
 
@@ -88,9 +89,25 @@ def _filename(name):
         raise Unsupported("invalid help cache name")
 
 
+def _classic_label(name):
+    # Labels can be empty or contain brackets. Only a single icon filename
+    # is used by the classic renderer, never an interpolated glob pattern.
+    if (
+        not isinstance(name, str)
+        or any(c in name for c in "\0:/\\")
+        or PureWindowsPath(f"{name}.png").is_reserved()
+    ):
+        raise Unsupported("invalid help icon name")
+
+
 def _safe_image(path):
     root = _assets
-    file = Path(path).resolve()
+    if PureWindowsPath(path).drive.startswith("\\\\"):
+        raise Unsupported("network help paths are unavailable")
+    file = Path(path).absolute()
+    if not any(file.is_relative_to(p) for p in (root.source, root.data)):
+        raise Unsupported("help image outside profile")
+    file = file.resolve()
     if not any(file.is_relative_to(p) for p in (root.source, root.data)):
         raise Unsupported("help image outside profile")
     if file.is_file() and file.stat().st_nlink != 1:
@@ -127,8 +144,9 @@ def _renderer(modern):
     return import_module("plugin_help_native." + suffix)
 
 
-def _port(modern):
+def _port(modern, check):
     async def render(*args, **kwargs):
+        check()
         owner = _renderer(modern)
         target = getattr(owner, "get_new_help" if modern else "get_help")
         call = signature(target).bind(*args, **kwargs)
@@ -190,7 +208,7 @@ def _port(modern):
                     else:
                         _safe_image(icon)
                 if not modern:
-                    _filename(entry["name"])
+                    _classic_label(entry["name"])
         if not modern:
             # The classic renderer allocates one transparent canvas per group
             # before calling the common bounded crop helper.
@@ -209,21 +227,41 @@ def install_help(package, data_root, *, source_root=None):
     from rendered_images import clear_generated
 
     global _assets
+    check = storage_lifetime()
     clear_generated()
     _assets = _Assets(data_root, source_root)
     _renderer.cache_clear()
     for suffix in ("draw_new_plugin_help", "draw_plugin_help", "image_helpers"):
         sys.modules.pop("plugin_help_native." + suffix, None)
-    package("gsuid_core.help")
+    ports = Path(__file__).parent
+    for module in (
+        "help.draw_core_help",
+        "status.draw_status",
+        "status.utils",
+        "status.get_hw",
+    ):
+        sys.modules.pop("gsuid_core." + module, None)
+    package("gsuid_core.help", ports / "help_ports")
+    sys.modules["gsuid_core.status"].__path__.append(str(ports / "status_ports"))
     model = package("gsuid_core.help.model")
     model.PluginSV, model.PluginHelp = PluginSV, PluginHelp
     utils = package("gsuid_core.help.utils")
     category = {"desc": "这里可以看到注册过的插件帮助。", "data": []}
     utils.plugins_help = {"插件帮助一览": category}
 
+    def utils_attr(key):
+        if key == "ICON":
+            check()
+            return asset_root() / "ICON.png"
+        raise AttributeError(key)
+
+    utils.__getattr__ = utils_attr
+    utils.__all__ = ("ICON", "plugins_help", "register_help", "clean_plugin_help")
+
     def register_help(name, help, icon=None):
+        check()
         if icon is None:
-            with Image.open(asset_root() / "ICON.png") as default:
+            with open_help_image(utils.ICON) as default:
                 icon = default.convert("RGBA")
         elif icon.mode != "RGBA":
             icon = icon.convert("RGBA")
@@ -240,6 +278,7 @@ def install_help(package, data_root, *, source_root=None):
             category["data"].append(item)
 
     def clean_plugin_help(plugin_name):
+        check()
         _filename(plugin_name)
         from gsuid_core.data_store import get_res_path
 
@@ -261,8 +300,8 @@ def install_help(package, data_root, *, source_root=None):
         (modern, True, "get_new_help"),
         (classic, False, "get_help"),
     ):
-        setattr(port, member, _port(style))
-        port.__getattr__ = _public_cache(style)
+        setattr(port, member, _port(style, check))
+        port.__getattr__ = _public_renderer(port, style, check)
     fonts = package("gsuid_core.utils.fonts")
     font_module = package("gsuid_core.utils.fonts.fonts")
     fonts.core_font = font_module.core_font = core_font
@@ -288,10 +327,45 @@ def install_help(package, data_root, *, source_root=None):
     tools.tint_image, tools.draw_color_badge = tint_image, draw_color_badge
 
 
-def _public_cache(modern):
+def _public_renderer(port, modern, check):
+    public = {"cache", "pic_quality"}
+    if modern:
+        public.update(
+            ("ICON_PATH", "TEXT_PATH", "calculate_string_length", "CagBgInput")
+        )
+    else:
+        public.update(("MICON_PATH", "DEFAULT_ICON", "cx"))
+    functions = ("find_icon", "get_new_help") if modern else ("get_icon", "get_help")
+    port.__all__ = (*sorted(public), *functions)
+
     def get(name):
-        if name == "cache":
-            return _renderer(modern).cache
+        if name in public:
+            check()
+            return getattr(_renderer(modern), name)
+        # Validate the directory before native glob/exists, not only at image
+        # decode time. Resolve the default lazily to avoid unpacking on startup.
+        if modern and name == "find_icon":
+            check()
+            owner = _renderer(True)
+
+            def find_icon(name: str, icon_path: Path = owner.ICON_PATH):
+                check()
+                return owner.find_icon(name, _safe_image(icon_path))
+
+            port.find_icon = find_icon
+            return find_icon
+        if not modern and name == "get_icon":
+            check()
+            owner = _renderer(False)
+
+            def get_icon(name: str, ICON_PATH: Optional[Path]) -> Image.Image:
+                check()
+                _classic_label(name)
+                path = None if ICON_PATH is None else _safe_image(ICON_PATH)
+                return owner.get_icon(name, path)
+
+            port.get_icon = get_icon
+            return get_icon
         raise AttributeError(name)
 
     return get

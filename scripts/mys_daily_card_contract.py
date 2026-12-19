@@ -22,11 +22,12 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from image_contract_fixture import pixel_signature, set_image_quality
+from current_reference import COMMIT, verified_cases
 from mys_activity_contract import Activity
 from mys_ledger_contract import Ledger, SEED
 import mys_package_session_fixture as session
 from native_contract import REFERENCE_COMMIT
-from player_delivery_contract import ROOT, add_core_archive_options, check
+from player_delivery_contract import ROOT, add_core_archive_options, check, private_text
 
 
 STATES = ("unsigned", "signed", "refused")
@@ -161,9 +162,19 @@ class PrivateCard(Ledger):
             (content,) = message.chain
             if stage in self.error_stages:
                 assert result.status.value == "error" and result.error.code.value == "upstream_error"
+                assert getattr(result, "command_reply", None) is None
                 assert result.document is None and content == "上游服务暂时不可用。"
                 continue
             assert result.status.value == "success", (stage, result.status.value)
+            if hasattr(result, "command_reply"):
+                if isinstance(self.expected[stage], str):
+                    assert private_text(result) == content == self.expected[stage]
+                else:
+                    assert result.privacy.value == "private" and result.document is None
+                    ((part,),) = result.command_reply.frames
+                    assert part.kind == "image" and isinstance(part.data, bytes)
+                    assert content == part.data and pixel_signature(content) == self.expected[stage]
+                continue
             assert result.document.privacy.value == "private"
             if isinstance(self.expected[stage], str):
                 assert content == f"Sayu Loader\n{self.key}\n{self.expected[stage]}"
@@ -176,7 +187,10 @@ class PrivateCard(Ledger):
         ((target, message),) = self.deliveries[before:]
         assert target.endswith(":FriendMessage:bob")
         (text,) = message.chain
-        assert text == f"Sayu Loader\n{self.key}\n{self.other}"
+        if hasattr(other, "command_reply"):
+            assert private_text(other) == text == self.other
+        else:
+            assert text == f"Sayu Loader\n{self.key}\n{self.other}"
         for peer in self.approved_peers:
             expected = [(step, item.role_path) for item in self.routes if item.peer is peer
                         for step in ("material", "resource")]
@@ -232,7 +246,8 @@ def native_main(factory, setup, adapter):
     import upstream_account_contract as contract
 
     if "--child" in sys.argv:
-        if Path.cwd().parent != contract.LOCAL.resolve() or not Path.cwd().name.startswith("upstream-account-"):
+        local = Path(sys.argv[sys.argv.index("--local") + 1]) if "--local" in sys.argv else contract.LOCAL
+        if Path.cwd().parent != local.resolve(strict=True) or not Path.cwd().name.startswith("upstream-account-"):
             raise ValueError("isolated native directory required")
         setup(Path.cwd() / "data", sys.argv[sys.argv.index("--profile") + 1])
     compact = contract.compact
@@ -282,14 +297,17 @@ def main(factory=daily, setup=prepare, adapter="onebot"):
     parser.add_argument("--core-commit", required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
+    parser.add_argument("--current", action="store_true", help="Require the current pinned native receipt")
     args = parser.parse_args()
     raw = args.native.read_bytes()
     native = json.loads(raw)
-    rows = {r["case"]: r for r in native["cases"]}
+    cases = verified_cases(raw, args.profile) if args.current else native["cases"]
+    rows = {r["case"]: r for r in cases}
     first = next(r["http_details"][0] for r in rows.values() if r["http_details"])
     case = factory(args.profile, not first["overseas"])
     lock = json.loads((ROOT / "profiles/lock.json").read_bytes())[args.profile]
-    assert native["reference"] == REFERENCE_COMMIT
+    case.native_reference = COMMIT if args.current else REFERENCE_COMMIT
+    assert native["reference"] == case.native_reference
     assert native["snapshot"] == lock["snapshot_sha256"] and native["commit"] == lock["commit"]
     errors = [name for phase, name in native["lifecycle"]["logged_errors"] if phase == "dispatch"]
     assert set(errors) == ({"ValueError"} if case.error_stages else set())

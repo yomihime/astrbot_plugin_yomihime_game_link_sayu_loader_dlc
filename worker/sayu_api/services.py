@@ -147,7 +147,6 @@ def modify_func(func):
             UnsupportedMessage,
             Unsupported,
             IssuerUnavailable,
-            ImportError,
             NotImplementedError,
         ):
             raise
@@ -171,12 +170,19 @@ def modify_func(func):
     return wrapper
 
 
-def _public_triggers(public_routes):
+def _public_triggers(public_routes, registry, *, meta_only=False):
     # Never expose the separately authorized account handlers in this index.
     active = set(public_routes)
-    services = dict.fromkeys([*_services.values(), *(r.sv for r in public_routes)])
+    # Package services are owned by SL.lst. A plugin can remove one and
+    # invalidate the index. Declaration-only profiles have no public registry.
+    services = (
+        registry.values()
+        if registry is not None
+        else dict.fromkeys(r.sv for r in public_routes)
+    )
     for service in services:
-        for bucket in service.TL.values():
+        buckets = (service.TL.get("meta", {}),) if meta_only else service.TL.values()
+        for bucket in buckets:
             for route in bucket.values():
                 if route in active and route.sv is service:
                     yield route
@@ -318,7 +324,11 @@ class SV:
             if _service_store is None and (not self.enabled or self._acl_blocked):
                 raise Unsupported("restricted service")
             words = (commands,) if isinstance(commands, str) else commands
-            settings = _plugin_settings.get(self.self_plugin_name)
+            # Forced Plugins reconstruction affects new services. Existing
+            # ones keep their original owner even when decorated later.
+            settings = getattr(self, "plugins", None) or _plugin_settings.get(
+                self.self_plugin_name
+            )
             prefixes = settings.prefixes if settings else (_prefix,)
             for word in words:
                 if not isinstance(word, str):
@@ -485,17 +495,9 @@ class Plugins:
             name != _plugin and (_service_store is None or name != _service_store.name)
         ):
             raise Unsupported("unsupported plugin configuration")
-        if getattr(self, "_initialized", False):
-            return
-        self._generation = sys.modules["gsuid_core.app_life"]
-        self.name = name
-        self.area = area
-        self.pm = pm
-        self.priority = priority
-        self.enabled = enabled
         prefix = (prefix,) if isinstance(prefix, str) else tuple(prefix)
         force_prefix = tuple(force_prefix)
-        self._routing_defaults = {
+        routing = {
             "prefix": prefix,
             "force_prefix": force_prefix,
             "disable_force_prefix": disable_force_prefix,
@@ -506,6 +508,17 @@ class Plugins:
             ),
             "alias": tuple(alias),
         }
+        if getattr(self, "_initialized", False):
+            if _service_store is not None and name == _service_store.name:
+                _service_store.redeclare(self, routing, enabled, priority)
+            return
+        self._generation = sys.modules["gsuid_core.app_life"]
+        self.name = name
+        self.area = area
+        self.pm = pm
+        self.priority = priority
+        self.enabled = enabled
+        self._routing_defaults = routing
         self._routing = self._routing_defaults.copy()
         self.sv = {}
         self.white_list, self.black_list = list(white_list), list(black_list)
@@ -591,9 +604,19 @@ def install_services(package, core, store):
         triggers.registry_version,
     )
     public_routes = _routes
+
+    def registered(*, meta_only=False):
+        _active_services(core.app_life)
+        return _public_triggers(
+            public_routes, sv.SL.lst if store is not None else None, meta_only=meta_only
+        )
+
+    # Native meta dispatch visits the live service table without using the
+    # text candidate cache. Both paths retain only this generation's routes.
+    index._registered_routes = registered
     plugin_trigger.install_index(
         index,
-        lambda: _public_triggers(public_routes),
+        registered,
         lambda: sys.modules.get(index.__name__) is index and not core.app_life.retired,
     )
     sv.Plugins = Plugins

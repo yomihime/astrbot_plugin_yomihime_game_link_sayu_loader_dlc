@@ -324,10 +324,11 @@ def check_publisher():
     import sqlite3
     from tempfile import TemporaryDirectory
 
-    from player_delivery_contract import check
+    from player_delivery_contract import add_paired_options, check
     from waves_role_list_contract import PUBLISHER_AGENT, Scenario as RoleList
 
     parser = argparse.ArgumentParser()
+    add_paired_options(parser)
     for name in ("native", "core", "package", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--sha256", required=True)
@@ -516,6 +517,7 @@ def check_publisher():
             and node.targets[0].id == "SERVER_ID"
         )
         report = asyncio.run(check(args, Path(tmp), scenario))
+    report.update(core=args.core_commit, core_archive_sha256=args.core_archive_sha256)
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
     assert report["paths"] == ["/gamer/role/list"] * 2 + [PATH]
     assert (

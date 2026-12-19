@@ -29,6 +29,7 @@ EXPECTED = [
     ["ordinary finished", True],
     ["shutdown", False],
 ]
+MANUAL = [*EXPECTED[:2], ["manually started", True], *EXPECTED[2:]]
 
 
 async def native():
@@ -63,11 +64,13 @@ def trace(work):
     return [json.loads(line) for line in filename.read_text("utf8").splitlines()]
 
 
-def loader(work, plugin, exe, env, *, cancel, worker):
+def loader(work, plugin, exe, env, *, cancel, worker, manual=False):
     source = work / "plugins"
     shutil.copytree(PROBE, source / plugin)
     if cancel:
         (source / plugin / "cancel-on-start").touch()
+    if manual:
+        (source / plugin / "manual-start").touch()
     cmd = [str(exe), "-IB", "-X", "utf8", str(worker), str(source), str(work / "data")]
     received = {"worker_sha256": hashlib.sha256(worker.read_bytes()).hexdigest()}
     if cancel:
@@ -87,7 +90,7 @@ def loader(work, plugin, exe, env, *, cancel, worker):
                 frame = json.loads(proc.stdout.read(size))
                 assert frame["ready"] and frame["failed_modules"] == 0
                 received["at_ready"] = trace(work)
-                assert received["at_ready"] == EXPECTED[:-1]
+                assert received["at_ready"] == (MANUAL if manual else EXPECTED)[:-1]
                 proc.communicate(timeout=30)
                 assert proc.returncode == 0
             finally:
@@ -137,7 +140,7 @@ def main():
             )
             if not isinstance(plugin, str) or not plugin.isidentifier():
                 raise ValueError("invalid worker package")
-        for key in ("native", PROBE.name, "cancel_probe"):
+        for key in ("native", PROBE.name, "cancel_probe", "manual_native", "manual_probe"):
             work = Path(tmp) / key
             work.mkdir()
             env = {
@@ -147,10 +150,12 @@ def main():
                 in {"SYSTEMROOT", "WINDIR", "PROCESSOR_ARCHITECTURE", "LANG"}
             }
             env.update(TMP=str(work), TEMP=str(work), TMPDIR=str(work))
-            if key == "native":
+            if key in ("native", "manual_native"):
                 result["sources"] = copy_reference(args.reference.resolve(), work)
                 assert result["sources"]["verified_blobs"] == MANIFEST_BLOBS
                 shutil.copytree(PROBE, work / "gsuid_core/plugins" / PROBE.name)
+                if key == "manual_native":
+                    (work / "gsuid_core/plugins" / PROBE.name / "manual-start").touch()
                 subprocess.run(
                     [sys.executable, "-IB", "-X", "utf8", __file__, "--native"],
                     cwd=work,
@@ -166,9 +171,11 @@ def main():
                     args.python.resolve(),
                     env,
                     cancel=key == "cancel_probe",
+                    manual=key == "manual_probe",
                     worker=worker,
                 )
         assert result["native"] == result[PROBE.name]["hooks"] == EXPECTED
+        assert result["manual_native"] == result["manual_probe"]["hooks"] == MANUAL
         assert result["cancel_probe"]["hooks"] == [
             *EXPECTED[:3],
             ["peer cancelled", True],

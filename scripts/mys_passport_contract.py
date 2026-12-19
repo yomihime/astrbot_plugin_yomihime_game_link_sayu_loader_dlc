@@ -224,12 +224,7 @@ class Passport(Ledger):
             if case in ("legacy", "hyp_automatic"):
                 await enable(False)
                 await enable(True)
-            count = len(self.messages)
-            result = await command(request(case))
-            assert result.status.value == "success" and result.document.privacy.value == "private", case
-            assert self.route.status.value == "sent" and self.route.receipt is not None
-            (rendered,) = self.messages[count:]
-            assert rendered.text == f"Sayu Loader\n{self.key}\n" + self.expected[case], case
+            assert await self.command_text(command, request(case)) == self.expected[case], case
         assert self.calls == self.cases[1:]
         assert (await command(request(self.cases[-1]), "bob")).status.value == "error"
         assert (await command(request("hyp_unapproved" if self.kind == "session" else "unapproved"))).status.value == "error"

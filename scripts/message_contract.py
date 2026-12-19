@@ -11,6 +11,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+
+IMAGE_URL = "https://fixture.invalid/approved.png"
 
 
 def observe(types, button):
@@ -93,7 +97,8 @@ def tracking_models(models):
         assert get_type_hints(model)['status'] is models.HttpTraceLife
     assert get_args(models.HttpTraceLife) == ('running', 'completed')
 
-    trace = models.TraceContext('task-id', 'task', 'query', 'actor', None, 'adapter', 'session', 1.5, 100.0)
+    trace = models.TraceContext('task-id', 'task', 'query', 'actor', None, 'adapter', 'session', 'fixture', 1.5, 100.0)
+    assert trace.plugin == 'fixture'
     http = models.HttpTraceContext('http-id', 'http', 'GET', '/api/fixture', '127.0.0.1',
                                    None, None, 2.5, 101.0, None, 'q=redacted', None)
     http_defaults = asdict(http)
@@ -201,13 +206,63 @@ def node_helpers(types):
 
 
 def segments(api, button, path):
+    from inspect import signature
+    from typing import get_args, get_origin
     import msgspec
     from PIL import Image
 
     segment = api.MessageSegment
+
+    def annotation(value):
+        origin = get_origin(value)
+        if origin:
+            return [origin.__name__, *map(annotation, get_args(value))]
+        return getattr(value, "__name__", repr(value))
+
+    def public_signature(function):
+        sig = signature(function)
+        return [[p.name, annotation(p.annotation)] for p in sig.parameters.values()] + [
+            ["return", annotation(sig.return_annotation)]
+        ]
+
     item = button("go", "cmd", prefix="!")
     rows = [[item], []]
     result = {
+        "signatures": {
+            name: public_signature(getattr(obj, name))
+            for obj, names in (
+                (
+                    segment,
+                    (
+                        "image",
+                        "text",
+                        "buttons",
+                        "template_buttons",
+                        "markdown",
+                        "template_markdown",
+                        "card",
+                        "image_size",
+                        "at",
+                        "node",
+                        "record",
+                        "file",
+                        "video",
+                        "log",
+                    ),
+                ),
+                (
+                    api,
+                    (
+                        "process_buttons",
+                        "convert_message",
+                        "to_markdown",
+                        "markdown_to_template_markdown",
+                        "check_same_buttons",
+                    ),
+                ),
+            )
+            for name in names
+        },
         "text": segment.text("消息"),
         "links": [
             segment.image(prefix + "fixture")
@@ -283,6 +338,85 @@ def write_templates(root):
         path.write_text(value, "utf8")
 
 
+async def linked_image_probe(loader):
+    from gsuid_core import segment
+
+    calls = []
+    body = b"\x89PNG\r\n\x1a\nfixture"
+
+    async def fixture_get(url):
+        calls.append(url)
+        return SimpleNamespace(content=body)
+
+    def public_read(url, limit, **kwargs):
+        calls.append(url)
+        return 200, {"Content-Type": "image/png"}, body
+
+    make = segment.MessageSegment
+    original = make.image(IMAGE_URL)
+    stub = (
+        patch("plugin_public_http.read_public_https", public_read)
+        if loader
+        else patch.object(segment, "sget", fixture_get)
+    )
+    with stub:
+        (first,) = await segment.convert_message(original, "onebot", "static")
+        (second,) = await segment.convert_message(
+            make.node([original]), "onebot", "static"
+        )
+        assert second.data == [first] and calls == [IMAGE_URL]
+        assert segment.URL_MAP[IMAGE_URL] == first.data
+        segment.URL_MAP.clear()
+        assert await segment.convert_message(original, "onebot", "static") == [first]
+        assert calls == [IMAGE_URL, IMAGE_URL]
+        if loader:
+            from port_errors import Unsupported
+
+            unapproved = "https://fixture.invalid/unpublished.png"
+            segment.URL_MAP[unapproved] = first.data
+            try:
+                await segment.convert_message(
+                    make.image(unapproved), "onebot", "static"
+                )
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError(
+                    "a cache entry granted access to an undeclared URL"
+                )
+            del segment.URL_MAP[unapproved]
+            assert calls == [IMAGE_URL, IMAGE_URL]
+    results = {
+        "settings": [
+            segment.pic_srv,
+            segment.SERVER,
+            segment.IS_UPLOAD,
+            segment.pclient is None,
+        ],
+        "cache": dict(segment.URL_MAP),
+        "calls": calls,
+        "link": await segment._image_to_local_url(original.data),
+        "inline": await segment._image_to_url(first.data, "link", first),
+    }
+    loose = "base64://Y WJj"
+    with patch.object(segment, "IS_UPLOAD", True):
+        results["canonical"] = [make.image(loose), make.node([loose])]
+        assert results["canonical"][0].data == "base64://YWJj"
+    if loader:
+        for operation in (
+            segment._image_to_local_url(body),
+            segment._image_to_remote_url(body),
+            segment._image_to_url(body, "link_local", first),
+            segment._image_to_url(body, "link_remote", first),
+        ):
+            try:
+                await operation
+            except Unsupported:
+                continue
+            raise AssertionError("ungranted image publication")
+    return results
+
+
 async def conversion_probe(*, loader):
     import msgspec
     from gsuid_core import global_val, load_template, segment
@@ -331,6 +465,7 @@ async def conversion_probe(*, loader):
         merged,
     ]
     assert [entry["image"] for entry in results["traffic"][:3]] == [8, 1, 9]
+    results["static_image"] = await linked_image_probe(loader)
     results["custom"] = load_template.custom_buttons
     results["templates"] = load_template.markdown_templates
     results["scoped"] = load_template.markdown_templates_by_bot
@@ -462,6 +597,11 @@ def main():
             sys.path.insert(0, str(work))
         else:
             sys.path.insert(0, str(args.worker or ROOT / "worker"))
+            if not args.worker:
+                sys.path.insert(1, str(ROOT / "packages/sayu_loader/sayu"))
+            source = work / "message_fixture"
+            source.mkdir()
+            (source / "__init__.py").write_text(f"IMAGE = {IMAGE_URL!r}\n", "utf8")
             from sayu_compat import install
 
             install("message_fixture", "", work, source_root=work)

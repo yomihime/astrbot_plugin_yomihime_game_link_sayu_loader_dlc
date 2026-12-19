@@ -47,6 +47,71 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fresh, owner)
         self.assertIs(SL.plugins["Example"], fresh)
 
+    async def test_forced_owner_controls_existing_services_without_erasing_restrictions(self):
+        owner = host.Plugins("Example")
+        service = host.SV("existing")
+        calls = []
+
+        @service.on_fullmatch("ping", prefix=False)
+        async def ping(bot, event):
+            calls.append(event.command)
+            await bot.send("pong")
+
+        replacement = host.Plugins("Example", force=True)
+        with management_scope(writable=True):
+            replacement.set(enabled=False)
+        with self.assertRaises(host.NoMatch):
+            await host.dispatch("ping", conversation_kind="direct")
+        with management_scope(writable=True):
+            replacement.set(enabled=True)
+        self.assertEqual(await host.dispatch("ping"), [{"text": "pong"}])
+        owner.enabled = False
+        with self.assertRaises(host.NoMatch):
+            await host.dispatch("ping")
+        self.assertEqual(calls, ["ping"])
+
+    async def test_failed_listener_does_not_abort_independent_command(self):
+        service = host.SV("listeners")
+        calls = []
+
+        @service.on_message("observe")
+        async def observe(bot, event):
+            calls.append("listener")
+            raise ModuleNotFoundError("optional plugin dependency")
+
+        @service.on_fullmatch("ping", prefix=False)
+        async def ping(bot, event):
+            calls.append("command")
+            await bot.send("pong")
+
+        self.assertEqual(await host.dispatch("ping"), [{"text": "pong"}])
+        self.assertEqual(calls, ["listener", "command"])
+        with self.assertRaises(ModuleNotFoundError):
+            await host.dispatch("unmatched")
+
+    async def test_redeclaration_needs_management_and_does_not_edit_the_saved_prefix(self):
+        from gsuid_core.sv import Plugins, config_plugins
+
+        owner = Plugins("Example", prefix=["initial"], pm=2)
+        service = host.SV("service")
+        with management_scope(), self.assertRaises(Unsupported):
+            Plugins("Example", prefix=["ordinary"])
+        with management_scope(), self.assertRaises(Unsupported):
+            Plugins("Example", pm=2, force=True, force_prefix=["ordinary"])
+        self.assertEqual(owner.prefix, ["initial"])
+        with management_scope(writable=True):
+            with self.assertRaises(ValueError):
+                Plugins("Example", prefix=["temporary", 2], enabled=False)
+            self.assertTrue(owner.enabled)
+            self.assertIs(Plugins("Example", prefix=["late"], enabled=False), owner)
+            self.assertEqual(owner.pm, 2)
+            self.assertFalse(owner.enabled)
+            self.assertEqual(service.plugins.prefix, ["late"])
+            self.assertEqual(config_plugins["Example"]["prefix"], ["initial"])
+            self.assertIs(host.SV("reload").plugins, owner)
+            self.assertTrue(owner.enabled)
+            self.assertEqual(owner.prefix, ["initial"])
+
     async def test_index_excludes_private_handlers_and_rejects_retired_access(self):
         from gsuid_core.trigger_index import get_trigger_index, reset_trigger_index
         from gsuid_core.models import Event
@@ -60,7 +125,10 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         with host.private_service_registration("reserved"):
             private = host.SV("private")
             private.on_keyword("test", prefix=False)(handler)
+            private.on_meta("private")(handler)
             self.assertIsNone(get_trigger_index().owner_of(private.TL["keyword"]["test"]))
+            with self.assertRaises(host.NoMatch):
+                await host.dispatch_event(host.Event(meta_event_type="private"), mapped=True)
         index = get_trigger_index()
         event = Event(raw_text="test", is_tome=True)
         self.assertEqual([index.owner_of(t) for t in index.candidates(event)], [regular])
@@ -142,6 +210,106 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             await host.dispatch_event(event, mapped=True),
             [{"text": "poke:adapter text"}],
         )
+
+    async def test_meta_uses_live_service_order_even_with_a_cached_text_index(self):
+        from gsuid_core.sv import SL
+        from gsuid_core.trigger_index import get_trigger_index
+
+        first = host.SV("first")
+        second = host.SV("second")
+
+        @second.on_meta("poke", block=True)
+        async def lower(bot, event):
+            await bot.send("second")
+
+        @first.on_meta("poke", block=True)
+        async def higher(bot, event):
+            await bot.send("first")
+
+        @first.on_message("ignored")
+        async def passive(bot, event):
+            self.fail("a meta event reached a text listener")
+
+        index = get_trigger_index()
+        event = host.Event(meta_event_type="poke")
+        self.assertEqual(
+            await host.dispatch_event(event, mapped=True), [{"text": "first"}]
+        )
+        del SL.lst["first"]
+        self.assertIs(index, get_trigger_index())
+        self.assertEqual(
+            await host.dispatch_event(event, mapped=True), [{"text": "second"}]
+        )
+
+    async def test_handler_checks_follow_live_restrictions_without_relaxing_declarations(
+        self,
+    ):
+        from gsuid_core.handler import (
+            _check_command,
+            _extract_meta_segment,
+            _sv_authorized,
+        )
+        from gsuid_core.models import Message, MessageReceive
+
+        owner = host.Plugins("Example", bot_white_list=["receiver"])
+        service = host.SV("moderation", pm=2, area="GROUP", white_list=["room"])
+
+        @service.on_command("show", prefix=False)
+        async def respond(bot, event):
+            await bot.send("allowed")
+
+        event = host.Event(
+            raw_text="show",
+            user_id="actor",
+            group_id="room",
+            user_type="group",
+            bot_self_id="receiver",
+            user_pm=2,
+        )
+        trigger = service.TL["command"]["show"]
+        valid = {}
+        await _check_command(trigger, 9, event, valid)
+        self.assertEqual(valid, {trigger: 9})
+        frame = MessageReceive(content=[Message("text", "body"), Message("meta-poke")])
+        self.assertIs(_extract_meta_segment(frame), frame.content[1])
+        self.assertTrue(_sv_authorized(service, event, 2))
+        self.assertFalse(_sv_authorized(service, event, 6))
+        for acl, value in (
+            (owner.bot_black_list, "receiver"),
+            (owner.white_list, "elsewhere"),
+            (service.black_list, "actor"),
+        ):
+            acl.append(value)
+            self.assertFalse(_sv_authorized(service, event, 2))
+            with self.assertRaises(host.NoMatch):
+                await host.dispatch_event(event, mapped=True)
+            acl.pop()
+        owner.bot_white_list.clear()
+        owner.area = "ALL"
+        service.area = "ALL"
+        service.pm = 6
+        service.white_list.clear()
+        for field, attempted in (
+            ("user_pm", 6),
+            ("group_id", "elsewhere"),
+            ("user_type", "direct"),
+            ("bot_self_id", "other"),
+        ):
+            previous = getattr(event, field)
+            setattr(event, field, attempted)
+            with self.assertRaises(host.NoMatch):
+                await host.dispatch_event(event, mapped=True)
+            setattr(event, field, previous)
+        self.assertEqual(
+            await host.dispatch_event(event, mapped=True), [{"text": "allowed"}]
+        )
+        host.install("Example", "ex", self.root, runtime_mode="package")
+        with self.assertRaises(Unsupported):
+            _sv_authorized(service, event, 2)
+        with self.assertRaises(Unsupported):
+            _extract_meta_segment(frame)
+        with self.assertRaises(Unsupported):
+            await _check_command(trigger, 9, event, valid)
 
     async def test_structured_triggers_require_compatible_event(self):
         service = host.SV("inputs")

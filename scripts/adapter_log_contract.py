@@ -96,11 +96,12 @@ async def observe(Bot, Event, GsLogger, connected, disconnect_error):
 
 def main():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from native_contract import REFERENCE_COMMIT, ROOT, copy_reference, offline
+    from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+    from native_contract import ROOT, offline
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--worker", type=Path, default=ROOT / "worker")

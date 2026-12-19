@@ -11,7 +11,9 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from native_contract import ROOT, offline
 
 
 async def exercise(cache_name):
@@ -188,7 +190,7 @@ if __name__ == "__main__":
     sys.stderr.reconfigure(encoding="utf8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()

@@ -38,14 +38,24 @@ def stage(binding, target):
                 bundle.extract(member, root)
 
 
+async def finish_cleanup(awaitable):
+    """Repeated cancellations must not detach an already committed cleanup."""
+    task = asyncio.ensure_future(awaitable)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    result = task.result()
+    if cancelled is not None:
+        raise cancelled
+    return result
+
+
 async def cleanup_generation(folder):
     """Wait for private source removal without blocking unrelated host commands."""
-    removal = asyncio.create_task(asyncio.to_thread(folder.cleanup))
-    try:
-        await asyncio.shield(removal)
-    except asyncio.CancelledError:
-        await removal
-        raise
+    await finish_cleanup(asyncio.to_thread(folder.cleanup))
 
 
 async def spawn(exe, generation, data, *, parked=False):
@@ -105,6 +115,17 @@ async def read_frame(process):
     return reply
 
 
+async def _kill_and_reap(process):
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    while await process.stdout.read(65536):
+        pass
+    await process.wait()
+
+
 async def close_worker(process, *, abort=False):
     process.stdin.close()
     if not abort:
@@ -114,15 +135,12 @@ async def close_worker(process, *, abort=False):
                 if process.returncode:
                     raise RuntimeError("worker shutdown failed")
                 return
+        except asyncio.CancelledError:
+            # Core's remaining stop budget may expire before our local timeout.
+            await finish_cleanup(_kill_and_reap(process))
+            raise
         except TimeoutError:
             pass
-    if process.returncode is None:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
-    while await process.stdout.read(65536):
-        pass
-    await process.wait()
+    await finish_cleanup(_kill_and_reap(process))
     if not abort:
         raise TimeoutError("worker did not finish its shutdown hooks")

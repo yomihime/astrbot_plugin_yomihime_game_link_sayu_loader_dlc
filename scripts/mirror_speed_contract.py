@@ -68,10 +68,12 @@ async def observe(native, case):
         install_downloads(package, Path.cwd(), transport=httpx2.MockTransport(async_get))
         from gsuid_core.utils.download_resource import download_core as core
 
+    assert not core.NOW_SPEED_TEST and (core.global_tag, core.global_url) == ("", "")
     with patch.object(httpx2.Client, "get", sync_get):
         leader = asyncio.create_task(core.check_speed())
         try:
             assert await asyncio.to_thread(entered.wait, 10)
+            assert core.NOW_SPEED_TEST and (core.global_tag, core.global_url) == ("", "")
             waiters = [asyncio.create_task(core.check_speed()) for _ in range(4)]
             await asyncio.sleep(0)
             assert not any(task.done() for task in waiters)
@@ -89,6 +91,7 @@ async def observe(native, case):
             waiters.append(leader)
         expected = ("", "") if case == "empty" else ("[Elysia]", winner)
         assert await asyncio.gather(*waiters) == [expected] * len(waiters)
+        assert not core.NOW_SPEED_TEST and (core.global_tag, core.global_url) == expected
         assert await core.check_speed() == expected
         # Native also probes HTTP nodes. None of those receive a successful response.
         counts = Counter(url for url in calls if url.startswith("https://"))
@@ -99,6 +102,7 @@ async def observe(native, case):
             assert counts == Counter(DEFAULT_MIRRORS)
         custom = await core.find_fastest_url({"inactive": DEFAULT_MIRRORS[1], "custom": winner + "/"})
         assert custom == (("", "") if case == "empty" else ("custom", winner + "/"))
+        assert not core.NOW_SPEED_TEST and (core.global_tag, core.global_url) == expected
         assert await core.check_speed() == expected
         try:
             await core.find_fastest_url({})

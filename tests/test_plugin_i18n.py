@@ -16,7 +16,7 @@ REFERENCE = ROOT / ".sayu-local/reference"
 sys.path.insert(0, str(ROOT / "worker"))
 sys.path.insert(0, str(ROOT / "scripts"))
 from locale_assets import I18N_DIGEST, MEMBER, verified_locales  # noqa: E402
-from plugin_i18n import Catalog  # noqa: E402
+from plugin_i18n import Catalog, install_i18n  # noqa: E402
 
 
 def exercise(api, work, config):
@@ -86,6 +86,18 @@ def exercise(api, work, config):
 
 
 class LocaleTest(unittest.TestCase):
+    def test_public_log_emoji_changes_stay_in_one_installation(self):
+        framework = {"emoji": {"help": "📘", "misc": "ℹ️"}}
+        first, second = ModuleType("first"), ModuleType("second")
+        with patch("plugin_i18n._framework", return_value=framework):
+            install_i18n(first)
+            first.LOG_MODULE_EMOJI["help"] = "📦"
+            install_i18n(second)
+            self.assertEqual(first.emoji_for_log_key("log.help.title"), "📦")
+            self.assertEqual(second.emoji_for_log_key("log.help.title"), "📘")
+            self.assertEqual(second.emoji_for_log_key("log.unknown.title"), "ℹ️")
+            self.assertEqual(framework["emoji"]["help"], "📘")
+
     def test_lifecycle_without_framework_checkout(self):
         framework = {
             "catalogs": {"en": {"shared": "base"}, "zh-cn": {}},

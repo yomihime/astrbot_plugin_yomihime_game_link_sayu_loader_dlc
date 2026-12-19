@@ -20,6 +20,7 @@ class TraceContext:
     group_id: Optional[str]
     bot_id: str
     session_id: str
+    plugin: str
     start_time: float
     start_ts: float
 

@@ -93,6 +93,12 @@ def stage_variant(source, variant):
                 relative = "from .. import marker as parent_marker\n"
         if is_initializer or variant == "single":
             callback = (
+                "from gsuid_core.data_store import get_res_path\n"
+                "from gsuid_core.utils.image.image_tools import BG_PATH, TEXT_PATH, CustomizeImage\n"
+                "assert (TEXT_PATH / 'icon.jpg').is_file() and (BG_PATH / 'bg.jpg').is_file()\n"
+                "folder = get_res_path('variant-bg') if Path(__file__).name != '__init__.py' "
+                "else Path(__file__).parent / 'art'\n"
+                "assert CustomizeImage(folder).get_image(None, 6, 4).size == (6, 4)\n"
                 "from gsuid_core.sv import SV\n"
                 "service = SV('variant service')\n"
                 "assert service.self_plugin_name == Path(__file__).relative_to("
@@ -103,6 +109,8 @@ def stage_variant(source, variant):
                 "async def reply(bot, event):\n"
                 "    await bot.send('variant received')\n"
             )
+            if variant != "single":
+                (path.parent / "art").mkdir(exist_ok=True)
         path.write_text(
             "from pathlib import Path\n"
             "with Path('import-names').open('a', encoding='utf8') as f:\n"
@@ -218,6 +226,14 @@ def observe_variant(side, worker, source, variant):
             check_intermediate_packages(source, old_parent)
         if side == "loader":
             from port_errors import Unsupported
+            from gsuid_core.utils.image.image_tools import CustomizeImage
+
+            try:
+                CustomizeImage(source).get_image(None, 6, 4)
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("plugin could read another package's image directory")
 
             try:
                 install_plugin_package_finder({"plugins": source.parent})
@@ -260,16 +276,113 @@ def stage_meta_probe(source):
     (root.parent / "__nest__.py").touch()
     (root.parent / "__meta_plugin__.py").touch()
     (root / "__init__.py").write_text(
-        "from gsuid_core.gss import gss\nloading_at_import = gss.is_load\n",
+        "from gsuid_core.gss import gss\nloading_at_import = gss.is_load\nfrom . import management\n",
         encoding="utf8",
     )
+    (root / "management.py").write_bytes((ROOT / "tests/management_fixture/management.py").read_bytes())
+    (root / "web/locales").mkdir(parents=True)
+    for item in ("index.html", "theme.css", "source.py"):
+        (root / "web" / item).touch()
     (root / "api/__init__.py").write_text("from . import early\nvalue = 73\n", encoding="utf8")
     (root / "api/early.py").touch()
     (root / "api/late.py").write_text("from . import value\n", encoding="utf8")
     (root.parent / "pyproject.toml").write_text(
-        '[project]\nversion = "1.2.0"\n[tool.gsuid]\nprovides = "probe_features"\n'
+        '[project]\nversion = "1.2.0"\ndependencies = ["Pillow>=99999"]\n'
+        '[tool.gsuid]\nprovides = "probe_features"\n'
         'recommend_plugins = ["extra"]\n', encoding="utf8",
     )
+
+
+async def inspect_plugin_api(plugin):
+    from gsuid_core.webconsole.app_app import app
+    from httpx import ASGITransport, AsyncClient
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost", trust_env=False) as client:
+        prefix = "/api/providerprobe"
+        denied = await client.get(prefix + "/settings")
+        assert denied.status_code == 401 and not plugin.protected_calls
+        result = {"protected": denied.status_code}
+        version = await client.get(prefix + "/version")
+        assert version.status_code == 200 and version.json() == plugin.pages.api_ok("1.2.0")
+        result["version"] = version.json()
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            response = await client.request(method, prefix + "/preview")
+            assert response.status_code == 200 and response.json() == plugin.pages.api_fail("preview only", 2)
+            result[method] = response.json()
+    return result
+
+
+def inspect_management(side, source, runner, plugin):
+    from gsuid_core import server
+
+    observations = {"api": runner.run(inspect_plugin_api(plugin))}
+    registry = server.plugin_registry
+    assert server.is_valid_plugin_entry(plugin.root.parent, scope="plugin")
+    assert [row.name for row in server.scan_disk_plugins()] == ["ProviderProbe"]
+    runner.run(registry.refresh_all())
+    assert registry.get("ProviderProbe").load_status == "loaded"
+    if side == "loader":
+        from dataclasses import replace
+        from gsuid_core import plugin_registry as api
+        from port_errors import Unsupported
+        from service_settings import management_scope
+
+        def must_deny(*actions):
+            for action in actions:
+                try:
+                    action()
+                except Unsupported:
+                    continue
+                raise AssertionError("plugin management escaped its grant")
+
+        with management_scope():
+            must_deny(
+                lambda: server.process_dependencies(["missing"]),
+                lambda: plugin.supervisor.mark_pending_dep_sync("read-only"),
+                plugin.supervisor.clear_pending_dep_sync,
+                lambda: server.check_pyproject(plugin.project),
+                lambda: registry.mark_load_result("ProviderProbe", "failed"),
+                lambda: registry.seed_sync([]),
+                plugin.pages.clear_plugin_pages,
+                lambda: plugin.public.get("/late"),
+            )
+        # A neighbouring fixture must neither break refresh nor enter the
+        # available packages. The native comparison has a single installation.
+        neighbour = source / "Unrelated"
+        neighbour.mkdir()
+        (neighbour / "__init__.py").write_text("raise AssertionError('foreign import')", encoding="utf8")
+        (neighbour / "pyproject.toml").write_text('[project]\nversion="99"', encoding="utf8")
+        assert not server.is_valid_plugin_entry(neighbour, scope="plugin")
+        assert runner.run(api.resolve_plugin_on_disk(neighbour.name)) is None
+        assert [row.name for row in runner.run(registry.refresh_all())] == ["ProviderProbe"]
+        current = registry.get("ProviderProbe")
+        assert current.load_status == "loaded"
+        with management_scope(writable=True):
+            must_deny(
+                lambda: registry.seed_sync([replace(current, key="unrelated", name="Unrelated")]),
+                lambda: registry.seed_sync([replace(current, path=neighbour)]),
+                lambda: api.detect_plugin_layout(current.path, plugin_name="../Unrelated"),
+                lambda: server.check_pyproject(neighbour / "pyproject.toml"),
+                lambda: plugin.pages.PluginAPI(plugin=neighbour.name),
+                lambda: plugin.pages.unregister_plugin_pages(neighbour.name),
+                lambda: plugin.pages.register_plugin_page(plugin=neighbour.name, title="x", static_dir=plugin.root),
+                lambda: plugin.pages.register_plugin_page(plugin=current.name, title="x", static_dir=neighbour),
+                lambda: server.install_packages(["missing"]),
+            )
+            original = plugin.page.static_dir
+            try:
+                plugin.page.static_dir = neighbour
+                must_deny(lambda: plugin.pages.resolve_page_file(plugin.page, "pyproject.toml"))
+            finally:
+                plugin.page.static_dir = original
+    with management_scope(writable=True) if side == "loader" else nullcontext():
+        observations["pages"] = plugin.inspect_pages()
+        observations["dependencies"] = plugin.inspect_dependencies()
+        observations["plans"] = plugin.inspect_plans()
+        if side == "loader":
+            must_deny(server.flush_pending_installs, lambda: server.execute_cmd(["no-execution"]))
+            assert server.has_pending_installs()
+    return observations
 
 
 def inspect_registry(source, name, provider):
@@ -372,6 +485,7 @@ async def inspect_updates(source, name, side):
 
     from gsuid_core.plugin_registry import parse_plugin_manifest_text, plugin_registry
     from gsuid_core.utils.plugins_update import _plugins as updates, api, install_plan as plans
+    from plugin_update_checks import inspect_plan_changes, inspect_update_queries
 
     assert api.PLUGINS_PATH.resolve() == source.resolve()
     registration = inspect_registration(updates, source, name, side)
@@ -462,6 +576,8 @@ async def inspect_updates(source, name, side):
                 continue
             raise AssertionError("management operation exceeded the local registry")
     return dict(local=local, registration=registration,
+                queries=await inspect_update_queries(source, name, side),
+                plan_changes=await inspect_plan_changes(remote, store, side),
                 status=[updates.check_retcode(code) for code in (0, 1, 200)],
                 remote=plans.install_plan_to_dict(remote), directory=plans.install_plan_to_dict(directory),
                 installed=plans.dependencies_snapshot_to_dict(installed), reverse=plans.dependents_to_dict(reverse),
@@ -647,7 +763,8 @@ def observe_meta(side, worker, source):
         provider = gss.cached_import(*api)
         assert meta_plugins.require("probe_features") is provider
         assert meta_plugins.import_api(name) is provider
-        snapshot = inspect_registry(source, name, provider)
+        with management_scope(writable=True) if side == "loader" else nullcontext():
+            snapshot = inspect_registry(source, name, provider)
         snapshot["updates"] = runner.run(inspect_updates(source, name, side))
         meta_plugins.unregister_meta_plugin(name)
         assert (
@@ -673,6 +790,8 @@ def observe_meta(side, worker, source):
         with management_scope(writable=True) if side == "loader" else nullcontext():
             runner.run(gss.load_plugins(dev_mode=True), context=copy_context())
         assert meta_plugins.require("probe_features") is provider
+        plugin = gss.cached_import(*primary).management
+        snapshot["management"] = inspect_management(side, source, runner, plugin)
         result = {
             "import_flag": loading_at_import,
             "registry": snapshot,
@@ -685,6 +804,7 @@ def observe_meta(side, worker, source):
             from port_errors import Unsupported
             from gsuid_core import plugin_registry as registry_api
             from gsuid_core.utils.plugins_update import _plugins as updates
+            from gsuid_core.utils.plugins_update import git_update, utils as start_tools
 
             for read in (
                 lambda: registry_api.read_plugin_manifest(source.parent),
@@ -712,7 +832,18 @@ def observe_meta(side, worker, source):
                     )
             runner.run(runtime.stop())
             for stale in (
+                lambda: server.plugin_registry.get(name),
+                lambda: server.plugin_registry.mark_load_result(name, "failed"),
+                server.plugin_registry.list_cached,
+                server.has_pending_installs,
+                plugin.supervisor.has_pending_dep_sync,
+                plugin.supervisor.pending_dep_sync_path,
+                server.refresh_installed_dependencies,
+                plugin.pages.list_plugin_pages,
+                lambda: plugin.public.get("/late"),
                 lambda: updates.get_plugin_commit(name),
+                lambda: git_update._parse_commit_line("hash|author|date|subject"),
+                start_tools.check_start_tool,
                 lambda: updates.resolve_plugin_register_name(source / name),
                 lambda: runner.run(updates.resolve_plugin_name(name)),
             ):

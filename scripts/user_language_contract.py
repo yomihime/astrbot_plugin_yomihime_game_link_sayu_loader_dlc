@@ -14,7 +14,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_local import worker_archive  # noqa: E402
-from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 
 async def observe_call_bot(make_bot):
@@ -329,7 +330,7 @@ def main(*, exercise=check, script=__file__):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--child", choices=("loader", "native"))
     parser.add_argument("--phase", type=int)

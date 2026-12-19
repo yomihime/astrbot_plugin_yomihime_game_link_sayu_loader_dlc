@@ -33,6 +33,8 @@ RESOURCES = {
 
 
 class Activity(Ledger):
+    native_reference = COMMIT
+
     def __init__(self, key, overseas, operation):
         super().__init__(key, overseas)
         self.operation = operation
@@ -68,14 +70,7 @@ class Activity(Ledger):
 
     async def check_restart(self, command, enable, login, binding, digest):
         async def compare(label):
-            before = len(self.messages)
-            result = await command(self.command)
-            assert result.status.value == "success", (label, result.status.value)
-            assert result.document.privacy.value == "private"
-            assert self.route.status.value == "sent" and self.route.receipt is not None
-            (payload,) = self.messages[before:]
-            assert payload.text == f"Sayu Loader\n{self.key}\n{self.expected[label]}"
-            assert not payload.resource_ids
+            assert await self.command_text(command, self.command) == self.expected[label], label
 
         await compare("missing")
         assert (await command(self.seed)).status.value == "success"
@@ -93,9 +88,7 @@ class Activity(Ledger):
             assert [r[0] for r in self.peer.receipts] == ["material", "resource"] * index
         # The native ORM looks up a supplied UID globally. The loader must
         # keep the same lookup inside the caller's own private partition.
-        other = await command(self.command, "bob")
-        assert other.status.value == "success"
-        assert self.messages[-1].text == f"Sayu Loader\n{self.key}\n-51"
+        assert await self.command_text(command, self.command, "bob") == "-51"
         assert (await command("fixture-revoke")).status.value == "success"
         assert (await command(self.command)).status.value == "error"
         assert len(self.peer.receipts) == len(STAGES) * 2

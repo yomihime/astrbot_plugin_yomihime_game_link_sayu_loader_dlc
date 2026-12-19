@@ -22,7 +22,7 @@ from fixture_role_ids import NOTE_DEVICE, NOTE_FP
 import mys_package_session_fixture as session
 from mys_ledger_contract import GAMES, Ledger, SEED
 from mys_role_card_contract import application_constants
-from player_delivery_contract import ROOT, add_core_archive_options, check
+from player_delivery_contract import ROOT, add_paired_options, check
 
 
 def digest(value):
@@ -40,7 +40,23 @@ EXPECTED = {
     "fresh": [FP, [FP, True, True, True]],
     "stored": [FP, [FP, True, True, True]],
 }
-EXTERNAL = ("absent", "authorize", "fresh")
+EXTERNAL = ("absent", "authorize", "fresh", "migrated")
+
+
+def expectations(current):
+    if not current:
+        return EXPECTED
+    initialized = [FP, [FP, False, True, True]]
+    legacy = digest("38d7f191c78a0")
+    return {
+        **EXPECTED,
+        "fresh": initialized,
+        "stored": initialized,
+        "shared": "shared",
+        "retained": [legacy, [legacy, False, True, True]],
+        "legacy": "legacy",
+        "migrated": initialized,
+    }
 
 
 def message(stage, game):
@@ -69,7 +85,7 @@ def native_main():
 
         session.reply = reply
         session.handler_trace = partial(session.handler_trace, extra=("initial_fingerprint",))
-        return [(stage, "A", message(stage, GAMES[key][0])) for stage in EXPECTED]
+        return [(stage, "A", message(stage, GAMES[key][0])) for stage in expectations("--current" in sys.argv)]
 
     session.scenarios = scenarios
     runner.__file__ = __file__
@@ -110,7 +126,8 @@ class Initial(Ledger):
             assert claims["exchange_inputs"] == {"cookie": [], "session": []}
             self.calls.append(self.mode)
             return (-777 if self.mode == "refuse" else 0, {
-                "device_id": NOTE_DEVICE, "fingerprint": NOTE_FP,
+                "device_id": str(UUID(int=1, version=4)) if self.mode == "mismatch" else NOTE_DEVICE,
+                "fingerprint": NOTE_FP,
                 "seed_id": "fixture-seed", "seed_time": "1700000000000",
             }, claims["exchange_inputs"], claims["credential_sha256"])
 
@@ -140,12 +157,7 @@ class Initial(Ledger):
 
     async def check_restart(self, command, enable, login, binding, package):
         async def compare(name):
-            before = len(self.messages)
-            result = await command(message(name, self.prefix))
-            assert result.status.value == "success" and result.document.privacy.value == "private", name
-            assert self.route.status.value == "sent" and self.route.receipt is not None
-            (sent,) = self.messages[before:]
-            assert sent.text == f"Sayu Loader\n{self.key}\n{self.texts[name]}", name
+            assert await self.command_text(command, message(name, self.prefix)) == self.texts[name], name
 
         async def authorize(mode):
             assert (await command("fixture-revoke")).status.value == "success"
@@ -177,7 +189,19 @@ class Initial(Ledger):
         await enable(True)
         await compare("stored")
         assert (await command(cold, "bob")).status.value == "error"
-        assert self.calls == ["absent", "authorize", "refuse", "race", "fresh"]
+        calls = ["absent", "authorize", "refuse", "race", "fresh"]
+        if "migrated" in self.texts:
+            await compare("shared")
+            await compare("retained")
+            await compare("legacy")
+            # The previous grant was revoked before the restart.
+            self.mode = "mismatch"
+            await login()
+            assert (await command(message("migrated", self.prefix))).status.value == "error"
+            await authorize("migrated")
+            await compare("migrated")
+            calls.extend(("mismatch", "migrated"))
+        assert self.calls == calls
         return dict(package=package, worker=binding[2], snapshot=binding[4],
                     matched=list(self.texts), initialized=self.calls, confirmed_replay=True,
                     stored_after_revoke_and_restart=True, owner_isolation=True, stale_rejected=True)
@@ -187,10 +211,9 @@ def main():
     if "--mode" in sys.argv:
         return native_main()
     parser = argparse.ArgumentParser(description=__doc__)
-    add_core_archive_options(parser)
+    add_paired_options(parser, require_commit=True)
     for name in ("core", "package", "native", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=GAMES, required=True)
     args = parser.parse_args()
@@ -202,13 +225,13 @@ def main():
     with tempfile.TemporaryDirectory(dir=ROOT / ".sayu-local") as folder:
         case = Initial(args.profile, Path(folder))
         case.texts = {}
-        for stage, expected in EXPECTED.items():
+        for stage, expected in expectations(args.current).items():
             row = rows[stage]
             assert row["input"] == message(stage, case.prefix) and row["adapter"] == "test-platform-1"
             assert not row["external_http"] and row["executed_handlers"] == ["<run_path>.initial_fingerprint"]
             assert row["http_details"] == (["initialization"] if stage in EXTERNAL else [])
             (part,) = row["parts"]
-            assert part["text"] == (expected if stage == "seed" else json.dumps(expected)), stage
+            assert part["text"] == (expected if isinstance(expected, str) else json.dumps(expected)), stage
             case.texts[stage] = part["text"]
         args.source = case.source
         report = asyncio.run(check(args, Path(folder), case))

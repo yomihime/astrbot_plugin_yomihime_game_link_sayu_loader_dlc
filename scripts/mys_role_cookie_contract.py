@@ -24,7 +24,7 @@ from fixture_role_ids import NOTE_DEVICE, NOTE_FP
 import mys_package_session_fixture as session
 from mys_ledger_contract import Ledger, SEED
 from mys_role_card_contract import application_constants
-from player_delivery_contract import ROOT, add_core_archive_options, check
+from player_delivery_contract import ROOT, add_paired_options, check
 
 HOST = "hk4e-api.mihoyo.com"
 PATHS = {
@@ -251,10 +251,11 @@ class Badge(Ledger):
             assert (await command(self.bind)).status.value == "success"
         if self.action != "exchange":
             await login(self.source)
+            before = self.delivery_count
             denied = await command(self.command)
             # The original registration handler catches transport errors itself.
             if self.signed:
-                assert denied.status.value == "success" and "数据获取错误" in self.messages[-1].text
+                assert "数据获取错误" in self.delivered_text(denied, before)
             else:
                 assert denied.status.value == "error"
             assert not self.reader.receipts and self.reads == 0
@@ -268,12 +269,7 @@ class Badge(Ledger):
             if stage == "reopened":
                 await enable(False)
                 await enable(True)
-            before = len(self.messages)
-            result = await command(self.command)
-            assert result.status.value == "success" and result.document.privacy.value == "private", stage
-            assert self.route.status.value == "sent" and self.route.receipt is not None
-            (rendered,) = self.messages[before:]
-            assert rendered.text == f"Sayu Loader\ngenshin\n{self.texts[stage]}" and not rendered.resource_ids, stage
+            assert await self.command_text(command, self.command) == self.texts[stage], stage
         count = 2 if self.action == "exchange" else 1
         assert self.issuances == count
         assert self.live.actions == [("status", "cookie"), ("exchange", "cookie")] * count
@@ -326,10 +322,9 @@ def main():
     if "--mode" in sys.argv:
         return native_main()
     parser = argparse.ArgumentParser(description=__doc__)
-    add_core_archive_options(parser)
+    add_paired_options(parser, require_commit=True)
     for name in ("core", "package", "native", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=("genshin",), required=True)
     parser.add_argument("--resource", choices=tuple(STAGES), required=True)

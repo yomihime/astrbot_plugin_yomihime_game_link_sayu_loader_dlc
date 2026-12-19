@@ -114,7 +114,7 @@ async def commands(mode, phase, archive):
     work = Path.cwd()
     if mode == "native":
         sys.path.insert(0, str(work))
-        import gsuid_core.handler
+        from gsuid_core.handler import handle_event
         from gsuid_core.models import Message, MessageReceive
         from gsuid_core.server import GsServer
         from gsuid_core.utils.database import base_models as base
@@ -132,7 +132,7 @@ async def commands(mode, phase, archive):
         async def invoke(actor, text):
             event = MessageReceive(bot_id="adapter", bot_self_id="receiver", user_id=actor, user_type="direct",
                                    user_pm=6, msg_id=text, content=[Message("text", text)])
-            frames = await native_frames(gsuid_core, event)
+            frames = await native_frames(handle_event, event)
             return [part["data"] for frame in frames for part in frame["content"]]
 
     else:

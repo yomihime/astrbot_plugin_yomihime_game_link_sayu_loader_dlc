@@ -8,13 +8,16 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 from pathlib import Path
 import sys
 import tempfile
 import warnings
 from unittest.mock import patch
 
-from native_contract import REFERENCE_COMMIT, ROOT, copy_reference, offline
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import ROOT, offline  # noqa: E402
 
 
 def transport_for(requests):
@@ -129,6 +132,8 @@ async def compare(work, worker):
 
     plugin_minigg.install_minigg(package, work / "worker-data")
     request = modules["gsuid_core.utils.api.minigg.request"]
+    urls = {name: getattr(request, name) for name in ("MINIGG_AUDIO_URL", "MINIGG_URL", "MINIGG_MAP_URL")}
+    assert urls == {name: getattr(native, name) for name in urls}
     worker_requests = []
     registered = request.minigg_request.__self__
     if getattr(registered, "catalog", False):
@@ -161,24 +166,28 @@ async def compare(work, worker):
         assert getattr(modules["gsuid_core.utils.api.minigg"], name) == getattr(
             request, name
         )
-    return result
+    return {**result, "urls": urls}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--worker", type=Path, default=ROOT / "worker")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="minigg-reference-") as folder:
         work = Path(folder)
-        copy_reference(args.reference, work)
+        verified = copy_reference(args.reference, work)
         sys.path.insert(0, str(work))
-        result = asyncio.run(compare(work, args.worker.resolve()))
+        try:
+            result = asyncio.run(compare(work, args.worker.resolve()))
+        finally:
+            logging.shutdown()  # Release native file handlers before Windows removes the copy.
     receipt = {
-        "reference_commit": REFERENCE_COMMIT,
+        "reference_commit": COMMIT,
+        **verified,
         "worker_sha256": hashlib.sha256(args.worker.read_bytes()).hexdigest()
         if args.worker.is_file()
         else None,

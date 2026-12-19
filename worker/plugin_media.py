@@ -271,7 +271,16 @@ def install_media(package, source, data, lifetime, history):
                                     frozenset(core_config.get_config("superusers")))
         return roles.effective(msg.user_id, msg.user_pm)
 
-    def attach(event):
+    def attach(event, *, inline_only=False):
+        if inline_only and (
+            event.node
+            or any(
+                not isinstance(part.data, str) or not part.data.startswith("base64://")
+                for part in event.content
+                if part.type in ("image", "record", "video")
+            )
+        ):
+            raise Unsupported("command media requires inline image, audio or video data")
         # Adapter frames can be decoded before the delivery lease is entered.
         # Only import generated IDs, never accept a caller-selected cache key.
         for kind, prefix, ids in (("image", "img", event.image_id_list),

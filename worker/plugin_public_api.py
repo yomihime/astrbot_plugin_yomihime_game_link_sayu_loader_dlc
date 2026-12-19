@@ -55,6 +55,16 @@ async def public_get(url, *, params=None):
 
 
 def install_public_api():
+    # Keep IP counters and mutable curve tables within a single plugin generation.
+    core = sys.modules["gsuid_core"]
+    local = str(Path(__file__).parent / "plugin_local_ports")
+    if local not in core.__path__:
+        core.__path__.append(local)
+    sys.modules.pop("gsuid_core.security_manager", None)
+    ambr = sys.modules.get("gsuid_core.utils.api.ambr")
+    if ambr is not None:
+        vars(ambr).pop("utils", None)
+    sys.modules.pop("gsuid_core.utils.api.ambr.utils", None)
     # Pure type declarations and constants from Genshin-bots/gsuid_core at
     # 96cd7353be3100ff982bccc33e554961837c778e (licenses/gsuid_core-COPYING.txt).
     api = sys.modules["gsuid_core.utils.api"]
@@ -102,8 +112,13 @@ def install_provider_facades():
 
 
 def cache_data(function):
+    from plugin_data_store import storage_lifetime
+
+    check_generation = storage_lifetime()
+
     @wraps(function)
     async def wrapped(*args, **kwargs):
+        check_generation()
         from gsuid_core.data_store import get_res_path
         from plugin_minigg import MiniGG, cached_json
 
@@ -121,7 +136,15 @@ def cache_data(function):
         owner = _current.get()
         if owner is None or not (owner.account_records or owner.writable or owner.uid_read
                                  or owner.uid_write or owner.preferences):
-            return await cached_json(path, function, *args, **kwargs)
+            async def public_result():
+                check_generation()
+                value = await function(*args, **kwargs)
+                check_generation()
+                return value
+
+            value = await cached_json(path, public_result)
+            check_generation()
+            return value
 
         # Custom decorators may cache private session results with an identical
         # function name and key for every caller. Never publish them as resources.
@@ -133,6 +156,7 @@ def cache_data(function):
         grant = owner if owner.task is task else record_owner(runtime, owner, task)
 
         def check():
+            check_generation()
             if (runtime is None or not runtime.live() or grant is None or not grant.active
                     or grant.task is not asyncio.current_task() or task.cancelling()):
                 raise Unsupported("private cache requires the current owner task")

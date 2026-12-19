@@ -691,10 +691,19 @@ class Domestic:
             seed_time=str(time.time_ns() // 1_000_000),
         )
         self.images = {}
+        self.frame_image_count = 0
         self.values.update(mode=args.mode, fingerprint=self.metadata["fingerprint"])
         set_image_quality(self.profile / "resources", 37)
 
     async def observe_result(self, services, context, result):
+        if hasattr(result, "command_reply"):
+            assert result.document is None
+            if result.command_reply is not None:
+                assert result.privacy.value == "private"
+                self.frame_image_count += sum(
+                    part.kind == "image" for frame in result.command_reply.frames for part in frame
+                )
+            return
         from yomihime_game_link_sdk import CacheVisibility
 
         if result.document is not None:
@@ -1044,15 +1053,15 @@ class Domestic:
             check_role_index([db], self.args.profile, self.values)
 
     async def check_restart(self, command, enable, login, binding, digest):
-        async def set_profile(value):
-            from mys_multi_exchange_contract import document_lines
+        from mys_multi_exchange_contract import result_text
 
+        async def set_profile(value):
             await enable(False)
             self.seeding = True
             await enable(True)
             result = await command("fixtureprofile " + value)
             assert result.status.value == "success"
-            assert document_lines(result.document, require_text=True) == ["profile stored"]
+            assert delivery.private_text(result) == "profile stored"
             await enable(False)
             self.seeding = False
             self.seeded = True
@@ -1090,7 +1099,7 @@ class Domestic:
         assert steps[0]["status"] == "success"
         assert self.calls == expected, (steps, self.calls)
         if self.args.mode in ("unknown", "disabled"):
-            assert steps[1]["status"] == "error" and not self.images
+            assert steps[1]["status"] == "error" and not self.images and not self.frame_image_count
             assert snapshots == [EMPTY, dict(EMPTY, gsuid=1)]
             await enable(False)
             await enable(True)
@@ -1111,8 +1120,13 @@ class Domestic:
                 device_not_resubmitted=True,
             )
         assert steps[1]["status"] == "success", steps
-        (block,) = result.document.ordered_blocks
-        image = self.images[block.asset_id]
+        if hasattr(result, "command_reply"):
+            from mys_reference_contract import private_frame_image
+
+            image = pixel_signature(private_frame_image(result))
+        else:
+            (block,) = result.document.ordered_blocks
+            image = self.images[block.asset_id]
         self.verify_owner()
         await enable(False)
         await enable(True)
@@ -1122,8 +1136,6 @@ class Domestic:
         refresh = None
         refusal = None
         if self.args.refresh and not self.args.mapped_role:
-            from mys_multi_exchange_contract import document_lines
-
             # New issuer authority permits one new exchange. The handler gets
             # no token input and must resolve the session from the owner DB.
             assert (await command("fixture-revoke sayu_player_cn")).status.value == "success"
@@ -1137,7 +1149,7 @@ class Domestic:
             reply = await command("core刷新CK")
             expected.append("cookie")
             assert reply.status.value == "success" and self.calls == expected
-            summary = "\n".join(document_lines(reply.document, require_text=True))
+            summary = result_text(reply)
             assert "成功刷新CK0个" in summary and len(self.peer.receipts) == before
             self.verify_owner(pending=True)
             refusal = dict(
@@ -1185,7 +1197,7 @@ class Domestic:
                 getattr(reply.error, "code", None),
                 self.calls,
             )
-            summary = "\n".join(document_lines(reply.document, require_text=True))
+            summary = result_text(reply)
             assert "成功刷新CK1个" in summary
             assert [[r[0], r[1]] for r in self.peer.receipts[before:]] == wire
             pending = "read_fp" in self.values and not self.args.clear_before_read
@@ -1243,15 +1255,13 @@ class Domestic:
         )
         assert all(r[1] == resource for r in self.peer.receipts[before:])
         if accepted:
-            from mys_multi_exchange_contract import document_lines
-
             assert note.status.value == "success" and calls == [
                 "material",
                 "resource",
             ], (note.status.value, calls)
             note_hash = status_text(
                 self.args.profile,
-                "\n".join(document_lines(note.document, require_text=True)),
+                result_text(note),
             )
         else:
             assert note.status.value == "error" and calls == ["material"], (
@@ -1284,11 +1294,7 @@ class Domestic:
                     getattr(response.error, "code", None),
                     observed,
                 )
-                web.append(
-                    json.loads(
-                        "".join(document_lines(response.document, require_text=True))
-                    )
-                )
+                web.append(json.loads(result_text(response, separator="")))
             assert self.web_calls == 2
             await enable(False)
             self.web = False
@@ -1298,7 +1304,7 @@ class Domestic:
             before = len(self.peer.receipts)
             response = await command("core刷新CK")
             assert response.status.value == "success" and len(self.peer.receipts) == before
-            mapped_refresh = sha("\n".join(document_lines(response.document, require_text=True)))
+            mapped_refresh = sha(result_text(response))
             self.verify_owner()
         before = len(self.peer.receipts)
         # Exercise authorization with a bound role. Unbound users would exit

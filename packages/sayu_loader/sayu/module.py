@@ -9,10 +9,13 @@ from pathlib import Path
 
 from .. import _api_v2 as ygl
 from . import runtime
-from .bridge import OwnerDialogue, bind_invocation, profile_salt, project_event
+from .bridge import OwnerDialogue, bind_invocation
+from .events import profile_salt, project_event
 from .commands import Command, ERRORS, UnsupportedProjection, text_blocks
 from .plugins import PluginRegistry
-from .process import MAX_REPLY, cleanup_generation, close_worker, read_frame, spawn, stage
+from .process import (
+    MAX_REPLY, cleanup_generation, close_worker, finish_cleanup, read_frame, spawn, stage,
+)
 
 # Keep host-side imports available to SDK integrations.
 from .anonymous_http import AnonymousReads
@@ -120,19 +123,20 @@ class Module:
 
     async def _boot_once(self, binding, activate):
         revision = self.revision
+        exe, *_, data = binding
         folder = tempfile.TemporaryDirectory(prefix="sayu-generation-")
         root = Path(folder.name)
-        staging = asyncio.create_task(asyncio.to_thread(stage, binding, root))
         process = None
+
+        async def acquire():
+            # Keep ownership even if cancellation wins the race with spawn's
+            # return. The caller must reap this child before deleting its files.
+            nonlocal process
+            process = await spawn(exe, root, data, parked=activate is not None)
+
         try:
-            await asyncio.shield(staging)
-            exe, *_, data = binding
-            spawning = asyncio.create_task(spawn(exe, root, data, parked=activate is not None))
-            try:
-                process = await asyncio.shield(spawning)
-            except asyncio.CancelledError:
-                process = await spawning
-                raise
+            await finish_cleanup(asyncio.to_thread(stage, binding, root))
+            await finish_cleanup(acquire())
             if activate is not None:
                 async with asyncio.timeout(60):
                     if await read_frame(process) != {"prepared": True}:
@@ -156,7 +160,6 @@ class Module:
             salt = await asyncio.to_thread(profile_salt, data)
             return folder, process, salt
         except BaseException:
-            await asyncio.gather(staging, return_exceptions=True)
             try:
                 if process is not None:
                     await close_worker(process, abort=True)
@@ -214,6 +217,18 @@ class Module:
             )
         return self.recovery
 
+    async def _drain_tasks(self, pending):
+        try:
+            # The exchange may still transfer its worker to retiring.
+            await finish_cleanup(asyncio.gather(*pending, return_exceptions=True))
+        except asyncio.CancelledError:
+            if self.retiring is not None:
+                self.retiring.cancel()
+                await finish_cleanup(asyncio.gather(self.retiring, return_exceptions=True))
+            raise
+        if self.retiring is not None:
+            await self.retiring
+
     async def stop(self):
         async with self.lifecycle:
             generation, self.generation = self.generation, None
@@ -229,20 +244,22 @@ class Module:
                 pending.add(self.recovery)
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
             if self.discarding is not None:
-                await self.discarding
+                pending.add(self.discarding)
                 self.discarding = None
-            if self.retiring is not None:
-                await self.retiring
-            self.recovery = self.retiring = self.binding = None
-            process, self.process = self.process, None
+            drained = False
             try:
-                if process is not None:
-                    await close_worker(process)
+                await self._drain_tasks(pending)
+                drained = True
             finally:
-                if generation is not None:
-                    await cleanup_generation(generation)
+                self.recovery = self.retiring = self.binding = None
+                process, self.process = self.process, None
+                try:
+                    if process is not None:
+                        await close_worker(process, abort=not drained)
+                finally:
+                    if generation is not None:
+                        await cleanup_generation(generation)
 
     async def check_health(self):
         ready = (
@@ -281,7 +298,7 @@ class Module:
                 context = owner_context if owner_context is not None else invocation_context
                 bridge = await bind_invocation(self, request, owner_context, context)
                 encoded = json.dumps(bridge.request, ensure_ascii=False).encode("utf-8") + b"\n"
-                if len(encoded) > 16384:
+                if len(encoded) > (MAX_REPLY if bridge.request.get("attachments") else 16384):
                     raise ValueError("worker request too large")
                 process = self.process
                 if revision != self.revision or process is None:
@@ -306,7 +323,8 @@ class Module:
                             answer = await port.reply(reply)
                             if revision != self.revision or process is not self.process:
                                 raise ygl.ServiceUnavailable()
-                            process.stdin.write(json.dumps(answer).encode("ascii") + b"\n")
+                            response = json.dumps(answer).encode("ascii") + b"\n"
+                            process.stdin.write(response)
                             await process.stdin.drain()
                 except BaseException:
                     # Delivery is indeterminate from the first write. This request

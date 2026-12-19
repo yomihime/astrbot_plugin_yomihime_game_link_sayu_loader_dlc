@@ -76,6 +76,9 @@ for line in sys.stdin:
         continue
     gate('delay-reply')
     send({'label':label,'parts':[{'text':label}],'pid':os.getpid(),'owner':request.get('owner_action',False),'prefix':sys.prefix})
+if (data/'delay-stop').exists():
+    record('stopping')
+    gate('delay-stop')
 """
 
 
@@ -157,6 +160,135 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     def request(self, label):
         return self.module.exchange({"text": label})
+
+    async def test_repeated_start_cancellation_does_not_orphan_the_new_child(self):
+        await self.module.stop()
+        spawned, release = asyncio.Event(), asyncio.Event()
+        children = []
+        spawn = self.adapter.spawn
+
+        async def hold_result(exe, root, data, **options):
+            child = await spawn(exe, root, data, **options)
+            children.append((child, root))
+            spawned.set()
+            await release.wait()
+            return child
+
+        with patch.object(self.adapter, "spawn", hold_result):
+            initial = asyncio.create_task(self.module.start())
+            try:
+                await asyncio.wait_for(spawned.wait(), 5)
+                for _ in range(2):
+                    initial.cancel()
+                    await asyncio.sleep(0)
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(initial, 5)
+                (child, root), = children
+                self.assertIsNotNone(child.returncode)
+                self.assertFalse(root.exists())
+                self.assertIsNone(self.module.process)
+            finally:
+                release.set()
+                await asyncio.gather(initial, return_exceptions=True)
+                for child, _ in children:
+                    if child.returncode is None:
+                        await self.adapter.close_worker(child, abort=True)
+        await self.module.start()
+        self.assertNotEqual((await self.request("reopened"))["pid"], child.pid)
+
+    async def test_stop_cancelled_during_shutdown_and_again_while_reaping(self):
+        original = self.module.process
+        folder = Path(self.module.generation.name)
+        gate = self.data / "delay-stop"
+        gate.touch()
+        draining, release = asyncio.Event(), asyncio.Event()
+        read = original.stdout.read
+
+        async def held_drain(size):
+            draining.set()
+            await release.wait()
+            return await read(size)
+
+        with patch.object(original.stdout, "read", held_drain):
+            stopping = asyncio.create_task(self.module.stop())
+            try:
+                await self.wait_for("stopping")
+                stopping.cancel()
+                await asyncio.wait_for(draining.wait(), 2)
+                stopping.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(stopping.done())
+                self.assertTrue(folder.exists())
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(stopping, 3)
+                self.assertIsNotNone(original.returncode)
+                self.assertFalse(folder.exists())
+            finally:
+                release.set()
+                gate.unlink()
+                await asyncio.gather(stopping, return_exceptions=True)
+                if original.returncode is None:
+                    await self.adapter.close_worker(original, abort=True)
+        await self.module.stop()
+        await self.module.start()
+        self.assertNotEqual((await self.request("reopened"))["pid"], original.pid)
+
+    async def test_cancel_during_task_drain_cannot_skip_worker_cleanup(self):
+        original = self.module.process
+        folder = Path(self.module.generation.name)
+        waiting, release = asyncio.Event(), asyncio.Event()
+
+        async def handler():
+            try:
+                await asyncio.Future()
+            finally:
+                waiting.set()
+                await release.wait()
+
+        task = asyncio.create_task(handler())
+        self.module.tasks.add(task)
+        await asyncio.sleep(0)
+        stopping = asyncio.create_task(self.module.stop())
+        try:
+            await asyncio.wait_for(waiting.wait(), 2)
+            stopping.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(stopping, 3)
+            self.assertIsNotNone(original.returncode)
+            self.assertFalse(folder.exists())
+        finally:
+            release.set()
+            self.module.tasks.discard(task)
+            await asyncio.gather(stopping, task, return_exceptions=True)
+
+    async def test_cancel_stop_while_worker_is_retiring(self):
+        original = self.module.process
+        folder = Path(self.module.generation.name)
+        gate = self.data / "delay-stop"
+        gate.touch()
+        self.module._retire_for_recycle(original)
+        try:
+            await self.wait_for("stopping")
+            stopping = asyncio.create_task(self.module.stop())
+            await asyncio.sleep(0)
+            stopping.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(stopping, 3)
+            self.assertIsNotNone(original.returncode)
+            self.assertFalse(folder.exists())
+            self.assertIsNone(self.module.retiring)
+        finally:
+            gate.unlink()
+            if original.returncode is None:
+                await self.adapter.close_worker(original, abort=True)
+        await self.module.stop()
+        await self.module.start()
+        self.assertEqual((await self.request("new"))["pid"], self.module.process.pid)
 
     async def test_recycle_waits_for_active_exchange_and_retires_exactly_once(self):
         process = self.module.process

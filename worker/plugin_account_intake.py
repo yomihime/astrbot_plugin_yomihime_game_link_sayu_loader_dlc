@@ -13,6 +13,10 @@ from plugin_bindings import _current
 from port_errors import IssuerUnavailable, Unsupported
 
 
+# Public sentinel used by the upstream migration, never an issued value.
+LEGACY_SHARED_FAKE_FP = "38d7f191c78a0"
+
+
 def _session_credential(stoken, mys_id, full_sk):
     """Return the projection token and the exact input covered by issuer consent."""
     if type(stoken) is not str or type(mys_id) is not str:
@@ -326,8 +330,10 @@ async def initialize_role_fingerprint(api, users, row, uid, game_name):
     region = api.get_server_id(role, game)
     if row is not None:
         column = "region" if game == "gs" else game + "_region"
+        stale = api.is_legacy_shared_fp(row.fp) and not row.device_info
         if (
-            row.cookie not in (None, "") or row.stoken is not None or row.fp is not None
+            row.cookie not in (None, "") or row.stoken is not None
+            or (row.fp is not None and not stale)
             or getattr(row, column, None) not in (None, region)
         ):
             raise IssuerUnavailable()
@@ -343,9 +349,9 @@ async def initialize_role_fingerprint(api, users, row, uid, game_name):
         "role-device-v1", subject, role, region, hashlib.sha256(template.encode("ascii")).hexdigest(),
     ], ensure_ascii=True, separators=(",", ":"))
     code, metadata = await _private_reference("device_initialize", subject, request, False, standalone=True)
-    if code:
+    if code or (row is not None and row.device_id is not None and row.device_id != metadata[1]):
         raise IssuerUnavailable()
-    return await finish_role_fingerprint(users, uid, game_name, original, metadata[0])
+    return await finish_role_fingerprint(users, uid, game_name, original, metadata)
 
 
 async def initialize_user_fingerprint(users, row, uid, game_name):
@@ -478,7 +484,7 @@ class DeviceExchangeMethods:
 
     @staticmethod
     def is_legacy_shared_fp(fp):
-        return fp == "38d7f191c78a0"
+        return fp == LEGACY_SHARED_FAKE_FP
 
     async def ck_in_new_device(self, uid, app_cookie=None, game_name=None, mys_id=None):
         from player_sources import DEVICE_STAGES

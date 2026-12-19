@@ -16,6 +16,8 @@ from images import display_parts, prepare_owner_parts, prepare_public_parts
 from plugin_runtime import PluginRuntime
 from player_sources import FORM_CAPABILITY
 from sayu_api.delivery import delivery_scope
+from sayu_api.replies import ordered_frames
+from target_transport import current_reply
 from service_settings import management_scope
 from worker_architecture import (
     configure_worker_architecture,
@@ -77,9 +79,19 @@ class Worker:
         with delivery_scope(
             game_profile, request, player_write=player_write, conversation=conversation, reads=self.reads
         ):
-            parts = await sayu_compat.dispatch(request["text"], **event)
-        if parts is sayu_compat.HANDLED_NO_OUTPUT:
-            return {"handled_no_output": True}
+            route = current_reply()
+            if route is not None and route.ordered and route.receiver:
+                from sayu_api.connection import bind_adapter
+
+                await bind_adapter(self.plugin.adapters, route)
+            parts = await sayu_compat.dispatch(
+                request["text"], attachments=request.get("attachments", ()), **event
+            )
+            if parts is sayu_compat.HANDLED_NO_OUTPUT:
+                return {"handled_no_output": True}
+            frames = ordered_frames(current_reply(), parts)
+            if frames is not None:
+                return {"frames": frames}
         parts = display_parts(parts, account=request.get("capability_id") in ("account", FORM_CAPABILITY))
         if request["private_image"]:
             parts = prepare_owner_parts(parts, self.source, PACKAGE)
@@ -151,15 +163,22 @@ async def serve(output):
         if worker.reads is not None:
             worker.reads.start()
         while True:
-            line = await asyncio.to_thread(sys.stdin.buffer.readline, 16385)
+            limit = 6 * 1024 * 1024
+            line = await asyncio.to_thread(sys.stdin.buffer.readline, limit + 1)
             if not line:
                 break
-            if not line.endswith(b"\n") or len(line) > 16384:
+            if not line.endswith(b"\n") or len(line) > limit:
                 raise ValueError("invalid request frame")
             try:
                 from anonymous_http import read_scope
 
                 request = json.loads(line)
+                if len(line) > 16384:
+                    envelope = {k: v for k, v in request.items() if k != "attachments"}
+                    if not request.get("attachments") or len(
+                        json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+                    ) >= 16384:
+                        raise ValueError("oversized command envelope")
                 nonce = request.pop("anonymous_invocation", None)
                 with (read_scope(nonce, lambda frame: send(output, frame))
                       if nonce is not None else nullcontext()):

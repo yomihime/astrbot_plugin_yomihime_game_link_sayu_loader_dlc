@@ -56,3 +56,32 @@ def competing_triggers():
     first.on_suffix("overlap", block=True, prefix=False)(marker("suffix"))
     first.on_prefix("overlap", block=True, prefix=False)(marker("prefix"))
     first.on_regex("(", prefix=False)(marker("malformed"))
+
+
+def replace_plugin():
+    replacement = Plugins("routing_probe", force=True)
+    replacement.set(
+        prefix=["next"], disable_force_prefix=True, allow_empty_prefix=False
+    )
+    newer = SV("newer")
+    assert a.plugins is plugin and newer.plugins is replacement
+
+    @a.on_fullmatch("oldowner")
+    async def original_owner(bot, event):
+        await bot.send("original")
+
+    @newer.on_fullmatch("newowner")
+    async def new_owner(bot, event):
+        await bot.send("replacement")
+
+    return replacement
+
+
+def redeclare():
+    same = Plugins("routing_probe", prefix="temporary", enabled=False, priority=2)
+    assert same is plugin is a.plugins
+    late("during")
+
+
+def restore_owner():
+    return SV("restore-owner")

@@ -19,8 +19,9 @@ from native_contract import offline  # noqa: E402
 FIXTURE = ROOT / "tests/surface_fixture/SurfaceFixture/__init__.py"
 
 
-async def native_frames(plugin, frame, followup=None, **options):
+async def native_frames(invoke_adapter, frame, followup=None, *, register=False, **options):
     from gsuid_core.bot import _Bot
+    from gsuid_core.gss import gss
     from starlette.websockets import WebSocketState
 
     frames = []
@@ -28,16 +29,26 @@ async def native_frames(plugin, frame, followup=None, **options):
     class Adapter:
         application_state = WebSocketState.CONNECTED
 
+        async def accept(self):
+            self.application_state = WebSocketState.CONNECTED
+
+        async def close(self, code):
+            self.application_state = WebSocketState.DISCONNECTED
+
         async def send_bytes(self, data):
             frames.append(json.loads(data))
             if len(frames) == 1 and followup:
-                await plugin.invoke_adapter(bot, followup)
+                await invoke_adapter(bot, followup)
 
-    bot = _Bot("adapter", Adapter())
-    bot.start_send_worker()
+    adapter = Adapter()
+    if register:
+        bot = await gss.connect(adapter, "adapter")
+    else:
+        bot = _Bot("adapter", adapter)
+        bot.start_send_worker()
     process = asyncio.create_task(bot._process())
     try:
-        response = await plugin.invoke_adapter(bot, frame, **options)
+        response = await invoke_adapter(bot, frame, **options)
         await asyncio.wait_for(bot.queue.join(), 10)
         await asyncio.wait_for(bot._send_queue.join(), 10)
         if options.get("http"):
@@ -47,8 +58,12 @@ async def native_frames(plugin, frame, followup=None, **options):
         return frames
     finally:
         process.cancel()
-        bot._send_task.cancel()
-        await asyncio.gather(process, bot._send_task, return_exceptions=True)
+        if register:
+            await gss.disconnect("adapter", adapter)
+            await asyncio.gather(process, return_exceptions=True)
+        else:
+            bot._send_task.cancel()
+            await asyncio.gather(process, bot._send_task, return_exceptions=True)
 
 
 async def adapter_events(plugin, runtime):
@@ -74,9 +89,9 @@ async def adapter_events(plugin, runtime):
         socket = Socket()
         ws = await registry.attach("adapter", socket)
 
-    async def run(frame, follow=None, **options):
+    async def run(frame, follow=None, *, register=False, **options):
         if not runtime:
-            result = await native_frames(plugin, frame, follow, **options)
+            result = await native_frames(plugin.invoke_adapter, frame, follow, register=register, **options)
             if not options.get("http"):
                 return [[p for p in part["content"] if p["type"] != "group"] for part in result]
             return result
@@ -106,6 +121,8 @@ async def adapter_events(plugin, runtime):
         values["mapped"] = await run(frame, slots=slots)
         assert frame.user_pm == 2 and not slots.locked()
         assert values["mapped"][0][0]["data"] == "adapter|adapter|adapter:device|test|reader|2|False"
+        values["connection"] = await run(message("connection", mid="lookup"), register=True)
+        assert values["connection"] == [[dict(type="text", data="adapter|connected|probing")]]
         plugin.handler._INBOUND_SLOT_WAIT_S = 0.015
         async with slots:
             assert not await run(message("identity", mid="busy"), slots=slots)
@@ -218,7 +235,7 @@ async def dialogue(plugin, runtime):
             return plugin.MessageReceive(**identity, msg_id=msg_id, content=[plugin.Message("text", text)])
 
         frames = [part["content"] for part in await native_frames(
-            plugin, message("initial", "dialogue"), message("follow", "selected"))]
+            plugin.invoke_adapter, message("initial", "dialogue"), message("follow", "selected"))]
     assert [frame[0]["data"] for frame in frames] == ["choose", "saved", "done"]
     assert plugin.dialogue_result["after"]["values"]["receive"] == 2
     assert plugin.dialogue_result["received"] == plugin.dialogue_result["sent"] == [
@@ -246,7 +263,8 @@ async def admission(plugin, runtime):
         frame = plugin.MessageReceive(bot_id="adapter", bot_self_id="gate", user_id=actor, user_type="group",
                                       group_id="gate-room", msg_id="test", user_pm=6, content=parts)
         if not runtime:
-            return [m["data"] for f in await native_frames(plugin, frame) for m in f["content"] if m["type"] == "text"]
+            frames = await native_frames(plugin.invoke_adapter, frame)
+            return [m["data"] for f in frames for m in f["content"] if m["type"] == "text"]
         try:
             result = await dispatch_event(msg_process(frame, EventResources()), mapped=True)
         except NoMatch:
@@ -299,7 +317,7 @@ async def meta_replies(plugin, runtime):
                                           plugin.Message("meta-group_increase", {"user_id": "entrant", "group_id": 8}),
                                       ])
         if not runtime:
-            replies = await native_frames(plugin, frame)
+            replies = await native_frames(plugin.invoke_adapter, frame)
             if not replies:
                 return []
             reply, = replies
@@ -348,7 +366,7 @@ async def forwarding(plugin, runtime):
                 result = await dispatch_event(msg_process(frame, EventResources()), mapped=True)
                 outputs[mode] = [] if result is HANDLED_NO_OUTPUT else [p["text"] for p in result]
             else:
-                frames = await native_frames(plugin, frame)
+                frames = await native_frames(plugin.invoke_adapter, frame)
                 outputs[mode] = [m["data"] for f in frames for m in f["content"]]
         assert plugin.forward_counts == [3, 4, 5, 5], plugin.forward_counts
         assert plugin.queued == [["listener", 2, 2], ["first", 2], ["second", 2]], plugin.queued
@@ -375,7 +393,7 @@ async def timeline(plugin, runtime):
             output = await dispatch_event(event, mapped=True)
             assert [list(piece) for piece in output] == [["text"], ["node"], ["image"]]
         else:
-            assert len(await native_frames(plugin, frame)) == 3
+            assert len(await native_frames(plugin.invoke_adapter, frame)) == 3
         assert not current_command_key() and kind in plugin.timeline_result
     if runtime:
         from sayu_compat import dispatch
@@ -387,11 +405,58 @@ async def timeline(plugin, runtime):
     return plugin.timeline_result
 
 
+async def command_attachments(plugin, runtime):
+    from base64 import b64encode
+    from io import BytesIO
+    from PIL import Image
+
+    def image(size):
+        out = BytesIO()
+        Image.new("RGB", size, "blue").save(out, format="PNG")
+        return b64encode(out.getvalue()).decode()
+
+    first, second = image((1, 2)), image((3, 1))
+    audio, file = b64encode(b"sound").decode(), b64encode(b"received").decode()
+    if runtime:
+        from sayu_compat import dispatch, command_event
+
+        identity = dict(actor_id="media-reader", adapter_id="adapter", bot_self_id="binding",
+                        conversation_kind="direct", message_id="attachments")
+        replies = await dispatch("inspect", **identity, attachments=[
+            dict(kind="image", data=first), dict(kind="audio", data=audio),
+            dict(kind="image", data=second), dict(kind="file", data=file, name="说明.txt"),
+        ])
+        result = [item["text"] for item in replies]
+        event = command_event("inspect", **identity)
+        history = runtime.orm.history
+        with history.delivery(event):
+            metadata = history.manager.get_history(event)[0].metadata
+            ids = metadata["image_id_list"] + metadata["audio_id_list"]
+            assert len(ids) == 3 and all(plugin.RM.has(rid) for rid in ids)
+        event.user_id = "other-reader"
+        with history.delivery(event):
+            assert not any(plugin.RM.has(rid) for rid in ids)
+    else:
+        frame = plugin.MessageReceive(
+            user_type="direct", user_id="media-reader", bot_id="adapter", bot_self_id="binding",
+            msg_id="attachments", content=[
+                plugin.Message("text", "inspect"), plugin.Message("image", "base64://" + first),
+                plugin.Message("record", "base64://" + audio),
+                plugin.Message("image", "base64://" + second), plugin.Message("file", "说明.txt|" + file),
+            ],
+        )
+        frames = await native_frames(plugin.invoke_adapter, frame)
+        result = [part["data"] for item in frames for part in item["content"]]
+    assert result == ["说明.txt received"]
+    return result
+
+
 async def observe(plugin, runtime=None):
     from contextlib import nullcontext
 
     results = {"timeline": await timeline(plugin, runtime), "dialogue": await dialogue(plugin, runtime),
                "adapter": await adapter_events(plugin, runtime),
+               "attachments": await command_attachments(plugin, runtime),
                "admission": await admission(plugin, runtime), "traffic_models": await plugin.traffic_models(),
                "forwarding": await forwarding(plugin, runtime), "meta": await meta_replies(plugin, runtime)}
     failures = []

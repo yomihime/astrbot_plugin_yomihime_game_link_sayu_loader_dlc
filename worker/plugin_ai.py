@@ -10,6 +10,11 @@ def retire_ai(core):
     if core is None or sys.modules.get("gsuid_core.ai_core") is not core:
         return
     core.retired = True
+    registry = sys.modules.get("gsuid_core.ai_core.agent_node.registry")
+    if registry is not None:
+        # Drop callbacks even if a plugin retained a reference to the old module.
+        registry._NODES.clear()
+        registry._SHADOWED_NODES.clear()
     embedding = sys.modules.get("gsuid_core.ai_core.rag.embedding.base")
     if embedding is not None:
         for pool in ("_EMBED_EXECUTOR", "_EMBED_BATCH_EXECUTOR"):
@@ -25,7 +30,7 @@ def retire_ai(core):
             sys.meta_path[:] = [item for item in sys.meta_path if type(item) is not finder]
 
 
-def install_ai(package):
+def install_ai(package, plugin):
     from gsuid_core.utils.plugins_config.gs_config import StringConfig
 
     prefix = "gsuid_core.ai_core"
@@ -39,6 +44,13 @@ def install_ai(package):
     def check():
         if core.retired or sys.modules.get(prefix) is not core:
             raise Unsupported("AI registry belongs to a stopped generation")
+
+    def claim_node(node):
+        check()
+        if node.source != "plugin" or ((node.plugin or "").strip() and node.plugin != plugin):
+            raise Unsupported("only the current plugin can register its own AI nodes")
+        # Worker sources need not live under a directory named 'plugins'.
+        node.plugin = plugin
 
     class AIConfig(StringConfig):
         def _check_backend(self, values):
@@ -84,4 +96,5 @@ def install_ai(package):
             return super().set_config(key, value)
 
     core.check_active = check
+    core.claim_node = claim_node
     core.AIConfig = AIConfig

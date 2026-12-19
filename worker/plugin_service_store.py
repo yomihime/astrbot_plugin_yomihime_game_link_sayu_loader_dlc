@@ -614,6 +614,10 @@ class ProfileServiceStore:
             self._check_active()
             if kind == "plugin":
                 self._check_plugin(target.name)
+                if (kind, target.name) in self._targets and self._grant.get() is not None:
+                    # A forced declaration must not replace the active owner
+                    # from a read-only callback or an expired management task.
+                    self._authorize()
             self._targets[kind, target.name] = target
             top = self._all._items.setdefault(self.name, _View(self, (self.name,), {}))
             node = top
@@ -647,6 +651,18 @@ class ProfileServiceStore:
             self._dirty = True
             target.enabled = node["enabled"]
             target.priority = node["priority"]
+
+    def redeclare(self, target, routing, enabled, priority):
+        """Apply an in-memory declaration until the next SV restores the cache."""
+        with self.lock:
+            self._authorize()
+            if self._targets.get(("plugin", self.name)) is not target:
+                raise RestrictedConfiguration("inactive plugin declaration")
+            view = _View(
+                self, (self.name,), dict(routing, enabled=enabled, priority=priority)
+            )
+            self._restore_routing(target, view)
+            target.enabled, target.priority = view["enabled"], view["priority"]
 
     def update(self, kind, target, changes, is_lazy=True):
         with self.lock:

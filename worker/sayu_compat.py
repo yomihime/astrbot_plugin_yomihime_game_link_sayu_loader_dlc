@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-from sayu_api import services
+from sayu_api import exports, services
 import plugin_text_image
 from plugin_adapter_log import GsLogger
 from plugin_ai import install_ai
@@ -162,6 +162,7 @@ def _install_message_api():
 
 def _install_handler(core, core_config):
     from plugin_inbound import decode_inbound_frame
+    from sayu_api.dispatch import install_handler_checks
 
     handler = package("gsuid_core.handler")
     handler.IS_HANDDLE = True
@@ -182,6 +183,7 @@ def _install_handler(core, core_config):
     if handler.command_start and handler.enable_empty:
         handler._command_start.append("")
     handler.decode_inbound_frame = decode_inbound_frame
+    install_handler_checks(handler, core.app_life)
     return handler
 
 
@@ -197,8 +199,10 @@ def _install_images(plugin, source, data_root, segments, pool):
             else ()
         )
     published = PublishedImages(source, plugin, verified_urls=verified_urls)
-    install_image_fetch(package, data_root, published=published)
-    tools = install_image_tools(package, source, data_root, fetch=published.fetch)
+    segments._published_urls = frozenset(published.urls)
+    segments.sget = install_image_fetch(package, data_root, published=published).sget
+    root = source / plugin
+    tools = install_image_tools(package, root if root.is_dir() else None, data_root, fetch=published.fetch)
     tools.get_div = plugin_text_image.get_div
     tools.draw_center_text_by_line = plugin_text_image.draw_center_text_by_line
     package(
@@ -215,6 +219,8 @@ def _install_images(plugin, source, data_root, segments, pool):
     conversion.convert_img_sync = convert_img_sync
     conversion._convert_img_sync = pool.to_thread(convert_img_sync)
     for name in (
+        "core_font",
+        "draw_center_text_by_line",
         "str_lenth",
         "get_str_size",
         "get_height",
@@ -263,9 +269,9 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
         sv.plugin_config_store = core.config.plugin_config_store
         sv.config_plugins = service_store.get_all()
     handler = _install_handler(core, core_config)
-    install_logger(package("gsuid_core.logger"), core_config, source_root=source)
     resource_path = install_data_store(package("gsuid_core.data_store"), data_root)
     install_i18n(package("gsuid_core.i18n"), source_root=source)
+    install_logger(package("gsuid_core.logger"), core_config, source_root=source)
     package("gsuid_core.utils", Path(__file__).parent / "plugin_utils")
     install_qrlogin(package, data_root)
     install_status(package)
@@ -274,17 +280,33 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     install_public_api()
     pool = install_pool(package)
     install_settings(package, data_root, plugin)
-    install_ai(package)
+    install_ai(package, plugin)
     from plugin_segments import install_segments
 
     install_segments(package, segments, resource_path)
-    from gsuid_core.utils.plugins_config.gs_config import sp_config
+    from gsuid_core.utils.plugins_config.gs_config import bm_config, sp_config
 
     handler.sp_config = sp_config
     handler.core_config = core_config
     handler.get_platform_val = core.global_val.get_platform_val
     handler.mark_command_dirty = core.global_val.mark_command_dirty
     bot.enable_forward = sp_config.get_config("EnableForwardMessage").data
+    bot.at_sender_pos = sp_config.get_config("AtSenderPos").data
+    bot.command_semaphore = sp_config.get_config("CommandSemaphore").data
+    bot.button_row_num = bm_config.get_config("ButtonRow").data
+    bot.enable_buttons_platform = bot.isb = bm_config.get_config("SendButtonsPlatform").data
+    bot.enable_markdown_platform = bot.ism = bm_config.get_config("SendMDPlatform").data
+    bot.enable_Template_platform = bot.isc = bm_config.get_config("SendTemplatePlatform").data
+    bot.istry = bm_config.get_config("TryTemplateForQQ").data
+    bot.RECALL_WAIT_TIMEOUT = 10.0
+    bot.RECALL_DISABLE_AFTER_TIMEOUTS = 3
+    bot.bm_config = bm_config
+    bot.sp_config = sp_config
+    bot.to_markdown = segments.to_markdown
+    bot.markdown_to_template_markdown = segments.markdown_to_template_markdown
+    bot.Button = Button
+    bot.ButtonType = ButtonType
+    bot.ButtonList = ButtonList
     bot.get_global_val = segments.get_global_val
     sv.plugins_sample = core.config.plugins_sample
     sv.bump_registry_version = triggers.bump_registry_version
@@ -301,4 +323,5 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     )
     _install_images(plugin, source, data_root, segments, pool)
     install_help(package, data_root, source_root=source)
+    exports.bind_messages()
     return downloads

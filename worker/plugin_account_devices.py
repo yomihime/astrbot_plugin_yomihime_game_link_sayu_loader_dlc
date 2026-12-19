@@ -33,7 +33,8 @@ async def finish_enrollment(users, session, uid, game_name, credential, mys_id, 
 
 
 @with_session
-async def finish_role_fingerprint(users, session, uid, game_name, original, fingerprint):
+async def finish_role_fingerprint(users, session, uid, game_name, original, metadata):
+    fingerprint, device_id = metadata[:2]
     # No row is the native zero-row UPDATE. Never attach a result to a new
     # binding, or select between conflicting rows created during the request.
     rows = await users.select_rows(**{users.get_gameid_name(game_name): uid})
@@ -41,7 +42,9 @@ async def finish_role_fingerprint(users, session, uid, game_name, original, fing
         return fingerprint
     if not rows or len(rows) != 1 or device_snapshot(rows[0]) != original:
         raise Unsupported("role changed during device initialization")
-    await users.update_data_by_xx({"id": rows[0].id}, fp=fingerprint)
+    # Native get_user_fp initializes the device as well as the fingerprint.
+    # Both fields belong to one authorized response and one unchanged row.
+    await users.update_data_by_xx({"id": rows[0].id}, fp=fingerprint, device_id=device_id)
     return fingerprint
 
 

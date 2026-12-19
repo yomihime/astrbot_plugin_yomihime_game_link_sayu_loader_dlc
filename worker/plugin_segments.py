@@ -4,16 +4,18 @@ Derived from gsuid_core 96cd7353, GPL-3.0. See licenses/gsuid_core-COPYING.txt.
 Conversion is separate from permission to send a segment on an adapter.
 """
 
-from base64 import b64decode
 from collections.abc import MutableMapping, MutableSet
 from copy import deepcopy
+from functools import wraps
 import json
 from pathlib import Path
 import re
-from typing import Dict, Tuple, TypedDict
+from typing import Dict, List, Optional, Tuple, TypedDict, Union
 
+from plugin_data_store import storage_lifetime
 from plugin_messages import Button, ButtonList, Message
 from port_errors import Unsupported
+from sayu_api.segments import _decode_inline
 
 
 class MarkdownTemplates(TypedDict):
@@ -237,15 +239,60 @@ def _install_counts(module):
     module.clear_runtime_global_val = clear_runtime_global_val
 
 
-async def check_same_buttons(a, b):
+async def check_same_buttons(a: List[Button], b: List[Button]) -> bool:
     # Native membership comparison deliberately does not consume duplicate matches.
     return len(a) == len(b) and all(button in b for button in a)
 
 
-def _local_image(message, mode, upload):
-    if upload or mode in ("link_remote", "link_local"):
-        raise Unsupported("publishing images requires a host image service")
+class _UnavailablePublisher:
+    async def upload(self, file_name, files):
+        raise Unsupported("image upload requires a host image service")
+
+    async def delete(self, *args, **kwargs):
+        raise Unsupported("image deletion requires a host image service")
+
+
+async def _image_to_local_url(image: Union[bytes, str]) -> List[Message]:
+    if isinstance(image, str) and not image.startswith("base64://"):
+        return [Message("image", image.replace("link://", ""))]
+    raise Unsupported("serving local images requires a host image service")
+
+
+async def _image_to_remote_url(image: Union[bytes, str]) -> List[Message]:
+    raise Unsupported("publishing images requires a host image service")
+
+
+async def _image_to_url(image: Union[str, bytes], send_type: str, message: Message):
+    from gsuid_core import segment
+
+    if send_type == "link_remote":
+        return await _image_to_remote_url(image)
+    if send_type == "link_local" or (segment.IS_UPLOAD and segment.SERVER == "local"):
+        return await _image_to_local_url(image)
+    if segment.IS_UPLOAD or segment.pclient is not None:
+        return await _image_to_remote_url(image)
     return [message]
+
+
+async def _linked_image(segment, url):
+    from linked_media_reader import attachment
+    from sayu_compat import MAX_INPUT_IMAGE_BYTES
+
+    # A publisher attachment can expire or be revoked independently of a
+    # worker. Only immutable, explicitly declared static URLs are shareable.
+    public = url in segment._published_urls and attachment(url) is None
+    cache = segment.URL_MAP
+    if public and url in cache:
+        return Message("image", cache[url])
+    response = await segment.sget(url)
+    image = segment.MessageSegment.image(response.content)
+    if public:
+        cache[url] = image.data
+        while (
+            len(cache) > 32 or sum(map(len, cache.values())) > 2 * MAX_INPUT_IMAGE_BYTES
+        ):
+            del cache[next(iter(cache))]
+    return image
 
 
 async def _convert_image(message, bot_id, bot_self_id):
@@ -268,20 +315,17 @@ async def _convert_image(message, bot_id, bot_self_id):
     if isinstance(data, str) and data.startswith("link://"):
         if mode != "base64":
             return [Message("image", data)]
-        # Do not retain private attachment data in a process-wide URL cache.
-        from gsuid_core.utils.image.utils import sget
-
-        response = await sget(data.removeprefix("link://"))
-        return [segment.MessageSegment.image(response.content)]
+        return [await _linked_image(segment, data.removeprefix("link://"))]
     if isinstance(data, str) and data.startswith("base64://"):
-        b64decode(data[9:])
+        raw = _decode_inline(data)
         if mode == "base64":
             return [Message("image", data)]
+        data = raw
     elif not isinstance(data, bytes):
         raise AssertionError
     elif mode == "base64":
         return [segment.MessageSegment.image(data)]
-    return _local_image(message, mode, segment.IS_UPLOAD)
+    return await _image_to_url(data, mode, message)
 
 
 async def _convert_message(message, bot_id, bot_self_id):
@@ -310,7 +354,11 @@ async def _convert_message(message, bot_id, bot_self_id):
     return await _convert_image(message, bot_id, bot_self_id)
 
 
-async def convert_message(message, bot_id, bot_self_id):
+async def convert_message(
+    message: Union[Message, List[Message], List[str], str, bytes],
+    bot_id: str,
+    bot_self_id: str,
+) -> List[Message]:
     from gsuid_core.segment import MessageSegment
 
     if not isinstance(message, list):
@@ -323,7 +371,9 @@ async def convert_message(message, bot_id, bot_self_id):
     return parts
 
 
-async def markdown_to_template_markdown(message, bot_self_id=None):
+async def markdown_to_template_markdown(
+    message: List[Message], bot_self_id: Optional[str] = None
+) -> List[Message]:
     from gsuid_core import segment
 
     scoped = segment.markdown_templates_by_bot
@@ -378,7 +428,11 @@ def _sizes(message):
     return pairs
 
 
-async def to_markdown(message, buttons=None, bot_id="onebot"):
+async def to_markdown(
+    message: List[Message],
+    buttons: Optional[Union[List[Button], List[List[Button]]]] = None,
+    bot_id: str = "onebot",
+) -> List[Message]:
     from gsuid_core import segment
 
     mode = segment.send_pic_config.get_config(bot_id, "base64").data
@@ -401,7 +455,7 @@ async def to_markdown(message, buttons=None, bot_id="onebot"):
             if data.startswith("link://"):
                 url = data.replace("link://", "")
             elif data.startswith("base64://"):
-                url = _local_image(part, mode, segment.IS_UPLOAD)
+                url = await _image_to_url(data, mode, part)
             else:
                 continue
             if url and i in sizes:
@@ -425,6 +479,8 @@ def install_segments(package, segment, resource):
     templates = package("gsuid_core.load_template")
     _load_templates(templates, resource)
     counts = package("gsuid_core.global_val")
+    counts.get_res_path = resource
+    counts.global_val_path = resource(["GsCore", "global"])
     _install_counts(counts)
     segment.markdown_templates = templates.markdown_templates
     segment.markdown_templates_by_bot = templates.markdown_templates_by_bot
@@ -433,14 +489,37 @@ def install_segments(package, segment, resource):
     segment.is_lf = bm_config.get_config("UseCRLFReplaceLFForMD").data
     segment.is_split_button = bm_config.get_config("SplitMDAndButtons").data
     segment.send_pic_config = send_pic_config
+    segment.pic_upload_config = pic_upload_config
+    segment.pic_srv = pic_upload_config.get_config("PicSrv").data
+    segment.SERVER = pic_upload_config.get_config("PicUploader").data
     segment.IS_UPLOAD = pic_upload_config.get_config("EnablePicSrv").data
+    segment.pclient = (
+        _UnavailablePublisher()
+        if segment.IS_UPLOAD and segment.SERVER in {"smms", "custom", "s3"}
+        else None
+    )
+    segment.URL_MAP = {}
+    segment._published_urls = frozenset()
     segment.Message = Message
     segment.Button = Button
     segment.ButtonList = ButtonList
     segment.get_global_val = counts.get_global_val
-    segment._convert_message_to_image = _convert_image
-    segment._convert_message = _convert_message
-    segment.convert_message = convert_message
-    segment.markdown_to_template_markdown = markdown_to_template_markdown
-    segment.to_markdown = to_markdown
+    check = storage_lifetime()
+
+    def active(method):
+        @wraps(method)
+        async def call(*args, **kwargs):
+            check()
+            return await method(*args, **kwargs)
+
+        return call
+
+    segment._image_to_local_url = active(_image_to_local_url)
+    segment._image_to_remote_url = active(_image_to_remote_url)
+    segment._image_to_url = active(_image_to_url)
+    segment._convert_message_to_image = active(_convert_image)
+    segment._convert_message = active(_convert_message)
+    segment.convert_message = active(convert_message)
+    segment.markdown_to_template_markdown = active(markdown_to_template_markdown)
+    segment.to_markdown = active(to_markdown)
     segment.check_same_buttons = check_same_buttons

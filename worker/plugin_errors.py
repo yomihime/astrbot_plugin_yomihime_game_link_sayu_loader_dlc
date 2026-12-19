@@ -26,6 +26,8 @@ def install_errors(data):
     try:
         root = Path(directory.name)
         image.TEXT_PATH = _materialize(root / "texture2d", TEXTURES)
+        image.image_tools.TEXT_PATH = image.TEXT_PATH
+        image.image_tools.BG_PATH = _materialize(root / "default_bg", ("bg.jpg",))
         image.ACCOUNT_TEXTURE_PATH = _materialize(root / "account", CARD_TEXTURES)
         sys.modules.pop("gsuid_core.utils.error_reply", None)
         import_module("gsuid_core.utils.error_reply")

@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 
 from ai_assets import verified_ai
+from backup_assets import verified_backup
 from cookie_input_assets import verified_account_api, verified_cookie_input
 from image_assets import verified_assets
 from media_assets import verified_media
@@ -15,9 +16,11 @@ from lifecycle_assets import verified_lifecycle
 from hakush_assets import verified_public_apis
 from locale_assets import verified_locales
 from orm_assets import verified_orm_models
+from plugin_local_assets import verified_plugin_local
 from mys_schema_assets import MODEL_DIR, schema_files
 from sign_assets import verified_sign, verified_source
 from scheduler_assets import verified_scheduler
+from storage_assets import verified_day_store
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +85,7 @@ def worker_files(reference):
     ).read_bytes()
     license_path = "licenses/gsuid_core-COPYING.txt"
     files.update(verified_public_apis())
+    files.update(verified_plugin_local())
     files["plugin_utils/secret_mask.py"] = verified_source(
         reference,
         "gsuid_core/utils/secret_mask.py",
@@ -112,10 +116,12 @@ def worker_files(reference):
     files.update(verified_ai())
     files.update(verified_history())
     files.update(verified_lifecycle())
+    files.update(verified_day_store())
+    files.update(verified_backup())
     files.update(verified_locales(reference))
     files.update(verified_orm_models(reference))
     files.update(verified_sign())
-    files.update(verified_scheduler(reference))
+    files.update(verified_scheduler())
     files[license_path] = (worker / license_path).read_bytes()
     files["__main__.py"] = files.pop("entry.py")
     return files

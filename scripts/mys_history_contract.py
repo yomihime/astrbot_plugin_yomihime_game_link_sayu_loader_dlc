@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 import re
 import runpy
-import secrets
 import sys
 import tempfile
 import time
@@ -244,13 +243,7 @@ class History(Ledger):
         async def compare(stage):
             self.stage = stage
             self.history = []
-            before = len(self.messages)
-            result = await command(self.text(stage))
-            assert result.status.value == "success" and result.document.privacy.value == "private", stage
-            assert self.route.status.value == "sent" and self.route.receipt is not None
-            (rendered,) = self.messages[before:]
-            assert not rendered.resource_ids
-            assert rendered.text == "Sayu Loader\ngenshin\n" + "\n".join(self.texts[stage]), stage
+            assert [await self.command_text(command, self.text(stage))] == self.texts[stage], stage
             assert self.history == self.pools[stage], stage
 
         assert (await command(self.prepare)).status.value == "success"
@@ -266,8 +259,8 @@ class History(Ledger):
             if stage == "page":
                 await login(self.source)
                 assert (await command(self.prepare, "bob")).status.value == "success"
-                assert (await command(self.text(stage), "bob")).status.value == "success"
-                assert self.messages[-1].text.endswith("\n-51") and not self.reader.receipts
+                assert await self.command_text(command, self.text(stage), "bob") == "-51"
+                assert not self.reader.receipts
             if stage == "reopen":
                 await enable(False)
                 await enable(True)
@@ -278,7 +271,15 @@ class History(Ledger):
                     self.stage = invalid
                     refused = await command(self.text(invalid))
                     assert refused.status.value == "error", invalid
-                    assert all(MATERIAL not in m.text and REFERENCE not in m.text for m in self.messages)
+                    if hasattr(self, "deliveries"):
+                        # Check actual adapter data, including secrets split across parts.
+                        sent = b"".join(
+                            part.encode() if isinstance(part, str) else part
+                            for _, message in self.deliveries for part in message.chain
+                        )
+                        assert sent and MATERIAL.encode() not in sent and REFERENCE.encode() not in sent
+                    else:
+                        assert all(MATERIAL not in m.text and REFERENCE not in m.text for m in self.messages)
                     assert self.resource_requests - previous == int(invalid == "echo")
                     assert len(self.history) == (1 if invalid == "changed" else 2)
         assert self.issued == 2 and self.live.actions == [("status", "session"), ("exchange", "session")] * 2

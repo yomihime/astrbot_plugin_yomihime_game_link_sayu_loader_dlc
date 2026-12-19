@@ -204,12 +204,7 @@ class Device(Ledger):
 
     async def check_restart(self, command, enable, login, binding, package):
         async def compare(stage):
-            before = len(self.messages)
-            result = await command(message(stage))
-            assert result.status.value == "success" and result.document.privacy.value == "private", stage
-            assert self.route.status.value == "sent" and self.route.receipt is not None
-            (rendered,) = self.messages[before:]
-            assert rendered.text == "Sayu Loader\ngenshin\n" + EXPECTED[stage], stage
+            assert await self.command_text(command, message(stage)) == EXPECTED[stage], stage
 
         async def renew():
             assert (await command("fixture-revoke")).status.value == "success"
@@ -226,8 +221,7 @@ class Device(Ledger):
         await compare("malformed")
         for altered in ("cookie", "device", "profile", "fp"):
             assert (await command(message(altered))).status.value == "error"
-        assert (await command(message("accepted"), "bob")).status.value == "success"
-        assert self.messages[-1].text.endswith("\nno private row")
+        assert await self.command_text(command, message("accepted"), "bob") == "no private row"
         assert self.calls == ["cookie"]
         await compare("accepted")
         await enable(False)
@@ -245,8 +239,7 @@ class Device(Ledger):
         before = len(self.calls)
         assert (await command(message("accepted"))).status.value == "error"
         assert self.calls[before:] == [["device_login", 0]]
-        assert (await command(message("inspect"))).status.value == "success"
-        assert self.messages[-1].text.endswith("\nchanged")
+        assert await self.command_text(command, message("inspect")) == "changed"
         for mode in ("mismatch", "unknown"):
             self.mode = mode
             await renew()

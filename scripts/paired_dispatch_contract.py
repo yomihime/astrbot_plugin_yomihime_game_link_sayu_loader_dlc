@@ -318,6 +318,7 @@ async def exercise(args, root):
         text = expected_cases[route][0] if route in PROFILES else "100"
         cap = "item" if route == "ff14" else "query"
         event = _Event("FriendMessage", context=port, message=f"/ygl {route} {cap} {text}")
+        event.get_platform_name = lambda: "webchat"
         event.sender = event.conversation = "synthetic-" + phase + "-" + route
         if gate is not None:
             await gate.wait()
@@ -355,6 +356,7 @@ async def exercise(args, root):
                     sys.settrace(previous)
             calls = port.calls[offset:]
             images = [part.bitmap for _, chain in calls for part in chain.chain if hasattr(part, "bitmap")]
+            assert result.result is not None, (route, result.output.status, result.output.error_code)
             status, output = result.result.status.value, result.output.status.value
             if args.reject_cards:
                 assert rejected == [""] and not images and status == "error", (route, rejected, status)
@@ -362,7 +364,18 @@ async def exercise(args, root):
                                               output=output, missing_conversation_kind=True))
                 continue
             assert (status, output) == ("success", "sent"), (route, status, output)
-            assert len(calls) == len(images) == 1 and images[0].startswith(b"\x89PNG\r\n\x1a\n")
+            assert len(calls) == len(images) == 1, (route, len(calls), len(images))
+            if hasattr(sdk, "CommandReply"):
+                from PIL import Image
+
+                ((part,),) = result.result.command_reply.frames
+                assert part.kind == "image" and part.data == images[0]
+                assert result.result.privacy.value == "private" and result.result.document is None
+                with Image.open(BytesIO(images[0]), formats=["PNG", "JPEG"]) as picture:
+                    picture.load()
+                    assert min(picture.size) > 1
+            else:
+                assert images[0].startswith(b"\x89PNG\r\n\x1a\n")
             receipt["phases"].append(dict(phase=phase, route=route, status=status, output=output,
                                           image_sha256=sha(images[0])))
 
@@ -389,19 +402,20 @@ async def exercise(args, root):
             # Core's own Copper Ore HTTP fixture has no acquisition routes.
             # Preserve that partial result along with the exact host-visible card.
             expected = "partial_success" if route == "ff14" else "success"
+            assert out.result is not None, (route, out.output.status, out.output.error_code)
             assert out.result.status.value == expected, (route, out.result.status, out.result.error)
             assert not off or route == "ff14"
             return (
                 route,
                 {"status": out.result.status.value, "output": out.output.status.value},
                 conversation,
-                out.result.document,
+                out.result,
             )
 
         done = await asyncio.gather(*(call(r) for r in owners))
         assert len(port.calls) - offset == (1 if off else len(owners))
         results = {}
-        for route, fact, conversation, doc in done:
+        for route, fact, conversation, result in done:
             sent = [
                 p for session, p in port.calls[offset:] if session.rsplit(":", 1)[-1] == conversation
             ]
@@ -415,6 +429,25 @@ async def exercise(args, root):
                 fact["text_sha256"] = sha(msg.encode())
                 fact["pages"] = [sha(b) for b in bitmap]
                 fact["messages"] = len(sent)
+                if route in PROFILES and hasattr(sdk, "CommandReply"):
+                    frame, = result.command_reply.frames
+                    assert result.document is None
+                    entries = [
+                        child for outer in frame
+                        for child in (outer.data if outer.kind == "forward" else (outer,))
+                    ]
+                    assert [("text", c.text) if isinstance(c, _Plain) else ("image", c.bitmap)
+                            for c in parts] == [(p.kind, p.data) for p in entries]
+                    if route == "sayugs":
+                        part, = entries
+                        assert part.kind == "image" and part.data == original
+                        assert bitmap == [original] and not msg
+                    else:
+                        assert entries and all(p.kind == "text" for p in entries) and not bitmap
+                        assert expected_cases[route][1] in msg
+                    results[route] = fact
+                    continue
+                doc = result.document
                 audience = sdk.DisplayAudience(doc.privacy.value)
                 if route == "sayugs":
                     assert fact["pages"] == verify_damage_chart_pages(original, doc, card, sdk)
@@ -459,7 +492,7 @@ async def exercise(args, root):
 
         async def delay(proc):
             reply = await read(proc)
-            if proc is worker and "parts" in reply:
+            if proc is worker and ("frames" if hasattr(sdk, "CommandReply") else "parts") in reply:
                 arrived.set()
                 try:
                     await asyncio.Event().wait()
@@ -482,6 +515,13 @@ async def exercise(args, root):
 
         async def verify(outcome, phase, route, status, expected):
             assert outcome.result.status.value == status and outcome.output.status.value == "sent"
+            if route in PROFILES and hasattr(sdk, "CommandReply"):
+                frame, = outcome.result.command_reply.frames
+                part, = frame
+                chain, = received(phase, route)
+                assert len(chain) == 1 and isinstance(chain[0], _Plain)
+                assert part.kind == "text" and part.data == chain[0].text and expected in part.data
+                return
             doc = outcome.result.document
             text = await GenericDisplayRenderer(RenderingBounds(4000, 150, 64, 100, 1, 1, 1, 64, 16)).render(
                 doc, limits=sdk.DisplayLimits(4, 16384), audience=sdk.DisplayAudience(doc.privacy.value)

@@ -453,6 +453,7 @@ class PluginORM:
         self.root = Path(data).resolve() / "orm"
         self.plugin = plugin
         self.retired = False
+        self.opened = False
         self.database = None
         self.databases = None
         self.migrations = []
@@ -523,6 +524,8 @@ class PluginORM:
         self.path("schema.sqlite3")
         self.root.mkdir(parents=True, exist_ok=True)
         with _startup_scope(grant) as boot:
+            if self.databases is not None:
+                self.databases.sqlite.startup()
             for partition in self.partition_models:
                 self.publish_partition_schema(partition)
             yield self
@@ -549,6 +552,8 @@ class PluginORM:
     def partition_access(self, partition, owner, read_only):
         # The native API can aggregate multiple bot IDs. Its entire database
         # here belongs to one delivery partition, including the permission set.
+        if partition == "console" and owner is not None:
+            raise Unsupported("plugin console records require lifecycle management")
         if partition == "messages":
             key, grant = self.history.cache.authorize(read_only)
         elif owner is None:
@@ -583,8 +588,9 @@ class PluginORM:
                           if isinstance(model, type) and model in models), None)
         if partition is None and isinstance(model, type) and model.__module__ in (
             "gsuid_core.message_history.cache", "gsuid_core.utils.database.global_val_models",
+            "gsuid_core.utils.database.auth_models",
         ):
-            raise Unsupported("inactive history model")
+            raise Unsupported("inactive partition model")
         bound = _bound.get()
         if bound is not None and (partition or bound[1].partition):
             previous = bound[1]
@@ -845,7 +851,7 @@ class PluginORM:
             Path(name).unlink(missing_ok=True)
 
     @asynccontextmanager
-    async def connection_engine(self, access, function=None, *, read_only=None):
+    async def connection_engine(self, access, function=None, *, read_only=None, label=None):
         if read_only is None:
             read_only = not access.writable
         if read_only:
@@ -855,9 +861,10 @@ class PluginORM:
             return
         if asyncio.current_task() is self.writer_task or _bound.get() is not None:
             raise Unsupported("nested writes must use the current ORM session")
-        label = function.__qualname__ if function is not None else "engine.begin"
+        if label is None:
+            label = function.__qualname__ if function is not None else "engine.begin"
         module = function.__module__ if function is not None else "gsuid_core.engine"
-        core = isinstance(module, str) and (
+        core = (self.database is None or self.database.is_core) and isinstance(module, str) and (
             module.startswith("gsuid_core.") or module in {"plugin_orm_models", "plugin_account_models"}
         )
         async with self.writer.hold(core=core, label=label):
@@ -876,6 +883,7 @@ class PluginORM:
     @asynccontextmanager
     async def open_engine(self, access):
         access.check()
+        self.opened = True
         # Schema changes and scoped row checks must share one transaction. For
         # ordinary owner writes, let SQLite start it at the first DML, as in
         # the pinned driver. A preceding read or savepoint need not start one.
@@ -1362,13 +1370,13 @@ def install_orm(package, data_root, plugin):
     base.escape_like = native.escape_like
     from plugin_database import DatabaseScope
 
-    _runtime.databases = DatabaseScope(database, base, _runtime)
+    scope = _runtime.databases = DatabaseScope(database, base, _runtime)
 
     def reflect_schema(function):
         @wraps(function)
         async def inspect_engine(engine):
             tables = await function(engine)
-            if engine is base.engine:
+            if any(engine is bind.engine for bind in scope.api.iter_database_binds()):
                 tables.pop("_sayu_migrations", None)
             return tables
 

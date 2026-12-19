@@ -58,6 +58,49 @@ async def rollback_cases(manager, phase):
     return len(await manager.get_subscribe("first_savepoint"))
 
 
+async def callback_cases(manager):
+    rows = [event(kind) for kind in ("direct", "group", "group", "direct", "direct")]
+    for row, value in zip(rows, ("one", "two", "three", "", "four")):
+        row.key = value
+    order = []
+
+    def callback(value):
+        order.append("begin:" + value)
+
+        async def finish():
+            await asyncio.sleep(0)
+            order.append("end:" + value)
+            return "失败" if value == "two" else value
+
+        return finish()
+
+    private, groups = await manager.muti_task(rows, callback, attr="key")
+    assert private["ws_actor"]["event"] is rows[0]
+    assert groups["ws_room"]["event"] is rows[1]
+    assert private["ws_actor"]["im"] == ["one", "four"]
+    group = groups["ws_room"]
+    assert [group["success"], group["fail"]] == [1, 1]
+    assert order == [stage + key for key in ("one", "two", "three", "four")
+                     for stage in ("begin:", "end:")]
+    for failure in (ValueError, asyncio.CancelledError):
+        calls = []
+
+        async def stop(value):
+            calls.append(value)
+            if value == "two":
+                raise failure("fixture")
+            return value
+
+        try:
+            await manager.muti_task(rows, stop, attr="key")
+        except failure:
+            assert calls == ["one", "two"]
+        else:
+            raise AssertionError("subscription callback failure was swallowed")
+    return {"order": order, "private": private["ws_actor"]["im"],
+            "fragments": [[m.type, m.data] for m in group["push_message"]]}
+
+
 async def cases(manager, phase):
     group = event("group")
     direct = event("direct", None)
@@ -89,6 +132,7 @@ async def cases(manager, phase):
             )
         ),
         "by_uid": sorted(await manager._to_dict(rows)),
+        "callback": await callback_cases(manager),
         "private": {key: value["im"] for key, value in priv.items()},
         "groups": {
             key: [
@@ -450,6 +494,29 @@ async def child(args):
 
     with binding_scope("actor", "adapter", True, writable=args.phase == "write"):
         results = await cases(manager, args.phase)
+        changing = event("direct")
+        changing.uid = "id"
+
+        async def change_owner(value):
+            await asyncio.sleep(0)
+            changing.user_id = "other"
+            return value
+
+        await denied(manager.muti_task([changing], change_owner))
+
+        async def cancel_batch():
+            async def interrupted(value):
+                asyncio.current_task().cancel()
+                try:
+                    await asyncio.sleep(0)
+                except asyncio.CancelledError:
+                    return "stale"
+
+            with binding_scope("actor", "adapter", True):
+                await manager.muti_task([event("direct")], interrupted, attr="user_id")
+
+        cancelled, = await asyncio.gather(cancel_batch(), return_exceptions=True)
+        assert isinstance(cancelled, asyncio.CancelledError)
         rows = await manager.get_subscribe("test")
         await denied(rows[0].send("unbound"))
         await denied(manager.get_subscribe("test", "somebody", "adapter", "direct"))
@@ -511,7 +578,7 @@ async def child(args):
         assert not await manager.get_subscribe("test")
         assert not await manager.get_subscribe("local")
         assert not await manager.get_subscribe("主人用户")
-    assert rejected == (27 if args.phase == "write" else 28)
+    assert rejected == (28 if args.phase == "write" else 29)
     await check_delivery_history(orm)
     return {"observations": results, "denied": rejected}
 

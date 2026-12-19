@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import inspect
 import json
 from pathlib import Path
@@ -15,7 +16,8 @@ from types import ModuleType
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_local import worker_archive  # noqa: E402
-from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import offline  # noqa: E402
 
 
 async def job_a():
@@ -41,6 +43,7 @@ async def observe(mode, archive):
     from gsuid_core import aps
 
     scheduler = aps.scheduler
+    scheduler.wakeup()
 
     def listing():
         jobs = aps.get_all_aps_job()
@@ -50,6 +53,7 @@ async def observe(mode, archive):
         ]
 
     results = {
+        "defaults": [aps.misfire_grace_time, aps.job_defaults],
         "list_parameters": list(inspect.signature(aps.get_all_aps_job).parameters),
         "add_parameters": list(inspect.signature(aps.add_scheduled_job).parameters),
     }
@@ -65,6 +69,7 @@ async def observe(mode, archive):
     scheduler.start(paused=True)
     results["sorted"] = listing()
     job = scheduler.get_job("early")
+    assert isinstance(job, aps.Job)
     job.modify(name="changed")
     job.pause()
     results["paused"] = listing()
@@ -110,29 +115,46 @@ async def observe(mode, archive):
     )
     await aps.shutdown_scheduler()
     await asyncio.sleep(0)
+    scheduler.wakeup()
     results["stopped"] = [scheduler.running, listing()]
     await aps.start_scheduler()
     await aps.start_scheduler()
     results["restarted"] = scheduler.running
     if mode == "loader":
+        from gsuid_core.models import Message
+        from gsuid_core.utils.boardcast.send_msg import send_board_cast_msg
+        from plugin_bindings import binding_scope
         from plugin_scheduler import GenerationScheduler, install_scheduler
+        from plugin_subscribe import SubscriptionRoute, target_scope
         from port_errors import Unsupported
 
         owner = ContextVar("fixture_owner", default=None)
         fired = asyncio.get_running_loop().create_future()
+        deliveries = []
+
+        async def emit(parts, metadata):
+            deliveries.append(parts)
 
         async def detached():
-            fired.set_result(owner.get())
+            body = {"bot_id": "adapter", "messages": [Message("text", "fixture")]}
+            try:
+                await send_board_cast_msg({"private_msg_dict": {"actor": [body]}, "group_msg_dict": {}})
+            except Unsupported:
+                fired.set_result(owner.get())
+            else:
+                fired.set_exception(AssertionError("scheduled job borrowed foreground delivery"))
 
         token = owner.set("private")
         try:
-            scheduler.add_job(
-                detached,
-                "date",
-                id="fire",
-                run_date=datetime.now(timezone.utc) + timedelta(milliseconds=35),
-            )
-            assert await asyncio.wait_for(fired, 1) is None
+            route = SubscriptionRoute("ws", "adapter", "self", "direct", "actor", emit)
+            with binding_scope("actor", "adapter", True), target_scope(route):
+                scheduler.add_job(
+                    detached,
+                    "date",
+                    id="fire",
+                    run_date=datetime.now(timezone.utc) + timedelta(milliseconds=35),
+                )
+                assert await asyncio.wait_for(fired, 5) is None and not deliveries
         finally:
             owner.reset(token)
         other = GenerationScheduler()
@@ -165,36 +187,42 @@ async def observe(mode, archive):
     return results
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_contract(script, observe, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--mode", choices=("native", "loader"))
     parser.add_argument("--archive", type=Path)
-    parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
-    )
+    parser.add_argument("--reference", type=Path, default=REFERENCE)
+    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.add_argument("--worker-sha256")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.mode:
         result = asyncio.run(observe(args.mode, args.archive))
     else:
-        result = {"reference": REFERENCE_COMMIT}
+        result = {"reference": COMMIT}
         with tempfile.TemporaryDirectory(prefix="sayu-aps-") as t:
             root = Path(t)
             archive = root / "worker.pyz"
-            archive.write_bytes(worker_archive({"package": "Fixture", "prefix": "fx"}))
+            blob = args.archive.read_bytes() if args.archive else worker_archive(
+                {"package": "Fixture", "prefix": "fx"}
+            )
+            result["worker_sha256"] = sha256(blob).hexdigest()
+            if args.worker_sha256 and args.worker_sha256 != result["worker_sha256"]:
+                parser.error("worker digest mismatch")
+            archive.write_bytes(blob)
             for mode in ("native", "loader"):
                 work = root / mode
                 work.mkdir()
                 if mode == "native":
-                    copy_reference(args.reference, work)
+                    result.update(copy_reference(args.reference.resolve(), work))
                 out = work / "result.json"
                 subprocess.run(
                     [
-                        sys.executable,
+                        sys.executable if mode == "native" else str(args.loader_python.resolve()),
                         "-IB",
                         "-X",
                         "utf8",
-                        __file__,
+                        str(Path(script).resolve()),
                         "--mode",
                         mode,
                         "--archive",
@@ -215,4 +243,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_contract(__file__, observe, __doc__)

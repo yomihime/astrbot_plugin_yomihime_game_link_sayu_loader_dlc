@@ -343,11 +343,17 @@ class SubscriptionManager:
 
         private, groups = {}, {}
         for row in datas:
-            self._owner(event=row)
+            owner = self._owner(event=row)
             value = getattr(row, attr)
             if not value:
                 continue
             message = await func(value)
+            # A callback may suspend past cancellation, change its input row or
+            # outlive the delivery that authorized this batch.
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            if self._owner(event=row) is not owner:
+                raise Unsupported("subscription callback outlived its owner")
             if row.user_type == "group":
                 key = f"{row.WS_BOT_ID}_{row.group_id}"
                 item = groups.setdefault(

@@ -19,6 +19,60 @@ from native_contract import offline
 FIXTURE = Path(__file__).resolve().parents[1] / "tests/database_fixture/DatabaseFixture/__init__.py"
 
 
+async def writer_queue(bind, owner):
+    """Each concurrent invocation has its own owner context on the Loader."""
+    from sqlalchemy import text
+    from gsuid_core.utils.database.base_models import DatabaseWriteTimeout
+
+    gate = bind.write_gate
+    visits = []
+
+    @bind.with_session
+    async def decorated(cls, session):
+        visits.append("decorated")
+
+    async def writer(name):
+        with owner():
+            if name == "decorated":
+                await decorated(None)
+            elif name == "core":
+                async with gate.hold(core=True, label=name):
+                    visits.append(name)
+            else:
+                async with bind.write_session(label=name):
+                    visits.append(name)
+
+    async with gate.hold(core=False):
+        queue = []
+        for name in ("decorated", "explicit", "cancelled", "core"):
+            queue.append(asyncio.create_task(writer(name)))
+            await asyncio.sleep(0)
+        queue[2].cancel()
+        assert not visits
+    completed = await asyncio.gather(*queue, return_exceptions=True)
+    assert isinstance(completed[2], asyncio.CancelledError)
+    assert visits == ["core", "decorated", "explicit"], visits
+    assert completed[:2] + completed[3:] == [None] * 3
+
+    with owner():
+        try:
+            async with bind.write_session(label="interrupt", budget_s=0.15) as session:
+                await session.execute(text("INSERT INTO entry(value) VALUES ('interrupted')"))
+                await session.execute(text(
+                    "WITH RECURSIVE n(v) AS (VALUES(0) UNION ALL SELECT v+1 FROM n WHERE v<10000000) "
+                    "SELECT sum(v) FROM n"
+                ))
+        except DatabaseWriteTimeout:
+            pass
+        else:
+            raise AssertionError("explicit SQLite write budget did not interrupt SQL")
+        async with bind.write_session(immediate=True) as session:
+            assert not (await session.execute(text(
+                "SELECT 1 FROM entry WHERE value='interrupted'"
+            ))).all()
+    return visits
+
+
 async def phase(mode, worker, reopen):
     sys.addaudithook(offline)
     here = Path.cwd()
@@ -88,11 +142,16 @@ async def phase(mode, worker, reopen):
         assert not startup.has_pending_plugin_databases()
     assert len(plugin.STARTED) == 1 and plugin.STARTED[0]["cached"] == reopen
     first, second, Roles, _, Session, Entry, _ = models
-    with binding_scope("owner", "fixture", True, writable=True) if loader else nullcontext():
+    def owner():
+        return binding_scope("owner", "fixture", True, writable=True) if loader else nullcontext()
+
+    with owner():
         result = await plugin.exercise(models, reopen)
         result["startup"] = plugin.STARTED[0]
+    result["writer_order"] = await writer_queue(first, owner)
     if loader:
         from gsuid_core.utils.api.utils import cache_data
+        from gsuid_core.utils.database import admin_api, csv_import
 
         @cache_data
         async def cached_owner(name, value):
@@ -112,8 +171,13 @@ async def phase(mode, worker, reopen):
                 assert await Roles.get_uid_by_game(actor, adapter) is None
                 assert await Session.select_data_by_uid("222") is None
                 assert await Entry.select_rows() == []
+                assert not (await admin_api.get_table_data("other:inventoryitem")).total
 
         with binding_scope("owner", "fixture", True, account_records=True):
+            table = "other:inventoryitem"
+            await denied(admin_api.get_table_data(table))
+            await denied(admin_api.delete_record(table, 1))
+            await denied(csv_import.import_table_csv(table, b"id,value\n1,other\n", "replace", table))
             await denied(run_migration_statements(maker, ["SELECT 1"]))
             saved = await Session.select_data_by_uid("222")
             assert saved and saved.cookie == "fixture-only"
@@ -139,6 +203,9 @@ async def phase(mode, worker, reopen):
         await denied(run_migration_statements(factory, ["SELECT 1"]))
         with binding_scope("owner", "fixture", True, writable=True):
             await denied(Entry.select_rows())
+            await denied(admin_api.get_table_data(table))
+            await denied(admin_api.create_record(table, {"value": "retired"}))
+            await denied(csv_import.import_table_csv(table, b"id,value\n1,old\n", "replace", table))
             await denied(cached_owner("same-key", 0))
             try:
                 async with factory():
@@ -210,4 +277,5 @@ if __name__ == "__main__":
     run_contract(__file__, FIXTURE, phase, [
         "owner", "adapter", "credential", "private cache", "uid grant", "task", "late registration",
         "path confinement", "external DSN", "sidecar", "retirement", "migration factory", "migration SQL authorization",
+        "independent table management grants", "retired table registry",
     ])

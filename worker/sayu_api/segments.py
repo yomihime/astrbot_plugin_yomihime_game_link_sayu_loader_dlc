@@ -4,15 +4,21 @@ import base64
 import binascii
 from io import BytesIO
 from os import PathLike
-from pathlib import Path
+from os.path import abspath
+from pathlib import Path, PureWindowsPath
+import sys
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+
+from PIL import Image
 
 from plugin_adapter_log import log_segment
-from plugin_messages import Button, Message
+from plugin_messages import Button, ButtonList, Message
 from target_transport import UnsupportedMessage, file_payload
 
 
 _data_root = None
 _source = None
+_Buttons = Optional[Union[List[Button], List[List[Button]]]]
 
 
 def configure_paths(source, data_root):
@@ -25,35 +31,39 @@ class MessageSegment:
         return [self, other]
 
     @staticmethod
-    def text(content):
+    def text(content: str) -> Message:
         return Message("text", content)
 
     @staticmethod
-    def image(img):
-        from PIL import Image
-
+    def image(img: Union[str, Image.Image, bytes, Path]) -> Message:
         if isinstance(img, Image.Image):
             from gsuid_core.segment import pic_quality
 
-            with img.convert("RGB") as rgb:
-                data = _encode_image(rgb, quality=pic_quality, subsampling=0)
+            data = _encode_image(img, rgb=True, quality=pic_quality, subsampling=0)
         elif isinstance(img, str) and img.startswith("http"):
             return Message("image", "link://" + img)
-        elif isinstance(img, str) and img.startswith(("file://", "base64://")):
+        elif isinstance(img, str) and img.startswith("file://"):
             return Message("image", img)
+        elif isinstance(img, str) and img.startswith("base64://"):
+            if not getattr(sys.modules.get("gsuid_core.segment"), "IS_UPLOAD", False):
+                return Message("image", img)
+            data = _decode_inline(img)
         else:
             data = _media_bytes(img)
         return Message("image", "base64://" + base64.b64encode(data).decode("ascii"))
 
     @staticmethod
-    def node(content_list):
+    def node(content_list: Union[List[Message], List[str], List[bytes]]) -> Message:
         items = []
         for part in content_list:
             if isinstance(part, Message):
                 items.append(part)
-            elif isinstance(part, bytes) or (
-                isinstance(part, str)
-                and part.startswith(("http", "base64://", "file://"))
+            elif isinstance(part, str) and part.startswith(("base64://", "file://")):
+                items.append(Message("image", part))
+            elif (
+                isinstance(part, bytes)
+                or isinstance(part, str)
+                and part.startswith("http")
             ):
                 items.append(MessageSegment.image(part))
             elif not isinstance(part, (bytearray, memoryview)):
@@ -61,30 +71,32 @@ class MessageSegment:
         return Message("node", items)
 
     @staticmethod
-    def file(content, file_name):
+    def file(content: Union[Path, str, bytes], file_name: str) -> Message:
         if isinstance(content, str) and content.startswith("http"):
             return Message("file", f"{file_name}|link://{content}")
         return Message("file", file_payload(_media_bytes(content), file_name))
 
     @staticmethod
-    def buttons(buttons=None):
+    def buttons(buttons: _Buttons = None) -> Message:
         import msgspec
 
         return Message("buttons", msgspec.to_builtins(process_buttons(buttons)))
 
     @staticmethod
-    def template_buttons(template_id):
+    def template_buttons(template_id: str) -> Message:
         return Message("template_buttons", template_id)
 
     @staticmethod
-    def markdown(content, buttons=None):
+    def markdown(content: str, buttons: _Buttons = None) -> List[Message]:
         parts = [Message("markdown", content)]
         if buttons:
             parts.append(MessageSegment.buttons(buttons))
         return parts
 
     @staticmethod
-    def template_markdown(template_id, para, buttons=None):
+    def template_markdown(
+        template_id: str, para: Dict[str, str], buttons: _Buttons = None
+    ) -> List[Message]:
         parts = [
             Message("template_markdown", {"template_id": template_id, "para": para})
         ]
@@ -93,34 +105,38 @@ class MessageSegment:
         return parts
 
     @staticmethod
-    def card(content, card_type="tuwen"):
+    def card(content: Dict[str, Any], card_type: str = "tuwen") -> List[Message]:
         return [Message("card", {"type": card_type, "content": content})]
 
     @staticmethod
-    def image_size(size):
+    def image_size(size: Tuple[int, int]) -> Message:
         return Message("image_size", size)
 
     @staticmethod
-    def at(user):
+    def at(user: str) -> Message:
         return Message("at", user)
 
-    log = staticmethod(log_segment)
+    @staticmethod
+    def log(
+        type: Literal["INFO", "WARNING", "ERROR", "SUCCESS"], content: str
+    ) -> Message:
+        return log_segment(type, content)
 
     @staticmethod
-    def record(content):
+    def record(content: Union[str, bytes, Path]) -> Message:
         return Message("record", _media_uri(content))
 
     @staticmethod
-    def video(content):
+    def video(content: Union[str, bytes, Path]) -> Message:
         return Message("video", _media_uri(content))
 
 
-def process_buttons(buttons):
+def process_buttons(buttons: ButtonList) -> ButtonList:
     if not buttons:
         return buttons
 
     def prepare(button):
-        if button.prefix and not button._edited:
+        if button.prefix and button._edited is False:
             button.data = button.prefix + button.data
             button._edited = True
         return button
@@ -131,45 +147,72 @@ def process_buttons(buttons):
     return [prepare(item) for item in buttons]
 
 
-def _image_bytes(value):
+def _decode_inline(value, *, validate=False):
+    from sayu_compat import MAX_INPUT_IMAGE_BYTES
+
+    if len(value) - 9 > ((MAX_INPUT_IMAGE_BYTES + 2) // 3) * 4:
+        raise UnsupportedMessage("image exceeds response limit")
+    raw = base64.b64decode(value[9:], validate=validate)
+    if len(raw) > MAX_INPUT_IMAGE_BYTES:
+        raise UnsupportedMessage("image exceeds response limit")
+    return raw
+
+
+def _read_media(value):
+    from sayu_compat import MAX_INPUT_IMAGE_BYTES
+
+    if PureWindowsPath(value).drive.startswith("\\\\"):
+        raise UnsupportedMessage("network media paths are unavailable")
+    path = Path(abspath(value))
+    if (
+        not any(root and path.is_relative_to(root) for root in (_source, _data_root))
+        or path.resolve() != path
+        or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))
+    ):
+        raise UnsupportedMessage("media path outside plugin directories")
+    with path.open("rb") as stream:
+        return stream.read(MAX_INPUT_IMAGE_BYTES + 1)
+
+
+def _image_bytes(value, *, animated=False):
     from sayu_compat import MAX_INPUT_IMAGE_BYTES
 
     if isinstance(value, str) and value.startswith("base64://"):
-        encoded = value[9:]
-        if len(encoded) > ((MAX_INPUT_IMAGE_BYTES + 2) // 3) * 4:
-            raise UnsupportedMessage("image exceeds response limit")
         try:
-            value = base64.b64decode(encoded, validate=True)
+            value = _decode_inline(value, validate=True)
+        except UnsupportedMessage:
+            raise
         except (ValueError, binascii.Error) as exc:
             raise UnsupportedMessage("invalid encoded image") from exc
     if isinstance(value, PathLike):
-        path = Path(value).resolve()
-        if not any(
-            root and path.is_relative_to(root) for root in (_source, _data_root)
-        ):
-            raise UnsupportedMessage("image path outside plugin directories")
-        with path.open("rb") as stream:
-            value = stream.read(MAX_INPUT_IMAGE_BYTES + 1)
+        value = _read_media(value)
     if not isinstance(value, bytes):
-        from PIL import Image
-
         if not isinstance(value, Image.Image):
             raise UnsupportedMessage("unsupported image source")
         value = _encode_image(value)
     if not 0 < len(value) <= MAX_INPUT_IMAGE_BYTES:
         raise UnsupportedMessage("invalid image size")
+    if animated is True and (
+        value.startswith((b"GIF87a", b"GIF89a"))
+        or (value.startswith(b"RIFF") and value[8:12] == b"WEBP")
+    ):
+        return value
     if not value.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")):
         raise UnsupportedMessage("expected an encoded PNG or JPEG")
     return value
 
 
-def _encode_image(image, **options):
+def _encode_image(image, *, rgb=False, **options):
     from sayu_compat import MAX_INPUT_PIXELS
 
     if not 0 < image.width * image.height <= MAX_INPUT_PIXELS:
         raise UnsupportedMessage("invalid image dimensions")
     stream = BytesIO()
-    image.save(stream, format="PNG", **options)
+    if rgb:
+        with image.convert("RGB") as converted:
+            converted.save(stream, format="PNG", **options)
+    else:
+        image.save(stream, format="PNG", **options)
     return stream.getvalue()
 
 
@@ -177,17 +220,11 @@ def _media_bytes(value):
     from sayu_compat import MAX_INPUT_IMAGE_BYTES
 
     if isinstance(value, (str, PathLike)):
-        path = Path(value).resolve()
-        if not any(
-            root and path.is_relative_to(root) for root in (_source, _data_root)
-        ):
-            raise UnsupportedMessage("media path outside plugin directories")
-        with path.open("rb") as stream:
-            value = stream.read(MAX_INPUT_IMAGE_BYTES + 1)
-    if (
-        not isinstance(value, (bytes, bytearray, memoryview))
-        or len(value) > MAX_INPUT_IMAGE_BYTES
-    ):
+        value = _read_media(value)
+    if not isinstance(value, (bytes, bytearray, memoryview)):
+        raise UnsupportedMessage("unsupported media payload")
+    length = value.nbytes if isinstance(value, memoryview) else len(value)
+    if length > MAX_INPUT_IMAGE_BYTES:
         raise UnsupportedMessage("unsupported media payload")
     return bytes(value)
 
@@ -199,7 +236,6 @@ def _media_uri(value):
 
 
 def convert_img_sync(img, is_base64=False):
-    from PIL import Image
     from sayu_compat import MAX_INPUT_PIXELS
 
     if not isinstance(img, Image.Image):

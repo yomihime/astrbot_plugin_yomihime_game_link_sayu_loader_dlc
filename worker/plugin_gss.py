@@ -8,21 +8,31 @@ import re
 import sys
 import time
 from types import MappingProxyType
+from typing import Literal, Mapping
 
+from starlette.websockets import WebSocket
+
+from plugin_messages import Message, MessageReceive
 from port_errors import Unsupported
+
+BOT_RETAIN_TIMEOUT = 300.0
+_TargetType = Literal["group", "direct", "channel", "sub_channel"]
 
 
 def normalize_name(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-class _Connection:
+class _Bot:
     """Connection identity retained across short host adapter outages."""
 
-    def __init__(self, bot_id):
-        self.bot_id = bot_id
-        self.bot = None
-        self._disconnected_at = None
+    __module__ = "gsuid_core.bot"
+
+    def __init__(self, _id: str, ws: WebSocket | None = None):
+        self.bot_id = _id
+        self._shutdown_event = None
+        self.bg_tasks = set()
+        self._bind(ws)
 
     def _bind(self, transport):
         from plugin_adapter_log import GsLogger
@@ -35,19 +45,105 @@ class _Connection:
         self.bot = self.logger.bot = None
         self._disconnected_at = time.time()
 
-    def get_connection_state(self, now=None, timeout=300.0):
+    def get_connection_state(
+        self, now: float | None = None, timeout: float = BOT_RETAIN_TIMEOUT
+    ):
         from plugin_bot_hooks import BotConnectionState
 
         if self.bot is not None:
             return BotConnectionState.CONNECTED
-        if self._disconnected_at is None or (time.time() if now is None else now) - self._disconnected_at > timeout:
+        if (
+            self._disconnected_at is None
+            or (time.time() if now is None else now) - self._disconnected_at > timeout
+        ):
             return BotConnectionState.EXPIRED
         return BotConnectionState.RETAINED
 
     connection_state = property(get_connection_state)
 
-    async def target_send(self, *args, **kwargs):
+    @property
+    def recall_capability_state(self):
+        from plugin_bot_hooks import RecallCapabilityState
+        from sayu_api.connection import CommandChannel
+
+        if type(self.bot) is CommandChannel:
+            return RecallCapabilityState.UNSUPPORTED
+        # Registration alone does not establish support for platform receipts.
+        return RecallCapabilityState.PROBING
+
+    def resolve_recall(self, msg: MessageReceive) -> bool:
+        # No native recall waiters are opened by the host transport. Unknown
+        # receipt frames still belong to the control channel, never to chat.
+        return len(msg.content) == 1 and msg.content[0].type == "recall_message_id"
+
+    def set_shutdown_event(self, event: asyncio.Event):
+        self._shutdown_event = event
+
+    def _add_bg_task(self, task: asyncio.Task) -> None:
+        if self.bot is None:
+            raise Unsupported("background task requires a live adapter")
+        self.bg_tasks.add(task)
+        task.add_done_callback(self.bg_tasks.discard)
+
+    def _cancel_background(self):
+        pending = {
+            task
+            for task in self.bg_tasks
+            if task is not asyncio.current_task() and not task.done()
+        }
+        for task in pending:
+            task.cancel()
+        return pending
+
+    async def target_send(
+        self,
+        message: Message | list[Message] | list[str] | str | bytes,
+        target_type: _TargetType,
+        target_id: str | None,
+        bot_id: str,
+        bot_self_id: str,
+        msg_id: str = "",
+        at_sender: bool = False,
+        sender_id: str | None = "",
+        group_id: str | None = None,
+        task_id: str = "",
+        task_event: asyncio.Event | None = None,
+        extra_metadata: Mapping[str, object] | None = None,
+        wait_recall: bool = False,
+        quote_msg_id: str = "",
+        auto_decorate: bool = False,
+    ) -> list[str] | None:
+        from sayu_api.connection import CommandChannel
+
+        if type(self.bot) is CommandChannel:
+            return await self.bot.send_bound(
+                self, message, target_type, target_id, bot_id, bot_self_id,
+                msg_id, at_sender, sender_id, group_id, task_id, task_event,
+                extra_metadata, wait_recall, quote_msg_id, auto_decorate,
+            )
         raise Unsupported("adapter registration does not authorize targeted delivery")
+
+    async def ban(
+        self,
+        user_id: str | int,
+        group_id: str | int,
+        duration: int,
+        target_type: _TargetType,
+        target_id: str | None,
+        bot_id: str,
+        bot_self_id: str,
+    ) -> None:
+        raise Unsupported("adapter registration does not authorize moderation")
+
+    async def unsend(
+        self,
+        message_id: str | int | list[str | int],
+        target_type: _TargetType,
+        target_id: str | None,
+        bot_id: str,
+        bot_self_id: str,
+    ) -> None:
+        raise Unsupported("adapter registration does not authorize recall")
 
 
 class _ServerRegistry:
@@ -116,10 +212,11 @@ class AdapterRegistry:
             raise Unsupported("adapter generation stopped during handshake")
         bot = self.server._bots.get(bot_id)
         if bot is None or bot.connection_state is BotConnectionState.EXPIRED:
-            bot = _Connection(bot_id)
+            bot = _Bot(bot_id, transport)
         elif bot.bot is not None and bot.bot is not transport:
             self._cancel_inbound(bot.bot)
-        bot._bind(transport)
+        if bot.bot is not transport:
+            bot._bind(transport)
         self.server._bots[bot_id] = bot
         self.server._sockets[bot_id] = transport
         tasks = []
@@ -159,7 +256,11 @@ class AdapterRegistry:
             # A new connection can win while the old transport is closing.
             if self.server._sockets.get(bot_id) is transport:
                 self.server._sockets.pop(bot_id)
-                self.server._bots[bot_id]._unbind()
+                bot = self.server._bots[bot_id]
+                bot._unbind()
+                pending = bot._cancel_background()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
     async def retire(self):
         self.retired = True
@@ -169,6 +270,7 @@ class AdapterRegistry:
         for bot in self.server._bots.values():
             if bot.bot is not None:
                 bot._unbind()
+            pending.update(bot._cancel_background())
         self.server._bots.clear()
         self.server.bot_connect_def.clear()
         callbacks = self._callbacks - {asyncio.current_task()}
@@ -200,6 +302,7 @@ def load_entry(name, path):
 
 
 def install_gss(package, server_module, *, layout=None, import_profile=None):
+    from plugin_bot_hooks import BotConnectionState
     from service_settings import _active_profile as profile, _grant
 
     declarations = {}
@@ -335,8 +438,16 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
             remove_repeat_job()
 
     server_module.GsServer = GsServer
+    server_module._Bot = _Bot
+    server_module.BotConnectionState = BotConnectionState
+    if "gsuid_core.bot" in sys.modules:
+        sys.modules["gsuid_core.bot"]._Bot = _Bot
+        sys.modules["gsuid_core.bot"].BOT_RETAIN_TIMEOUT = BOT_RETAIN_TIMEOUT
+    if "gsuid_core.handler" in sys.modules:
+        sys.modules["gsuid_core.handler"]._Bot = _Bot
     server_module.normalize_name = normalize_name
     server_module.get_plugin_import_memory = get_plugin_import_memory
     module = package("gsuid_core.gss")
+    module.GsServer = GsServer
     module.gss, module.load_gss = instance, load_gss
     return registry

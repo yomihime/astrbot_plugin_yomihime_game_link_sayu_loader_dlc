@@ -19,11 +19,13 @@ GATE_PATH = "gsuid_core/utils/database/write_gate.py"
 GATE_DIGEST = "32c0b8fe5fbcc6517224f3c1152d7d83d1f8035fed8c6d782a7375f1c9f06833"
 SWITCH_PATH = "gsuid_core/utils/database/config_switch.py"
 SWITCH_DIGEST = "1d9be8888b018e51d4e1199292a30a5d0e75d80a553b70c5c8eca9916459b1c8"
-ADMIN_DIGEST = "0fc310fdd740061f48e7a14ef104bff114a5035d23178b396b6002ed3ca67092"
-CSV_DIGEST = "54ad33ef547c2586a980e9ed7d77f28f5f1a02ae7ab56f0c1b6904a92de9b38b"
+ADMIN_DIGEST = "3403823f535c9eeac18c79d44dadc958592fc3ee99b0dd98d407049f69e0564b"
+CSV_DIGEST = "ae636c733d3625441b1476eb0326a2d138c294192c860e5cc643b7063d8d0518"
+CONSOLE_DIGEST = "4c88bc37ddcce265bc34a96fea6e7f592d22fb772af678b01c376ec6c3c61833"
+STARTUP_DIGEST = "eb643fd787861dc7f93d2f5893400c39087689526bb053ccffb2b32246a20466"
 CLASSES = ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push")
-PRELUDE = '''"""Native SQLModel classes from Genshin-bots/gsuid_core, commit
-66095097a4ff6d8f92d47840d70c241dc49f408e. Source gsuid_core/utils/database/base_models.py.
+PRELUDE = f'''"""Native SQLModel classes from Genshin-bots/gsuid_core, commit
+{COMMIT}. Source gsuid_core/utils/database/base_models.py.
 GPL-3.0, see licenses/gsuid_core-COPYING.txt. Session and driver supplied by Loader.
 """
 from typing import Any, ClassVar, Dict, List, Optional, Sequence, Type, TypeVar
@@ -61,13 +63,69 @@ def _verified_source(reference, path, digest, *, base=BASE):
     return raw.decode("utf-8")
 
 
-def management_declarations(reference):
+def _plugin_tables(node):
+    # Keep native candidate validation and two-pass bind/name disambiguation.
+    # Only enumerate pages registered by the active plugin, never host tables.
+    add = next(i for i, n in enumerate(node.body) if getattr(n, "name", "") == "_add_candidate")
+    publish = next(i for i, n in enumerate(node.body)
+                   if isinstance(n, ast.For) and getattr(n.iter, "id", "") == "candidates")
+    node.body[add + 1:publish] = ast.parse("""
+_check()
+for plugin_name, pages in site.plugins_page.items():
+    for page in pages:
+        _add_candidate(plugin_name, page)
+""").body
+
+
+def _managed_call(node):
+    # Retain signatures and the module's original generation across a reload.
+    args = ", ".join(arg.arg for arg in node.args.args)
+    call = f"_managed.{node.name}({args})"
+    body = (f"async for chunk in {call}:\n    yield chunk" if node.name == "iter_table_csv"
+            else f"return await {call}")
+    node.body = ast.parse("_check()\n" + body).body
+
+
+def private_console_models():
+    """Give the plugin's WebUser table its own metadata and lifecycle database."""
+    path = "gsuid_core/utils/database/auth_models.py"
+    tree = ast.parse(_verified_source(REFERENCE, path, CONSOLE_DIGEST, base=CURRENT_BASE))
+    model, = (node for node in tree.body if isinstance(node, ast.ClassDef))
+    if model.name != "WebUser" or [ast.unparse(base) for base in model.bases] != ["BaseIDModel"]:
+        raise ValueError("unexpected console table")
+    index = tree.body.index(model)
+    tree.body[index:index] = ast.parse("""
+from sqlalchemy.orm import registry as _registry
+class _ConsoleModel(BaseIDModel, registry=_registry()):
+    pass
+""").body
+    model.bases = [ast.Name(id="_ConsoleModel", ctx=ast.Load())]
+    notice = f"# Genshin-bots/gsuid_core {COMMIT}, {path}, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
+    return (notice + ast.unparse(tree) + "\n").encode()
+
+
+def startup_declarations():
+    source = _verified_source(
+        REFERENCE, "gsuid_core/utils/database/startup.py", STARTUP_DIGEST, base=CURRENT_BASE
+    )
+    names = {"CORE_DATABASE_MODEL_MODULES", "AI_DATABASE_MODEL_MODULES"}
+    declarations = [
+        node for node in ast.parse(source).body
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) in names
+    ]
+    if len(declarations) != 2 or any(type(ast.literal_eval(node.value)) is not tuple for node in declarations):
+        raise ValueError("unexpected database model lists")
+    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
+    return (notice + "\n".join(map(ast.unparse, declarations)) + "\n").encode()
+
+
+def management_declarations():
     """Keep the pinned table DTOs, SQL filters and CSV codecs independent of the DB driver."""
     ports = {}
     for module, digest in (("admin_api", ADMIN_DIGEST), ("csv_import", CSV_DIGEST)):
         path = f"gsuid_core/utils/database/{module}.py"
-        source = _verified_source(reference, path, digest)
-        parts = [f'"""GsCore 0.12.2 (96cd7353), {path}. GPL-3.0, see licenses/gsuid_core-COPYING.txt."""']
+        source = _verified_source(REFERENCE, path, digest, base=CURRENT_BASE)
+        parts = [f'"""GsCore {COMMIT}, {path}. GPL-3.0, see licenses/gsuid_core-COPYING.txt."""']
         for node in ast.parse(source).body:
             if isinstance(node, ast.ImportFrom) and node.module in {
                 "gsuid_core.utils.database.base_models",
@@ -75,23 +133,20 @@ def management_declarations(reference):
             }:
                 continue
             name = getattr(node, "name", None)
-            if module == "admin_api" and (
-                isinstance(node, ast.AsyncFunctionDef) or name == "_collect_admin_models"
-            ):
+            if name == "_collect_admin_models":
+                _plugin_tables(node)
+            elif name in {"iter_table_csv", "get_table_data", "create_record",
+                          "update_record", "delete_record", "_commit_import"}:
+                _managed_call(node)
+            elif module == "admin_api" and isinstance(node, ast.AsyncFunctionDef):
                 continue
-            if module == "csv_import" and name in {
-                "_server_engine", "_commit_in_session", "_commit_import",
-            }:
+            elif module == "csv_import" and name in {"_server_engine", "_commit_in_session"}:
                 continue
             if not isinstance(node, ast.Expr):
                 parts.append(ast.unparse(node))
+        parts.append("import plugin_admin_data as _managed\nfrom gsuid_core.webconsole import _check")
         if module == "admin_api":
-            parts.append(
-                "from plugin_admin_data import (_collect_admin_models, iter_table_csv, "
-                "get_table_data, create_record, update_record, delete_record)"
-            )
-        else:
-            parts.append("from plugin_admin_data import _commit_import")
+            parts.append("from gsuid_core.utils.database.base_models import _resolve_bind")
         body = "\n\n".join(parts) + "\n"
         compile(body, path, "exec")
         ports[f"plugin_db_ports/{module}.py"] = body.encode("utf8")
@@ -231,7 +286,9 @@ def verified_orm_models(reference=None):
         raise ValueError("missing pinned SQLite cancellation implementation")
     return {
         **database_ports(lambda path, digest: _verified_source(REFERENCE, path, digest, base=CURRENT_BASE)),
-        **management_declarations(reference),
+        **management_declarations(),
+        "plugin_db_ports/auth_models.py": private_console_models(),
+        "plugin_db_ports/model_modules.py": startup_declarations(),
         "plugin_orm_models.py": body.encode("utf-8"),
         "plugin_account_models.py": account_models.encode("utf-8"),
         "plugin_db_ports/config_switch.py": _verified_source(reference, SWITCH_PATH, SWITCH_DIGEST).encode("utf-8"),

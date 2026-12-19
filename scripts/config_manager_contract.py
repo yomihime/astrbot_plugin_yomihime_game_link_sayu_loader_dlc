@@ -1,6 +1,7 @@
 """Exercise the pinned and packaged configuration managers in separate private processes."""
 
 import argparse
+import asyncio
 from contextlib import nullcontext
 import hashlib
 import json
@@ -221,6 +222,10 @@ def child(work, archive):
         }:
             raise PermissionError("offline configuration fixture")
 
+    from storage_cases import storage_cases, storage_isolation
+
+    runner = asyncio.Runner()
+    runner.get_loop()
     sys.addaudithook(offline)
     sys.path.insert(0, str(archive or work))
     if archive:
@@ -234,8 +239,13 @@ def child(work, archive):
         grant = management_scope(writable=True)
     else:
         grant = nullcontext()
-    with grant:
-        return {"shared": config_cases(), "framework_store": framework_store(isolated=bool(archive))}
+    with runner:
+        with grant:
+            shared = {**config_cases(), **storage_cases()}
+            framework = framework_store(isolated=bool(archive))
+        if archive:
+            runner.run(storage_isolation(work, runtime))
+        return {"shared": shared, "framework_store": framework}
 
 
 def main():

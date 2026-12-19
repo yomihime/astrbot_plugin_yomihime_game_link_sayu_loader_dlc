@@ -789,16 +789,83 @@ def probes_by_symbol():
     return dict(index)
 
 
-def current_probes():
+def _adapter_and_storage_probes():
+    """Link operations to the classes that define them in the current source tree."""
+    identity = "scripts/bot_identity_contract.py"
+    adapter_log = "scripts/adapter_log_contract.py"
+    routing = "scripts/sv_routing_contract.py"
+    orm = "scripts/orm_contract.py"
+    cache = "scripts/cache_contract.py"
+    providers = "scripts/public_api_contract.py"
+    directory = "scripts/core_directory_contract.py"
+    language = "scripts/user_language_contract.py"
+    requests = "scripts/mys_request_types_contract.py"
+    user_methods = "insert_user get_user_lang set_user_lang get_names_by_ids get_group_ids_for_user"
+    return (
+        ("models.Event", identity, "WS_BOT_ID real_bot_id __eq__ __hash__"),
+        ("models.MessageReceive", identity, "bot_self_id group_id"),
+        ("bot.Bot", adapter_log, "logger"),
+        ("gs_logger.GsLogger", adapter_log, "__init__ error get_msg_send info success warning"),
+        ("sv", routing, "get_plugin_available_prefix get_plugin_prefixs"),
+        ("sv.Plugins", routing, "set"),
+        ("trigger", routing, "registry_version"),
+        ("utils.database.models.CoreUser", directory, user_methods),
+        ("utils.database.models.CoreUser", directory, (
+            "get_all_user get_all_user_list get_distinct_user_count get_group_all_user "
+            "get_group_all_user_count clean_repeat_user"
+        )),
+        ("utils.database.models.CoreGroup", directory, "insert_group get_all_group update_group_counts"),
+        ("utils.database.models.CoreUser", language, user_methods),
+        ("bot", language, "call_bot"),
+        ("bot.Bot", language, "get_lang t"),
+        ("utils.database.base_models.Bind", "scripts/binding_snapshot_contract.py", "get_uid_by_game"),
+        ("utils.database.base_models.Bind", orm, "get_uid_list_by_game switch_uid_by_game"),
+        ("utils.database.base_models.BaseIDModel", orm, "base_select_data get_gameid_name"),
+        ("utils.database.base_models.BaseBotIDModel", orm, "update_data_by_uid update_data_by_uid_without_bot_id"),
+        ("utils.database.base_models.User", orm, "get_switch_open_list select_data_by_uid delete_user_data_by_uid"),
+        ("utils.database._legacy_mihoyo_models.GsUID", orm, "get_main_uid uid_exist update_data"),
+        ("utils.api.mys.base_request.BaseMysApi", orm, (
+            "get_uid get_ck get_stoken get_user_fp get_device_id get_user_device_id"
+        )),
+        ("utils.database.base_models.Cache", cache, "insert_cache_data refresh_cache select_cache_cookie"),
+        ("utils.database.base_models.User", cache, "get_random_cookie"),
+        ("utils.database.models", cache, "GsCache"),
+        ("utils.api.mys.base_request", requests, "GsUID GsUser"),
+        ("utils.api.mys.request.MysApi", requests, (
+            "get_info get_spiral_abyss_info get_character_list get_character get_daily_data "
+            "get_poetry_abyss_data get_season_post_data get_batch_compute_info"
+        )),
+        ("utils.api.akashadata.request", providers, (
+            "get_akasha_abyss_info get_akasha_all_char_info get_akasha_abyss_rank"
+        )),
+        ("utils.api.ambr.request", providers, (
+            "get_ambr_daily_data get_ambr_event_info get_ambr_char_list get_ambr_weapon_list "
+            "get_ambr_reliquary_list get_ambr_char_data get_ambr_weapon_data get_ambr_reliquary_data "
+            "get_ambr_monster_data get_ambr_gcg_detail get_ambr_gcg_list get_ambr_monster_list "
+            "get_all_upgrade get_all_book_id get_book_volume get_story_data get_ambr_icon"
+        )),
+        ("utils.api.enka.request", providers, "get_enka_info"),
+        ("utils.api.hhw.request", providers, "get_abyss_review get_abyss_review_raw"),
+    )
+
+
+def current_probes(*, request_imports=None):
     """Do not transfer behavior evidence across native revisions."""
+    from ai_local_checks import probes as ai_local_probes
+    from backup_archive_cases import PROBES as archive_probes
+    from trace_metadata_contract import PROBES as trace_probes
+
     registry = "scripts/package_discovery_contract.py"
     card = "scripts/upstream_account_contract.py"
     enrollment = "scripts/mys_domestic_enrollment_contract.py"
     database = "scripts/database_bind_contract.py"
+    tables = "scripts/table_management_contract.py"
     traffic = "scripts/traffic_contract.py"
     archive = "scripts/history_cache_contract.py"
     resources = "scripts/resource_download_contract.py"
     target = "scripts/target_contract.py"
+    reply = "scripts/command_reply_contract.py"
+    local = "scripts/plugin_local_contract.py"
     drawing = "scripts/image_tools_contract.py"
     stored = "scripts/stored_user_contract.py"
     push = "scripts/push_model_contract.py"
@@ -806,24 +873,51 @@ def current_probes():
     lifecycle = "scripts/worker_restart_contract.py"
     surface = "scripts/plugin_surface_contract.py"
     settings = "scripts/config_contract.py"
+    storage = "scripts/config_manager_contract.py"
     ai = "scripts/ai_contract.py"
     web = "scripts/app_life_contract.py"
     sign = "scripts/sign_contract.py"
+    help_api = "scripts/help_contract.py"
     groups = (
+        *archive_probes,
+        *ai_local_probes(ai),
+        *trace_probes,
+        ("security_manager", local, (
+            "normalize_ip trusted_proxy_ips resolve_client_ip get_client_ip IPStatus "
+            "SecurityManager sec_manager AuthRateLimiter auth_rate_limiter"
+        )),
+        ("security_manager.SecurityManager", local, "is_trusted is_banned record_failure record_success"),
+        ("security_manager.AuthRateLimiter", local, "check record_failure record_success"),
+        ("utils.api.ambr.utils", local, "GROW_CURVE_LIST WEAPON_GROW_CURVE PROP_MAP"),
+        ("server.GsServer", reply, "on_bot_connect connect"),
+        ("bot.Bot", reply, "send target_send receive_resp unsend logger"),
+        ("bot", reply, (
+            "BotConnectionState RecallCapabilityState button_row_num enable_buttons_platform "
+            "enable_markdown_platform enable_Template_platform ism isb isc"
+        )),
+        ("segment.MessageSegment", reply, "image record file video node"),
+        ("segment", "scripts/message_contract.py", "pic_srv SERVER pclient IS_UPLOAD URL_MAP"),
         ("utils.sign.sign", sign, "sign_in sign_error single_daily_sign daily_sign"),
         ("utils.api.mys.sign_request.SignMysApi", sign, "get_sign_info get_sign_list mys_sign"),
         ("sv.SV", "scripts/service_contract.py", "set enable disable"),
         ("sv.Plugins", "scripts/service_contract.py", "set"),
         ("global_val", "scripts/message_contract.py", "merge_dict get_global_val get_platform_val"),
         ("models", "scripts/message_contract.py", (
-            "Event Message MessageReceive MessageSend NODE_MAX_MEDIA format_node_preview normalize_node_items"
+            "Event Message MessageReceive MessageSend NODE_MAX_MEDIA format_node_preview normalize_node_items "
+            "TraceContext HttpTraceContext TaskContext HttpTraceLife HttpTraceListItem HttpTraceLogLine "
+            "HttpTraceDetail HttpTraceJsonlRecord"
         )),
         ("handler", "scripts/inbound_adapter_contract.py", "decode_inbound_frame msg_process"),
         ("handler", surface, "count_data set_handle"),
+        ("utils.database.startup", traffic, "import_database_models purge_uuid4_command_stats"),
+        ("utils.database.auth_models", traffic, "WebUser"),
+        ("utils.database.auth_models.WebUser", traffic, (
+            "get_user_by_email create_user update_name update_user_info update_password update_avatar"
+        )),
         ("sv.SV", surface, "on_meta"),
         ("global_val", surface, "mark_command_dirty get_platform_val"),
         ("global_val", traffic, (
-            "get_global_val get_platform_val mark_command_dirty load_all_global_val "
+            "global_val_path get_global_val get_platform_val mark_command_dirty load_all_global_val "
             "save_all_global_val save_global_val rollover_global_val "
             "get_sp_val trans_database_to_val clear_runtime_global_val save_bot_max_qps load_bot_max_qps"
         )),
@@ -837,8 +931,48 @@ def current_probes():
             "is_uuid4_command_name aggregate_remain_rows merge_type_aggs_to_patches"
         )),
         ("config.SelectOption", surface, "resolve"),
+        ("config", storage, "STR_CONFIG INT_CONFIG LIST_CONFIG DICT_CONFIG BOOL_CONFIG"),
+        ("data_store", storage, "core_path WEBCONSOLE_PATH DIST_PATH DIST_EX_PATH get_res_path"),
+        ("day_jsonl_store", storage, (
+            "INDEX_NAME COUNT_NAME shard_key day_dir legacy_jsonl_path parse_jsonl_line "
+            "enqueue_day_jsonl flush_day_jsonl_writes drain_day_jsonl_writes "
+            "ingest_jsonl_file last_record_in_file shard_files count_jsonl_lines "
+            "iter_jsonl_records_reversed iter_day_list_records load_day_records "
+            "load_day_record count_day_records purge_expired_days"
+        )),
+        ("utils.plugins_config.models", storage, "GSC GSCData GsStrConfig"),
+        ("utils.plugins_config.gs_config", storage, (
+            "GSC GSCData GsStrConfig ConfigSetManager.get_config ConfigSetManager.get_all_configs "
+            "ConfigSetManager.list_available ConfigSetManager.exists ConfigSetManager.copy "
+            "ConfigSetManager.delete ConfigSetManager.create_default ConfigSetManager.drop_cache "
+            "ConfigSetManager.clear_cache StringConfig.write_config StringConfig.migrate_from"
+        )),
         ("config.CoreConfig", "scripts/core_config_log_contract.py",
          "get_config set_config lazy_set_config lazy_write_config update_config write_config"),
+        ("logger", "scripts/core_config_log_contract.py", (
+            "LOG_PATH error_mark_path LOG_MODULE_EMOJI "
+            "LogRecord LogEntry LEVEL_NUM_MAP IS_DEBUG_LOG format_callsite_processor reduce_message "
+            "reduce_event_dict format_event_for_console colorize_brackets_processor highlight_plugin_processor "
+            "add_plugin_origin_processor ensure_event_emoji_processor "
+            "logger TraceCapableLogger TraceCapableBoundLogger handle_exceptions hl_plugin "
+            "strip_plugin_marks resolve_plugin_from_pathname format_origin_badge format_plugin_name_badge emoji_for_origin"
+        )),
+        ("i18n", "scripts/core_config_log_contract.py", "LOG_MODULE_EMOJI"),
+        ("help.model", help_api, "PluginHelp PluginSV"),
+        ("help.utils", help_api, "ICON register_help clean_plugin_help plugins_help"),
+        ("help.draw_new_plugin_help", help_api, (
+            "ICON_PATH TEXT_PATH pic_quality calculate_string_length find_icon get_new_help"
+        )),
+        ("help.draw_plugin_help", help_api, "MICON_PATH DEFAULT_ICON pic_quality cx get_icon get_help"),
+        ("help.draw_core_help", help_api, (
+            "HELP_DATA help_mode get_help_data get_master_help_data draw_core_help"
+        )),
+        ("status.utils", help_api, "generate_y_ticks"),
+        ("status.draw_status", help_api, (
+            "TEXT_PATH THEME_COLOR HINT_COLOR BLACK GREY SE_COLOR draw_title draw_bar draw_badge "
+            "draw_data_analysis1 draw_data_analysis2 draw_ring draw_hw_status_bar draw_curve "
+            "draw_curve_img draw_bg draw_traffic_analysis"
+        )),
         ("config.PluginConfigStore", "scripts/profile_store_contract.py",
          "get_all get set mark_dirty save save_dirty save_all"),
         ("message_history.manager", surface, "register_node_media node_items_to_history"),
@@ -877,8 +1011,28 @@ def current_probes():
             "get_2nd_config_name_for_task get_max_concurrency_for_config get_model_config_by_full_name "
             "get_model_config_for_task get_model_fingerprint_for_task get_provider_for_task"
         )),
-        ("utils.backup.backup_files", "scripts/backup_files_contract.py", "backup_file clear_path_all_file"),
-        ("server", registry, "get_plugin_import_memory normalize_name GsServer.cached_import"),
+        ("utils.backup.backup_files", "scripts/backup_files_contract.py", "backup_file clear_path_all_file clean_log"),
+        ("utils.backup.backup_core", "scripts/backup_files_contract.py", "remove_old_backups"),
+        ("utils.backup.zip_manifest", "scripts/backup_files_contract.py", (
+            "BACKUP_MANIFEST_NAME MANIFEST_FORMAT MANIFEST_FORMAT_VERSION parse_manifest"
+        )),
+        ("utils.backup.restore", "scripts/backup_files_contract.py", (
+            "validate_entry_name init_upload upload_session append_upload_chunk complete_upload"
+        )),
+        ("utils.backup.dir_stats", "scripts/backup_files_contract.py", (
+            "SKIP_DIR_NAMES dir_stats clear_dir_stats_cache"
+        )),
+        ("server", registry, (
+            "get_plugin_import_memory normalize_name GsServer.cached_import "
+            "check_pyproject process_dependencies installed_dependencies refresh_installed_dependencies "
+            "has_pending_installs flush_pending_installs package_index_url build_dep_install_cmd"
+        )),
+        ("webconsole.app_app", registry, "app"),
+        ("webconsole.plugin_page", registry, (
+            "register_plugin_page unregister_plugin_pages clear_plugin_pages get_plugin_page "
+            "list_plugin_pages pages_for_plugin spec_to_public resolve_page_file api_ok api_fail "
+            "PluginAPI.get PluginAPI.post PluginAPI.put PluginAPI.patch PluginAPI.delete"
+        )),
         ("plugin_package_finder", registry, "install_plugin_package_finder"),
         ("server.GsServer", "scripts/gss_contract.py", "on_bot_connect send broadcast"),
         ("utils.plugins_config.button_action", settings, (
@@ -917,8 +1071,14 @@ def current_probes():
         ("utils.image.qrcode", surface, "make_qrcode"),
         ("utils.image.image_tools", drawing, (
             "crop_center_img easy_alpha_composite draw_text_by_line CustomizeImage draw_pic_with_ring "
-            "get_color_bg get_event_avatar get_avatar_with_ring get_qq_avatar get_qqgroup_avatar get_pic"
+            "get_color_bg get_event_avatar get_avatar_with_ring get_qq_avatar get_qqgroup_avatar get_pic "
+            "draw_center_text_by_line CustomizeImage.get_image CustomizeImage.get_dominant_color "
+            "CustomizeImage.get_bg_color CustomizeImage.get_text_color CustomizeImage.get_char_color "
+            "CustomizeImage.get_char_high_color CustomizeImage.get_bg_detail_color CustomizeImage.get_highlight_color"
         )),
+        ("utils.image.image_tools", registry, "BG_PATH TEXT_PATH"),
+        ("utils.image.convert", drawing, "get_str_size str_lenth get_height text2pic number_to_chinese"),
+        ("utils.fonts.fonts", drawing, "core_font"),
         ("utils.image.utils", drawing, "sget"),
         ("utils.image.image_tools", surface, (
             "change_ev_image_to_bytes image_to_base64 normalize_image_to_url_or_data get_font_x "
@@ -962,6 +1122,26 @@ def current_probes():
         ("ai_core.configs.ai_config", ai, "ai_config"),
         ("ai_core.models", ai, "KnowledgePoint ImageEntity ToolContext"),
         ("ai_core.register", ai, "ai_tools ai_entity ai_image ai_alias get_all_tools get_aliases_for_scope"),
+        ("ai_core.trigger_bridge", ai, (
+            "ai_return run_trigger_via_mockbot MockBot MockBot.send MockBot.reply "
+            "MockBot.send_option MockBot.receive_resp"
+        )),
+        ("ai_core.agent_node.models", ai, "AgentNode compose_task_prompt compose_plain_session_prompt"),
+        ("ai_core.agent_node.registry", ai, (
+            "register_agent_node unregister_agent_node unregister_nodes_of_plugin get_node list_nodes "
+            "resolve_node match_capability_node parse_capability_agent_spec owning_nodes_of_tools "
+            "format_capability_roster"
+        )),
+        ("ai_core.agent_node.tool_packs", ai, (
+            "register_tool_pack list_static_packs resolve_pack_tool_names has_dynamic_pack"
+        )),
+        ("ai_core.agent_node.tool_scope", ai, (
+            "ToolScope.from_spec ToolScope.plugin_enabled ToolScope.is_open parse_enabled_tools_spec "
+            "get_tool_scope tool_catalog"
+        )),
+        ("ai_core.memory.scope", ai, "ScopeType make_scope_key self_scope_key scope_key_for_conversation"),
+        ("ai_core.memory.config", ai, "memory_config MemoryConfig.window_max_messages"),
+        ("ai_core.mcp.config_manager", ai, "format_mcp_tool_id parse_mcp_tool_id"),
         ("ai_core.rag", ai, "query_knowledge"),
         ("ai_core.rag.knowledge", ai, "sync_knowledge"),
         ("ai_core.register", surface, (
@@ -992,12 +1172,20 @@ def current_probes():
         )),
         ("utils.plugins_update._plugins", registry, (
             "check_plugin_exist check_plugins get_local_plugins_list has_hot_reload_conflict "
-            "InstallResult is_locked_install_failure extract_update_failure check_retcode "
+            "InstallResult is_locked_install_failure extract_update_failure check_retcode handle_install_result "
+            "is_install_dep is_reload async_check_plugins check_status _normalize_repo_approval_key "
+            "_is_third_party_repo_approved _is_mirror_not_synced_error _parse_git_error "
             "BundleInstallItem BundleInstallResult bundle_result_to_dict "
             "resolve_plugin_name get_plugin_commit resolve_plugin_register_name "
             "PluginInstallError ZipInstallResult"
         )),
+        ("utils.plugins_update.git_update", registry, (
+            "CommitInfo GitStatusInfo _parse_commit_line _meta_to_status _resolve_plugin_path "
+            "get_current_commit get_git_status get_local_commits get_remote_commits get_all_plugins_status"
+        )),
+        ("utils.plugins_update.utils", registry, "start_venv check_start_tool"),
         ("utils.plugins_update.install_plan", registry, (
+            "parse_store_entry_deps has_post_clone_manifest_delta fetch_remote_manifest "
             "lookup_store_plugin build_store_map_from_raw load_store_map topo_sort_plugins "
             "build_install_plan build_plan_from_local_dir build_installed_plugin_dependencies "
             "find_plugin_dependents count_plugin_dep_gaps install_plan_to_dict dependencies_snapshot_to_dict "
@@ -1050,9 +1238,18 @@ def current_probes():
         ("utils.database.config_switch", push, "set_database_value"),
         ("server", lifecycle, "on_core_start on_core_shutdown"),
         ("supervisor", lifecycle, "is_supervised normalize_exit_code should_respawn RESTART_EXIT_CODE"),
+        ("supervisor", registry, (
+            "pending_dep_sync_path has_pending_dep_sync mark_pending_dep_sync clear_pending_dep_sync "
+            "worker_command dependency_sync_command"
+        )),
         ("startup_info", "scripts/startup_order_contract.py", "CoreStartupInfo core_startup_info"),
         ("server", "scripts/startup_order_contract.py", "on_core_start_before core_start_before_execute"),
         ("app_life", web, "app"),
+        ("aps", "scripts/scheduler_contract.py", (
+            "Job scheduler job_defaults misfire_grace_time start_scheduler shutdown_scheduler "
+            "get_all_aps_job add_scheduled_job remove_repeat_job _get_trigger_description"
+        )),
+        ("aps", "scripts/scheduler_timing_contract.py", "scheduler shutdown_scheduler"),
         ("web_app", web, "app"),
         ("web_cors_middleware", web, (
             "normalize_cors_origin parse_web_cors_origins load_web_cors_origins WebCorsMiddleware"
@@ -1081,7 +1278,9 @@ def current_probes():
         ("message_history.segments", subscription, "segments_from_event segments_from_messages segments_preview"),
         ("message_history.hub", subscription, "get_history_hub"),
         ("message_history.hub.HistoryHub", subscription, "bind_loop subscribe unsubscribe publish"),
-        ("utils.download_resource.download_core", resources, "parse_autoindex_names download_all_file"),
+        ("utils.download_resource.download_core", resources, (
+            "parse_autoindex_names download_all_file download_atag_file NOW_SPEED_TEST"
+        )),
         ("utils.download_resource.download_file", resources, "get_data_from_url"),
         ("utils.database.bind", database, (
             "register_plugin_database unregister_plugin_database get_database_bind "
@@ -1089,12 +1288,34 @@ def current_probes():
         )),
         ("utils.database.bind.DatabaseBind", database, (
             "make_base_model belongs_to_plugin has_pending_tables has_pending_migrations needs_setup "
-            "owned_write_session init create_tables run_migrations dispose with_read_session "
+            "owned_write_session init create_tables run_migrations dispose with_read_session with_session "
             "with_session_budget read_session write_session async_maker"
+        )),
+        ("utils.database.write_gate.SqliteWriteGate", database, "hold"),
+        ("utils.database.admin_api", database, (
+            "get_plugin_databases get_table_info get_table_data create_record update_record delete_record iter_table_csv"
+        )),
+        ("utils.database.csv_import", database, "import_table_csv apply_import_rows"),
+        ("utils.database.base_models", tables, "sqlite_consistent_snapshot apply_pending_db_restore"),
+        ("utils.database.startup", tables, "move_database"),
+        ("webconsole.mount_app", tables, "Site.register_admin get_caller_plugin_name"),
+        ("utils.database.admin_api", tables, (
+            "ColumnInfo.to_dict DatabaseTableInfo.to_dict PluginDatabaseInfo.to_dict PaginatedData.to_dict "
+            "get_all_plugin_databases get_plugin_databases get_table_info csv_cell encode_csv_rows "
+            "iter_table_csv get_table_data create_record update_record delete_record"
+        )),
+        ("utils.database.csv_import", tables, (
+            "ImportCounts.to_dict import_error_text decode_csv_bytes prepare_import_rows "
+            "import_fields apply_import_rows import_table_csv"
         )),
         ("utils.database.models.CoreGroup", database, "update_group_counts"),
         ("utils.api.utils", database, "cache_data"),
-        ("utils.database.base_models", database, "init_database"),
+        ("utils.cache", "scripts/mys_cache_contract.py", "gs_cache CACHE IMAGE_CACHE"),
+        ("utils.api.minigg.request", "scripts/minigg_contract.py", (
+            "MINIGG_AUDIO_URL MINIGG_URL MINIGG_MAP_URL minigg_request"
+        )),
+        ("utils.database.base_models", database,
+         "init_database DatabaseWriteTimeout get_all_table_ddl get_simple_schema_info"),
         ("utils.database.startup", database, (
             "prepare_registered_plugin_databases has_pending_plugin_databases init_plugin_databases "
             "ensure_core_database_tables create_core_tables trans_adapter dispose_plugin_databases"
@@ -1136,9 +1357,21 @@ def current_probes():
             "remove_meta_unregister_hook require import_api register_meta_plugin unregister_meta_plugin "
             "bind_meta_plugin_facade list_meta_plugins"
         )),
-        ("plugin_registry.registry.LocalPluginRegistry", registry,
-         "get find_by_identifier mark_load_result refresh_entry_sync list_cached"),
-        ("plugin_registry.registry", registry, "plugin_alias_keys detect_plugin_layout read_meta_plugin_info"),
+        ("plugin_registry.registry.LocalPluginRegistry", registry, (
+            "get find_by_identifier mark_load_result refresh_entry_sync list_cached refresh_all seed_sync "
+            "list_plugins get_commit reclassify_with_store record_probe_result probe_target probe_mirrors "
+            "ensure_store_catalog_loaded has_store_catalog catalog"
+        )),
+        ("plugin_registry.models", registry, (
+            "PluginGitMeta MirrorProbeResult probe_ttl probe_to_dict meta_to_disk_view"
+        )),
+        ("plugin_registry.source", registry, (
+            "build_store_catalog classify_git_source resolve_safe_mirror_target build_safe_mirror_url"
+        )),
+        ("plugin_registry.registry", registry, (
+            "plugin_alias_keys detect_plugin_layout read_meta_plugin_info scan_disk_plugins "
+            "is_valid_plugin_entry resolve_plugin_on_disk is_probe_fresh load_cached_store_links save_cached_store_links"
+        )),
         ("plugin_registry.manifest", registry, (
             "parse_plugin_manifest_text try_parse_plugin_manifest_text read_plugin_manifest "
             "compare_plugin_version parse_dep_spec_list max_min_version"
@@ -1158,8 +1391,16 @@ def current_probes():
         ("buildin_plugins.core_command.core_user", card, "send_bind_card"),
         ("buildin_plugins.core_command.core_user.draw_user_card", card,
          "get_user_card get_keys get_class_name get_status_bool"),
+        *_adapter_and_storage_probes(),
     )
     probes = {}
+    if request_imports is not None:
+        # Alias identity is exercised by the paired probe for exactly these
+        # imports. No claim is made here about invocation of the endpoints.
+        for module, aliases in request_imports.items():
+            for alias in aliases:
+                key = f"gsuid_core.utils.api.mys.{module}.{alias}"
+                probes[key] = ["scripts/mys_request_types_contract.py"]
     for module, path, names in groups:
         for name in names.split():
             paths = probes.setdefault(f"gsuid_core.{module}.{name}", [])
@@ -1175,17 +1416,39 @@ def proof_index():
 
 # These are the observed limits of each probe, not blanket claims about a module.
 PROBE_LIMITS = {
+    "public_api": (
+        "Checks URL, response decoding, error behavior and local cache reuse with HTTPX transports. "
+        "No live provider traffic or host delivery."
+    ),
+    "trace_metadata": (
+        "Manual trace and HTTP collector lifecycle, anonymous metadata, private archive "
+        "queries and counts. No automatic capture of host requests or plugin messages."
+    ),
+    "plugin_local": (
+        "Local defaults, IP parsing, isolated counters and static Ambr tables. "
+        "No host authentication, proxy configuration or remote API."
+    ),
     "history_cache": (
         "Opt-in private non-account deliveries. Raw segments, queue writes, pagination, "
         "session summaries, explicit expiration, disabled retention and reopen. No shared console history."
     ),
     "traffic": (
+        "Startup UUID cleanup and a plugin-local WebUser table inside a separate lifecycle database. "
+        "No host sign-in, administrator or role grants. "
         "Private command summaries, deltas, rollover, aggregates and traffic across restart. "
         "No host-wide dashboard or autonomous collection."
     ),
     "backup_files": (
         "Private resource copies, same-day replacement, exact date expiry and glob cleanup. "
-        "Logical live databases and physical owner files are outside this file grant."
+        "Manifest parsing, entry-name validation and cached plugin directory statistics. "
+        "ZIP, preview, skip and overwrite with rollback copies require active management "
+        "authority for the plugin's resources. Includes private chunked ZIP uploads and expiry, "
+        "excluding host storage and live database replacement."
+    ),
+    "command_reply": (
+        "Native and typed command adapters with a known absence of recall IDs. "
+        "Group and direct replies, original sender and quote, media and targeted "
+        "delivery within the current route. No third-party sends or moderation."
     ),
     "plugin_surface": (
         "Local resource archives, color text, account type hierarchy, token projection and disabled verification. "
@@ -1215,7 +1478,8 @@ PROBE_LIMITS = {
     "database_bind": (
         "GsCore 0.12.5 private SQLite binds. Registration, independent same-name tables, startup, "
         "hook order, per-statement migration recovery, late binds, backup selection, savepoints, "
-        "timeout rollback, explicit sessions, role and credential reads, reopen. "
+        "queue priority, cancellation, SQL interruption, timeout rollback, explicit sessions, "
+        "role and credential reads, schema reflection, qualified table CRUD and CSV across reopen. "
         "Public JSON cache reopen and Loader-only private cache isolation. "
         "Loader uses logical paths and private owner files. Only managed session factory contexts. "
         "No external DSN, unrestricted engine or backup export."
@@ -1225,7 +1489,11 @@ PROBE_LIMITS = {
         "refusal, restart and isolation. Native HTTP vs a scoped provider operation. "
         "No live credentials, QR login or production provider."
     ),
-    "table_management": "Registered plugin tables in isolated SQLite with an explicit management context. Compared metadata, filters, CRUD, CSV batches, merge, replacement and rollback. Host tables, WebConsole access and other database engines are outside this probe.",
+    "table_management": (
+        "Registered plugin tables in isolated SQLite with management authority. Covers metadata, "
+        "filters, CRUD, CSV batches, merge, rollback, startup snapshots and legacy statistics. "
+        "Excludes host databases, cross-owner restores and WebConsole access."
+    ),
     "stored_user": "Synthetic GsUser rows, explicit and omitted adapters, missing fields, invalidation and two process generations. The Loader keeps adapter files separate when native omits the adapter filter.",
     "data_path": "Existing local files, directory creation, cwd-relative targets and reopen across two processes. Loader anchors returned paths to the profile and denies targets outside it.",
     "trigger": "Registered callbacks, ordering and match samples; adapter-specific triggers need a trusted event.",
@@ -1234,7 +1502,8 @@ PROBE_LIMITS = {
     "orm": "Compared private SQLite models and sessions. Ordered UID lists and role switching were exercised on the pinned WavesBind model, including legacy lists and empty selections. Owner data stays partitioned by actor and adapter.",
     "cache": "Compared built-in and plugin-defined User and Cache policies across reopen. --selection-only checks owner and role isolation, callback order and arguments, deferred writes, errors on either side of the first write savepoint, uniqueness failures and retained rows. Cache methods delegating through super are exercised. Custom SQL inside cache callbacks and writes from account query hooks remain unverified.",
     "cache_maintenance": "Compared GsCache maintenance across restart, transaction errors and cancellation. Native updates all owners; the Loader requires a private GsUser store.",
-    "image_tools": "Fixed drawing inputs, pixels, exceptions and cached avatars via controlled HTTP. "
+    "image_tools": "Fixed drawing inputs, pixels, variable font weights, wrapping and cached avatars via "
+                   "controlled HTTP. Includes Pillow builds rejecting an isolated newline glyph. "
                    "Live URLs still require media authority.",
     "image_io": "Compared inline references, image types, encoder bytes, frames, cursor positions and errors. Remote and filesystem reads are outside this probe.",
     "mys_exchange_arguments": "Canonical and versioned full_sk, domestic and overseas single-reference results, domestic default ticket and authority errors. The full versioned header requires separate authority.",
@@ -1269,7 +1538,10 @@ PROBE_LIMITS = {
     ),
     "account_enumeration": "Compared raw lists with a private administrator grant. Ordinary production chat cannot enumerate.",
     "upstream_account": "Original chat callbacks on synthetic inputs. --binding-card compares registered private cards, model fields, footer pixels and GsPush field errors. Shared-role reads retain owner isolation. --account-status also compares callback replacement, ordered badges and registered account counters on explicit read-only snapshots. No production administrator inventory.",
-    "mys_cache": "Compared cache inputs and response behavior in isolated processes.",
+    "mys_cache": (
+        "Sync and async cache hits, image conversion, expiration and exceptions in isolated processes. "
+        "Loader entries belong to one active lease and retired generations are denied."
+    ),
     "mys_models": "Compared pinned model definitions and public endpoint values and regions. A declaration does not authorize network access.",
     "player_json": "Overseas role JSON and dated GET plus mainland and overseas calculation reads. Compared nested records, ordered IDs and provider refusal. Foreign users and revoked grants made no resource calls on Loader. Synthetic data only.",
     "mys_game_session": "Shared plugin compares session profile, independent Cookie consent, role list, owner storage and reopen. Loopback issuer, no live login, mobile signature or device registration equivalence.",
@@ -1292,6 +1564,11 @@ PROBE_LIMITS = {
     "subscribe": "Compared private preferences, privileged owner provisioning and text/options via an isolated bound recipient. No scheduled delivery or live platform transport.",
     "help": "Compared account hints, default-prefix errors, texture files, required help fields, duplicate registration, owner cleanup, rendering, cached output and offline HTML inputs for BBS and HHW. Host projection and live downloads are separate.",
     "scheduler": "Compared job registration and management. See scheduler_timing_contract.py for misfires and retirement.",
+    "scheduler_timing": (
+        "Worker-local job ordering, callback arguments and results, coalescing, missed runs, "
+        "cancellation and replacement. Running synchronous threads may finish after stop. "
+        "No scheduled platform delivery."
+    ),
     "ai": "Disabled registry, resource directory layout, and seeded string helper samples. Enabled providers and live model calls remain open.",
     "app_life": "In-process ASGI and QR form behavior. Public HTTP exposure and real accounts remain open.",
     "shutdown_event": "Same plugin completed background work at shutdown across two native lifespans and two worker generations.",
@@ -1320,9 +1597,11 @@ PROBE_LIMITS = {
     "config_manager": "Compared profile-local config sets, file operations and cache identity. Shared host ACL is separate.",
     "profile_store": "Profile-local switches, priority, deferred writes, migration and registration. Mutable arguments are shared only within an authorized write scope. ACL fields remain restricted.",
     "target": "Controlled adapter, ordered text/file/image frames and invocation-scoped waiter registries. "
-              "Current private command replies only on the worker result path. No live cross-actor grant.",
+              "Same-route command replies on the worker result path. No live cross-actor grant.",
     "adapter_log": "Four native wire levels, connection replacement and native error behavior. The local adapter retains level counts only.",
     "package_discovery": (
+        "Default branch selection, local dependency and manifest planning, cache and store fallback only. "
+        "No remote manifests or installation. "
         "Discovery order, circular imports, retry, startup flags, provider binding and legacy settings. "
         "The meta probe checks package exports and symbol identity before registration, "
         "while a provider is active and after removal. No external service requests. "
@@ -1384,11 +1663,41 @@ def contract_record(symbol, kind, node, probe):
 
 
 CURRENT_LIMITS = {
+    "scripts/mys_request_types_contract.py": (
+        "Verifies identity for request-module imports from api and models. Exercises a plugin "
+        "subclass with controlled records. Importing an endpoint does not authorize its use."
+    ),
+    "scripts/sv_routing_contract.py": (
+        "Prefix and registry changes across reload. GsCore keeps the original SV owner after "
+        "force=True. The Loader also honors revocation by the active package. The comparison "
+        "records this stricter gate separately and checks both services after re-enabling."
+    ),
+    "scripts/help_contract.py": (
+        "Current pin via --current. Default and custom icon pixels, resource bytes, label truncation, "
+        "registration, cleanup, core and plugin help, cached output, chart axes, isolated database "
+        "title counts and status components. No host telemetry or full status card. The core help "
+        "renderer requires a registered core_command prefix. Loader assets stay inside the profile."
+    ),
+    "scripts/core_config_log_contract.py": (
+        "Profile configuration, logger types, severity, binding, plugin labels and exception decoration. "
+        "The worker retains only bounded severity and call-site information. Host denials propagate."
+    ),
+    "scripts/config_manager_contract.py": (
+        "Private config sets, type aliases, directory layout and dated JSONL indexes, shards, "
+        "legacy files, counts and retention. Worker cleanup requires management permission "
+        "and rejects unrelated files. No host log access or frontend assets."
+    ),
     "scripts/ai_contract.py": (
         "AI disabled. Profile-local provider settings, task registration, graph persistence, "
-        "routing and configuration fingerprints. No credential or model service."
+        "routing and configuration fingerprints. Plugin nodes, tool packs, local trigger replay, "
+        "default prompt composition, scope keys, agent profiles, message filtering, "
+        "reply plans, MCP parameter and tool conversion. No named host personas, "
+        "model execution, memory ingestion, MCP transport or real delivery."
     ),
-    "scripts/message_contract.py": "Event and message fields, nested forward normalization and indexed previews.",
+    "scripts/message_contract.py": (
+        "Event and message fields, nested forward normalization, indexed previews and "
+        "the configured image path. Cache access requires a declared static resource. No uploads."
+    ),
     "scripts/app_life_contract.py": (
         "0.12.5 in-process ASGI alias, router and static requests, empty CORS list, QR bytes, "
         "status replacement and controlled image responses. No listener or live authentication."
@@ -1409,7 +1718,11 @@ CURRENT_LIMITS = {
         "--imports covers generation-local module caching, RSS attribution and name normalization. "
         "--meta covers local manifests, provider hooks, model resolution, legacy configuration and "
         "dependency plans with a supplied manifest fetcher and controlled external Git status. "
-        "No cross-profile loading, package installation or remote catalog."
+          "Git queries cover a non-Git directory, an absent entry and supplied commit and mirror records. "
+          "Tool selection uses explicit configuration. No host process inspection, Git execution or reloading. "
+          "Also checks Python requirement planning and an empty queue flush. The Loader refuses installations. "
+        "Plugin page registration, file lookup and in-process ASGI routes include an unauthenticated 401. "
+        "No host login, WebConsole listener, cross-profile loading or remote catalog."
     ),
     "scripts/push_model_contract.py": (
         "Private role settings only. --commands dispatches the same bind, switch, read and removal "
@@ -1421,8 +1734,10 @@ CURRENT_LIMITS = {
         "identities, expiry, overlapping reconnect and shutdown. No host platform registration."
     ),
     "scripts/upstream_account_contract.py": (
-        "--binding-card only. Synthetic role writes, repeated table readiness, card pixels and "
-        "errors. Owner isolation differs for a shared role. No real credentials."
+        "Synthetic role writes, table readiness, card pixels, account counters and errors. "
+        "Owner isolation differs for a shared role. --ordered-reply checks worker frames, "
+        "including direct forward nodes. Transport headers depend on the HTTP client version. "
+        "No external authentication or platform receipt."
     ),
 }
 
@@ -1473,7 +1788,12 @@ def main():
 
     sources = files(args.reference, current=args.current)
     uses = consumers()
-    proofs = current_probes() if args.current else probes_by_symbol()
+    if args.current:
+        from mys_request_types_contract import declared_imports
+
+        proofs = current_probes(request_imports=declared_imports(args.reference))
+    else:
+        proofs = probes_by_symbol()
     linked = set()
     referenced = set(uses) | set(proofs)
     # Include the containing class when a probe exercises a nested private method.

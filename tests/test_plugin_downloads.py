@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -72,6 +73,51 @@ class StaticDownloadsTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual((self.root / "other.png").read_bytes(), self.raw)
 
+    async def test_retired_callbacks_cannot_read_or_publish_during_reload(self):
+        import httpx2
+
+        generation = SimpleNamespace(retired=False)
+        mirror = "https://mirror.example.test"
+        profile = SimpleNamespace(
+            PACKAGE="Fixture",
+            PUBLIC_BULK_MIRRORS=(mirror,),
+            STATIC_RESOURCE_DIRECTORIES=("assets",),
+            PUBLIC_IMAGE_ORIGINS=(),
+            STATIC_RESOURCE_URLS=(),
+        )
+        folder = self.root / "resources" / profile.PACKAGE
+        folder.mkdir(parents=True)
+        json_url = mirror + "/Fixture/assets/item.json"
+
+        def retire(request):
+            self.hits.append(str(request.url))
+            generation.retired = True
+            content = b'{"test":1}' if request.url.path.endswith(".json") else self.raw
+            return httpx2.Response(200, content=content)
+
+        with patch.dict(sys.modules, {"gsuid_core.app_life": generation}):
+            port = Downloads(
+                self.root,
+                plugin=profile.PACKAGE,
+                profile=profile,
+                transport=httpx2.MockTransport(retire),
+                image_origins=("https://enka.network",),
+            )
+            for fetch, args in (
+                (port.download, (self.url, folder, "fixture.png")),
+                (port.get_image, (self.url, folder)),
+                (port.get_data_from_url, (json_url, folder / "item.json")),
+            ):
+                generation.retired = False
+                with self.assertRaises(Unsupported):
+                    await fetch(*args)
+                with self.assertRaises(Unsupported):
+                    await fetch(*args)
+            with self.assertRaises(Unsupported):
+                await port.mirror.check_speed()
+        self.assertEqual(self.hits, [self.url, self.url, json_url])
+        self.assertEqual(list(folder.iterdir()), [])
+
     async def test_non_success_keeps_prior_file(self):
         target = self.root / "cached.png"
         target.write_bytes(b"prior")
@@ -137,6 +183,126 @@ class StaticDownloadsTest(IsolatedAsyncioTestCase):
         self.assertEqual(diag["counts"], {"offline": 4, "http_error": 1})
         self.assertEqual(diag["bytes_written"], 0)
         self.assertEqual(diag["failures"][-1]["stage"], "index")
+
+    async def test_single_index_uses_only_approved_transport_namespace_and_directories(
+        self,
+    ):
+        from httpx2 import AsyncClient, MockTransport, Response
+
+        base = "https://mirror.example.test"
+        plugin_root = base + "/Fixture"
+        profile = SimpleNamespace(
+            PACKAGE="Fixture",
+            PUBLIC_BULK_MIRRORS=(base,),
+            STATIC_RESOURCE_DIRECTORIES=("assets",),
+            STATIC_RESOURCE_URLS=(),
+            PUBLIC_IMAGE_ORIGINS=(),
+        )
+        calls = []
+
+        def controlled(request):
+            calls.append(str(request.url))
+            self.assertNotIn("authorization", request.headers)
+            return Response(403)
+
+        def forbidden(request):
+            raise AssertionError("caller transport used")
+
+        mirror = Downloads(
+            self.root,
+            profile=profile,
+            plugin="Fixture",
+            transport=MockTransport(controlled),
+            bulk_mirrors=(base,),
+        ).mirror
+        api = SimpleNamespace()
+        mirror.install(api)
+        async with AsyncClient(
+            transport=MockTransport(forbidden), headers={"Authorization": "fixture"}
+        ) as client:
+            for origin, endpoint, folder, owner in (
+                (base + "/Other", "assets", self.root, "Fixture"),
+                (plugin_root, "assets", self.root, "Other"),
+                (plugin_root, "assets", self.root.parent, "Fixture"),
+                (plugin_root, "other", self.root, "Fixture"),
+                (plugin_root, "assets/../secret", self.root, "Fixture"),
+                (plugin_root, "assets/%2F", self.root, "Fixture"),
+                (plugin_root + "?key", "assets", self.root, "Fixture"),
+            ):
+                with self.subTest(endpoint=endpoint), self.assertRaises(Unsupported):
+                    await api.download_atag_file(
+                        origin, endpoint, {endpoint: folder}, client, "", owner
+                    )
+            self.assertFalse(calls)
+            with self.assertRaises(PermissionError):
+                await api.download_atag_file(
+                    plugin_root,
+                    "assets/sub/",
+                    {"assets": self.root},
+                    client,
+                    "",
+                    "Fixture",
+                )
+            self.assertFalse(client.is_closed)
+        with self.assertRaises(Unsupported):
+            await api.download_atag_file(
+                plugin_root, "assets", {"assets": self.root}, client, "", "Fixture"
+            )
+        self.assertEqual(calls, [plugin_root + "/assets/sub/"])
+        # Both the off-profile destination and the HTTP refusal reach the
+        # existing batch reporter. Only the latter reached a transport.
+        self.assertEqual(mirror.diagnostics()["batch_outcomes"], {"failed": 2})
+
+    async def test_nested_index_mapping_cannot_redirect_outside_the_profile(self):
+        import httpx
+        import httpx2
+
+        base = "https://mirror.example.test"
+        profile = SimpleNamespace(
+            PACKAGE="Fixture",
+            PUBLIC_BULK_MIRRORS=(base,),
+            STATIC_RESOURCE_DIRECTORIES=("assets",),
+            STATIC_RESOURCE_URLS=(),
+            PUBLIC_IMAGE_ORIGINS=(),
+        )
+        folder = self.root / "cache"
+        routes = {"assets": folder, "assets/sub/": self.root.parent}
+
+        def listing(request):
+            self.assertNotIn("authorization", request.headers)
+            self.hits.append(str(request.url))
+            return httpx2.Response(200, content=b'<pre><a href="sub/">sub/</a> -</pre>')
+
+        def forbidden(request):
+            raise AssertionError("unexpected access to caller transport")
+
+        mirror = Downloads(
+            self.root,
+            profile=profile,
+            plugin="Fixture",
+            transport=httpx2.MockTransport(listing),
+            bulk_mirrors=(base,),
+        ).mirror
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(forbidden),
+            headers={"Authorization": "fixture"},
+        ) as client:
+            with self.assertRaises(Unsupported):
+                await mirror.download_atag_file(
+                    base + "/Fixture", "assets", routes, client, "", "Fixture"
+                )
+            self.assertFalse(client.is_closed)
+        self.assertEqual(self.hits, [base + "/Fixture/assets/"])
+        self.assertFalse((folder / "sub").exists())
+        with self.assertRaises(Unsupported):
+            await mirror.download_atag_file(
+                base + "/Fixture", "assets", routes, client, "", "Fixture"
+            )
+        for origin in (base, None):
+            for mapping in (routes, {"undeclared": folder}, {"assets//": folder}):
+                with self.assertRaises(Unsupported):
+                    await mirror.download_all_file("Fixture", mapping, URL=origin)
+        self.assertEqual(self.hits, [base + "/Fixture/assets/"])
 
     async def test_mirror_does_not_swallow_permission_or_integrity(self):
         from httpx2 import MockTransport, Response

@@ -1,77 +1,25 @@
 """Bind worker callbacks to one live invocation and project host identities."""
 
 import hmac
-import json
 import os
 import re
-import tempfile
-from pathlib import Path
 from typing import NamedTuple
 
 from .. import _api_v2 as ygl
 from .anonymous_http import AnonymousReads
 from .anonymous_sources import route_for_read
+from .events import project_input
 from .player_http import PlayerReads
 from .player_sources import FORM_CAPABILITY, PLAYER_BINDINGS
-
-
-def profile_salt(data):
-    """The running worker holds the profile lock before this call."""
-    path = Path(data).with_name(Path(data).name + ".identity")
-    if not path.exists():
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-            pending = Path(stream.name)
-        try:
-            pending.write_bytes(os.urandom(32))
-            os.replace(pending, path)
-        finally:
-            pending.unlink(missing_ok=True)
-    salt = path.read_bytes()
-    if len(salt) != 32:
-        raise ValueError("invalid profile identity salt")
-    return salt
-
-
-def project_event(salt, context):
-    def opaque(field):
-        value = getattr(context, field, None)
-        if value is None:
-            return ""
-        return hmac.new(
-            salt,
-            json.dumps(
-                [getattr(context, "adapter_id", None), field, str(value)]
-            ).encode(),
-            "sha256",
-        ).hexdigest()[:24]
-
-    kind = getattr(context, "conversation_kind", None)
-    if kind not in ("group", "direct"):
-        kind = ""
-    event = {
-        "actor_id": opaque("actor_id"),
-        "conversation_kind": kind,
-        "adapter_id": getattr(context, "adapter_id", None) or "astrbot",
-        "group_id": opaque("conversation_id") if kind == "group" else "",
-        "message_id": opaque("invocation_id"),
-    }
-    if (
-        getattr(context, "origin", None) == "command"
-        and getattr(context, "parent_id", None) is None
-    ):
-        bot_self_id = getattr(context, "bot_self_id", None)
-        if bot_self_id is not None:
-            if not isinstance(bot_self_id, str):
-                raise ValueError("invalid command receiver identity")
-            event["bot_self_id"] = bot_self_id
-    return event
+from .replies import UnsupportedProjection, command_reply, supports_ordered_replies
 
 
 class OwnerDialogue:
-    """Correlate worker prompts with one bound owner command, never a supplied target."""
+    """Correlate prompts with one bound sender, bot and conversation."""
 
-    def __init__(self, scope):
+    def __init__(self, scope, salt=None):
         self.scope = scope
+        self.salt = salt
         self.nonce = os.urandom(16).hex()
         self.sequence = 0
 
@@ -83,21 +31,26 @@ class OwnerDialogue:
             or frame["seq"] != self.sequence + 1
             or type(frame["timeout"]) not in (int, float)
             or not 0 <= frame["timeout"] <= 300
-            or type(frame["ask"]) is not str
-            or len(frame["ask"]) > 2048
-            or re.search(r"ygl[scl]1_[0-9a-f]{64}", frame["ask"])
         ):
-            raise ValueError("invalid owner prompt")
+            raise ValueError("invalid command prompt")
+        prompt = frame["ask"]
+        if type(prompt) is list:
+            prompt = command_reply(prompt, self.scope.invocation)
+        elif (
+            type(prompt) is not str or len(prompt) > 2048
+            or re.search(r"ygl[scl]1_[0-9a-f]{64}", prompt)
+        ):
+            raise ValueError("invalid command prompt")
         self.sequence += 1
         ask = getattr(getattr(self.scope, "message", None), "ask", None)
         if not callable(ask):
             raise ygl.ServiceUnavailable()
-        answer = await ask(frame["ask"], timeout=frame["timeout"])
+        answer = await ask(prompt, timeout=frame["timeout"])
         receipt = {"invocation": self.nonce, "seq": self.sequence}
         if answer is None:
             return {**receipt, "timeout": True}
         if (
-            type(answer.text) is not str or not answer.text.strip()
+            type(answer.text) is not str
             or len(answer.text) > 16384
             or re.search(r"ygl[scl]1_[0-9a-f]{64}", answer.text)
             or type(answer.event_ref) is not str or not answer.event_ref
@@ -106,6 +59,15 @@ class OwnerDialogue:
         message_id = hmac.new(
             self.nonce.encode(), answer.event_ref.encode(), "sha256"
         ).hexdigest()[:24]
+        snapshot = getattr(answer, "command_input", None)
+        if snapshot is not None:
+            facts, parts = project_input(self.salt, self.scope.invocation, snapshot)
+            message_id = facts.pop("message_id", message_id)
+            receipt["sender"] = facts
+            if parts:
+                receipt["attachments"] = parts
+        if not answer.text.strip() and not receipt.get("attachments"):
+            raise ygl.AccessDenied()
         return {**receipt, "text": answer.text, "message_id": message_id}
 
 
@@ -138,10 +100,13 @@ class InvocationBridge(NamedTuple):
 
 
 async def bind_invocation(module, request, owner_context, context):
-    # This bit is minted only after binding the live SDK invocation.
+    # These fields are minted only after binding the live SDK invocation.
     request = {
         k: v for k, v in request.items()
-        if k not in ("owner_action", "anonymous_invocation", "player_invocation", "dialogue_invocation")
+        if k not in (
+            "owner_action", "public_command", "ordered_reply", "attachments",
+            "anonymous_invocation", "player_invocation", "dialogue_invocation",
+        )
     }
     scope = None
     dialogue = None
@@ -159,17 +124,46 @@ async def bind_invocation(module, request, owner_context, context):
         ):
             raise ygl.AccessDenied()
         request = {**request, "owner_action": True}
+    elif (
+        supports_ordered_replies()
+        and getattr(context, "origin", None) == "command"
+        and getattr(context, "parent_id", None) is None
+        and getattr(context, "grant_id", None) is None
+        and request.get("private_image") is False
+        and request.get("capability_id") == "query"
+        and context.capability_id == "query"
+        and context.actor_id and context.adapter_id and context.conversation_id
+        and getattr(context, "conversation_kind", None) in ("direct", "group")
+    ):
+        scope = await module.services.scopes.bind(context)
+        if scope.invocation is not context or request.get("event") != module.event(context):
+            raise ygl.AccessDenied()
+        request["public_command"] = True
+    if scope is not None and request["capability_id"] != FORM_CAPABILITY:
         event = request["event"]
         if (
-            event.get("bot_self_id") and event["message_id"]
-            and event["conversation_kind"] == "direct"
-            and owner_context.actor_id and owner_context.adapter_id
-            and owner_context.conversation_id
-            and getattr(owner_context, "grant_id", None) is None
-            and request["capability_id"] != FORM_CAPABILITY
+            event["message_id"] and scope.invocation.actor_id and scope.invocation.adapter_id
+            and scope.invocation.conversation_id
+            and getattr(scope.invocation, "grant_id", None) is None
+            and (
+                request.get("public_command")
+                or event["conversation_kind"] == "direct" and not event["group_id"]
+            )
         ):
-            dialogue = OwnerDialogue(scope)
-            request["dialogue_invocation"] = dialogue.nonce
+            if supports_ordered_replies():
+                request["ordered_reply"] = True
+            if hasattr(ygl, "CommandInput"):
+                try:
+                    inputs = await scope.message.command_input()
+                except ygl.ServiceUnavailable:
+                    raise UnsupportedProjection("host cannot read command input") from None
+                facts, parts = project_input(module.salt, scope.invocation, inputs)
+                request["event"] = event = {**event, **facts}
+                if parts:
+                    request["attachments"] = parts
+            if event.get("bot_self_id"):
+                dialogue = OwnerDialogue(scope, module.salt)
+                request["dialogue_invocation"] = dialogue.nonce
     player = None
     route = PLAYER_BINDINGS.get((module.key, request.get("capability_id")))
     if owner_context is not None and route is not None:

@@ -12,7 +12,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_contract import REFERENCE_COMMIT, ROOT, copy_reference, offline
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from native_contract import offline
 
 
 def wires():
@@ -142,8 +143,9 @@ async def native(work):
             await bot.send("identity observed")
 
     for name, r in sdk_inputs().items():
+        room = r["conversation_id"] if r["conversation_kind"] == "group" else None
         msg = MessageReceive(bot_id=r["adapter_id"], msg_id=r["message_id"], user_id=r["actor_id"],
-                             user_type=r["conversation_kind"], group_id=r.get("conversation_id", ""),
+                             user_type=r["conversation_kind"], group_id=room,
                              content=[Message("text", r["text"])])
         if "bot_self_id" in r:
             msg.bot_self_id = r["bot_self_id"]
@@ -214,6 +216,7 @@ async def observe_side(side, worker):
     assert sdk["omitted"] == sdk["empty"]
     for case in sdk.values():
         ev = case["event"]
+        assert ev["group_id"] == ("room" if ev["user_type"] == "group" else None)
         assert ev["WS_BOT_ID"] == "" and ev["bot_id"] == ev["real_bot_id"]
         assert not ev["at_bot"] and not ev["at_list"]
         assert ev["content"] == [{"type": "text", "data": "  identity @42 [图片]  "}]
@@ -223,7 +226,7 @@ async def observe_side(side, worker):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, default=ROOT / ".sayu-local/reference")
+    parser.add_argument("--reference", type=Path, default=REFERENCE)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
     args = parser.parse_args()

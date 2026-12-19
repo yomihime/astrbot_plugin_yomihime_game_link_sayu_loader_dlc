@@ -10,10 +10,12 @@ from types import SimpleNamespace
 
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import SQLModel
 
 import plugin_orm as orm
+from plugin_sqlite import SQLiteMaintenance
 from port_errors import Unsupported
 
 
@@ -25,7 +27,9 @@ class DatabaseScope:
         self.primary = primary
         self.stores = {}
         key = package.__name__ + ".bind"
-        sys.modules.pop(key, None)
+        for name in ("bind", "admin_api", "csv_import", "auth_models", "model_modules"):
+            sys.modules.pop(package.__name__ + "." + name, None)
+            vars(package).pop(name, None)
         api = self.api = import_module(key)
         api._scope = self
         base.DB_PATH = self.resources / "GsData.db"
@@ -45,7 +49,12 @@ class DatabaseScope:
         base.init_database = self.init_database
         base.is_live_sqlite = api.is_registered_live_sqlite
         base.is_live_sqlite_sidecar = api.is_registered_live_sqlite_sidecar
+        self.sqlite = SQLiteMaintenance(self)
+        base.backup_path = self.sqlite.backups
+        base.sqlite_consistent_snapshot = self.sqlite.sqlite_consistent_snapshot
+        base.apply_pending_db_restore = self.sqlite.apply_pending_db_restore
         base._session_wrapper = orm.session_decorator
+        base._resolve_bind = self.model_bind
         package.__all__ = import_module(package.__name__ + ".exports").__all__
         for name in package.__all__:
             setattr(package, name, getattr(api, name))
@@ -58,7 +67,19 @@ class DatabaseScope:
         boot.require()
 
     def publish_api(self, startup):
+        from gsuid_core.utils.database import auth_models, model_modules
+
+        self.primary.partition_models["console"] = frozenset({auth_models.WebUser})
+        startup.CORE_DATABASE_MODEL_MODULES = model_modules.CORE_DATABASE_MODEL_MODULES
+        startup.AI_DATABASE_MODEL_MODULES = model_modules.AI_DATABASE_MODEL_MODULES
+        startup.import_database_models = self.import_database_models
+        startup.purge_uuid4_command_stats = self.purge_uuid4_command_stats
         startup.exec_list = self.primary.migrations
+        startup.DB_PATH = self.primary.database.db_path
+        startup.global_val_path = self.sqlite.statistics
+        startup.move_database = self.move_database
+        if counts := sys.modules.get("gsuid_core.global_val"):
+            counts.global_val_path = self.sqlite.statistics
         startup.ensure_core_database_tables = self.ensure_core_database_tables
         startup.create_core_tables = self.create_core_tables
         startup.trans_adapter = self.trans_adapter
@@ -68,6 +89,26 @@ class DatabaseScope:
         startup.init_plugin_databases = self.initialize
         startup.dispose_plugin_databases = self.dispose
 
+    async def move_database(self):
+        self.sqlite.move_database()
+
+    def import_database_models(self):
+        """Load the configured core models. Host AI execution is not authorized."""
+        from gsuid_core.utils.database.model_modules import CORE_DATABASE_MODEL_MODULES
+
+        if not self.primary.live():
+            raise Unsupported("database generation has stopped")
+        for module in CORE_DATABASE_MODEL_MODULES:
+            import_module(module)
+
+    async def purge_uuid4_command_stats(self):
+        if not self.primary.live():
+            raise Unsupported("database generation has stopped")
+        from gsuid_core.utils.database.global_val_models import CoreDataAnalysis
+
+        # The model's SQL transaction can see only its current traffic partition.
+        await CoreDataAnalysis.purge_uuid4_command_names()
+
     async def init_database(self):
         # The worker installs the managed engine before importing any plugin.
         core = self.resolve().database
@@ -76,6 +117,7 @@ class DatabaseScope:
 
     async def ensure_core_database_tables(self):
         self.lifecycle()
+        self.import_database_models()
         await self.primary.migrate(statements=(), cascade=False)
         for bind in self.targets(None):
             if bind.initialized:
@@ -154,6 +196,7 @@ class DatabaseScope:
 
         if (not path.is_relative_to(self.resources) or path == self.resources
                 or not is_safe_relpath(path.relative_to(self.resources).as_posix())
+                or path.name.casefold().endswith(".restore-pending")
                 or path.exists() or path.is_symlink()):
             # Never adopt, truncate or shadow an existing unsplit SQLite database.
             raise Unsupported("expected an unused logical path in private plugin resources")
@@ -166,10 +209,21 @@ class DatabaseScope:
         return (self.primary.live() and self.stores.get(bind) is store
                 and self.api.get_database_bind(bind.name) is bind)
 
-    def resolve(self, model=None, bind=None):
+    @staticmethod
+    def declared_bind(model):
         base = sys.modules["gsuid_core.utils.database.base_models"].BaseIDModel
         cls = model if isinstance(model, type) else type(model)
-        target = cls.__db_bind__ if issubclass(cls, base) else None
+        return cls.__db_bind__ if issubclass(cls, base) else None
+
+    def model_bind(self, model):
+        """Resolve declarations before init, but never adopt a retired binding."""
+        target = self.declared_bind(model) or self.primary.database
+        if not self.primary.live() or self.api.get_database_bind(target.name) is not target:
+            raise Unsupported("inactive database model")
+        return target
+
+    def resolve(self, model=None, bind=None):
+        target = self.declared_bind(model)
         if bind is not None and target is not None and target is not bind:
             raise Unsupported("model belongs to a different database")
         selected = bind if bind is not None else target
@@ -284,6 +338,7 @@ class ScopedDatabase:
                                        dialect=orm.SQLiteDialect_aiosqlite())
         scope.stores[self] = store
         try:
+            scope.sqlite.apply_pending_db_restore(self.db_path, archive_tag=self.name)
             await store.migrate(create=False, statements=())
         except BaseException:
             store.retired = True
@@ -372,7 +427,7 @@ class ScopedDatabase:
             raise Unsupported("explicit writes require private write authority")
         access.immediate = immediate
         seconds = budget._WRITE_BUDGET_S if budget_s is None else budget_s
-        async with store.connection_engine(access, read_only=False) as db, AsyncSession(
+        async with store.connection_engine(access, read_only=False, label=label) as db, AsyncSession(
             db, expire_on_commit=False, close_resets_only=False
         ) as session:
             _guard_rows(session, access)
@@ -380,9 +435,12 @@ class ScopedDatabase:
             token = orm._bound.set((session, access))
             deadline = asyncio.timeout(None)
             lease = budget._SqliteDriverLease()
+            timed_out = False
 
             async def interrupt():
+                nonlocal timed_out
                 await asyncio.sleep(seconds)
+                timed_out = True
                 if lease.connection is not None:
                     await budget._run_driver_op("interrupt", budget._interrupt_driver(lease.connection))
                 deadline.reschedule(asyncio.get_running_loop().time())
@@ -396,10 +454,15 @@ class ScopedDatabase:
                     if deadline.expired():
                         raise TimeoutError
                     await session.commit()
-            except TimeoutError:
-                if deadline.expired():
-                    raise budget.DatabaseWriteTimeout(f"{label} exceeded the SQLite write budget") from None
-                raise
+            except (TimeoutError, OperationalError) as exc:
+                # SQLite can return SQLITE_INTERRUPT before the watchdog gets
+                # to reschedule the timeout. External cancellation stays intact.
+                if not timed_out or (isinstance(exc, OperationalError) and "interrupted" not in str(exc).lower()):
+                    raise
+                from gsuid_core.i18n import t
+
+                message = t("log.database.write_timeout", budget=budget._budget_label(seconds), operation=label)
+                raise budget.DatabaseWriteTimeout(message) from None
             finally:
                 orm._bound.reset(token)
                 self.write_session_var.reset(anchor)

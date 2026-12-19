@@ -59,10 +59,40 @@ class ContractInventoryTests(unittest.TestCase):
         index = current_probes()
         base = "gsuid_core.utils.database."
         for key in ("bind.DatabaseBind.write_session", "bind.register_plugin_database",
-                    "base_models.Bind.switch_uid_by_game", "startup.prepare_registered_plugin_databases"):
+                    "startup.prepare_registered_plugin_databases"):
             self.assertEqual(index[base + key], ["scripts/database_bind_contract.py"])
+        self.assertEqual(index[base + "base_models.Bind.switch_uid_by_game"], [
+            "scripts/database_bind_contract.py", "scripts/orm_contract.py",
+        ])
         self.assertNotIn(base + "bind.DatabaseBind.override_for_test", index)
         self.assertEqual(index[base + "base_models.User.mark_invalid"], ["scripts/stored_user_contract.py"])
+
+    def test_current_probes_keep_model_ownership_and_distinct_routing_constraints(self):
+        index = current_probes()
+        model = "gsuid_core.utils.database."
+        self.assertIn("scripts/orm_contract.py", index[model + "_legacy_mihoyo_models.GsUID.uid_exist"])
+        self.assertNotIn(model + "models.GsUID.uid_exist", index)
+        self.assertIn("scripts/binding_snapshot_contract.py", index[model + "base_models.Bind.get_uid_by_game"])
+        self.assertIn("scripts/public_api_contract.py", index["gsuid_core.utils.api.ambr.request.get_ambr_icon"])
+        symbol = "gsuid_core.sv.Plugins.set"
+        node = ast.parse("def set(): pass").body[0]
+        row = contract_record(symbol, "FunctionDef", node, index[symbol])
+        annotate_current(row)
+        samples = {e["probe"]: e["scope_and_gap"] for e in row["behavior_samples"]}
+        self.assertIn("scripts/service_contract.py", samples)
+        self.assertIn("revocation", samples["scripts/sv_routing_contract.py"])
+
+    def test_request_alias_identity_does_not_imply_endpoint_execution(self):
+        symbol = "gsuid_core.utils.api.mys.request.probe_alias"
+        self.assertNotIn(symbol, current_probes())
+        index = current_probes(request_imports={"request": {"probe_alias": ["api", "PROBE"]}})
+        self.assertEqual(index[symbol], ["scripts/mys_request_types_contract.py"])
+        self.assertNotIn("gsuid_core.utils.api.mys.api.PROBE", index)
+        node = ast.parse("from .api import PROBE as probe_alias").body[0]
+        row = contract_record(symbol, "import", node, index[symbol])
+        annotate_current(row)
+        self.assertIn("identity", row["scope_and_gap"])
+        self.assertIn("does not authorize", row["scope_and_gap"])
 
     def test_current_account_probe_distinguishes_internal_validation_from_export(self):
         index = current_probes()

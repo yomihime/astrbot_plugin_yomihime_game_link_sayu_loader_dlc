@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mys_package_session_fixture as session
 from current_reference import COMMIT, verified_cases
 from mys_role_card_contract import application_constants
-from player_delivery_contract import ROOT, add_core_archive_options, check
+from player_delivery_contract import ROOT, add_core_archive_options, check, private_text
 
 PLUGIN = ROOT / "tests/player_fixture/exchange_arguments.py"
 ACCOUNT = session.ACCOUNT
@@ -152,10 +152,9 @@ class GameCookie:
                     assert denied.status.value == "error" and denied.document is None
                 assert self.issued == ["first"]
             reply = await command(row["input"])
-            assert reply.status.value == "success" and reply.document.privacy.value == "private"
-            (block,) = reply.document.ordered_blocks
+            text = private_text(reply)
             expected = digest(json.dumps(result(value), sort_keys=True, separators=(",", ":")))
-            assert row["parts"] == [{"text": block.text}] and block.text == "projection " + expected
+            assert row["parts"] == [{"text": text}] and text == "projection " + expected
         assert self.issued == [v for _, _, v in CASES]
         assert self.live.actions == [("status", "cookie"), ("exchange", "cookie")] * len(CASES)
         return dict(package=package, worker=binding[2], snapshot=binding[4],

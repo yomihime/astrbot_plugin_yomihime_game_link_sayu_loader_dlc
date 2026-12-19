@@ -14,11 +14,95 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_local import worker_archive  # noqa: E402
+import current_reference  # noqa: E402
+from help_assets import HASHES  # noqa: E402
 from image_contract_fixture import set_image_quality  # noqa: E402
 from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
 
 
-async def observe(mode, archive, image_quality=False):
+def observe_icons(work, mode):
+    from PIL import Image
+    from gsuid_core.help import (
+        draw_new_plugin_help as modern,
+        draw_plugin_help as classic,
+    )
+    from gsuid_core.help.utils import (
+        ICON,
+        clean_plugin_help,
+        plugins_help,
+        register_help,
+    )
+
+    def pixels(image):
+        with image:
+            return [image.mode, image.size, sha256(image.tobytes()).hexdigest()]
+
+    directories = (modern.ICON_PATH, modern.TEXT_PATH, classic.MICON_PATH)
+    assert all(d.is_relative_to(work) and d.is_dir() for d in directories)
+    assert (
+        ICON.is_relative_to(work) and classic.DEFAULT_ICON.parent == classic.MICON_PATH
+    )
+    result = {
+        "assets": {
+            d.name: {
+                p.name: sha256(p.read_bytes()).hexdigest() for p in sorted(d.iterdir())
+            }
+            for d in directories
+        },
+        "icon": sha256(ICON.read_bytes()).hexdigest(),
+        "default": classic.DEFAULT_ICON.name,
+        "quality": [modern.pic_quality, classic.pic_quality],
+        "length": [
+            modern.calculate_string_length(s)
+            for s in (
+                "",
+                "一二三四五六七八九",
+                "0123456789abcdefgh",
+                "甲_乙 ♥abc 中文!hello😁",
+                "x." * 16,
+            )
+        ],
+        "center": [classic.cx(5, 12), classic.cx(21, 14)],
+    }
+    register_help("Default", "example")
+    item = plugins_help["插件帮助一览"]["data"][-1]
+    result["registered"] = pixels(item["icon"].copy())
+    clean_plugin_help("Default")
+    custom = work / "icons"
+    custom.mkdir()
+    Image.new("RGB", (12, 19), "navy").save(custom / "借阅.png")
+    result["random_single"] = pixels(modern.find_icon("missing", icon_path=custom))
+    Image.new("RGBA", (17, 11), "pink").save(custom / "通用.png")
+    Image.new("L", (7, 8), 70).save(custom / "借阅记录.png")
+    result["modern"] = [
+        pixels(modern.find_icon(name))
+        for name in ("绑定", "绑定设备", "绑定xyz", "missing")
+    ]
+    result["classic"] = [
+        pixels(classic.get_icon(name, ICON_PATH=None))
+        for name in ("绑定", "绑定xyz", "missing")
+    ]
+    result["custom"] = [
+        [pixels(fn(name, custom)) for fn in (modern.find_icon, classic.get_icon)]
+        for name in ("借阅记录", "我的借阅", "绑定", "missing", "借阅[书籍]", "")
+    ]
+    if mode == "loader":
+        from port_errors import Unsupported
+
+        for fn, name, path in (
+            (classic.get_icon, "../outside", custom),
+            (classic.get_icon, "outside", work.parent),
+            (modern.find_icon, "outside", work.parent),
+        ):
+            try:
+                fn(name, path)
+            except Unsupported:
+                continue
+            raise AssertionError("help icon lookup escaped the profile")
+    return result
+
+
+async def observe(mode, archive, image_quality=False, current=False):
     from PIL import Image
 
     work = Path.cwd()
@@ -26,13 +110,16 @@ async def observe(mode, archive, image_quality=False):
         set_image_quality(work / ("data" if mode == "native" else "resources"), 37)
     if mode == "native":
         sys.path.insert(0, str(work))
+        runtime = None
     else:
         sys.path.insert(0, str(archive))
         import sayu_compat
         from plugin_runtime import PluginRuntime
 
-        sayu_compat.install("Fixture", "fx", work, source_root=work)
-        PluginRuntime(work).install(work, "Fixture")
+        plugin = "core_command" if current else "Fixture"
+        sayu_compat.install(plugin, "fx", work, source_root=work)
+        runtime = PluginRuntime(work)
+        runtime.install(work, plugin)
     sys.addaudithook(offline)
     random.seed(41)
     from gsuid_core.data_store import get_res_path
@@ -43,6 +130,8 @@ async def observe(mode, archive, image_quality=False):
     from gsuid_core.utils.fonts.fonts import core_font
 
     result = {"models": [sorted(t.__required_keys__) for t in (PluginHelp, PluginSV)]}
+    if current:
+        result["icons"] = observe_icons(work, mode)
     sample = Image.new("RGB", (64, 64), "#273871")
     register_help("Fixture", "fxhelp", sample)
     register_help("Fixture", "fxhelp", sample.copy())
@@ -102,7 +191,36 @@ async def observe(mode, archive, image_quality=False):
     save("classic-cached", await get_help(*old, column=3))
     if image_quality:
         from gsuid_core.utils.image.convert import pic_quality
+
         assert pic_quality == 37
+    if current:
+        from help_status_fixture import observe_status
+
+        result["status"] = await observe_status(runtime, work)
+        clean_plugin_help("Fixture")
+        assert not plugins_help["插件帮助一览"]["data"]
+        assert not list(get_res_path("help").glob("Fixture*.jpg"))
+        if mode == "loader":
+            from gsuid_core.help.draw_core_help import get_help_data
+            from gsuid_core.help.draw_new_plugin_help import find_icon
+            from gsuid_core.help.draw_plugin_help import get_icon
+            from gsuid_core.status.draw_status import draw_ring
+            from help_status_fixture import denied
+            from port_errors import Unsupported
+
+            await runtime.stop()
+            await denied(get_help_data())
+            for callback in (
+                lambda: find_icon("unknown"),
+                lambda: get_icon("unknown", None),
+                lambda: draw_ring(10),
+            ):
+                try:
+                    callback()
+                except Unsupported:
+                    continue
+                raise AssertionError("retired icon lookup allowed")
+    if image_quality or current:
         return result
     from bs4 import BeautifulSoup
     from gsuid_core.utils.api.hhw.request import get_abyss_review
@@ -183,31 +301,56 @@ def main():
     parser.add_argument("--mode", choices=("loader", "native"))
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--image-quality", action="store_true", help="compare both help styles at JPEG quality 37")
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--image-quality",
+        action="store_true",
+        help="compare both help styles at JPEG quality 37",
     )
+    parser.add_argument(
+        "--current",
+        action="store_true",
+        help="check help renderers and icon APIs at the current pin",
+    )
+    parser.add_argument("--reference", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.mode:
-        result = asyncio.run(observe(args.mode, args.archive, args.image_quality))
+        result = asyncio.run(
+            observe(args.mode, args.archive, args.image_quality, args.current)
+        )
     else:
-        result = {"reference": REFERENCE_COMMIT}
+        result = {
+            "reference": current_reference.COMMIT if args.current else REFERENCE_COMMIT
+        }
         with tempfile.TemporaryDirectory(prefix="sayu-help-") as tmp:
             root = Path(tmp)
             archive = args.archive.resolve() if args.archive else root / "worker.pyz"
             if not args.archive:
-                archive.write_bytes(worker_archive({"package": "Fixture", "prefix": "fx"}))
+                archive.write_bytes(
+                    worker_archive({"package": "Fixture", "prefix": "fx"})
+                )
             result["worker_sha256"] = sha256(archive.read_bytes()).hexdigest()
             for mode in ("loader", "native"):
                 work = root / mode
                 work.mkdir()
                 if mode == "native":
-                    copy_reference(args.reference, work)
+                    if args.current:
+                        reference = args.reference or current_reference.REFERENCE
+                        result.update(current_reference.copy_reference(reference, work))
+                        icon = (reference / "ICON.png").read_bytes()
+                        if sha256(icon).hexdigest() != HASHES["ICON.png"]:
+                            raise ValueError("native project icon checksum mismatch")
+                        (work / "ICON.png").write_bytes(icon)
+                    else:
+                        copy_reference(
+                            args.reference or ROOT / ".sayu-local/reference", work
+                        )
                 output = work / "observed.json"
                 subprocess.run(
                     [
-                        str(args.loader_python.resolve()) if mode == "loader" else sys.executable,
+                        str(args.loader_python.resolve())
+                        if mode == "loader"
+                        else sys.executable,
                         "-IB",
                         "-X",
                         "utf8",
@@ -218,6 +361,7 @@ def main():
                         str(archive),
                         "--output",
                         str(output),
+                        *(["--current"] if args.current else []),
                         *(["--image-quality"] if args.image_quality else []),
                     ],
                     cwd=work,

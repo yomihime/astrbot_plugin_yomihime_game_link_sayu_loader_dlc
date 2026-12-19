@@ -151,6 +151,16 @@ class HistoryStore:
                     yield Message("node", list(segments(part["node"])))
                 elif "image" in part:
                     yield Message("image", "base64://" + part["image"])
+                elif "file" in part:
+                    yield Message("file", part["file"])
+                elif "audio" in part:
+                    yield Message("record", "base64://" + part["audio"])
+                elif "video" in part:
+                    yield Message("video", "base64://" + part["video"])
+                elif "mention_sender" in part:
+                    yield Message("at", event.user_id)
+                elif "quote_command" in part:
+                    yield Message("reply", event.msg_id)
                 else:
                     yield Message("text", part["text"])
 

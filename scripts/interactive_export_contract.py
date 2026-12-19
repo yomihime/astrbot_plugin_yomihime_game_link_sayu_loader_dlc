@@ -90,7 +90,8 @@ async def exercise(send, hits):
     async def ask(bot, ev):
         answer = await bot.receive_resp("question", timeout=6)
         observations.append([answer.text, answer.user_id, answer.bot_id, answer.bot_self_id,
-                             answer.user_pm, answer.msg_id, answer is bot.ev, bot.receive_mode.value])
+                             answer.user_pm, answer.msg_id, answer is bot.ev,
+                             bot.receive_tag, bot.mutiply_tag])
         await bot.send("answer=" + answer.text)
 
     adapter = "onebot"
@@ -128,7 +129,7 @@ async def exercise(send, hits):
             assert len(parts) == 2 and isinstance(parts[0], dict) and "成功" in parts[1]
         else:
             assert parts == ["question", "answer=chosen"]
-            assert observations == [[answer, actor, adapter, "fixture", 6, "4-reply", True, "idle"]]
+            assert observations == [[answer, actor, adapter, "fixture", 6, "4-reply", True, False, False]]
         results[name] = dict(handlers=expected, parts=parts)
     return dict(cases=results, replies=observations)
 

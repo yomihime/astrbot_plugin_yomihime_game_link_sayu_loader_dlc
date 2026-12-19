@@ -16,7 +16,7 @@ from mys_live_exchange_contract import Scenario as LiveExchange
 from mys_package_session_fixture import ACCOUNT
 from mys_reference_oracle import COOKIE, COOKIE_CN, TICKET, TICKET_CN, fingerprint
 from mys_reference_contract import sha
-from player_delivery_contract import add_core_archive_options, check, offline_worker
+from player_delivery_contract import add_core_archive_options, check, offline_worker, private_text
 
 
 class Arguments(LiveExchange):
@@ -181,9 +181,7 @@ class Arguments(LiveExchange):
                 zone,
                 getattr(reply.error, "code", None),
             )
-            assert [b.text for b in reply.document.ordered_blocks] == [
-                "projection " + fingerprint(result)
-            ]
+            assert private_text(reply) == "projection " + fingerprint(result)
         assert [kind for kind, _ in self.issued] == ["session", "cookie"]
         for who, case, region in (
             ("alice", "extra", zone),

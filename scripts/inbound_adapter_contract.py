@@ -199,7 +199,7 @@ async def compare_sdk_text(handler):
             content=[Message("text", text)],
         )
         native = await handler.msg_process(message)
-        with patch.object(sayu_compat, "dispatch_event", capture):
+        with patch("sayu_api.dispatch.dispatch_event", capture):
             actual = await sayu_compat.dispatch(
                 text,
                 actor_id="actor",
@@ -214,6 +214,48 @@ async def compare_sdk_text(handler):
         assert left == right and native.session_id == actual.session_id
         results.append({"kind": kind, "text": text, "event": right})
     return results
+
+
+async def compare_sdk_attachments(handler):
+    from gsuid_core.models import Message, MessageReceive
+    from sayu_compat import command_event
+
+    message = MessageReceive(
+        user_id="author", bot_id="adapter", bot_self_id="receiver", user_type="group",
+        group_id="room", msg_id="inbound",
+        content=[
+            Message("text", " check "), Message("image", "base64://YQ=="),
+            Message("record", "base64://Yg=="), Message("file", "first.txt|Yw=="),
+            Message("image", "base64://ZA=="), Message("record", "base64://ZQ=="),
+            Message("file", "下一份.csv|Zg=="),
+        ],
+    )
+    original = await handler.msg_process(message)
+    actual = command_event(
+        " check ",
+        actor_id="author",
+        adapter_id="adapter",
+        bot_self_id="receiver",
+        conversation_kind="group",
+        group_id="room",
+        message_id="inbound",
+        attachments=[
+            dict(kind="image", data="YQ=="),
+            dict(kind="audio", data="Yg=="),
+            dict(kind="file", name="first.txt", data="Yw=="),
+            dict(kind="image", data="ZA=="),
+            dict(kind="audio", data="ZQ=="),
+            dict(kind="file", name="下一份.csv", data="Zg=="),
+        ],
+    )
+    assert actual.WS_BOT_ID == "" and original.WS_BOT_ID is None
+    original.WS_BOT_ID = ""
+    resources = dict(zip(actual.image_id_list, actual.image_list, strict=True))
+    audio = [part.data for part in actual.content if part.type == "record"]
+    resources.update(zip(actual.audio_id_list, audio, strict=True))
+    result = snapshot(actual, resources.__getitem__)
+    assert result == snapshot(original, handler.RM.peek)
+    return result
 
 
 async def compare():
@@ -286,12 +328,14 @@ async def compare():
         assert event.user_pm == 6
         ordinary[name] = event.user_pm
     sdk_text = await compare_sdk_text(handler)
+    sdk_attachments = await compare_sdk_attachments(handler)
     await core_shutdown_execute()
     await db.engine.dispose()
     return {
         "cases": observations,
         "without_role_authority": ordinary,
         "sdk_text": sdk_text,
+        "sdk_attachments": sdk_attachments,
     }
 
 

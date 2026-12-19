@@ -86,7 +86,7 @@ def prepare_plugin(
     ):
         raise ValueError("expected a complete lock with one name==version per line")
     sha = snapshot_local(source, package, local / "runtime")
-    exe = prepare_environment(directory, requirements)
+    exe = prepare_environment(directory, requirements, worker=True)
     _, env = selected(directory, inputs)
     record = {
         "package": package,

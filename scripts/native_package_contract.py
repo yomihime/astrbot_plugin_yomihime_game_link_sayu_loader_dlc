@@ -219,14 +219,15 @@ async def child(package, libraries):
 
 def run_one(key, spec, args):
     requirements = (ROOT / "profiles" / f"{key}-requirements.txt").read_bytes()
-    exe, env_info = selected(LOCAL / key, requirements)
+    local = args.local.resolve(strict=True)
+    exe, env_info = selected(local / key, requirements)
     libraries = (
         exe.parent.parent / "Lib" / "site-packages"
         if os.name == "nt"
         else next((exe.parent.parent / "lib").glob("python*/site-packages"))
     )
     digest = spec["snapshot_sha256"]
-    archive = LOCAL / "runtime" / f"{spec['package']}-{digest}.zip"
+    archive = local / "runtime" / f"{spec['package']}-{digest}.zip"
     with tempfile.TemporaryDirectory(prefix=f"sayu-native-{key}-") as tmp:
         work = Path(tmp)
         provenance = copy_reference(args.reference, work)
@@ -434,6 +435,7 @@ def compare_receipts(native_file, loader_file):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, default=REFERENCE)
+    parser.add_argument("--local", type=Path, default=LOCAL, help="Prepared environments and source archives")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--profile", choices=("genshin", "starrail", "waves"))
     parser.add_argument("--timeout", type=int, default=180)

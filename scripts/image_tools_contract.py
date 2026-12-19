@@ -117,6 +117,34 @@ async def compare_cases(kind, work, archive, font_file):
         lambda: port.easy_alpha_composite(base, sample.convert("RGB"))
     )
     font = ImageFont.truetype(str(font_file), 16)
+    from gsuid_core.utils.image import convert
+    from PIL import ImageDraw
+
+    assert convert.core_font is port.core_font
+    for text in ("", "中文 123.5%/70\n换行", "A！？」B.C"):
+        for limit in (1, 32, 440):
+            wrapped = convert.get_str_size(text, font, limit)
+            result[f"wrap/{text}/{limit}"] = [
+                wrapped, convert.get_height(wrapped, 16), await convert.str_lenth(text, 16, limit),
+            ]
+    result["units"] = [
+        convert.number_to_chinese(value) for value in (0, 2.5, 999.0, 1999, 99991, 10000000, 110000000)
+    ]
+    for weight in (100, 630, 750):
+        canvas = Image.new("RGB", (153, 140))
+        row = convert.draw_center_text_by_line(
+            ImageDraw.Draw(canvas), (72, 25), "苹果！？ 567 Wit", port.core_font(20, weight), "white", 66,
+        )
+        result[f"center/{weight}"] = [row, fingerprint(canvas)]
+    for text in ("文字 123 下一行\n", "文字 123\n下一行\n"):
+        try:
+            with Image.open(BytesIO(await convert.text2pic(text, 240, 16))) as card:
+                result[f"card/{text}"] = fingerprint(card)
+        except RuntimeError as exc:
+            # Some Pillow builds reject layout of an isolated newline glyph.
+            if "\n" not in text.rstrip("\n") or "raqm_layout" not in str(exc):
+                raise
+            result[f"card/{text}"] = type(exc).__name__
     for center in (True, False):
         for text in ("", "Wit 一二三!", "Wit 一二三\n!"):
             for space in (None, 5):
@@ -208,10 +236,22 @@ async def compare_cases(kind, work, archive, font_file):
     result["HTTP calls"] = calls
     gaps = {}
     if kind == "loader":
-        port = install_image_tools(package, work, work)
+        old = port
         install_image_fetch(package, work)
+        port = install_image_tools(package, work, work)
         from port_errors import Unsupported
 
+        for name, call in (
+            ("stale-picture", old.get_pic("https://fixture.invalid/picture")),
+            ("stale-avatar", old.get_event_avatar(event, local)),
+            ("stale-background", old.get_color_bg(6, 5)),
+        ):
+            try:
+                await call
+            except Unsupported:
+                gaps[name] = Unsupported.__name__
+            else:
+                raise AssertionError("stale image method used another generation's resources")
         try:
             await port.get_qq_avatar(avatar_url="https://fixture.invalid/unpublished")
         except Unsupported:
@@ -220,6 +260,7 @@ async def compare_cases(kind, work, archive, font_file):
             raise AssertionError("missing avatar authority reported as a network error")
 
         for name, fn in (
+            ("stale-instance", lambda: background.get_image(None, 7, 7)),
             (
                 "no_transport",
                 lambda: port.CustomizeImage(local).get_image(

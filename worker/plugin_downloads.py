@@ -10,11 +10,13 @@ import ssl
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Dict, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 from PIL import Image, UnidentifiedImageError
 
 from port_errors import Unsupported
+from plugin_data_store import storage_lifetime
 from plugin_resource_mirror import Mirror, segment, settle_thread
 
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -101,6 +103,7 @@ class Downloads:
         self.root = Path(data_root).resolve()
         self.transport = transport
         self.profile = profile
+        self._active = storage_lifetime()
 
         self.origins = frozenset(_origin(base) for base in image_origins)
         self.mirror = Mirror(
@@ -111,8 +114,9 @@ class Downloads:
         target = Path(path)
         if (
             not target.is_absolute()
-            or target.resolve() != target
             or not target.is_relative_to(self.root)
+            or ".." in target.parts
+            or target.resolve() != target
         ):
             raise Unsupported("static file outside profile")
         return target
@@ -174,7 +178,9 @@ class Downloads:
             raise Unsupported("JSON cache outside plugin resources")
         return target
 
-    async def get_data_from_url(self, url, path, expire_sec=None):
+    async def get_data_from_url(
+        self, url: str, path: Path, expire_sec: Optional[float] = None
+    ) -> Dict:
         from resource_broker import allowed
 
         def cached():
@@ -191,13 +197,16 @@ class Downloads:
                 raise Unsupported("JSON cache exceeds size limit")
             return target.read_text(encoding="utf8")
 
-        source = await asyncio.to_thread(cached)
+        self._active()
+        source = await settle_thread(cached)
+        self._active()
         if source is not None:
             return json.loads(source)
         kind, limit = allowed(url, self.profile)
         if kind != "json":
             raise Unsupported("expected a declared public JSON resource")
         _, body = await self._read(url, limit=min(MAX_BYTES, limit))
+        self._active()
         data = json.loads(body)
         encoded = json.dumps(data, indent=4, ensure_ascii=False).encode("utf8")
         if len(encoded) > MAX_BYTES:
@@ -226,27 +235,37 @@ class Downloads:
         finally:
             temp.unlink(missing_ok=True)
 
-    async def download(self, url, path, name, sess=None, tag=""):
+    async def download(self, url: str, path: Path, name: str, sess=None, tag: str = ""):
         from httpx2 import RequestError
 
+        self._active()
         target = self._file(path, name)
         _public_url(url, self.origins)
         if sess is not None:
             raise Unsupported("caller-supplied HTTP client is unavailable")
         try:
             code, data = await self._read(url)
+            self._active()
             if code == 200:
                 await asyncio.to_thread(self._image, data)
-                await asyncio.to_thread(self._write, target, data)
+                self._active()
+                await settle_thread(self._write, target, data)
             return code
         except (ssl.SSLError, PermissionError):
             raise
         except (RequestError, OSError):
             return None
 
-    async def get_image(self, url, path, size=None, name=None):
+    async def get_image(
+        self,
+        url: str,
+        path: Path,
+        size: Optional[Tuple[int, int]] = None,
+        name: Optional[str] = None,
+    ) -> Image.Image:
         from httpx2 import ConnectError
 
+        self._active()
         if size is not None:
             _size(size)
         target = self._file(path, name if name is not None else url.split("/")[-1])
@@ -265,10 +284,12 @@ class Downloads:
             raise
         except (ConnectError, OSError):
             status, data = 0, b""
+        self._active()
         if status != 200:
             return Image.new("RGBA", (256, 256))
         image = await asyncio.to_thread(self._image, data, size)
-        await asyncio.to_thread(self._write, target, data)
+        self._active()
+        await settle_thread(self._write, target, data)
         return image
 
 
@@ -284,9 +305,8 @@ def install_downloads(package, data_root, *, transport=None):
     )
     package("gsuid_core.utils.download_resource")
     core = package("gsuid_core.utils.download_resource.download_core")
-    core.find_fastest_url = port.mirror.find_fastest_url
-    core.check_speed = port.mirror.check_speed
-    core.download_all_file = port.mirror.download_all_file
+    port.mirror.install(core)
+    core.download = port.download
     core.parse_autoindex_names = parse_autoindex_names
     files = package("gsuid_core.utils.download_resource.download_file")
     files.download = port.download

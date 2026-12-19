@@ -138,6 +138,26 @@ async def media_reply(bot, event):
     await send_diff_msg(bot, 2, {1: "unused", 2: (await RM.get(event.image_id)).decode()})
 
 
+@service.on_file("txt")
+async def receive_attachments(bot, event):
+    from base64 import b64decode
+
+    assert event.file_type == "base64" and event.command == "txt"
+    assert event.user_pm == 6 and event.raw_text == "inspect"
+    assert [part.type for part in event.content] == ["text", "image", "record", "image", "file"]
+    images = await image_tools.change_ev_image_to_bytes(event.image_list)
+    assert await image_tools.change_ev_image_to_bytes(event.image) == images[-1]
+    assert [await RM.get(rid) for rid in event.image_id_list] == images
+    assert [RM.peek(rid) for rid in event.image_id_list] == event.image_list
+    sizes = [Image.open(BytesIO(data)).size for data in images]
+    assert sizes == [(1, 2), (3, 1)]
+    assert RM.get_raw(event.audio_id) == event.content[2].data
+    assert await RM.get(event.audio_id) == b"sound"
+    file_id = RM.register_file(event.content[-1].data)
+    assert RM.peek(file_id) == event.file_name + "|" + event.file
+    await bot.send(event.file_name + " " + b64decode(event.file, validate=True).decode("utf8"))
+
+
 @service.on_fullmatch("forward", prefix=False)
 async def forward_reply(bot, event):
     data = [RM.peek(rid) for rid in event.node_media_ids.values()]
@@ -160,6 +180,25 @@ async def invoke_adapter(ws, msg, *, meta=False, http=False, slots=None):
 async def identity(bot, event):
     await bot.send("|".join((event.WS_BOT_ID, event.bot_id, event.real_bot_id, event.bot_self_id,
                              event.user_id, str(event.user_pm), str(event.task_event is not None))))
+
+
+@service.on_fullmatch("connection", prefix=False)
+async def connection(bot, event):
+    from gsuid_core.bot import _Bot, BOT_RETAIN_TIMEOUT, call_bot
+    from gsuid_core.gss import GsServer, gss
+    from gsuid_core.message_history import get_history_manager
+
+    assert call_bot() is bot and GsServer() is gss
+    assert BOT_RETAIN_TIMEOUT == 300.0 and isinstance(bot.bot, _Bot)
+    assert handler._Bot is _Bot and bot.bot is gss.active_bot[event.WS_BOT_ID]
+    assert bot.logger is bot.bot.logger and bot.bot.bot is gss.active_ws[event.WS_BOT_ID]
+    manager = get_history_manager()
+    query = dict(bot_id=event.bot_id, bot_self_id=event.bot_self_id,
+                 target_type=event.user_type, target_id=event.user_id)
+    assert manager.resolve_ws_bot_id(**query) == event.WS_BOT_ID
+    chosen = manager.pick_active_ws_bot_id(ws_bot_id="stale", active_bots=gss.active_bot, **query)
+    assert chosen == (event.WS_BOT_ID, True)
+    await bot.send("|".join((chosen[0], bot.bot.connection_state, bot.bot.recall_capability_state)))
 
 
 def counters(event):
@@ -498,6 +537,25 @@ async def media():
 
 
 async def services():
+    from gsuid_core import aps, bot, gss, segment, subscribe, trigger
+    from gsuid_core.config import get_res_path as configured_resources
+    from gsuid_core.logger import logger
+    from gsuid_core.utils.database import api, base_models
+    from gsuid_core.utils.image import convert
+    from sqlmodel import Field, SQLModel
+
+    assert sv.Trigger is trigger.Trigger is handler.Trigger
+    assert trigger.Bot is api.Bot is Bot
+    assert api.Event is trigger.Event is subscribe.Event is image_tools.Event is Event
+    assert sv.logger is bot.logger is handler.logger is logger
+    assert sv.t is segment.t is bot.t is handler.t
+    assert segment.text2pic is convert.text2pic
+    assert image_tools.Image is segment.Image is convert.Image is Image
+    assert configured_resources is image_tools.get_res_path is get_res_path
+    assert subscribe.MessageSegment is bot.MessageSegment is segment.MessageSegment
+    assert api.Bind is base_models.Bind and not api.is_wal
+    assert base_models.Field is Field and base_models.SQLModel is SQLModel
+    assert gss.remove_repeat_job is aps.remove_repeat_job
     assert sv.SL.plugins[NAME] is owner and sv.SL.lst["surface"] is service
     assert sv.SL.detail_lst[owner] == [service] and service.plugins is owner
     assert hash(owner) == hash(f"{owner.name}{owner.priority}{owner.pm}{owner.area}")

@@ -2,12 +2,15 @@
 
 import argparse
 import asyncio
+from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -27,6 +30,7 @@ def index(entries):
 
 
 async def observe(mode, worker):
+    import httpx
     import httpx2
 
     work = Path.cwd()
@@ -44,6 +48,8 @@ async def observe(mode, worker):
         if phase == "connection_failed":
             raise httpx2.ConnectError("fixture disconnected", request=request)
         if phase == "index_missing":
+            return httpx2.Response(404)
+        if phase == "mapped_missing" and path == "sub/":
             return httpx2.Response(404)
         if phase == "non_index":
             return httpx2.Response(
@@ -82,7 +88,9 @@ async def observe(mode, worker):
         package("gsuid_core")
         package("gsuid_core.utils")
         port = install_downloads(package, work, transport=transport)
-    from gsuid_core.utils.download_resource.download_core import download_all_file, parse_autoindex_names
+    from gsuid_core.utils.download_resource.download_core import (
+        download_all_file, download_atag_file, parse_autoindex_names,
+    )
     from gsuid_core.utils.download_resource.download_file import get_data_from_url
     cache = work / "private"
     report = {}
@@ -128,11 +136,115 @@ async def observe(mode, worker):
             "no_index",
         }
         assert all(len(e["item_sha256"]) == 64 for e in evidence["failures"])
+
+    # The single-index form can be called directly with the parent mapping.
+    # Its client remains caller-owned. The worker uses its own approved reader.
+    def forbidden(request):
+        raise AssertionError("used caller-supplied transport")
+
+    options = {} if mode == "native" else {"transport": httpx2.MockTransport(forbidden)}
+    missing = False
+    cache = work / "single"
+    async with httpx2.AsyncClient(**options) as client:
+        for phase, endpoint in (
+            ("single_child", "assets/sub/"),
+            ("single_root", "assets"),
+            ("single_hit", "assets/sub/"),
+        ):
+            calls.clear()
+            assert (
+                await download_atag_file(
+                    PLUGIN_RES=f"{base}/{plugin}",
+                    endpoint=endpoint,
+                    EPATH_MAP={"assets": cache, "unrelated": work / "unused"},
+                    client=client,
+                    TAG="[test]",
+                    plugin_name=plugin,
+                )
+                is None
+            )
+            assert not client.is_closed and not (work / "unused").exists()
+            report[phase] = dict(calls=sorted(calls), files=digest(), error=None)
+        assert calls == ["sub/"] and len(digest()) == 2
+
+    # Exercise the older HTTPX client accepted by native download_atag_file.
+    # Run the worker with its public static client and a bounded in-memory wire.
+    def wire_response(request):
+        assert request.method == "GET" and "authorization" not in request.headers
+        result = sender(request)
+        return httpx.Response(result.status_code, content=result.content)
+
+    with ExitStack() as stack:
+        wire = httpx.MockTransport(wire_response)
+        if mode == "loader":
+            import resource_broker
+            from resource_httpx import static_httpx
+
+            reader_client = stack.enter_context(
+                httpx.Client(transport=wire, trust_env=False)
+            )
+
+            def read(url, limit):
+                _, ceiling = resource_broker.allowed(url, game_profile)
+                reply = reader_client.get(url)
+                assert len(reply.content) <= min(limit, ceiling)
+                return reply.status_code, [], reply.content
+
+            reader = SimpleNamespace(budget=None, read=read)
+            stack.enter_context(patch.object(port, "transport", None))
+            stack.enter_context(patch.object(resource_broker, "CLIENT", reader))
+            stack.enter_context(static_httpx(game_profile, reader))
+            client = httpx.AsyncClient()
+        else:
+            client = httpx.AsyncClient(transport=wire, trust_env=False)
+        async with client:
+            cache = work / "mapped"
+            mapping = {"assets": cache / "root", "assets/sub/": cache / "other"}
+            for phase in (
+                "mapped_missing",
+                "mapped_resume",
+                "mapped_hit",
+                "mapped_bulk",
+                "mapped_zero",
+            ):
+                if phase == "mapped_bulk":
+                    cache = work / "batch"
+                    mapping = {"assets": cache / "root", "assets/sub/": cache / "other"}
+                if phase == "mapped_zero":
+                    (cache / "other/entry.json").write_bytes(b"")
+                calls.clear()
+                if phase in ("mapped_bulk", "mapped_zero"):
+                    await download_all_file(plugin, mapping, URL=base)
+                else:
+                    await download_atag_file(
+                        f"{base}/{plugin}", "assets", mapping, client, "", plugin
+                    )
+                assert not client.is_closed and (cache / "other").is_dir()
+                assert not (cache / "root/sub").exists()
+                report[phase] = dict(calls=sorted(calls), files=digest(), error=None)
+        assert report["mapped_resume"]["calls"] == ["", "sub/", "sub/entry.json"]
+        assert report["mapped_hit"]["calls"] == ["", "sub/"]
+        assert report["mapped_bulk"]["calls"] == [
+            "",
+            "item.json",
+            "sub/",
+            "sub/",
+            "sub/entry.json",
+        ]
+        assert report["mapped_zero"]["calls"] == ["", "sub/", "sub/", "sub/entry.json"]
+        assert report["mapped_zero"]["files"] == report["mapped_hit"]["files"]
     phase = "json"
-    names = parse_autoindex_names(index([
-        ("child/", "-"), ("path/foo%20bar.json?key=1", 1), ("a.json#fragment", 2),
-        ("%2e%2e", 4), ("a.json", 2),
-    ]))
+    names = parse_autoindex_names(
+        index(
+            [
+                ("child/", "-"),
+                ("path/foo%20bar.json?key=1", 1),
+                ("a.json#fragment", 2),
+                ("%2e%2e", 4),
+                ("a.json", 2),
+            ]
+        )
+    )
     assert names == ["foo bar.json", "a.json", "a.json"]
     assert parse_autoindex_names(b"<a href='ignore'>skip</a>") == []
     target = work / "resources" / plugin / "catalog.json"
@@ -164,6 +276,7 @@ def main():
         "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -178,11 +291,11 @@ def main():
                 work = Path(temp) / mode
                 work.mkdir()
                 if mode == "native":
-                    copy_reference(args.reference, work)
+                    report.update(copy_reference(args.reference, work))
                 output = work / "observed.json"
                 subprocess.run(
                     [
-                        sys.executable,
+                        sys.executable if mode == "native" else str(args.loader_python.resolve()),
                         "-IB",
                         "-X",
                         "utf8",

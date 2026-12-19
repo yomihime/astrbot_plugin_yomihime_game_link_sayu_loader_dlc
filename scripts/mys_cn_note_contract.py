@@ -21,6 +21,7 @@ from fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE, PRIMARY_ROLE
 from mys_role_card_contract import application_constants
 from mys_multi_exchange_contract import document_lines
 from mys_cn_records import original_records, public_records
+from player_delivery_contract import private_text
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/player_fixture/cn_note_seed.py"
@@ -30,6 +31,12 @@ GAMES = {
     "starrail": ("sr", "StarRailUID", "prod_gf_cn", "/game_record/app/hkrpg/api/note"),
     "genshin": ("gs", "GenshinUID", "cn_gf01", "/game_record/app/genshin/api/dailyNote"),
 }
+
+
+def note_text(result):
+    if hasattr(result, "command_reply"):
+        return private_text(result)
+    return "\n".join(document_lines(result.document, require_text=True))
 
 
 def application(key, custom=False):
@@ -221,8 +228,7 @@ class Scenario:
             before = len(peer.receipts)
             result = await command(record.command)
             assert result.status.value == "success", (record.name, result.status.value)
-            text = "\n".join(document_lines(result.document, require_text=True))
-            assert text == self.expected[record.name], record.name
+            assert note_text(result) == self.expected[record.name], record.name
             assert [r[:2] for r in peer.receipts[before:]] == [
                 (stage, r.role_path)
                 for r in (record, *record.followups) for stage in ("material", "resource")
@@ -232,9 +238,6 @@ class Scenario:
         peer.role_arguments, peer.role_json = (), None
 
     async def observe(self, command, peer, binding, digest):
-        def text(result):
-            return "\n".join(document_lines(result.document, require_text=True))
-
         def device(account):
             assert account == self.account
             return {"id": NOTE_DEVICE, "fp": NOTE_FP}
@@ -243,7 +246,7 @@ class Scenario:
         state = sys.modules["sayu_player_fixture_state"]
         if not self.use_upstream:
             if self.custom:
-                assert "synthetic profile updated" in text(await command("fixturemysprofile"))
+                assert "synthetic profile updated" in note_text(await command("fixturemysprofile"))
                 assert self.confirm_stored_row(state) == self.owner
                 # The original host policy still pins the default profile.
                 before = len(peer.receipts)
@@ -252,11 +255,11 @@ class Scenario:
                 assert calls == ["material"]
                 self.headerless_reads = calls.count("resource")
                 return
-            assert "synthetic record inserted" in text(await command("fixturemyswrite"))
+            assert "synthetic record inserted" in note_text(await command("fixturemyswrite"))
             before = len(peer.receipts)
             headerless = await command("fixturecnnotedefault")
             expected = "confirmed stamina 185" if self.key == "starrail" else "confirmed resin 174"
-            assert headerless.status.value == "success" and expected == text(headerless)
+            assert headerless.status.value == "success" and expected == note_text(headerless)
             right = peer.receipts[before:]
             assert len(right) == 2 and [r[0] for r in right] == ["material", "resource"]
             self.headerless_reads = sum(r[0] == "resource" for r in right)
@@ -280,13 +283,13 @@ class Scenario:
         peer.device_for_account = device
         before = len(peer.receipts)
         result = await command(query)
-        assert result.status.value == "success" and text(result) == self.text
+        assert result.status.value == "success" and note_text(result) == self.text
         assert self.verified == 1 and [r[0] for r in peer.receipts[before:]] == ["material", "resource"]
         await self.compare_records(command, peer)
         before = len(peer.receipts)
-        assert text(await command(query, "bob")) == self.unbound
+        assert note_text(await command(query, "bob")) == self.unbound
         for record in self.current_records:
-            assert text(await command(record.command, "bob")) == self.unbound, record.name
+            assert note_text(await command(record.command, "bob")) == self.unbound, record.name
         assert (await command("fixture-revoke")).status.value == "success"
         assert (await command(query)).status.value == "error"
         for record in self.current_records:
@@ -331,12 +334,11 @@ def main():
         session.scenarios = scenarios
         contract.main()
         return
-    from player_delivery_contract import add_core_archive_options, check, core_test_root
+    from player_delivery_contract import add_paired_options, check, core_test_root
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, required=True)
-    parser.add_argument("--core-commit")
-    add_core_archive_options(parser)
+    add_paired_options(parser)
     parser.add_argument("--profile", choices=GAMES, default="starrail")
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--sha256", required=True)

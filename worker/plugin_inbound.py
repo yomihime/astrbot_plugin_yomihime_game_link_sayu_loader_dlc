@@ -4,16 +4,84 @@ Protocol semantics follow gsuid_core.handler and gsuid_core.models at c6d31c1b
 (GPL-3.0, see licenses/gsuid_core-COPYING.txt).
 """
 
+import base64
 from collections import Counter
 from dataclasses import dataclass
 import re
 from uuid import uuid4
 
 from msgspec import DecodeError, json
-from plugin_messages import Event, MessageReceive, NODE_MARK, NODE_MAX_MEDIA, format_node_preview, normalize_node_items
+from plugin_messages import (
+    Event,
+    Message,
+    MessageReceive,
+    NODE_MARK,
+    NODE_MAX_MEDIA,
+    format_node_preview,
+    normalize_node_items,
+)
+from target_transport import MAX_FILE_BYTES, UnsupportedMessage, decode_attachment
 
 
 _PREFIXES = {"image": "img", "record": "aud", "video": "vid"}
+_COMMAND_MEDIA_BYTES = 4 * 1024 * 1024
+
+
+def command_attachments(attachments, receiver=""):
+    """Translate bounded SDK payloads into ordered, inline adapter segments."""
+    if type(attachments) not in (tuple, list) or len(attachments) > 24:
+        raise UnsupportedMessage("invalid command attachment list")
+    remaining, files = _COMMAND_MEDIA_BYTES, MAX_FILE_BYTES
+    media = 0
+    segments = []
+    for item in attachments:
+        if type(item) is not dict:
+            raise UnsupportedMessage("invalid command segment")
+        if item == {"kind": "mention_receiver"} and receiver:
+            segments.append(Message("at", receiver))
+            continue
+        if item.get("kind") in ("mention", "quote_id"):
+            value = item.get("data")
+            mention = item["kind"] == "mention"
+            if (
+                item.keys() != {"kind", "data"} or type(value) is not str
+                or not (mention and value == "all" or re.fullmatch("[0-9a-f]{24}", value))
+                or mention and value == receiver
+            ):
+                raise UnsupportedMessage("invalid command reference")
+            segments.append(Message("at" if mention else "reply_id", value))
+            continue
+        media += 1
+        if media > 8 or item.get("kind") not in ("image", "audio", "video", "file"):
+            raise UnsupportedMessage("unsupported command attachment")
+        kind = item["kind"]
+        keys = {"kind", "data", "name"} if kind == "file" else {"kind", "data"}
+        if item.keys() != keys:
+            raise UnsupportedMessage("invalid command attachment fields")
+        data = item["data"]
+        limit = min(remaining, files) if kind == "file" else remaining
+        if type(data) is not str or not data or len(data) > 4 * ((limit + 2) // 3):
+            raise UnsupportedMessage("invalid command attachment size")
+        if kind == "file":
+            name = item["name"]
+            if type(name) is not str or len(name) > 255:
+                raise UnsupportedMessage("invalid command attachment name")
+            value = name + "|" + data
+            raw = decode_attachment(value, limit)
+            files -= len(raw)
+            segments.append(Message("file", value))
+        else:
+            try:
+                raw = base64.b64decode(data, validate=True)
+            except ValueError:
+                raise UnsupportedMessage("invalid inline media") from None
+            if len(raw) > limit or base64.b64encode(raw).decode("ascii") != data:
+                raise UnsupportedMessage("invalid inline media")
+            segments.append(
+                Message("record" if kind == "audio" else kind, "base64://" + data)
+            )
+        remaining -= len(raw)
+    return segments
 
 
 @dataclass(frozen=True)

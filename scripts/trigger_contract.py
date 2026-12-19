@@ -49,8 +49,8 @@ async def compare():
     ):
         tested = 0
         for prefix, keyword, to_me in product(
-            ("", "qx"),
-            ("图A", "abc", "車C", "two words")
+            ("", "qx", " "),
+            ("图A", "abc", "車C", "two words", "")
             if mode != "regex"
             else ("^(?P<id>[a-z]+)([0-9]+)?$",),
             (False, True),
@@ -81,6 +81,7 @@ async def compare():
                     meta_event_type=word,
                 )
                 ne, le = Event(**test), WorkerEvent(**test)
+                assert nt._after_prefix(ne.raw_text) == lt._after_prefix(le.raw_text)
                 observed = nt.check_command(ne)
                 assert observed == lt.check_command(le), (mode, keyword, test, observed)
                 if observed:

@@ -1,7 +1,7 @@
 """Plugin settings backed by the pinned GsCore tagged msgspec schema.
 
 plugin_config_models.py comes from gsuid_core/utils/plugins_config/models.py,
-commit 96cd7353be3100ff982bccc33e554961837c778e, GPL-3.0. The worker ships
+commit c6d31c1b594718ed3934ca0c1508093e17b5811d, GPL-3.0. The worker ships
 licenses/gsuid_core-COPYING.txt. Only plugin-owned configuration is registered.
 """
 
@@ -25,13 +25,14 @@ from port_errors import Unsupported
 from service_settings import _grant, management_scope
 from worker_storage import publish_new_config as _publish_new
 
-SCHEMA_SHA256 = "861bf9f73e650482f968a3e5343140a3dcd199c84572cd0b6883326ef676e833"
+SCHEMA_SHA256 = "184afbbf3aaa81d6888b0ed4c3967c903242aa93cab604849fa3b785b1808579"
 MODELS = {t.__name__: t for t in get_args(schema.GSC)}
 MODELS.update(
     {
         k: getattr(schema, k)
         for k in (
             "GSC",
+            "GSCData",
             "GsConfig",
             "ButtonState",
             "ButtonStatusField",
@@ -160,9 +161,12 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
     instances = {} if registry is None else registry
     lock = RLock()
 
-    def checked(path):
+    def check_active():
         if lifetime is not None:
             lifetime()
+
+    def checked(path):
+        check_active()
         resolved = Path(path).resolve()
         if not resolved.is_relative_to(root) or resolved == root:
             raise ValueError("configuration path outside plugin data")
@@ -228,12 +232,14 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
 
         @property
         def config_list(self):
+            check_active()
             return self._defaults if _writable() else deepcopy(self._defaults)
 
         config_default = config_list
 
         @property
         def config(self):
+            check_active()
             return self._values if _writable() else deepcopy(self._values)
 
         def _read(self):
@@ -279,19 +285,24 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
                 persist(self.CONFIG_PATH, self._values)
 
         def __iter__(self):
+            check_active()
             return iter(self._values)
 
         def __len__(self):
+            check_active()
             return len(self._values)
 
         def __getitem__(self, key):
+            check_active()
             item = self._values[key]
             return item if _writable() else deepcopy(item)
 
         def get_raw_config(self):
+            check_active()
             return msgspec.to_builtins(self._values)
 
         def get_config(self, key, default_value=None):
+            check_active()
             if key not in self._values and key in self._defaults:
                 self.update_config()
             if key in self._values:
@@ -307,6 +318,7 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
             return cls("缺省值", "获取错误的配置项", default_value)
 
         def set_config(self, key, value):
+            check_active()
             _check_write()
             with lock:
                 if key not in self._defaults:
@@ -330,6 +342,7 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
                 raise
 
         def set_button_state(self, key, state):
+            check_active()
             _check_write()
             with lock:
                 if not isinstance(self._values.get(key), schema.GsButtonConfig):
@@ -338,6 +351,7 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
                 return True
 
         def migrate_from(self, old_configs):
+            check_active()
             _check_write()
             old_configs = (
                 old_configs if isinstance(old_configs, list) else [old_configs]
@@ -371,8 +385,13 @@ def configuration_manager_type(root, string_config, *, lifetime=None):
     root = Path(root).resolve()
     lock = RLock()
 
+    def check_active():
+        if lifetime is not None:
+            lifetime()
+
     class ConfigSetManager:
         def __init__(self, base_path, config_template, name_suffix=""):
+            check_active()
             self._base_path = Path(base_path).resolve()
             if not self._base_path.is_relative_to(root):
                 raise ValueError("configuration set outside private profile")
@@ -384,8 +403,7 @@ def configuration_manager_type(root, string_config, *, lifetime=None):
             return self._base_path / f"{config_name}.json"
 
         def _file(self, name):
-            if lifetime is not None:
-                lifetime()
+            check_active()
             if (
                 not name
                 or name in {".", ".."}
@@ -406,8 +424,6 @@ def configuration_manager_type(root, string_config, *, lifetime=None):
             return path
 
         def _list_configs(self):
-            if lifetime is not None:
-                lifetime()
             base = self._base_path.resolve()
             if not base.is_relative_to(root):
                 raise ValueError("configuration set outside private profile")
@@ -442,6 +458,7 @@ def configuration_manager_type(root, string_config, *, lifetime=None):
                 return item
 
         def list_available(self):
+            check_active()
             return self._list_configs()
 
         def get_all_configs(self):
@@ -455,6 +472,7 @@ def configuration_manager_type(root, string_config, *, lifetime=None):
             return self._file(config_name).is_file()
 
         def copy(self, source_name, new_name):
+            check_active()
             _check_write()
             source_name = (source_name or "").strip()
             new_name = (new_name or "").strip()
@@ -510,11 +528,13 @@ def configuration_manager_type(root, string_config, *, lifetime=None):
                 return True
 
         def drop_cache(self, config_name):
+            check_active()
             _check_write()
             with lock:
                 self._cache.pop(config_name, None)
 
         def clear_cache(self):
+            check_active()
             _check_write()
             with lock:
                 self._cache.clear()
@@ -533,7 +553,13 @@ def install_settings(package, data_root, plugin):
     models = package("gsuid_core.utils.plugins_config.models")
     vars(models).update(MODELS)
     module = package("gsuid_core.utils.plugins_config.gs_config")
-    module.GsDivider = schema.GsDivider
+    for name in (
+        "GSC", "GSCData", "GsDivider", "ButtonState", "GsIntConfig", "GsStrConfig",
+        "GsBoolConfig", "GsDateConfig", "GsDictConfig", "GsColorConfig", "GsFloatConfig",
+        "GsTimeRConfig", "GsButtonConfig", "GsListStrConfig", "GsTimeRangeConfig",
+        "GsRepeatGroupConfig",
+    ):
+        setattr(module, name, MODELS[name])
     registry = {}
     generation = sys.modules["gsuid_core.app_life"]
 
@@ -550,12 +576,12 @@ def install_settings(package, data_root, plugin):
     module.ConfigSetManager = configuration_manager_type(data_root, module.StringConfig, lifetime=check_generation)
     module.all_config_list = MappingProxyType(registry)
     module.reconcile_config = reconcile_config
-    install_builtin_configs(namespace, module)
+    install_builtin_configs(namespace, module, check_generation)
     sys.modules.pop(namespace.__name__ + ".button_action", None)
     namespace.button_action = import_module(namespace.__name__ + ".button_action")
 
 
-def install_builtin_configs(namespace, module):
+def install_builtin_configs(namespace, module, check_generation):
     # Declarative schemas from GsCore, distributed under GPL-3.0.
     # File operations stay in this profile's translated RES and CONFIGS_PATH.
     from gsuid_core.data_store import CONFIGS_PATH, RES
@@ -589,10 +615,10 @@ def install_builtin_configs(namespace, module):
         module.pic_upload_config.migrate_from(module.core_plugins_config)
         module.bm_config.migrate_from([module.core_plugins_config, module.sp_config])
         module.sp_config.migrate_from(module.core_plugins_config)
-        _install_pass_config(namespace, module)
+        _install_pass_config(namespace, module, check_generation)
 
 
-def _install_pass_config(namespace, module):
+def _install_pass_config(namespace, module, check_generation):
     """Resolve the provider on every access, without creating a legacy file on import."""
     name = namespace.__name__ + ".pass_config"
     sys.modules.pop(name, None)
@@ -605,8 +631,7 @@ def _install_pass_config(namespace, module):
     def legacy():
         nonlocal preview
         with lock:
-            if sys.modules.get(module.__name__) is not module:
-                raise Unsupported("configuration generation has retired")
+            check_generation()
             if module._legacy_pass_config is not None:
                 return module._legacy_pass_config
             # Reading a previously unused setting does not confer management
@@ -626,8 +651,7 @@ def _install_pass_config(namespace, module):
     def resolve(attr):
         if attr != "pass_config":
             raise AttributeError(f"module {module.__name__!r} has no attribute {attr!r}")
-        if sys.modules.get(module.__name__) is not module:
-            raise Unsupported("configuration generation has retired")
+        check_generation()
         if "gsuid_core.meta_plugins" not in sys.modules:
             return legacy()
         from gsuid_core.utils._mihoyo_compat import resolve_mihoyo_symbol

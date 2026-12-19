@@ -269,11 +269,12 @@ async def inspect_package(package, prefix, writable_source, lifecycle=False):
     return row
 
 
-def audit(writable_source, profile=None, lifecycle=False, *, worker=None, expected=None):
+def audit(writable_source, profile=None, lifecycle=False, *, worker=None, expected=None, local=LOCAL):
     sys.path.insert(0, str(ROOT / "scripts"))
     from environments import selected
     from build_local import worker_archive
 
+    local = local.resolve(strict=True)
     specs = json.loads((ROOT / "profiles/lock.json").read_bytes())
     report = {}
     for key, spec in specs.items():
@@ -281,9 +282,9 @@ def audit(writable_source, profile=None, lifecycle=False, *, worker=None, expect
             continue
         plugin = spec["package"]
         digest = spec["snapshot_sha256"]
-        archive = LOCAL / "runtime" / f"{plugin}-{digest}.zip"
+        archive = local / "runtime" / f"{plugin}-{digest}.zip"
         exe, _ = selected(
-            LOCAL / key, (ROOT / "profiles" / f"{key}-requirements.txt").read_bytes()
+            local / key, (ROOT / "profiles" / f"{key}-requirements.txt").read_bytes()
         )
         with tempfile.TemporaryDirectory(prefix="sayu-import-probe-") as tmp:
             work = Path(tmp)
@@ -348,6 +349,7 @@ def audit(writable_source, profile=None, lifecycle=False, *, worker=None, expect
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--local", type=Path, default=LOCAL, help="Prepared environments and source archives")
     parser.add_argument(
         "--profile", choices=json.loads((ROOT / "profiles/lock.json").read_bytes())
     )
@@ -376,7 +378,7 @@ if __name__ == "__main__":
         )
         if args.package
         else audit(args.writable_source, args.profile, args.lifecycle,
-                   worker=args.worker, expected=args.worker_sha256)
+                   worker=args.worker, expected=args.worker_sha256, local=args.local)
     )
     encoded = json.dumps(result, ensure_ascii=True)
     if args.output:

@@ -39,13 +39,33 @@ PATHS = {
 }
 
 
+def storage_lifetime():
+    """Capture the installing worker even when an async cache miss suspends."""
+    generation = sys.modules.get("gsuid_core.app_life")
+
+    def check():
+        if generation is not None and (
+            generation.retired or sys.modules.get("gsuid_core.app_life") is not generation
+        ):
+            raise Unsupported("plugin storage generation has retired")
+
+    return check
+
+
 def install_data_store(module, data_root):
     """Keep a borrowed accessor tied to its original worker generation."""
+    # The plugin registry and the data API must agree on the packaged library.
+    # These are virtual zip paths, never the host's Core or frontend directories.
+    module.core_path = Path(__file__).parent / "registry_api"
+    module.WEBCONSOLE_PATH = module.core_path / "webconsole"
+    module.DIST_PATH = module.WEBCONSOLE_PATH / "dist"
+    sys.modules.pop("gsuid_core.day_jsonl_store", None)
     resources = data_root / "resources"
-    generation = sys.modules["gsuid_core.app_life"]
+    check = storage_lifetime()
 
     def get_res_path(_path=None):
-        if sys.modules.get(module.__name__) is not module or generation.retired:
+        check()
+        if sys.modules.get(module.__name__) is not module:
             raise Unsupported("retired plugin resource accessor")
         name = _path
         root = resources

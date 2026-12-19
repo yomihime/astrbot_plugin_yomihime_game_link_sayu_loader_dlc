@@ -338,7 +338,10 @@ async def native(work, package, libraries, lifecycle, include_core_login=False, 
 
 
 @asynccontextmanager
-async def loader(work, key, lifecycle, anonymous=None, *, status_source=None, include_card=False):
+async def loader(
+    work, key, lifecycle, anonymous=None, *, status_source=None, include_card=False,
+    ordered=False,
+):
     archive = work / "worker.pyz"
     sys.path.insert(0, str(archive))
     entry = runpy.run_path(str(archive), run_name="worker_account_fixture")
@@ -388,11 +391,18 @@ async def loader(work, key, lifecycle, anonymous=None, *, status_source=None, in
                 "conversation_id": "fixture-group" if group else actor,
             },
         }
+        if ordered:
+            request["ordered_reply"] = True
+            request["event"]["bot_self_id"] = "fixture"
         if bot_self_id is not None:
             request["event"]["bot_self_id"] = bot_self_id
-        adapter_port = getattr(api, "_adapter_log", None)
+        # Observe the same adapter that the bot attaches to this generation.
+        # Archived monolithic workers kept it on their entry module.
+        bot_module = sys.modules.get("sayu_api.bot")
+        adapter_port = bot_module.adapter_log() if bot_module else getattr(api, "_adapter_log", None)
         send.diagnostics = [] if adapter_port is not None else None
         send.plugin_output = None
+        send.frames = None
         dispatch = api.dispatch
         async def observe_dispatch(*args, **kwargs):
             parts = await dispatch(*args, **kwargs)
@@ -413,6 +423,11 @@ async def loader(work, key, lifecycle, anonymous=None, *, status_source=None, in
             if exchange is not None:
                 return await exchange.run(worker, request)
             reply = await worker.handle(request)
+        if ordered:
+            assert reply.keys() == {"frames"} and reply["frames"]
+            send.frames = [compact_worker(frame) for frame in reply["frames"]]
+            assert all(send.frames)
+            return [part for frame in send.frames for part in frame]
         return compact_worker(reply["parts"], pixels=include_card)
 
     try:
@@ -499,6 +514,7 @@ async def child(
     interactive_export=False,
     account_status=False,
     binding_card=False,
+    ordered=False,
 ):
     if mode == "loader":
         lifecycle["resource_broker"] = install_loader_io(stack, work)
@@ -722,6 +738,7 @@ async def child(
             work, key, lifecycle, anonymous,
             **({"status_source": status_source} if account_status else {}),
             **({"include_card": True} if binding_card else {}),
+            **({"ordered": True} if ordered else {}),
         )
         if mode == "loader"
         else native(
@@ -803,6 +820,7 @@ async def child(
                         **value,
                         "adapter_diagnostics": send.diagnostics,
                         **({"plugin_output": send.plugin_output} if mode == "loader" else {}),
+                        **({"ordered_frames": send.frames} if ordered else {}),
                         **({"executed_handlers": calls} if include_core_login else {}),
                         "external_http": hits.copy(),
                         "http_details": http_details.copy(),
@@ -862,7 +880,10 @@ async def child(
     }
 
 
-def compare(key, native_result, loader_result, *, historical_forward=False, reference=REFERENCE_COMMIT):
+def compare(
+    key, native_result, loader_result, *, historical_forward=False,
+    reference=REFERENCE_COMMIT, ordered=False,
+):
     """Require real state changes and matching content while reporting segment adaptation."""
     native_cases, loader_cases = native_result["cases"], loader_result["cases"]
     labels = [label for label, _, _ in scenarios(key)]
@@ -896,6 +917,12 @@ def compare(key, native_result, loader_result, *, historical_forward=False, refe
     for left, right in zip(native_cases, loader_cases, strict=True):
         label = left["case"]
         assert "error" not in left, label
+        if ordered:
+            frames = right["ordered_frames"]
+            assert frames and all(frames), label
+            assert [part for frame in frames for part in frame] == right["parts"], label
+        else:
+            assert "ordered_frames" not in right, label
         if "error" in right:
             assert label == "credential_get" and right["error"] == "UnsupportedMessage", label
             assert right["detail"] == "host merged-forward delivery unavailable", label
@@ -954,7 +981,10 @@ def compare(key, native_result, loader_result, *, historical_forward=False, refe
         actual = right["parts"] if "parts" in right else right["plugin_output"]
         if label == "credential_get":
             assert any("<fixture-token>" in p.get("text", "") for p in parts[0]["node"])
-            if historical_forward and label not in unsupported_delivery:
+            if ordered:
+                assert right["ordered_frames"] == [parts], label
+                assert right["plugin_output"] == parts, label
+            elif historical_forward and label not in unsupported_delivery:
                 assert diagnostics is None and len(parts) == 1, label
                 assert right["parts"] == right["plugin_output"] == parts[0]["node"], label
                 legacy_forward.append(label)
@@ -1003,6 +1033,7 @@ def compare(key, native_result, loader_result, *, historical_forward=False, refe
             or http_differences or request_field_differences or known_projection
         ) else "matched",
         "worker_responses_ready_for_host": len(labels) - len(unsupported_delivery) - len(legacy_forward),
+        "ordered_reply": ordered,
         "lifecycle": {
             name: r["lifecycle"]
             for name, r in (("native", native_result), ("loader", loader_result))
@@ -1109,6 +1140,10 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=LOCK, required=True)
     parser.add_argument(
+        "--local", type=Path, default=LOCAL,
+        help="Prepared profile environments and private scratch directory",
+    )
+    parser.add_argument(
         "--mode", choices=["native", "loader", "compare", "policy"], required=True
     )
     parser.add_argument("--output", type=Path, required=True)
@@ -1116,6 +1151,10 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
     parser.add_argument("--interactive-export", action="store_true")
     parser.add_argument("--account-status", action="store_true")
     parser.add_argument("--binding-card", action="store_true")
+    parser.add_argument(
+        "--ordered-reply", action="store_true",
+        help="Require structured worker frames for the ordinary account comparison.",
+    )
     parser.add_argument("--current", action="store_true", help="Compare against the 0.12.5 source pin")
     parser.add_argument(
         "--historical-forward", action="store_true",
@@ -1153,6 +1192,11 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
     args = parser.parse_args()
     current = args.current or args.binding_card
     reference = current_reference.COMMIT if current else REFERENCE_COMMIT
+    if args.ordered_reply and (
+        args.mode not in ("loader", "compare") or args.historical_forward or args.mys_session
+        or args.mys_stored or args.binding_card or args.account_status or args.interactive_export
+    ):
+        parser.error("--ordered-reply requires an ordinary Loader or comparison run")
     if current and args.mode == "policy":
         parser.error("the policy receipt uses the historical pin")
     if (args.account_status or args.binding_card) and (
@@ -1233,7 +1277,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
             args.profile,
             json.loads(args.native_result.read_bytes()),
             json.loads(args.loader_result.read_bytes()),
-            historical_forward=args.historical_forward, reference=reference,
+            historical_forward=args.historical_forward, reference=reference, ordered=args.ordered_reply,
         )
         exit_code = int(result["status"] != "matched")
     elif args.child:
@@ -1257,6 +1301,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
                         args.interactive_export,
                         args.account_status,
                         args.binding_card,
+                        args.ordered_reply,
                     )
                 )
             except Exception as exc:
@@ -1268,8 +1313,9 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
                 exit_code = 1
     else:
         spec = LOCK[args.profile]
+        local = args.local.resolve(strict=True)
         exe, meta = selected(
-            LOCAL / args.profile,
+            local / args.profile,
             (ROOT / "profiles" / f"{args.profile}-requirements.txt").read_bytes(),
         )
         libraries = (
@@ -1277,7 +1323,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
             if os.name == "nt"
             else next((exe.parent.parent / "lib").glob("python*/site-packages"))
         )
-        with tempfile.TemporaryDirectory(dir=LOCAL, prefix="upstream-account-") as tmp:
+        with tempfile.TemporaryDirectory(dir=local, prefix="upstream-account-") as tmp:
             work = Path(tmp)
             source = work / "plugins"
             evidence = {}
@@ -1348,10 +1394,12 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
                 "utf8",
                 str(Path(__file__).resolve()),
                 "--child",
+                "--local", str(local),
                 *child_args,
                 *(["--interactive-export"] if args.interactive_export else []),
                 *(["--account-status"] if args.account_status else []),
                 *(["--binding-card"] if args.binding_card else []),
+                *(["--ordered-reply"] if args.ordered_reply else []),
                 *(["--current"] if current else []),
                 *(["--mys-session"] if args.mys_session else []),
                 *(

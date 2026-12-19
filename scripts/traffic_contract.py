@@ -13,6 +13,16 @@ from native_contract import offline
 FIXTURE = Path(__file__).resolve().parents[1] / "tests/traffic_fixture/TrafficFixture/__init__.py"
 
 
+async def exercise(plugin, reopen):
+    from gsuid_core import data_store, global_val
+
+    folder = global_val.global_val_path
+    assert folder.is_dir() and global_val.get_res_path is data_store.get_res_path
+    result = await plugin.exercise(reopen)
+    result["global_val_path"] = folder.relative_to(data_store.get_res_path()).as_posix()
+    return result
+
+
 async def loader(root, worker, reopen):
     sys.path.insert(0, str(worker))
     import sayu_compat
@@ -47,7 +57,9 @@ async def loader(root, worker, reopen):
         plugin = sys.modules[next(iter(runtime.modules))]
         read = plugin.CoreDataSummary.get_all_bots
         with delivery():
-            result = await plugin.exercise(reopen)
+            result = await exercise(plugin, reopen)
+            await denied(plugin.WebUser.get_user_by_email(plugin.ADDRESS))
+            await denied(plugin.WebUser.update_name(plugin.ADDRESS, "denied"))
             await denied(asyncio.create_task(read()))
             await denied(asyncio.create_task(plugin.counts.load_all_global_val()))
         for other in (dict(actor="other"), dict(adapter="another"), dict(receiver="two"),
@@ -71,6 +83,8 @@ async def loader(root, worker, reopen):
     finally:
         await runtime.stop()
     await denied(plugin.counts.load_all_global_val())
+    await denied(plugin.WebUser.get_user_by_email(plugin.ADDRESS))
+    await denied(plugin.startup.purge_uuid4_command_stats())
     return result
 
 
@@ -90,7 +104,10 @@ async def phase(mode, worker, reopen):
         plugin = server.cached_import(*entry)
         await startup.create_core_tables()
         try:
-            result = await plugin.exercise(reopen)
+            await plugin.seed()
+            await startup.purge_uuid4_command_stats()
+            await plugin.inspect_tables()
+            result = await exercise(plugin, reopen)
         finally:
             await base.engine.dispose()
     else:
@@ -101,4 +118,5 @@ async def phase(mode, worker, reopen):
 if __name__ == "__main__":
     run_contract(__file__, FIXTURE, phase, [
         "actor", "adapter", "receiver", "permission", "storage grant", "task", "retirement", "account separation",
+        "plugin console table access denied during delivery",
     ])
