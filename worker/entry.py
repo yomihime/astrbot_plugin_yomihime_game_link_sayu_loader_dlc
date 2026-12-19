@@ -11,14 +11,12 @@ from pathlib import Path
 import sayu_compat
 import game_profile
 from port_errors import Unsupported
-from game_profile import OFFLINE, OWNER_WRITES, PACKAGE, PREFIX, RUNTIME_MODE
+from game_profile import OFFLINE, PACKAGE, PREFIX, RUNTIME_MODE
 from images import display_parts, prepare_owner_parts, prepare_public_parts
 from plugin_runtime import PluginRuntime
-from plugin_bindings import binding_scope
-from plugin_interaction import CommandDialogue
-from resource_httpx import stream_scope
+from player_sources import FORM_CAPABILITY
+from sayu_api.delivery import delivery_scope
 from service_settings import management_scope
-from target_transport import private_command_reply
 from worker_architecture import (
     configure_worker_architecture,
     UnsupportedWindowsArchitecture,
@@ -76,57 +74,8 @@ class Worker:
         if request.get("op") is not None:
             raise ValueError("unknown operation")
         event = request["event"]
-        owner_action = (
-            request.get("owner_action") is True
-            and request.get("private_image") is True
-            and request.get("capability_id") in OWNER_WRITES
-            and event.get("conversation_kind") == "direct"
-            and not event.get("group_id")
-            and bool(event.get("actor_id") and event.get("adapter_id"))
-        )
-        from player_http import player_scope
-
-        from player_sources import FORM_CAPABILITY, REMOTE_FORM_PORTS
-        remote = owner_action and (game_profile.MODULE_ROUTE, request["capability_id"]) in REMOTE_FORM_PORTS
-        account = owner_action and (request["capability_id"] == "account" or remote)
-        if remote:
-            if not (OFFLINE or getattr(game_profile, "PUBLIC_RESOURCES_ONLY", False)):
-                raise Unsupported("protected account requests require an isolated worker")
-            from player_form_client import form_client
-        # A full adapter conversation and an owner prompt use distinct transports.
-        if conversation is not None and (not account or remote):
-            raise Unsupported("interactive account delivery requires a private account command")
-        nonce = request.get("player_invocation")
-        dialogue = request.get("dialogue_invocation")
-        if dialogue is not None and (not owner_action or remote or conversation is not None):
-            raise Unsupported("interactive prompts require a bound private command")
-        with (
-            conversation.open(event) if conversation is not None else nullcontext(),
-            private_command_reply(event) if owner_action and event.get("message_id") and conversation is None
-            else nullcontext(),
-            form_client() if remote else nullcontext(),
-            management_scope(),
-            stream_scope(),
-            self.reads.scope() if self.reads is not None else nullcontext(),
-            binding_scope(
-                event.get("actor_id"),
-                event.get("adapter_id"),
-                request["private_image"],
-                preferences=owner_action,
-                uid_read=owner_action,
-                uid_write=owner_action,
-                account_records=account,
-                # This is a grant to store local preferences only. No transport
-                # or websocket identity is implied by a private command.
-                subscription_event=(event.get("bot_self_id", ""), event.get("message_id", ""))
-                if account and not remote else None,
-            ),
-            player_scope(
-                game_profile.MODULE_ROUTE, nonce, player_write, event["actor_id"], event["adapter_id"]
-            )
-            if account and nonce is not None and player_write is not None else nullcontext() as io_lock,
-            CommandDialogue(dialogue, player_write, event, io_lock or asyncio.Lock()).open()
-            if dialogue is not None else nullcontext(),
+        with delivery_scope(
+            game_profile, request, player_write=player_write, conversation=conversation, reads=self.reads
         ):
             parts = await sayu_compat.dispatch(request["text"], **event)
         if parts is sayu_compat.HANDLED_NO_OUTPUT:

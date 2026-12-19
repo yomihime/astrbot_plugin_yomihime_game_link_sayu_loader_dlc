@@ -1,5 +1,11 @@
 """Profile-local paths exposed to plugins through gsuid_core.data_store."""
 
+import sys
+from pathlib import Path
+
+from port_errors import Unsupported
+
+
 DIRECTORIES = {
     "image_res": "IMAGE_TEMP",
     "data_cache_path": "DATA_CACHE_PATH",
@@ -33,7 +39,42 @@ PATHS = {
 }
 
 
-def install_data_store(module, get_res_path):
+def install_data_store(module, data_root):
+    """Keep a borrowed accessor tied to its original worker generation."""
+    resources = data_root / "resources"
+    generation = sys.modules["gsuid_core.app_life"]
+
+    def get_res_path(_path=None):
+        if sys.modules.get(module.__name__) is not module or generation.retired:
+            raise Unsupported("retired plugin resource accessor")
+        name = _path
+        root = resources
+        if isinstance(name, Path):
+            # Native Path arguments name a filesystem target directly. Anchor the
+            # result now so a later cwd change cannot redirect this resource.
+            root = Path(name).absolute()
+        elif name is not None:
+            parts = name if isinstance(name, (tuple, list)) else (name,)
+            for part in parts:
+                if (
+                    not isinstance(part, str)
+                    or Path(part).anchor
+                    or ".." in Path(part).parts
+                ):
+                    raise ValueError("invalid resource directory")
+                root /= part
+        if not root.resolve().is_relative_to(resources):
+            raise ValueError("resource directory outside plugin resources")
+        # A plugin may reopen an existing file through this same public accessor.
+        # Use the local filesystem here, without triggering a static resource fetch.
+        if not Path(root).is_file():
+            root.mkdir(exist_ok=True, parents=True)
+        if getattr(sys.modules.get("game_profile"), "PUBLIC_RESOURCES_ONLY", False):
+            from resource_demand import ResourcePath
+
+            return ResourcePath(root)
+        return root
+
     root = get_res_path()
     module.gs_data_path = module.RES = root
     module.get_res_path = get_res_path
@@ -41,3 +82,4 @@ def install_data_store(module, get_res_path):
         setattr(module, key, get_res_path(directory))
     for key, relative in PATHS.items():
         setattr(module, key, root / relative)
+    return get_res_path

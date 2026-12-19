@@ -16,7 +16,12 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 
-MODULE = Path(__file__).resolve().parents[1] / "packages/sayu_loader/sayu/module.py"
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from runtime_fixture import sample_plugins  # noqa: E402
+
+
+MODULE = ROOT / "packages/sayu_loader/sayu/module.py"
 WORKER = """
 import json,os,sys,time
 from pathlib import Path
@@ -92,6 +97,8 @@ def adapter(binding):
     )
     runtime = ModuleType("recovery_fixture.sayu.runtime")
     runtime.WORKERS = {"probe": binding}
+    runtime.PLUGINS = sample_plugins()
+    runtime.PLUGINS["probe"] = ("ProbeFactory", {"query": "public", "account": "owner"})
     spec = importlib.util.spec_from_file_location(
         "recovery_fixture.sayu.module", MODULE
     )

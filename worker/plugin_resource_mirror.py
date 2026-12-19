@@ -16,13 +16,14 @@ from port_errors import OfflineNetwork, StartupTransferLimit, Unsupported
 
 # HTTPS entries in the pinned native gsuid_core/utils/download_resource/download_core.py.
 # The other native speed-test entries use plain HTTP.
-DEFAULT_MIRRORS = (
-    "https://sg-2.qxqx.cf",
-    "https://kr.qxqx.cf",
-    "https://jp.qxqx.cf",
-    "https://gscore.focalors.com",
-    "https://silverwing.elysia.beauty",
+_DEFAULT_NODES = (
+    ("[Azure SG]", "https://sg-2.qxqx.cf"),
+    ("[Oracle KR]", "https://kr.qxqx.cf"),
+    ("[Oracle JP]", "https://jp.qxqx.cf"),
+    ("[TakeyaYuki]", "https://gscore.focalors.com"),
+    ("[Elysia]", "https://silverwing.elysia.beauty"),
 )
+DEFAULT_MIRRORS = tuple(url for _, url in _DEFAULT_NODES)
 
 
 def segment(name):
@@ -134,7 +135,8 @@ class Mirror:
         self.omitted_failures = 0
         self._selection_lock = asyncio.Lock()
         self._selected = None
-        self._probed = False
+        self._speed_result = None
+        self._short_budget = None
         self.batches = deque(maxlen=32)
         self.batch_outcomes = Counter()
         self.startup_outcomes = Counter()
@@ -211,34 +213,53 @@ class Mirror:
         if b"Index of /" not in data:
             self._failed("probe", base + "/", "no_index")
             return None
-        return monotonic() - start, base
+        return monotonic() - start
+
+    async def find_fastest_url(self, urls):
+        if not urls:
+            # Native constructs a thread pool with len(urls) workers.
+            raise ValueError("at least one mirror is required")
+        candidates = {}
+        for tag, url in urls.items():
+            base = url.removesuffix("/") if type(url) is str else None
+            if base not in (*DEFAULT_MIRRORS, *self.bases):
+                self._failed("authorization", "", "origin_denied")
+                raise Unsupported("unapproved resource mirror")
+            # Probe each authorized root once, preserving the caller's labels.
+            candidates.setdefault(base, (tag, url))
+        rows = await asyncio.gather(
+            *(self._probe(base) for base in candidates), return_exceptions=True
+        )
+        # One healthy mirror cannot mask an authorization or integrity error.
+        for row in rows:
+            if isinstance(row, BaseException) and not isinstance(row, StartupTransferLimit):
+                raise row
+        for row in rows:
+            if isinstance(row, StartupTransferLimit):
+                raise row
+        usable = ((elapsed, node) for elapsed, node in zip(rows, candidates.values()) if elapsed is not None)
+        return min(usable, key=lambda item: item[0], default=(None, ("", "")))[1]
+
+    async def check_speed(self):
+        from resource_broker import CLIENT
+
+        async with self._selection_lock:
+            budget = CLIENT.budget if CLIENT is not None else None
+            if self._speed_result is None or (
+                self._short_budget is not None and self._short_budget is not budget
+            ):
+                # Publish only after success. A failed or cancelled leader
+                # releases the lock so the next caller can retry.
+                result = await self.find_fastest_url(dict(_DEFAULT_NODES))
+                self._selected = result[1] or None
+                self._speed_result = result
+                # A startup-only deadline can be shorter than a normal probe.
+                self._short_budget = None if self._selected else budget
+            return self._speed_result
 
     async def _default(self):
-        async with self._selection_lock:
-            if not self._probed:
-                rows = await asyncio.gather(
-                    *(self._probe(b) for b in DEFAULT_MIRRORS), return_exceptions=True
-                )
-                # A mirror failing authorization or integrity cannot be selected;
-                # its denial must propagate independently of other candidates.
-                for row in rows:
-                    if isinstance(row, BaseException) and not isinstance(
-                        row, StartupTransferLimit
-                    ):
-                        raise row
-                for row in rows:
-                    if isinstance(row, StartupTransferLimit):
-                        raise row
-                usable = [r for r in rows if r is not None]
-                self._selected = min(usable)[1] if usable else None
-                from resource_broker import CLIENT
-
-                # A short startup probe is not conclusive for later user-initiated
-                # refreshes, which have the normal public transport budget.
-                self._probed = (
-                    bool(self._selected) or CLIENT is None or CLIENT.budget is None
-                )
-            return self._selected
+        await self.check_speed()
+        return self._selected
 
     async def download_all_file(self, plugin_name, EPATH_MAP, URL=None, TAG=None):
         from resource_broker import CLIENT, transfer_window

@@ -1,10 +1,10 @@
 """Prepare a complete pinned upstream package and its project-private interpreter."""
 
 import argparse
-import json
 from pathlib import Path
 
 from environments import prepare_environment
+from plugin_profiles import DEFAULT_REQUIREMENTS, prepare_plugin, sample_locks
 from snapshot import fetch, pinned_snapshot, repository_path
 
 
@@ -12,10 +12,44 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    locks = json.loads((ROOT / "profiles/lock.json").read_bytes())
+    locks = sample_locks()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=locks)
-    key = parser.parse_args().profile
+    parser.add_argument("profile", choices=locks, nargs="?")
+    parser.add_argument(
+        "--plugin", type=Path, help="local Git checkout or standalone Python file"
+    )
+    parser.add_argument("--route", help="YGL route for the local plugin")
+    parser.add_argument("--package", help="override the upstream import name")
+    parser.add_argument(
+        "--requirements", type=Path, help="complete pinned worker dependency lock"
+    )
+    parser.add_argument(
+        "--public", action="store_true", help="also allow public queries"
+    )
+    args = parser.parse_args()
+    if args.plugin:
+        if args.profile or not args.route:
+            parser.error("--plugin requires --route and cannot select a sample")
+        print(
+            prepare_plugin(
+                ROOT / ".sayu-local",
+                args.plugin,
+                args.route,
+                requirements=args.requirements or DEFAULT_REQUIREMENTS,
+                package=args.package,
+                public=args.public,
+            )
+        )
+        return
+    if (
+        not args.profile
+        or args.route
+        or args.package
+        or args.requirements
+        or args.public
+    ):
+        parser.error("select a sample or provide --plugin and --route")
+    key = args.profile
     spec = locks[key]
     directory = ROOT / ".sayu-local" / key
     directory.mkdir(parents=True, exist_ok=True)

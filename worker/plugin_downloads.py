@@ -284,6 +284,8 @@ def install_downloads(package, data_root, *, transport=None):
     )
     package("gsuid_core.utils.download_resource")
     core = package("gsuid_core.utils.download_resource.download_core")
+    core.find_fastest_url = port.mirror.find_fastest_url
+    core.check_speed = port.mirror.check_speed
     core.download_all_file = port.mirror.download_all_file
     core.parse_autoindex_names = parse_autoindex_names
     files = package("gsuid_core.utils.download_resource.download_file")

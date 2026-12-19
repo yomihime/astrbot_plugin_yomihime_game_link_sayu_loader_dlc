@@ -4,7 +4,7 @@ Package precedence follows gsuid_core.plugin_package_finder at c6d31c1b
 (GPL-3.0, see licenses/gsuid_core-COPYING.txt).
 """
 
-from importlib.machinery import ModuleSpec, PathFinder
+from importlib.machinery import ModuleSpec, NamespaceLoader, PathFinder
 from importlib.util import spec_from_file_location
 from pathlib import Path
 import sys
@@ -68,11 +68,12 @@ class ProfileImports:
         self.retired = True
         if self in sys.meta_path:
             sys.meta_path.remove(self)
-        for added in self.paths:
-            sys.path[:] = [entry for entry in sys.path if entry is not added]
         # A worker can also be reinstalled in-process. Only release modules
         # introduced by this generation and backed by this package's files.
+        # Inspect namespace paths before removing parents or search paths:
+        # Python computes them dynamically, including for absolute imports.
         root = self.layout.root
+        remove = {}
         for name in set(sys.modules) - self.existing:
             module = sys.modules.get(name)
             if not isinstance(module, ModuleType):
@@ -81,11 +82,23 @@ class ProfileImports:
             if isinstance(location, str):
                 file = Path(location).absolute()
                 owned = file.is_relative_to(root) or file == root.with_suffix(".py")
+            elif isinstance(vars(module).get("__loader__"), NamespaceLoader):
+                try:
+                    paths = tuple(vars(module)["__path__"])
+                except KeyError:
+                    # A plugin may have already detached the parent package.
+                    continue
+                owned = bool(paths) and all(Path(path).absolute().is_relative_to(root) for path in paths)
             else:
                 owned = (name == "plugins." + self.layout.owner or
                          name.startswith("plugins." + self.layout.owner + "."))
-            if owned and sys.modules.get(name) is module:
+            if owned:
+                remove[name] = module
+        for name, module in remove.items():
+            if sys.modules.get(name) is module:
                 del sys.modules[name]
+        for added in self.paths:
+            sys.path[:] = [entry for entry in sys.path if entry is not added]
         if sys.modules.get("plugins") is self.namespace:
             if self.previous is None:
                 del sys.modules["plugins"]

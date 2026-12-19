@@ -75,12 +75,13 @@ def python_path(env):
     return env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def selected(directory, requirements):
-    pointer = directory / "environment.json"
-    try:
-        record = json.loads(pointer.read_bytes())
-    except FileNotFoundError:
-        raise RuntimeError(f"Run prepare.py for {directory.name}") from None
+def selected(directory, requirements, *, record=None):
+    if record is None:
+        pointer = directory / "environment.json"
+        try:
+            record = json.loads(pointer.read_bytes())
+        except FileNotFoundError:
+            raise RuntimeError(f"Run prepare.py for {directory.name}") from None
     name = record["environment"]
     if Path(name).name != name or not name.startswith("env-"):
         raise ValueError("Invalid private environment name")

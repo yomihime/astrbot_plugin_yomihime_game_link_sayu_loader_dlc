@@ -84,7 +84,11 @@ async def core_case(core, jpeg, target, out, record, font):
 
     sys.path.insert(0, str(ROOT / "packages"))
     sys.modules["sayu_loader._api_v2"] = sdk
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from runtime_fixture import sample_plugins
+
     runtime = ModuleType("sayu_loader.sayu.runtime")
+    runtime.PLUGINS = sample_plugins()
     runtime.WORKERS = {}
     sys.modules[runtime.__name__] = runtime
     adapter = importlib.import_module("sayu_loader.sayu.module")

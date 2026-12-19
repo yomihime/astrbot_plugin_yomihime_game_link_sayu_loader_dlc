@@ -11,12 +11,14 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_local import ROOT, archive, worker_archive  # noqa: E402
+from build_local import MANIFEST, ROOT, archive, build, worker_archive  # noqa: E402
 from current_reference import REFERENCE, copy_reference  # noqa: E402
 from native_contract import offline as deny_network  # noqa: E402
 from paired_dispatch_contract import loopback, sha  # noqa: E402
+from runtime_fixture import sample_plugins  # noqa: E402
 
 
 async def native():
@@ -29,7 +31,8 @@ async def native():
     from starlette.websockets import WebSocketState
 
     server = GsServer()
-    entry, = server.load_plugin(Path.cwd() / "gsuid_core/plugins/DialogueFixture")
+    plugin, = (Path.cwd() / "gsuid_core/plugins").glob("DialogueFixture*")
+    entry, = server.load_plugin(plugin)
     assert server.cached_import(*entry) is not None
     messages = []
 
@@ -71,11 +74,13 @@ async def native():
         await asyncio.gather(process, transport._send_task, return_exceptions=True)
 
 
-def reference(python):
+def reference(python, *, single=False):
     with TemporaryDirectory() as temp:
         root = Path(temp)
         copy_reference(REFERENCE, root)
-        target = root / "gsuid_core/plugins/DialogueFixture/__init__.py"
+        target = root / "gsuid_core/plugins" / (
+            "DialogueFixture.py" if single else "DialogueFixture/__init__.py"
+        )
         target.parent.mkdir(parents=True)
         target.write_bytes((ROOT / "tests/dialogue_fixture.py").read_bytes())
         subprocess.run(
@@ -85,8 +90,72 @@ def reference(python):
         return json.loads((root / "results.json").read_bytes())
 
 
-async def exercise(root, checkout, python):
-    sys.path[:0] = [str(checkout), str(ROOT / "packages")]
+def check_failed_entry(root, binding):
+    """A worker with no loaded entry point must fail before announcing readiness."""
+    source = root / "broken"
+    source.mkdir()
+    (source / "DialogueFixture.py").write_text(
+        'raise ImportError("private dependency details")\n', encoding="utf8"
+    )
+    result = subprocess.run(
+        [binding[0], "-IB", binding[1], source, root / "broken-data"],
+        cwd=root, input=b"", stdout=subprocess.PIPE, check=True, timeout=60,
+    )
+    assert int.from_bytes(result.stdout[:4], "big") == len(result.stdout) - 4
+    assert json.loads(result.stdout[4:]) == {
+        "error": "missing_port", "phase": "startup", "type": "ImportError",
+    }
+
+
+def packaged_fixture(root, local):
+    from ygl_test_subject.extensions.hot_update_protocol import parse_release
+
+    bundle = root / "dialogue.zip"
+    workers = build(local=local, plugins=["dialogue"], offline=True, fresh_data=True, target=bundle)
+    assert list(workers) == ["dialogue"]
+    binding = workers["dialogue"]
+    assert not Path(binding[-1]).exists()
+    check_failed_entry(root, binding)
+    with ZipFile(binding[3]) as plugin:
+        assert plugin.namelist() == ["DialogueFixture.py"]
+        assert plugin.read("DialogueFixture.py") == (ROOT / "tests/dialogue_fixture.py").read_bytes()
+    with ZipFile(bundle) as z:
+        inventory = parse_release(z.read("release.json"))["files"]
+        assert {item["path"] for item in inventory} == set(z.namelist()) - {"release.json"}
+        for item in inventory:
+            assert sha(z.read(item["path"])) == item["sha256"]
+        z.extractall(root / "sealed")
+        raw = z.read(MANIFEST)
+    sys.path.insert(0, str(root / "sealed/packages"))
+    from sayu_loader.sayu import module
+
+    assert Path(module.__file__).resolve().is_relative_to(root / "sealed")
+    assert module.WORKERS == workers
+    spec, = json.loads(raw)["modules"]
+    assert spec["route"] == "dialogue" and spec["sources"] == []
+    assert [cap["capability_id"] for cap in spec["capabilities"]] == ["direct"]
+    return raw
+
+
+def account_fixture(root, python):
+    sys.path.insert(0, str(ROOT / "packages"))
+    lock = {"package": "DialogueFixture", "prefix": "dlg", "module_id": "sayusr"}
+    worker = worker_archive(lock, offline=True)
+    source = archive({"DialogueFixture/__init__.py": (ROOT / "tests/dialogue_fixture.py").read_bytes()})
+    (root / "worker.pyz").write_bytes(worker)
+    (root / "fixture.zip").write_bytes(source)
+    binding = (
+        str(python), str(root / "worker.pyz"), sha(worker),
+        str(root / "fixture.zip"), sha(source), str(root / "worker-data"),
+    )
+    sys.modules["sayu_loader.sayu.runtime"] = SimpleNamespace(
+        WORKERS={"starrail": binding}, PLUGINS=sample_plugins()
+    )
+    return (ROOT / MANIFEST).read_bytes()
+
+
+async def exercise(root, checkout, python, local):
+    sys.path.insert(0, str(checkout))
     import tests
     import yomihime_game_link_sdk as sdk
     from tests.host.test_astrbot_runtime import _Context, _Event, _MessageChain, _Plain
@@ -102,30 +171,20 @@ async def exercise(root, checkout, python):
 
     assert Path(tests.__file__).resolve().parent.parent == checkout
     assert Path(sdk.__file__).resolve().is_relative_to(checkout)
-    lock = {"package": "DialogueFixture", "prefix": "dlg", "module_id": "sayusr"}
-    worker = worker_archive(lock, offline=True)
-    source = archive({"DialogueFixture/__init__.py": (ROOT / "tests/dialogue_fixture.py").read_bytes()})
-    (root / "worker.pyz").write_bytes(worker)
-    (root / "fixture.zip").write_bytes(source)
-    binding = (
-        str(python), str(root / "worker.pyz"), sha(worker),
-        str(root / "fixture.zip"), sha(source), str(root / "worker-data"),
-    )
     sys.modules["sayu_loader._api_v2"] = sdk
-    sys.modules["sayu_loader.sayu.runtime"] = SimpleNamespace(WORKERS={"starrail": binding})
-    from sayu_loader.sayu import module
-
-    assert module.WORKERS["starrail"] == binding
-    raw = (ROOT / "packages/sayu_loader/yomihime.manifest.json").read_bytes()
+    raw = packaged_fixture(root, local) if local else account_fixture(root, python)
+    route, key_name = ("dialogue", "dialogue") if local else ("sayusr", "starrail")
     manifest = json.loads(b05_manifest_bytes(parse_package_manifest(raw, host_install=True)))
-    spec, = [m for m in manifest["modules"] if m["module_id"] == "sayusr"]
+    spec, = [m for m in manifest["modules"] if m["module_id"] == route]
     manifest["modules"] = [spec]
     manifest["module_order"] = [spec["module_id"]]
+    name, symbol = spec["factory_entry"].split(":")
+    assert name == "sayu.module" and symbol.isidentifier()
     spec["factory_entry"] = "factory:Factory"
     package = root / "extensions/sayu_loader"
     package.mkdir(parents=True)
     (package / "factory.py").write_text(
-        "from sayu_loader.sayu.module import StarRailFactory as Factory\n", encoding="utf8"
+        f"from sayu_loader.sayu.module import {symbol} as Factory\n", encoding="utf8"
     )
     (package / "yomihime.manifest.json").write_text(json.dumps(manifest), encoding="utf8")
     declaration, = discover_packages(package.parent)
@@ -138,7 +197,7 @@ async def exercise(root, checkout, python):
         command_current=lambda item: core.accepting and ingress.validate(sdk.InvocationOrigin.COMMAND, item),
     )
     key = secrets.token_bytes(32)
-    owner = "sayu_loader/sayusr"
+    owner = f"sayu_loader/{route}"
 
     async def offline(request):
         raise AssertionError("dialogue fixture must not make remote requests")
@@ -216,13 +275,13 @@ async def exercise(root, checkout, python):
                 assert subject == owner
                 assert re.fullmatch(r"请在当前私聊发送 /ygl ![0-9a-f]{16} 你的回答", lines.pop())
             else:
-                assert (title, subject) == ("Sayu Loader", "starrail")
+                assert (title, subject) == ("Sayu Loader", key_name)
             return lines
 
         observed = {}
-        for operation in ("direct", "account"):
+        for operation in (("direct",) if local else ("direct", "account")):
             first = len(ctx.calls)
-            work = asyncio.create_task(adapter.handle_event(event(f"/ygl sayusr {operation} dialogue")))
+            work = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} {operation} dialogue")))
             try:
                 output = observed[operation] = []
                 for step, answer in enumerate(("red", "green", "blue")):
@@ -248,7 +307,7 @@ async def exercise(root, checkout, python):
                     work.cancel()
                     await asyncio.gather(work, return_exceptions=True)
             start = len(ctx.calls)
-            wait = asyncio.create_task(adapter.handle_event(event(f"/ygl sayusr {operation} expired")))
+            wait = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} {operation} expired")))
             assert await asyncio.wait_for(wait, 10) is None
             assert len(ctx.calls) == start + 3
             for index in range(3):
@@ -261,7 +320,7 @@ async def exercise(root, checkout, python):
         # Retiring a live command must invalidate its reply before a new
         # generation accepts input from the same sender.
         sent = len(ctx.calls)
-        waiting = asyncio.create_task(adapter.handle_event(event("/ygl sayusr direct dialogue")))
+        waiting = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} direct dialogue")))
         try:
             pending = await received(sent, waiting)
             code = re.search(r"/ygl ![0-9a-f]{16}", pending)
@@ -289,15 +348,21 @@ if __name__ == "__main__":
         raise SystemExit
     parser = argparse.ArgumentParser()
     parser.add_argument("--core", required=True, type=Path)
-    parser.add_argument("--python", required=True, type=Path)
+    fixture = parser.add_mutually_exclusive_group(required=True)
+    fixture.add_argument("--python", type=Path)
+    fixture.add_argument("--local", type=Path, help="private root with the prepared dialogue fixture")
     parser.add_argument("--native", required=True, type=Path)
     args = parser.parse_args()
     sys.addaudithook(loopback)
     with TemporaryDirectory() as temp:
-        results = asyncio.run(exercise(Path(temp), args.core.resolve(), args.python.resolve()))
-    original = reference(args.native.resolve())
+        results = asyncio.run(exercise(Path(temp), args.core.resolve(), args.python and args.python.resolve(),
+                                       args.local and args.local.resolve()))
+    original = reference(args.native.resolve(), single=bool(args.local))
     assert original == [
         "before", "choose", "again", "result=red/green/blue",
         "single wait", "multiple wait", "result=expired",
     ], original
-    assert results == {"direct": original, "account": original}, results
+    expected = {"direct": original}
+    if not args.local:
+        expected["account"] = original
+    assert results == expected, results

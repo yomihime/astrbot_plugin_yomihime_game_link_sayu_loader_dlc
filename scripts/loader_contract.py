@@ -70,6 +70,7 @@ async def run(core, interpreter, *, single_file=False):
         worker_file = root / "probe.pyz"
         worker_file.write_bytes(worker)
         data = root / "persistent-data"
+        binding.PLUGINS = {plugin: ("ProbeFactory", {"query": "public"})}
         binding.WORKERS = {
             plugin: (
                 str(interpreter),

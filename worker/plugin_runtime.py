@@ -268,6 +268,10 @@ class PluginRuntime:
 
                 await load_gss()
                 core_startup_info.duration = round(time.perf_counter() - started, 2)
+                # Sibling entry points are independent. If none loaded, do not
+                # run a broken plugin's hooks or publish a ready generation.
+                if not any(error is None for error in self.modules.values()):
+                    raise ImportError("no plugin entry point loaded")
                 await self.run_hooks("start_before", self.before_hooks)
                 self.scheduler.start()
                 await self.run_hooks("start", self.start_hooks)

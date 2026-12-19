@@ -1,0 +1,97 @@
+"""Open and retire the current command's reply, resource and data scopes."""
+
+import asyncio
+from contextlib import ExitStack, contextmanager
+
+from player_sources import FORM_CAPABILITY, REMOTE_FORM_PORTS
+from plugin_bindings import binding_scope
+from port_errors import Unsupported
+from resource_httpx import stream_scope
+from service_settings import management_scope
+from target_transport import private_command_reply
+
+
+@contextmanager
+def delivery_scope(
+    profile, request, *, player_write=None, conversation=None, reads=None
+):
+    event = request["event"]
+    capability = request.get("capability_id")
+    owner = (
+        request.get("owner_action") is True
+        and request["private_image"] is True
+        and capability in (profile.OWNER_WRITES or ())
+        and event.get("conversation_kind") == "direct"
+        and not event.get("group_id")
+        and bool(event.get("actor_id") and event.get("adapter_id"))
+    )
+    # Ordinary commands never need a game-specific route or an account port.
+    remote = owner and capability == FORM_CAPABILITY
+    account = owner and capability == "account"
+    if remote:
+        if (profile.MODULE_ROUTE, capability) not in REMOTE_FORM_PORTS:
+            raise Unsupported("account form unavailable for this profile")
+        if not (profile.OFFLINE or getattr(profile, "PUBLIC_RESOURCES_ONLY", False)):
+            raise Unsupported("protected account requests require an isolated worker")
+    if conversation is not None and not account:
+        raise Unsupported(
+            "interactive account delivery requires a private account command"
+        )
+    dialogue = request.get("dialogue_invocation")
+    if dialogue is not None and (not owner or remote or conversation is not None):
+        raise Unsupported("interactive prompts require a bound private command")
+
+    with ExitStack() as stack:
+        if conversation is not None:
+            stack.enter_context(conversation.open(event))
+        elif owner and event.get("message_id"):
+            stack.enter_context(private_command_reply(event))
+        if remote:
+            from player_form_client import form_client
+
+            stack.enter_context(form_client())
+        stack.enter_context(management_scope())
+        stack.enter_context(stream_scope())
+        if reads is not None:
+            stack.enter_context(reads.scope())
+        stack.enter_context(
+            binding_scope(
+                event.get("actor_id"),
+                event.get("adapter_id"),
+                request["private_image"],
+                preferences=owner,
+                uid_read=owner,
+                uid_write=owner,
+                account_records=account or remote,
+                # Only the local account command can store subscription preferences.
+                subscription_event=(
+                    event.get("bot_self_id", ""),
+                    event.get("message_id", ""),
+                )
+                if account
+                else None,
+            )
+        )
+        nonce = request.get("player_invocation")
+        io_lock = None
+        if (account or remote) and nonce is not None and player_write is not None:
+            from player_http import player_scope
+
+            io_lock = stack.enter_context(
+                player_scope(
+                    profile.MODULE_ROUTE,
+                    nonce,
+                    player_write,
+                    event["actor_id"],
+                    event["adapter_id"],
+                )
+            )
+        if dialogue is not None:
+            from plugin_interaction import CommandDialogue
+
+            stack.enter_context(
+                CommandDialogue(
+                    dialogue, player_write, event, io_lock or asyncio.Lock()
+                ).open()
+            )
+        yield
