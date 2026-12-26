@@ -1,7 +1,83 @@
-# Sayu Plugin Loader DLC（早柚插件加载 DLC）
+# Sayu Loader DLC
 
-这是「如月怜的游戏连结」（Yomihime Game Link，简称 YGL）面向 AstrBot 的独立 DLC。它计划作为 [YGL Core](https://github.com/yomihime/astrbot_plugin_yomihime_game_link) 的扩展接入，并像 [Steam DLC](https://github.com/yomihime/astrbot_plugin_yomihime_game_link_steam_dlc) 一样单独维护与发布。
+把使用 GsCore 接口的 Python 插件接入 [Yomihime Game Link](https://github.com/yomihime/astrbot_plugin_yomihime_game_link)。插件自己注册触发器、执行回调和生成回复。每个路由运行独立常驻进程，依赖、配置和数据库分开。运行时无需启动 GsCore。
 
-项目目标是在不运行早柚核心本体的情况下，兼容并加载早柚核心生态中的部分插件。
+## 接入插件
 
-项目目前处于初始化与规划阶段，尚未实现兼容层。哪些插件能够加载、需要哪些适配，以及早柚核心的哪些接口需要兼容，都有待研究和验证。
+只加载可信源码。独立进程仍有当前系统用户的权限。下面的 Windows 示例在仓库根目录运行，需要 Git 和 Python 3.12。将自己的插件放在 `.sayu-local/Notes`。构建器从两份固定源码中校验并提取接口定义、绘图资源和翻译。
+
+```powershell
+git clone --no-checkout https://github.com/Genshin-bots/gsuid_core.git .sayu-local/reference
+git -C .sayu-local/reference -c core.autocrlf=false checkout --detach 96cd7353be3100ff982bccc33e554961837c778e
+git clone --no-checkout .sayu-local/reference .sayu-local/gs-167b37c9/reference
+git -C .sayu-local/gs-167b37c9/reference -c core.autocrlf=false checkout --detach 167b37c9b27d79baca419bbf812cb92726524317
+
+py -3.12 scripts/prepare.py --plugin .sayu-local/Notes --route notes
+py -3.12 scripts/build_local.py --plugin notes --offline
+```
+
+通过 AstrBot 插件安装入口上传 `dist/` 中的 ZIP。启用后在私聊发送 `/ygl notes direct <原插件指令>`，保留原指令的前缀和参数。宿主负责授权、排队和超时。Loader 负责进程启停与恢复，已发送而结果未知的请求不会自动重放。
+
+- `--plugin` 在准备时接收本地 Git 仓库根目录或独立的 `.py` 文件。目录取当前 HEAD 的文件，忽略工作树修改和未跟踪文件。单文件按原始字节保存。导入名默认取目录名或文件名，可用 `--package` 指定。
+- 通用依赖见 [worker-requirements.txt](profiles/worker-requirements.txt)。需要额外依赖时用 `--requirements` 指定包含全部依赖的锁文件，每行一项 `名称==版本`。准备阶段会在私有环境检查版本和启动所需的导入。改动源码或依赖后重新准备并构建。
+- 本地路由默认只声明私聊 `direct`。只有确认指令允许公开调用和展示时才在准备阶段添加 `--public`，开放 `query`。不会自动继承样本的账号、网络来源或资源授权。
+- 构建时用 `--plugin` 选已准备的路由，用 `--profile` 选样本。二者都可重复，只有列出的插件会装入同一个包。`--fresh-data` 分配新的空数据目录。`--offline` 禁用外网，省略时上游代码可能直接联网。`--public-resources-only` 仅用于带有固定资源策略的样本，与 `--offline` 互斥。
+- ZIP 引用本机解释器、worker 和源码快照的绝对路径，不能跨机器分发。回退需要保留旧 ZIP、基础 Python、原私有环境和归档。重装旧包不会撤销数据写入。
+
+## 按需开放能力
+
+以下选项面向可信插件。准备时加 `--account` 才会为本地插件声明私聊账号入口。下列构建选项按路由分别生效，宿主仍会独立检查权限。
+
+| 构建选项 | 用途 |
+| --- | --- |
+| `--account-api notes=hk4e` | 为已声明 `account` 的路由加入固定来源策略。也可选 `hkrpg`，需要两项时重复传入。不会导入样本的账号或授权。 |
+| `--mcp-vault notes` | 允许账号入口使用系统保管库加密 MCP 凭据。私有依赖须包含 `cryptography` 和支持系统后端的 `keyring`。 |
+| `--local-ai-tools notes` | 仅配合 `--offline`，允许插件使用 PydanticAI 在本地注册和调用工具，包括 `to_ai` 与 `on_ai_register`。新配置默认开启，已保存的 AI 开关优先。不会连接模型或开启外部服务。 |
+| `--notifications notes` | 开放私聊 `notify`。带公开 `query` 的路由另开放群管理命令 `notify_group`。需要含 `MessageAccess.request_notifications` 的 YGL Core 和支持主动发送的适配器。 |
+| `--upload-policy 路径` | 读取本地 JSON 上传许可。仅用于联网构建，不能与 `--offline` 或 `--public-resources-only` 并用。 |
+
+本地 AI 工具可以读取当前授权范围内的会话、记忆和资料。写入需要对应的数据权限。依赖模型推理、远程向量库、外部 MCP 服务或全局后台任务的操作还需要独立的宿主能力，开启本地工具不会授予这些权限。
+
+启用 MCP 保管库前，在运行 worker 的系统用户下，为服务 `Yomihime.SayuLoader.MCP.notes`、条目 `v1` 独立配置一个随机 32 字节的 URL 安全 Base64 值，保留填充。将 `notes` 换成实际路由。支持 Windows 凭据管理器、macOS 钥匙串和 Linux Secret Service。请备份此条目，丢失后无法解密旧记录。不要将值写入构建参数、仓库或聊天消息。
+
+上传许可按模块 ID 列出目标，例如 `{"notes":[{"provider":"custom","endpoint":"https://upload.example.org/images","operations":["upload"]}]}`。目标必须是精确 HTTPS 地址，不含查询串或凭据。`s3` 另需 `bucket`，`smms` 限 `https://sm.ms/api/v2`。后两者需要删除时另加 `delete` 操作。许可只约束 Loader 提供的上传接口。
+
+发送 `/ygl notes notify on` 并按宿主提示确认，用 `status` 查询、`off` 关闭。一个私聊收件人仅保留最近确认的会话。群内用 `notify_group`，须由群主或管理员确认。授权最长 24 小时，停用、重载或进程退出后失效。适配器接收不保证终端已读，发送结果不明时不会重放。
+
+## 可选样本
+
+```powershell
+py -3.12 scripts/prepare.py starrail
+py -3.13 scripts/prepare.py genshin
+py -3.13 scripts/prepare.py waves
+py -3.12 scripts/build_local.py --profile starrail --profile genshin --profile waves --offline
+```
+
+| 插件 | 路由 | 命令示例 |
+| --- | --- | --- |
+| StarRailUID | `sayusr` | `/ygl sayusr query sr三月七别名` |
+| GenshinUID | `sayugs` | `/ygl sayugs query gs伤害乘区` |
+| XutheringWavesUID | `sayuww` | 私聊 `/ygl sayuww query ww抽卡帮助` |
+
+上游装饰器注册触发器。路由后的指令按原插件的前缀、匹配规则和权限分派。星铁和原神的 `query` 允许公开回复，私聊可以使用 `direct`。鸣潮的 `query` 仅限私聊。所有入口均须经 YGL 授权，部分上游指令会修改个人配置。
+
+## 权限和消息
+
+账号操作使用私聊 `/ygl <路由> account <上游指令>`。宿主必须为命令提供可信的私聊类型、所有者和对应来源授权。账号记录按插件、平台和用户隔离。账号库为本机明文 SQLite，聊天平台也可能保存输入。请勿在聊天框输入生产凭据。
+
+插件用 `Plugins(force=True)` 替换同名声明后，原有服务仍绑定注册时的声明。Loader 同时检查当前声明的限制，停用新声明也会阻止旧服务响应。原生 GsCore 只检查服务注册时的声明。
+
+需要原生图文顺序、附件和多轮对话时，请使用提供 `CommandInput`、`CommandReply` 和 `MessageAccess.ask` 的 YGL Core。旧版显示接口只适合可由文档或卡片表达的内容。
+
+- 消息按原插件的发送顺序投回当前会话。WebChat 会将合并转发中的文字和图片逐条保存。文件、语音、视频和群聊引用取决于平台支持。宿主无法确认的投递不会自动重发。
+- 同一回调先回复当前会话、再发送通知时，需要 Core 的 `MessageAccess.send_reply`。中途投递和问答共用每条命令的 8 轮上限。上一次投递无法确认时，后续通知会被拒绝。
+- 插件等待回复时，由原发送者在同一会话向同一机器人发送 `/ygl !<提示中的一次性代码> <回答>`。每轮使用新代码，超时或停用后失效。群聊里的回答对群成员可见。
+- 单次命令最多接收 8 个附件。回复最多 32 段、16,384 个文字字符。输入与输出分别限制为 4 MiB 媒体，其中普通文件合计不超过 1 MiB。
+
+消息缓存默认关闭。启用 `CacheHours` 后，有个人写入授权的普通私聊可将消息正文、原始消息段及发送者信息缓存在本机明文 SQLite 中。群聊和账号指令不进入该缓存。设回 `0` 会停止缓存和过期清理，已保存的消息不会自动删除。
+
+当前会话以外的投递、主动推送、外部账号服务和远程管理都需要独立的宿主能力与授权。请勿假定所有 GsCore 接口均可用，也不要将宿主 WebConsole 视为原生 GsCore 的管理面板。
+
+## 许可
+
+外壳沿用 Yomihime Steam DLC 的生命周期实现，采用 [AGPL-3.0](LICENSE)。GsCore 派生内容保留[上游许可](worker/licenses/gsuid_core-COPYING.txt)。各插件许可证随其源码快照保存。

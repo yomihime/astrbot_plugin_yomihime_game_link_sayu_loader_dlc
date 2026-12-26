@@ -1,0 +1,153 @@
+"""Run the original account counters against the same inert, isolated inventory."""
+
+import asyncio
+import hashlib
+import sys
+import time
+
+from fixture_role_ids import PRIMARY_ROLE, OTHER_ROLE
+
+ADMIN = ("reader", "fixture")
+
+
+def models(profile):
+    if profile == "waves":
+        (module,) = [m for k, m in sys.modules.items() if k.endswith(".wutheringwaves_status")]
+        return module.WavesBind, module.WavesUser
+    from gsuid_core.utils.database.models import GsBind, GsUser
+
+    return GsBind, GsUser
+
+
+def fixture(binding, user):
+    def identity(n):
+        return dict(id=n, user_id="actor-" + str(n), bot_id="left" if n <= 2 else "right")
+
+    users = []
+    for n, (status, cookie, signed, recent) in enumerate((
+        (None, True, True, True), (None, True, False, False),
+        ("invalid", True, True, True), (None, False, True, True),
+        ("", True, False, True),
+    ), 1):
+        fields = dict(
+            **identity(n), uid=PRIMARY_ROLE if n == 1 else OTHER_ROLE, status=status,
+            cookie="fixture" if cookie else "", sign_switch="on" if signed else "off",
+            stoken="inert" if signed else None,
+        )
+        if hasattr(user, "last_used_time"):
+            fields["last_used_time"] = int(time.time()) if recent else 1
+        users.append(user(**fields))
+    bindings = [
+        binding(**identity(1), uid=PRIMARY_ROLE + "_" + OTHER_ROLE),
+        binding(**identity(2), uid=PRIMARY_ROLE),
+        binding(**identity(3), uid=OTHER_ROLE),
+        binding(**identity(4), **({"pgr_uid": OTHER_ROLE} if hasattr(binding, "pgr_uid") else {})),
+    ]
+    return bindings, users
+
+
+async def exercise(profile, runtime, source):
+    from PIL import Image
+    from gsuid_core.status.plugin_status import plugins_status, register_status
+
+    binding, user = models(profile)
+    original = {"genshin": "GenshinUID", "waves": "XutheringWavesUID"}.get(profile)
+    assert list(plugins_status) == ([original] if original else [])
+    icon = Image.new("RGB", (3, 2), "orange")
+    called = []
+
+    async def retired():
+        called.append("retired")
+
+    async def count():
+        called.append("count")
+        return len(await binding.get_all_data())
+
+    async def failure():
+        called.append("failure")
+        raise ValueError("test plugin exception")
+
+    async def deadline():
+        called.append("deadline")
+        raise TimeoutError
+
+    register_status(icon, "fixture", {"before": retired})
+    register_status(icon, "fixture", {
+        "count": count, "failure": failure, "deadline": deadline, "excess": retired,
+    })
+    observations = []
+    if runtime is None:
+        from gsuid_core.status.draw_status import _fetch_plugins_status
+        from gsuid_core.utils.database import base_models as db
+    else:
+        from plugin_bindings import binding_scope
+        from plugin_enumeration import EnumerationUnavailable
+        from port_errors import Unsupported
+
+        for actor, adapter, private, write in (
+            ("other", ADMIN[1], True, True), (ADMIN[0], "other", True, True),
+            (*ADMIN, False, True), (*ADMIN, True, False),
+        ):
+            with binding_scope(actor, adapter, private, writable=write):
+                try:
+                    with runtime.enumeration.delivery():
+                        await runtime.collect_status((binding, user))
+                except EnumerationUnavailable:
+                    continue
+                raise AssertionError("inventory was readable by an unauthorised caller")
+        assert not called
+
+    for populated in (False, True):
+        bindings, users = fixture(binding, user) if populated else ([], [])
+        if runtime is None:
+            if populated:
+                async with db.async_maker() as session:
+                    session.add_all([*bindings, *users])
+                    await session.commit()
+            rows = await _fetch_plugins_status()
+        else:
+            keys = (binding.__table__.name, user.__table__.name) if profile == "waves" else ("bindings", "users")
+            source.update({key: [r.model_dump() for r in records]
+                           for key, records in zip(keys, (bindings, users), strict=True)})
+            with binding_scope(*ADMIN, True, writable=True), runtime.enumeration.delivery():
+                rows = await runtime.collect_status((binding, user))
+                try:
+                    await asyncio.create_task(runtime.collect_status((binding, user)))
+                except EnumerationUnavailable:
+                    pass
+                else:
+                    raise AssertionError("inherited status grant")
+                if original:
+                    try:
+                        await runtime.collect_status((binding,))
+                    except (Unsupported, EnumerationUnavailable):
+                        pass
+                    else:
+                        raise AssertionError("missing user table accepted")
+        assert called == ["count", "failure", "deadline"]
+        called.clear()
+        assert rows[-1].badges == [("count", len(bindings)), ("failure", "未知"), ("deadline", "超时")]
+        if original:
+            expected = {"waves": [3, 3, 2], "genshin": [2, 1, 1]}[profile]
+            assert [value for _, value in rows[0].badges] == (expected if populated else [0, 0, 0])
+        observations.append([
+            dict(name=row.name, badges=row.badges,
+                 icon=hashlib.sha256(row.icon.convert("RGBA").tobytes()).hexdigest())
+            for row in rows
+        ])
+    return observations
+
+
+def compare(native, loader, reference, spec):
+    for data, final in ((native, "shutdown"), (loader, "PluginRuntime.stop")):
+        assert data["reference"] == reference and data["commit"] == spec["commit"]
+        assert data["snapshot"] == spec["snapshot_sha256"]
+        life = data["lifecycle"]
+        assert life["finished"][-1] == final and life["scheduler_started"] and life["scheduler_stopped"]
+        assert len(data["counter_cases"]) == 2
+    assert native["counter_cases"] == loader["counter_cases"]
+    assert loader["lifecycle"]["registry_retired"]
+    return dict(reference=reference, snapshot=spec["snapshot_sha256"], worker_sha256=loader["worker_sha256"],
+                counters=native["counter_cases"], status="matched",
+                native_imports=native["lifecycle"].get("import_errors", []),
+                loader_imports=loader["lifecycle"]["failed_modules"])
