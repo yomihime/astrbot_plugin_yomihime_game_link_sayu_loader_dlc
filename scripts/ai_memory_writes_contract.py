@@ -2,7 +2,8 @@
 
 import asyncio
 from contextlib import nullcontext
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from itertools import count
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -114,6 +115,7 @@ async def reads():
     assert results["AIMemEpisode.list_document_chunks"][0]["id"] == "first"
     assert results["AIMemThread.get_by_id"]["milestone_count"] == 2
     assert results["AIMemEntity.get_ids_for_user_in_scopes"] == [str(UUID(int=99))]
+    assert [row["id"] for row in results["AIMemEntity.list_page_by_scope"]] == ["daisy", str(UUID(int=99))]
     assert results["AIMemEdge.list_active_facts_for_threads"]["thread"][0]["id"] == "four"
     return results
 
@@ -159,8 +161,22 @@ async def entities(maker):
             dict(name="Daisy", tag=["flower"], summary="Garden")]
     report = dict(prefetch=await Entity.prefetch_hybrid_name_ids(SCOPE, data))
     assert data[0]["name"] == "101" and not report["prefetch"]
+
+    # Pagination orders only by updated_at. Give the two writes distinct
+    # instants even on a system whose wall clock returns the same tick twice.
+    ticks = count(1)
+
+    class EntityClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = START.replace(tzinfo=timezone.utc) + timedelta(seconds=next(ticks))
+            return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
     async with maker() as sql:
-        with patch.object(models, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=99))):
+        with (
+            patch.object(models, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=99))),
+            patch.object(models, "datetime", EntityClock),
+        ):
             names, payloads, created = await Entity.extract_and_upsert(sql, SCOPE, data, "next", ["101"])
         await sql.commit()
     assert created == 1 and names["Daisy"] == "daisy" and len(payloads) == 2
