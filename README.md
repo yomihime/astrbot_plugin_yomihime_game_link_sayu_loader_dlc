@@ -36,7 +36,9 @@ py -3.12 scripts/build_local.py --plugin notes --offline
 | `--notifications notes` | 开放私聊 `notify`。带公开 `query` 的路由另开放群管理命令 `notify_group`。需要含 `MessageAccess.request_notifications` 的 YGL Core 和支持主动发送的适配器。 |
 | `--upload-policy 路径` | 读取本地 JSON 上传许可。仅用于联网构建，不能与 `--offline` 或 `--public-resources-only` 并用。 |
 
-本地 AI 工具可以读取当前授权范围内的会话、记忆和资料。写入需要对应的数据权限。依赖模型推理、远程向量库、外部 MCP 服务或全局后台任务的操作还需要独立的宿主能力，开启本地工具不会授予这些权限。
+本地 AI 工具可以读取当前授权范围内的会话、记忆和资料。写入需要对应的数据权限。插件的隔离环境装有相应 SDK 时，可离线构造 OpenAI、Anthropic、Gemini 和 Vertex 模型对象，检查任务路由和请求设置。Vertex 凭据文件限插件自己的 `vertex_config` 目录，禁止读取宿主默认凭据。模型推理、远程向量库、外部 MCP 服务和全局后台任务仍需独立的宿主能力。
+
+`StringConfig` 和 `ConfigSetManager` 共用相对路径。默认保存在插件数据目录下的 `relative-config`，重载后可继续使用。插件主动切换到自己的数据目录内时，相对路径以该工作目录为准。绝对路径须留在当前插件数据目录内。
 
 启用 MCP 保管库前，在运行 worker 的系统用户下，为服务 `Yomihime.SayuLoader.MCP.notes`、条目 `v1` 独立配置一个随机 32 字节的 URL 安全 Base64 值，保留填充。将 `notes` 换成实际路由。支持 Windows 凭据管理器、macOS 钥匙串和 Linux Secret Service。请备份此条目，丢失后无法解密旧记录。不要将值写入构建参数、仓库或聊天消息。
 

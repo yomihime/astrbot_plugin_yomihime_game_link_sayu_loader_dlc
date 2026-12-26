@@ -171,6 +171,29 @@ def _assign(item, value):
     return True
 
 
+def _configuration_path(root, value, *, directory=False):
+    """Keep relative settings together across disposable worker directories."""
+    path = Path(value)
+    base = root
+    if not path.is_absolute():
+        windows = PureWindowsPath(value)
+        if windows.anchor or ".." in windows.parts or ":" in str(value):
+            raise ValueError("configuration path must stay in its private directory")
+        cwd = Path.cwd().resolve()
+        base = cwd if cwd.is_relative_to(root) else root / "relative-config"
+        path = base / path
+    if path.drive.startswith("\\\\"):
+        raise ValueError("configuration path must be local")
+    resolved = path.resolve()
+    if (
+        not resolved.is_relative_to(base)
+        or not resolved.is_relative_to(root)
+        or (not directory and resolved == base)
+    ):
+        raise ValueError("configuration path outside plugin data")
+    return resolved
+
+
 def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
     root = Path(root).resolve()
     instances = {} if registry is None else registry
@@ -182,9 +205,7 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
 
     def checked(path):
         check_active()
-        resolved = Path(path).resolve()
-        if not resolved.is_relative_to(root) or resolved == root:
-            raise ValueError("configuration path outside plugin data")
+        resolved = _configuration_path(root, path)
         if resolved.exists() and (
             not resolved.is_file() or resolved.stat().st_nlink != 1
         ):
@@ -194,6 +215,8 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
     def persist(path, values):
         _check_write()
         path = checked(path)
+        if path.parent == root / "relative-config":
+            path.parent.mkdir(exist_ok=True)
         content = msgspec.json.format(msgspec.json.encode(values), indent=4)
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
             pending = Path(file.name)
@@ -433,9 +456,7 @@ def configuration_manager_type(root, string_config, *, lifetime=None):
     class ConfigSetManager:
         def __init__(self, base_path, config_template, name_suffix=""):
             check_active()
-            self._base_path = Path(base_path).resolve()
-            if not self._base_path.is_relative_to(root):
-                raise ValueError("configuration set outside private profile")
+            self._base_path = _configuration_path(root, base_path, directory=True)
             self._config_template = config_template
             self._name_suffix = name_suffix
             self._cache = {}
@@ -453,9 +474,10 @@ def configuration_manager_type(root, string_config, *, lifetime=None):
             ):
                 raise ValueError("configuration name must be a single path component")
             base = self._base_path.resolve()
-            path = Path(self._get_config_path(name)).resolve()
+            path = _configuration_path(root, self._get_config_path(name))
             if (
-                not base.is_relative_to(root)
+                base != self._base_path
+                or not base.is_relative_to(root)
                 or path == base
                 or not path.is_relative_to(base)
             ):
@@ -466,7 +488,7 @@ def configuration_manager_type(root, string_config, *, lifetime=None):
 
         def _list_configs(self):
             base = self._base_path.resolve()
-            if not base.is_relative_to(root):
+            if base != self._base_path or not base.is_relative_to(root):
                 raise ValueError("configuration set outside private profile")
             if not base.exists():
                 return []

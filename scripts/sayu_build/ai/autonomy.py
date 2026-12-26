@@ -20,6 +20,44 @@ if _find_spec("pydantic_ai") is not None:
 """
 
 
+def observer(data, declarations):
+    """Project current binding tables and local history into the native observer."""
+    tree = ast.parse(declarations(data, """from __future__ import annotations
+import time
+from sqlalchemy.exc import SQLAlchemyError
+from gsuid_core.i18n import t
+from gsuid_core.logger import logger
+from gsuid_core.utils.database.base_models import Bind
+from gsuid_core.utils.plugins_config.gs_config import StringConfig
+from ..memory.scope import ScopeType, make_scope_key
+from ..persona.config_rules import persona_covers_session
+from .models import SpokenLine, GroupObservation, ObservationDigest
+from .select import GROUP_CAP, GROUP_LINE_CAP, GROUP_LINE_CHARS, GROUP_TOPIC_COOLDOWN_SECONDS, is_noise_group_line
+from plugin_ai.store import binding_tables as _tables, check_binding_query as _check_query
+""", """
+_groups _group_summary _allowed_groups _allowed_private_users _bot_for _identity _empty
+_uid_fields iter_bind_tables collect_bound_uids _uids_of _first_uid
+"""))
+    functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    # SQLModel retains references to stopped generations. Preserve native
+    # traversal order but expose only the tables in this plugin's live schema.
+    lookup = functions["iter_bind_tables"]
+    lookup.body[-1:] = ast.parse("""
+active = _tables()
+return [model for model in found if model in active]
+""").body
+    collect = functions["collect_bound_uids"]
+    collect.body[1:1] = ast.parse("_check_query(user_id, bot_id)").body
+    read = functions["_uids_of"]
+    read.body[:0] = ast.parse("_check_active()\n_check_query(user_id, bot_id, cls)").body
+    for statement in ast.walk(read):
+        if isinstance(statement, ast.Try):
+            # Unsupported is a ValueError. Preserve authority failures instead
+            # of treating them like the native per-table data-format errors.
+            statement.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+    return ast.unparse(tree).encode()
+
+
 def _before(body, assignment):
     return body[:next(i for i, node in enumerate(body)
                       if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == assignment)]

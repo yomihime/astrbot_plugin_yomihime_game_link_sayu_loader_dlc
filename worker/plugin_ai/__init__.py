@@ -44,6 +44,9 @@ def retire_ai(core):
         observer._observations.retire()
     # A plugin can retain an old module or an alias to a callback table.
     for module, tables in (
+        ("configs.models", "_MODEL_HTTP_CLIENTS _MODEL_HTTPX2_CLIENTS _MODEL_CLIENT_GENERATIONS _VERTEX_CREDENTIALS_CACHE"),
+        ("configs.openai_wire", "_FACTS DETECTED_CUMULATIVE_URLS"),
+        ("configs.anthropic_wire", "_FACTS"),
         ("agent_node.registry", "_NODES _SHADOWED_NODES"),
         ("agent_node.tool_packs", "_STATIC_PACKS"),
         ("entity_index", "_SURFACE_INDEX _SCAN_ORDER"),

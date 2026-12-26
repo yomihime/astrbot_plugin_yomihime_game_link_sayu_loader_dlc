@@ -1,6 +1,7 @@
 """Configuration set management, durability and profile isolation."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir
 from contextvars import copy_context
 import os
 from pathlib import Path
@@ -55,6 +56,46 @@ class ConfigManagerTests(unittest.TestCase):
             captured = copy_context()
         with self.assertRaises(Unsupported):
             captured.run(m.delete, "first")
+
+    def test_relative_configs_survive_generation_changes_and_stay_private(self):
+        first, second = (self.root.parent / name for name in ("one", "two"))
+        first.mkdir()
+        second.mkdir()
+        foreign = first / "profile.json"
+        foreign.write_bytes(b"not plugin data")
+        with chdir(first):
+            manager = self.manager_kind(Path("."), self.fields)
+            self.assertFalse(manager.exists("profile"))
+            self.assertEqual(manager.get_config("profile")["field"].data, "original")
+            self.assertFalse(manager.exists("profile"))
+            with management_scope(writable=True):
+                direct = self.kind("direct", Path("profile.json"), self.fields)
+                self.assertTrue(direct.CONFIG_PATH.is_relative_to(self.root))
+                direct.set_config("field", "retained")
+                self.assertEqual(manager.get_config_dict("profile"), {"field": "retained"})
+                self.assertIsNone(manager.copy("profile", "saved"))
+        self.assertEqual(foreign.read_bytes(), b"not plugin data")
+        with chdir(second), management_scope(writable=True):
+            reopened = configuration_type(self.root, "fixture")
+            manager = configuration_manager_type(self.root, reopened)(".", self.fields)
+            migrated = reopened("moved", ["saved.json", "moved.json"], self.fields)
+            self.assertEqual(migrated["field"].data, "retained")
+            self.assertEqual(manager.list_available(), ["moved", "profile"])
+            self.assertEqual(manager.get_config_dict("profile"), {"field": "retained"})
+            self.assertEqual(list(second.iterdir()), [])
+
+    def test_relative_config_rejects_escapes_and_respects_private_cwd(self):
+        with management_scope(writable=True):
+            for path in ("../escape", r"..\escape", "C:relative", r"\rooted", "name:stream"):
+                with self.subTest(path=path):
+                    with self.assertRaises(ValueError):
+                        self.manager_kind(path, self.fields)
+                    with self.assertRaises(ValueError):
+                        self.kind("escape", path, self.fields)
+            with chdir(self.root / "sets"):
+                self.assertEqual(self.manager_kind(".", self.fields).list_available(), ["first"])
+                local = self.kind("local", Path("local.json"), self.fields)
+                self.assertEqual(local.CONFIG_PATH, self.root / "sets/local.json")
 
     def test_same_name_and_path_validation_are_bound_to_one_profile(self):
         other = self.root.parent / "other"

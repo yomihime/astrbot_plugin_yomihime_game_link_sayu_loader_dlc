@@ -69,7 +69,21 @@ class _LogStream(io.TextIOBase):
 
 def install_handlers(module, scope):
     root = Path(module.LOG_PATH).absolute()
-    reports = Path(module.error_mark_path).absolute()
+
+    def report_directory():
+        # Plugins may redirect reports within their own log tree. Never let
+        # a mutable public setting select another profile or a linked folder.
+        reports = Path(module.error_mark_path).absolute()
+        if (
+            reports == root
+            or not reports.is_relative_to(root)
+            or ".." in reports.parts
+            or reports.resolve() != reports
+        ):
+            raise Unsupported("error reports require a private log subdirectory")
+        reports.mkdir(parents=True, exist_ok=True)
+        _directory(reports)
+        return reports
 
     class PrivateHandler(logging.Handler):
         def __init__(self):
@@ -145,7 +159,7 @@ def install_handlers(module, scope):
         if _ignored(event_dict):
             return event_dict
         scope.check_active(owner)
-        _directory(reports)
+        reports = report_directory()
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
         report = dict(_report_timestamp=stamp, _log_level=method_name, event=_MARKER)
         with (reports / f"error_report_{stamp}.json").open("x", encoding="utf-8") as f:

@@ -230,6 +230,20 @@ def current_probes(*, request_imports=None):
         *timeline_probes(),
         *web_probes(),
         *wire_probes(),
+        ("ai_core.autonomy.observer", "scripts/ai_binding_contract.py", "collect_bound_uids iter_bind_tables"),
+        ("ai_core.configs.models", "scripts/ai_provider_contract.py", (
+            "get_model_for_task get_model_by_full_name get_openai_model_by_name get_anthropic_chat_model_by_name "
+            "get_gemini_model_by_name get_vertex_model_by_name get_model_fingerprint_for_task "
+            "reset_shared_model_http_client reset_shared_model_http_client_by_full_name"
+        )),
+        ("ai_core.configs.openai_wire", "scripts/ai_provider_contract.py", (
+            "AutoUsageOpenAIChatModel RecoveringOpenAIChatModel RecoveringOpenAIResponsesModel "
+            "RecoveringOpenAIChatModel.prepare_request RecoveringOpenAIChatModel.request"
+        )),
+        ("ai_core.configs.anthropic_wire", "scripts/ai_provider_contract.py", "RecoveringAnthropicModel"),
+        ("ai_core.planning.workspace", "scripts/ai_provider_contract.py", (
+            "validate_raw_path_syntax is_protected_host_path"
+        )),
         *trace_probes,
         ("security_manager", local, (
             "normalize_ip trusted_proxy_ips resolve_client_ip get_client_ip IPStatus "

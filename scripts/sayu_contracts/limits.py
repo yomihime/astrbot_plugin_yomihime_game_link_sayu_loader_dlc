@@ -27,6 +27,14 @@ PROBE_LIMITS = {
     "ai_wire": (
         "Offline request effort and retry decisions. Provider profiles require PydanticAI. No network client."
     ),
+    "ai_provider": (
+        "Offline local tools with provider SDKs installed. Compares four model factories, task settings, "
+        "client rotation and OpenAI requests against an in-memory transport. No external model calls."
+    ),
+    "ai_binding": (
+        "Private UID lookup on the active built-in and plugin binding tables. Includes rejection of "
+        "retired tables, other users, other adapters and detached tasks. No cross-owner inventory."
+    ),
     "ai_web": (
         "Offline parsing, request shaping, key selection, error classification and provider cooldown. "
         "Uses controlled responses. No external search, fetch, credential store or MCP connection."

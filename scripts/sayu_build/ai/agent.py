@@ -26,12 +26,6 @@ def limited(data, name, count, reason):
     return ast.unparse(tree).encode()
 
 
-def model_gates(data, declarations):
-    methods = declarations(data, "from ..gate import require_ai_enabled",
-                           "_build_model_by_full_name get_model_by_full_name get_model_for_task")
-    return limited(methods, "_build_model_by_full_name", 1, "model construction requires a host backend")
-
-
 def _agent(data, declarations):
     agent = next(node for node in ast.parse(data).body if getattr(node, "name", "") == "GsCoreAIAgent")
     agent.bases = []

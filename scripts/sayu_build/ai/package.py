@@ -10,7 +10,7 @@ from sayu_build.ai import message
 from sayu_build.ai import persona
 from sayu_build.ai import self as self_api
 from sayu_build.ai.approval import add_approval_api
-from sayu_build.ai.autonomy import autonomy
+from sayu_build.ai.autonomy import autonomy, observer
 from sayu_build.ai.catalog import add_service_api, catalog_layer, finalize_tools
 from sayu_build.ai.cognition import add_cognition_api
 from sayu_build.ai.command import add_command_api
@@ -31,6 +31,7 @@ from sayu_build.ai.multimodal import add_multimodal_api, provider_files
 from sayu_build.ai.outbound import outbound
 from sayu_build.ai.planning import add_planning_api
 from sayu_build.ai.proactive import add_proactive_api
+from sayu_build.ai.providers import model_settings
 from sayu_build.ai.retrieval import add_retrieval_api
 from sayu_build.ai.skill import add_skill_api
 from sayu_build.ai.store import add_store_api
@@ -73,6 +74,8 @@ DIGESTS = {
     "control/policy_ring.py": "e0e4bc354c234fca91fd846dc7a513a64948923b00da5e9d8e1215c14f9399cf",
     "output_gate.py": "eb67d3018d0566bc25dd11fdd8bb2a31a85c55e40f4d2b526ed5e8dac857f5f6",
     "mcp/pii.py": "f303115fc009b7039a4cc8e8a286e98e40ea1084bff08625439ef18adcf8f40a",
+    "autonomy/__init__.py": "3299e7bc5f312560869f37fd9f69b390e6ca91430f7121657704115b9844d382",
+    "autonomy/observer.py": "23c4a1886494200736af00064c8a2635c05bf893ad3f5c6cf28907d943693f6a",
     "autonomy/tools.py": "a9b7ad8d47f46256eda44c95e612b923fdd8117301773b54a73e172e6e26bcc8",
     "mcp/server.py": "2ed134b11d9cfa1a2407c6e672caa617a3aa40c6d99088066e7048f884f3fa60",
     "control/__init__.py": "3a87cd232f2625dbc338afa73abac2db085e96c4257b3ebf0ca6cd84bfc2ae6d",
@@ -259,40 +262,6 @@ def _declarations(data, prelude, names):
     return "\n\n".join(parts).encode()
 
 
-def _model_settings(data):
-    # Config resolution is independent of model SDKs and network transports.
-    return _declarations(data, """from __future__ import annotations
-import hashlib, json, math
-from dataclasses import dataclass, field
-from typing import Literal
-from gsuid_core.i18n import t
-from gsuid_core.logger import logger
-from gsuid_core.utils.path_safety import is_safe_filename
-from gsuid_core.utils.plugins_config.gs_config import StringConfig
-from .ai_config import ai_config
-from .task_kinds import TaskLevel, parent_task_kind
-from .provider_config_manager import PROVIDER_CONFIG_SEPARATOR, ProviderType, is_provider_type, provider_manager
-ThinkingLevel = bool | Literal["minimal", "low", "medium", "high", "xhigh", "max"]
-""", """
-SUPPORTED_PROVIDERS RequestMethod _MODEL_CLIENT_GENERATIONS
-parse_provider_config_name format_provider_config_name normalize_provider_config_name
-THINKING_LEVEL_MAP _OMIT_EFFORT to_thinking_level OpenAIConfiguredEffort to_openai_effort
-to_request_method _CUMULATIVE_USAGE_URL_KEYWORDS _resolve_continuous_usage
-get_openai_config_by_name get_anthropic_config_by_name get_gemini_config_by_name
-GEMINI_OFFICIAL_BASE_URL _GEMINI_BASE_URL_SUFFIXES normalize_gemini_base_url
-VertexAuthMode VERTEX_OFFICIAL_BASE_URL _VERTEX_BASE_URL_SUFFIXES VertexConfig
-normalize_vertex_base_url _to_vertex_auth_mode get_vertex_config_by_name
-get_high_level_config_name get_low_level_config_name
-TASK_ROUTE_LEVEL_REFS TaskRouteSource TaskModelOverride TaskModelRoute get_level_primary get_level_secondary
-_level_primary _level_secondary provider_config_exists get_task_model_overrides save_task_model_overrides
-TaskGraphNodeRole TaskGraphPos TaskGraphHubNode TaskModelGraph _parse_graph_pos _parse_graph_role
-get_task_model_graph save_task_model_graph sync_saved_graph_slot list_active_provider_config_refs
-resolve_task_route get_config_name_for_task get_2nd_config_name_for_task get_max_concurrency_for_config
-_get_provider_string_config get_model_config_by_full_name get_model_config_for_task
-get_provider_for_task get_model_fingerprint_for_task
-""") + b"\n" + agent.model_gates(data, _declarations)
-
-
 def _node_layer(data, name):
     """Only the current plugin's in-memory nodes and default prompt templates."""
     tree = ast.parse(data)
@@ -342,14 +311,14 @@ def _local_execution(fn):
     inner.body.insert(inner.body.index(result), ast.parse(
         'ToolReturn = getattr(sys.modules.get("pydantic_ai.messages"), "ToolReturn", ())'
     ).body[0])
-    # Worker reply routes are bound to the command task. A nested task would
-    # lose permission to send. Apply the same deadline in place on that route.
+    # Both reply routes and private state grants belong to the calling task.
+    # Apply the deadline there. Never hand either grant to a child task.
     timed = next(n for n in inline.body if isinstance(n, ast.If) and ast.unparse(n.test) == "timeout is None")
     original = timed.orelse
     timeout_handler = next(n for n in original if isinstance(n, ast.Try)).handlers[0]
     expired = next(n for n in timeout_handler.body if isinstance(n, ast.If) and "_task.done" in ast.unparse(n.test))
     local = ast.parse("""
-if current_reply() is not None:
+if current_reply() is not None or has_task_owner():
     limit = asyncio.timeout(timeout)
     try:
         async with limit:
@@ -369,7 +338,10 @@ if current_reply() is not None:
                                            body=expired.body[1:], orelse=[])
     local.orelse = original
     timed.orelse = [local]
-    inner.body.insert(0, ast.parse("from target_transport import current_reply").body[0])
+    inner.body[:0] = ast.parse("""
+from target_transport import current_reply
+from plugin_ai.store import has_task_owner
+""").body
     approval = next(n for n in fn.body if isinstance(n, ast.If) and ast.unparse(n.test).startswith("approval in"))
     fn.body[fn.body.index(approval)] = ast.parse("""
 if approval is not None:
@@ -421,6 +393,7 @@ def _guarded(data, name):
             "background_tools.py", "async_delivery.py",
             "command_aside/capture.py", "hooks/dispatch.py", "kits/compose.py", "kits/__init__.py",
             "agent_node/semantic_routing.py", "configs/provider_router.py", "meme/filter.py", "meme/selector.py",
+            "configs/openai_wire.py", "configs/anthropic_wire.py",
             "migrations/cross_group_isolation_v1.py", "journal/manager.py",
             "rag/base.py", "rag/reranker.py", "control/policy_ring.py",
             "web_http.py", "planning/context.py", "planning/pocket_planner.py", "mcp/bind_command.py",
@@ -430,7 +403,7 @@ def _guarded(data, name):
             "buildin_tools/approval_tools.py", "buildin_tools/web_search.py", "buildin_tools/web_fetch.py",
             "buildin_tools/skill_tools.py", "buildin_tools/skill_installer.py",
             "proactive/emitter.py", "proactive/policy.py", "proactive/speak.py",
-            "heartbeat/decision.py", "heartbeat/inspector.py", "autonomy/micro_arc.py",
+            "heartbeat/decision.py", "heartbeat/inspector.py", "autonomy/micro_arc.py", "autonomy/observer.py",
             "ai_router.py", "context_assembly.py", "persona/homeostasis.py", "persona/presence.py",
             "persona/processor.py", "persona/resource.py", "persona/mood.py", "persona/bundle.py",
             "mcp/utils.py", "multimodal/asr.py", "multimodal/video.py", "multimodal/document.py",
@@ -529,6 +502,8 @@ def verified_ai():
             data = _tool_module(data, name)
         elif name == "autonomy/tools.py":
             data = _guarded(autonomy(data, _declarations), name)
+        elif name == "autonomy/observer.py":
+            data = _guarded(observer(data, _declarations), name)
         elif name == "evidence/capture.py":
             # The evidence store itself enforces the active private session.
             data = _guarded(data, name)
@@ -597,7 +572,7 @@ FRAMEWORK_CORE_CONSTRAINTS framework_constraints join_framework_constraints INBO
         elif name == "tool_safety.py":
             data = _guarded(message.tool_safety(data), name)
         elif name == "configs/models.py":
-            data = _guarded(_model_settings(data), name)
+            data = _guarded(model_settings(data, _declarations), name)
         elif name in ("configs/provider_router.py", "quota_guard.py"):
             data = _guarded(data, name)
         elif name == "configs/attribution.py":

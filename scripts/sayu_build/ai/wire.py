@@ -1,4 +1,4 @@
-"""Package local request inspection and retry decisions without model clients."""
+"""Package wire decisions and SDK request preparation without granting inference."""
 
 import ast
 
@@ -34,7 +34,47 @@ _replay_drops_thinking _added_reasons _rejects_sampling _error_text _collect_tex
 """
 
 
+def _sdk_types(source, provider):
+    tree = ast.parse(f"""
+from importlib.util import find_spec as _find_spec
+from gsuid_core.ai_core import local_tools as _local_tools
+from plugin_ai.providers import require_local_model as _require_local_model
+if _local_tools and _find_spec({provider!r}) is not None:
+    pass
+""")
+    names = {
+        "openai": {
+            "_provider_base_url_of", "RecoveringOpenAIChatModel", "RecoveringOpenAIResponsesModel",
+            "_AutoUsageStreamedResponse", "AutoUsageOpenAIChatModel",
+        },
+        "anthropic": {"_forget_thinking_signatures", "RecoveringAnthropicModel"},
+    }[provider]
+    definitions = []
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.ImportFrom) and node.module != "__future__":
+            definitions.append(node)
+        if getattr(node, "name", None) not in names:
+            continue
+        names.remove(node.name)
+        definitions.append(node)
+        for method in node.body:
+            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            start = int(ast.get_docstring(method) is not None)
+            guards = ["_check_active()"]
+            if method.name in ("request", "request_stream"):
+                # A caller may provide a local SDK transport. The offline
+                # worker denies sockets and the host pools reject all sends.
+                guards.append("_require_local_model()")
+            method.body[start:start] = ast.parse("\n".join(guards)).body
+    if names:
+        raise ValueError(f"missing SDK types: {sorted(names)}")
+    tree.body[-1].body = definitions
+    return tree.body
+
+
 def _wire(data, declarations, provider):
+    sdk_types = _sdk_types(data, provider)
     if provider == "openai":
         data = declarations(data, _PRELUDE + "import re\nfrom dataclasses import replace", _OPENAI)
         # OpenAIChatModelSettings is a TypedDict. Its runtime constructor
@@ -57,6 +97,7 @@ try:
 except ImportError as exc:
     raise _Unsupported("model profile overlays require the plugin's PydanticAI dependency") from exc
 """).body
+    tree.body.extend(sdk_types)
     return ast.unparse(tree).encode()
 
 

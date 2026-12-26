@@ -70,6 +70,14 @@ def partition_for(runtime, model):
     raise Unsupported("inactive AI database model")
 
 
+def has_task_owner():
+    """A private invocation can own state without having a chat reply route."""
+    from plugin_bindings import _current
+
+    current = _current.get()
+    return bool(current and current.active and current.task is asyncio.current_task())
+
+
 def owner(*, write=False, optional=False):
     from plugin_bindings import _current
 
@@ -81,6 +89,23 @@ def owner(*, write=False, optional=False):
             or not current.uid_read or (write and not can_write(current))):
         raise Unsupported("AI storage requires a private owner on the calling task")
     return current
+
+
+def binding_tables():
+    from gsuid_core.utils.database.models import GsBind
+    from plugin_orm import _runtime
+
+    if _runtime is None or not _runtime.live():
+        raise Unsupported("binding lookup requires a live plugin database")
+    return {GsBind, *_runtime.bindings}
+
+
+def check_binding_query(user_id, bot_id, model=None):
+    current = owner()
+    if user_id != current.actor or (bot_id and bot_id != current.adapter):
+        raise Unsupported("binding lookup requires the current user and adapter")
+    if model is not None and model not in binding_tables():
+        raise Unsupported("binding table belongs to another generation or plugin")
 
 
 def can_write(current):

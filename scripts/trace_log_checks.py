@@ -114,6 +114,15 @@ def handler_boundaries(denied, links):
         report, = set(log.error_mark_path.iterdir()) - before
         assert marker not in report.read_text() and marker not in path.read_text()
         assert json.loads(report.read_bytes())["event"] == "[redacted]"
+        redirected = log.LOG_PATH / "private" / "reports"
+        with patch.object(log, "error_mark_path", redirected):
+            log.save_error_report_processor(None, "error", event)
+            saved, = redirected.glob("error_report_*.json")
+            assert json.loads(saved.read_bytes())["event"] == "[redacted]"
+        for outside in (log.LOG_PATH.parent, log.LOG_PATH / ".." / "outside"):
+            with patch.object(log, "error_mark_path", outside):
+                denied(log.save_error_report_processor, None, "error", event)
+        assert not (log.LOG_PATH.parent / "outside").exists()
         original = path.read_bytes()
         info = SimpleNamespace(st_mode=path.stat().st_mode, st_nlink=2)
         files = SimpleNamespace(fstat=lambda fd: info, path=os.path)

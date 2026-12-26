@@ -187,8 +187,11 @@ for item in subtasks:
 
 def _workspace(data, declarations):
     tree = ast.parse(declarations(data, """from __future__ import annotations
+import os, re
+from collections.abc import Sequence
 from pathlib import Path
 from datetime import datetime, timedelta
+from gsuid_core.data_store import core_path
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from .models import AIAgentTask, AIAgentArtifact
@@ -198,6 +201,10 @@ from plugin_ai.planning import workspace as _workspace, prepare_workspace as _pr
 """, """
 _EXT_TO_MIME INLINE_PAYLOAD_LIMIT DEFAULT_TTL_DAYS task_workspace_root ensure_workspace put_artifact
 _remember_and_index_artifact
+_BLOCKED_ARTIFACT_EXTS _EXTRA_BLOCKED_SUFFIXES _SAFE_ENV_TEMPLATES _PROTECTED_HOST_FILENAMES
+_PROTECTED_HOST_JSON_SUFFIXES _PROTECTED_HOST_DIR_NAMES _SENSITIVE_DATA_SUBDIRS
+_PROTECTED_DATA_TOP_DIRS _PROTECTED_AI_SUBDIRS _is_inside _is_blocked_env_name
+validate_raw_path_syntax is_protected_host_path
 """))
     _get(tree, "task_workspace_root").body = ast.parse("return _workspace(root_task_id, task_id)").body
     _get(tree, "ensure_workspace").body[:0] = ast.parse("_owner(write=True)").body

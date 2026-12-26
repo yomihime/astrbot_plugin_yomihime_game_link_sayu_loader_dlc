@@ -1,0 +1,199 @@
+"""Compare real provider objects and protected tool calls, with all network I/O denied."""
+
+import asyncio
+from contextlib import nullcontext
+import json
+from pathlib import Path
+import sys
+from unittest import TestCase
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from native_contract import offline  # noqa: E402
+from paired_worker import compare  # noqa: E402
+
+
+def configure(provider, name, **settings):
+    from gsuid_core.ai_core.configs.provider_config_manager import provider_manager
+
+    config = provider_manager(provider).get_config("local")
+    values = dict(api_key=["fixture"], model_name=name, model_effort="high", **settings)
+    for key, value in values.items():
+        assert config.set_config(key, value)
+    return config
+
+
+async def local_request():
+    """Supply only the upstream HTTP response. Exercise the actual model and SDK."""
+    import httpx2
+    from openai import AsyncOpenAI
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+    from pydantic_ai.models import ModelRequestParameters
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from gsuid_core.ai_core.configs.openai_wire import RecoveringOpenAIChatModel
+
+    calls = []
+
+    async def reply(request):
+        body = json.loads(request.content)
+        calls.append([request.method, request.url.path, body["model"], body["messages"]])
+        return httpx2.Response(
+            200,
+            json={
+                "id": "local",
+                "object": "chat.completion",
+                "model": body["model"],
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ready"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(reply), trust_env=False) as http:
+        client = AsyncOpenAI(http_client=http, base_url="https://provider.invalid/v1", api_key="fixture")
+        model = RecoveringOpenAIChatModel("local", provider=OpenAIProvider(openai_client=client))
+        settings, params = model.prepare_request(None, ModelRequestParameters())
+        response = await model.request([ModelRequest(parts=[UserPromptPart("status")])], settings, params)
+        assert len(calls) == 1 and response.parts[0].content == "ready"
+        return [calls, response.parts[0].content, response.usage.input_tokens, response.usage.output_tokens]
+
+
+async def prepare(loader):
+    from gsuid_core.ai_core.configs import models
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+    from gsuid_core.ai_core.gate import AIDisabledError
+    from gsuid_core.ai_core.planning.workspace import is_protected_host_path, validate_raw_path_syntax
+
+    assert ai_config.set_config("enable", True)
+    assert ai_config.set_config("high_level_provider_config_name", "openai++local")
+    oa = configure("openai", "o3-mini", request_method="chat_completions", usage_stats_mode="auto")
+    configure("anthropic", "claude-sonnet-4-5")
+    configure("gemini", "gemini-2.5-flash")
+    configure("vertex", "gemini-2.5-flash", auth_mode="api_key")
+
+    def describe(model):
+        return [
+            type(model).__name__,
+            model.system,
+            model.model_name,
+            dict(model.settings or {}),
+            bool(model.profile.get("supports_thinking")),
+        ]
+
+    normal = models.get_model_for_task("high")
+    fast = models.get_model_by_full_name("openai++local", fast=True)
+    assert normal.settings["thinking"] == "high" and fast.settings["thinking"] == "low"
+    result = [describe(normal), describe(fast)]
+    assert normal.client._client is fast.client._client
+    assert oa.set_config("usage_stats_mode", "cumulative")
+    result.append(describe(models.get_openai_model_by_name("local")))
+    assert oa.set_config("request_method", "responses")
+    result.append(describe(models.get_openai_model_by_name("local")))
+    for provider in ("anthropic", "gemini", "vertex"):
+        result.append(describe(models.get_model_by_full_name(provider + "++local", fast=True)))
+    before = models.get_model_fingerprint_for_task("high")
+    assert models.reset_shared_model_http_client_by_full_name("openai++local")
+    assert not models.reset_shared_model_http_client("openai", "local")
+    assert before != models.get_model_fingerprint_for_task("high")
+    client = models._shared_model_httpx2_client("openai", "local")
+    assert normal.client._client is not client
+    assert validate_raw_path_syntax("notes/report.json") == ""
+    assert validate_raw_path_syntax("report.txt:stream")
+    assert is_protected_host_path(Path.cwd() / "vertex_config" / "file.json")
+    if loader:
+        from port_errors import Unsupported
+
+        for pooled in (client, normal.client._client, models._shared_model_http_client("gemini", "local")):
+            with TestCase().assertRaises(Unsupported):
+                await pooled.get("https://provider.invalid")
+        with TestCase().assertRaises(Unsupported):
+            models._load_vertex_credentials("../outside.json", "local")
+        with TestCase().assertRaises(Unsupported):
+            models._build_vertex_provider(
+                auth_mode="service_account",
+                api_key="",
+                project="",
+                location="global",
+                credentials=None,
+                base_url="",
+                pool_name="local",
+            )
+    assert ai_config.set_config("enable", False)
+    with TestCase().assertRaises(AIDisabledError) as error:
+        models.get_model_for_task("high")
+    assert error.exception.capability == "llm_model"
+    assert ai_config.set_config("enable", True)
+    return result
+
+
+async def tool(loader):
+    from pydantic_ai import RunContext
+    from pydantic_ai.usage import RunUsage
+    from gsuid_core.ai_core.buildin_tools.scheduler import schedule_task
+    from gsuid_core.ai_core.models import ToolContext
+    from gsuid_core.models import Event
+
+    event = Event("local", "receiver", "message", "direct", None, "reader", {}, 6)
+    ctx = RunContext(deps=ToolContext(bot=None, ev=event), model=None, usage=RunUsage())
+
+    async def call():
+        return await schedule_task(
+            ctx, mode="once", task_prompt="task", weekdays_only=True, run_time="2037-05-08 09:00:00"
+        )
+
+    if loader:
+        from plugin_bindings import binding_scope
+
+    with binding_scope("reader", "local", True, preferences=True) if loader else nullcontext():
+        result = await call()
+        if loader:
+            from port_errors import Unsupported
+
+            with TestCase().assertRaises(Unsupported):
+                await asyncio.create_task(call())
+            event.user_id = "other"
+            with TestCase().assertRaises(Unsupported):
+                await call()
+    return result
+
+
+async def exercise(side, worker):
+    sys.addaudithook(offline)
+    root = Path.cwd()
+    if side == "native":
+        sys.path.insert(0, str(root))
+        return dict(models=await prepare(False), wire=await local_request(), task=await tool(False))
+
+    sys.path.insert(0, str(worker))
+    import game_profile
+    import sayu_compat
+    from plugin_runtime import PluginRuntime
+    from port_errors import Unsupported
+    from service_settings import management_scope
+
+    assert game_profile.OFFLINE and game_profile.LOCAL_AI_TOOLS
+    data = root / "data"
+    sayu_compat.install(game_profile.PACKAGE, "", data, source_root=root, runtime_mode="package")
+    runtime = PluginRuntime(data)
+    runtime.install(root, game_profile.PACKAGE)
+    try:
+        with management_scope(writable=True):
+            result = await prepare(True)
+            from gsuid_core.ai_core.configs import models
+        wire = await local_request()
+        task = await tool(True)
+    finally:
+        await runtime.stop()
+    assert not models._MODEL_HTTP_CLIENTS and not models._MODEL_HTTPX2_CLIENTS
+    with TestCase().assertRaises(Unsupported):
+        models.get_model_for_task("high")
+    return dict(models=result, wire=wire, task=task)
+
+
+if __name__ == "__main__":
+    compare(__file__, exercise, __doc__)

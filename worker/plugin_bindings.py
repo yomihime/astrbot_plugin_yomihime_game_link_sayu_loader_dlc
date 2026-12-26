@@ -28,7 +28,7 @@ class Owner:
     subscription_target: object | None = None
 
 
-_registered_paths = WeakKeyDictionary()
+_stores = WeakKeyDictionary()
 _current = ContextVar("binding_owner", default=None)
 _COLUMNS = ("uid", "sr_uid", "bb_uid", "bbb_uid", "zzz_uid", "wd_uid", "pp_uid")
 _ACCOUNT_COLUMNS = (*_COLUMNS, "mys_id")
@@ -92,6 +92,17 @@ async def get_uid(
     return (uid, actor) if get_user_id else uid
 
 
+def _binding_path(model):
+    # An alias or subclass retained across reload must never borrow a new
+    # invocation's permissions to reopen the previous generation's database.
+    for base in model.__mro__:
+        if base in _stores:
+            path, check_active = _stores[base]
+            check_active()
+            return path
+    return model.path
+
+
 @contextmanager
 def _transaction(model, user_id, bot_id, *, write=False, uid_write=False, account=False):
     owner = _current.get()
@@ -111,7 +122,7 @@ def _transaction(model, user_id, bot_id, *, write=False, uid_write=False, accoun
         raise NotImplementedError(
             "binding mutation requires a write-capable invocation"
         )
-    with closing(sqlite3.connect(_registered_paths.get(model, model.path))) as db, db:
+    with closing(sqlite3.connect(_binding_path(model))) as db, db:
         db.row_factory = sqlite3.Row
         if not write:
             db.execute("PRAGMA query_only=ON")
@@ -221,8 +232,9 @@ def _insert_row(db, owner_key, fields, *, extra):
 def _binding_write_owner(model):
     import plugin_orm
 
-    if model not in _registered_paths:
+    if model not in _stores:
         raise NotImplementedError("binding writes require the registered binding model")
+    _binding_path(model)
     if plugin_orm._bound.get() is not None or (
         plugin_orm._runtime is not None and plugin_orm._runtime.writer_task is asyncio.current_task()
     ):
@@ -774,6 +786,7 @@ class GsBind:
 
 def install(package, data_root):
     from plugin_account_models import GsBindFields
+    from plugin_data_store import storage_lifetime
     from plugin_orm_models import BaseIDModel, BaseBotIDModel, BaseModel, Bind
     from sqlalchemy.orm import make_transient_to_detached, registry
 
@@ -808,7 +821,7 @@ def install(package, data_root):
             make_transient_to_detached(row)
             return row
 
-    _registered_paths[ProfileBindings] = ProfileBindings.path
+    _stores[ProfileBindings] = (ProfileBindings.path, storage_lifetime())
 
     # These upstream class methods use the plugin ORM, whose owner-specific
     # databases do not contain the legacy binding table. Only the adapters

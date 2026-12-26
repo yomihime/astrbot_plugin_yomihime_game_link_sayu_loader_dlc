@@ -15,6 +15,14 @@ from contract_inventory import (
 
 
 class ContractInventoryTests(unittest.TestCase):
+    def test_all_current_probes_have_a_scope(self):
+        paths = sorted({path for probes in current_probes().values() for path in probes})
+        node = ast.parse("def f(): pass").body[0]
+        row = contract_record("gsuid_core.probe", "FunctionDef", node, paths)
+        self.assertEqual(len(row["behavior_samples"]), len(paths))
+        for item in row["behavior_samples"]:
+            self.assertTrue(item["scope_and_gap"].strip(), item["probe"])
+
     def test_plugin_guides_resolve_source_names_without_running_examples(self):
         from plugin_documents import import_examples
 

@@ -114,6 +114,20 @@ def config_cases():
         nested.delete("red"),
         nested.list_available(),
     ]
+    relative = ConfigSetManager(Path("."), template(), "_relative")
+    seed = StringConfig("relative_seed", Path("probe-source.json"), template())
+    seed.set_config("field", "相对路径")
+    rows["relative"] = [
+        relative.get_config_dict("probe-source"),
+        relative.copy("probe-source", "probe-copy"),
+        StringConfig(
+            "relative_moved",
+            [Path("probe-copy.json"), Path("probe-moved.json")],
+            template(),
+        )["field"].data,
+        relative.exists("probe-copy"),
+        relative.exists("probe-moved"),
+    ]
     first, second, final = [
         root / f"{name}.json" for name in ("first", "second", "final")
     ]
