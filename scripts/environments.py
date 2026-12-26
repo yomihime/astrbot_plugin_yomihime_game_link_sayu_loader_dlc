@@ -65,6 +65,7 @@ def verify_environment(exe, inputs, *, worker=False):
             "from bs4 import BeautifulSoup, Tag\n"
             "assert isinstance(BeautifulSoup('<p>shared</p>', 'lxml').select_one('p'), Tag)"
         ),
+        "fastapi": "from fastapi import APIRouter, Depends, FastAPI, Request",
         "fastapi-amis-admin": "from fastapi_amis_admin.amis.components import PageSchema",
         "pydantic-ai-slim": "from pydantic_ai import RunContext",
         "httpx2": "from httpx2 import AsyncClient",

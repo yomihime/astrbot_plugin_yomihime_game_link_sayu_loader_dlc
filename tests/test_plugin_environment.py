@@ -15,6 +15,14 @@ from plugin_profiles import prepare_plugin  # noqa: E402
 
 
 class PluginEnvironmentTests(unittest.TestCase):
+    def test_bundled_environments_include_app_life_dependencies(self):
+        profiles = ROOT / "profiles"
+        for name in ("worker", *json.loads((profiles / "lock.json").read_bytes())):
+            with self.subTest(profile=name):
+                lines = (profiles / f"{name}-requirements.txt").read_text().splitlines()
+                pins = {row.partition("==")[0] for row in lines}
+                self.assertLessEqual({"fastapi", "starlette"}, pins)
+
     def test_missing_worker_import_preserves_both_selections(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
