@@ -12,10 +12,11 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REFERENCE = ROOT / ".sayu-local/reference"
 sys.path.insert(0, str(ROOT / "worker"))
 sys.path.insert(0, str(ROOT / "scripts"))
-from locale_assets import I18N_DIGEST, MEMBER, verified_locales  # noqa: E402
+from current_reference import COMMIT, REFERENCE  # noqa: E402
+from sayu_build import locale as locale_assets  # noqa: E402
+from sayu_build.locale import I18N_DIGEST, MEMBER, verified_locales  # noqa: E402
 from plugin_i18n import Catalog, install_i18n  # noqa: E402
 
 
@@ -50,7 +51,6 @@ def exercise(api, work, config):
     result.append(
         (
             api.supported_langs(),
-            api.plugin_locale_key_count("example"),
             api.t("x.title", who="A"),
         )
     )
@@ -86,6 +86,11 @@ def exercise(api, work, config):
 
 
 class LocaleTest(unittest.TestCase):
+    def test_offline_worker_does_not_fetch_missing_catalogs(self):
+        with patch.object(locale_assets, "_fetch", side_effect=AssertionError):
+            with self.assertRaises(FileNotFoundError):
+                verified_locales(None, offline=True)
+
     def test_public_log_emoji_changes_stay_in_one_installation(self):
         framework = {"emoji": {"help": "📘", "misc": "ℹ️"}}
         first, second = ModuleType("first"), ModuleType("second")
@@ -111,6 +116,7 @@ class LocaleTest(unittest.TestCase):
             (locales / "en.json").write_text('{"shared":"override","new":"user {who}"}')
             api = Catalog(tmp, data=framework, read_language=lambda: "en")
             self.assertEqual(api.discover_and_register_plugin_locales(plugin), 1)
+            self.assertEqual(api.plugin_locale_key_count("Game"), 1)
             self.assertEqual(api.t("shared"), "base")
             self.assertEqual(api.t("new", who="A"), "user A")
             api.unregister_plugin_locales("Game")
@@ -124,12 +130,15 @@ class LocaleTest(unittest.TestCase):
         "needs pinned native comparison source",
     )
     def test_native_comparison(self):
+        self.assertEqual(locale_assets.COMMIT, COMMIT)
+        self.assertEqual(locale_assets.REFERENCE, REFERENCE)
         path = REFERENCE / "gsuid_core/i18n.py"
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), I18N_DIGEST)
         spec = importlib.util.spec_from_file_location("_native_i18n_contract", path)
         native = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(native)
-        assets = json.loads(verified_locales(REFERENCE)[MEMBER])
+        assets = json.loads(verified_locales()[MEMBER])
+        self.assertEqual(assets["catalogs"], native._catalogs)
         with tempfile.TemporaryDirectory() as tmp:
             config = {"LANGUAGE": "zh-cn"}
             core = ModuleType("gsuid_core.config")
@@ -138,5 +147,7 @@ class LocaleTest(unittest.TestCase):
                 expected = exercise(native, Path(tmp) / "native", config)
             config["LANGUAGE"] = "zh-cn"
             api = Catalog(tmp, assets, lambda: config["LANGUAGE"])
+            for value in (None, "", "🔔 key", "🔔 📦 key"):
+                self.assertEqual(api.strip_leading_emoji(value), native.strip_leading_emoji(value))
             actual = exercise(api, Path(tmp) / "port", config)
             self.assertEqual(actual, expected)

@@ -22,8 +22,10 @@ class Owner:
     uid_read: bool = True
     uid_write: bool = False
     account_records: bool = False
+    mcp_credentials: bool = False
     record_generation: object = None
     subscription_event: tuple[str, str] | None = None
+    subscription_target: object | None = None
 
 
 _registered_paths = WeakKeyDictionary()
@@ -44,7 +46,9 @@ def binding_scope(
     uid_read=True,
     uid_write=False,
     account_records=False,
+    mcp_credentials=False,
     subscription_event=None,
+    subscription_target=None,
 ):
     owner = Owner(
         actor,
@@ -55,7 +59,9 @@ def binding_scope(
         uid_read=uid_read,
         uid_write=uid_write,
         account_records=account_records,
+        mcp_credentials=mcp_credentials,
         subscription_event=subscription_event,
+        subscription_target=subscription_target,
     )
     if owner.active and account_records and not writable:
         from plugin_record_tasks import current_generation
@@ -496,12 +502,14 @@ class GsBind:
             return rows
 
     @classmethod
-    async def select_rows(cls, distinct=False, *, user_id=None, bot_id=None, **filters):
+    async def select_rows(cls, distinct=False, **filters):
         # Each materialized row has a distinct database id.
+        user_id, bot_id = filters.pop("user_id", None), filters.pop("bot_id", None)
         return cls._read_rows(user_id, bot_id, filters=filters)
 
     @classmethod
-    async def base_select_data(cls, *, user_id=None, bot_id=None, **filters):
+    async def base_select_data(cls, **filters):
+        user_id, bot_id = filters.pop("user_id", None), filters.pop("bot_id", None)
         rows = cls._read_rows(user_id, bot_id, first=True, filters=filters)
         return rows[0] if rows else None
 
@@ -596,8 +604,8 @@ class GsBind:
             return 0
 
     @classmethod
-    async def delete_row(cls, *, user_id=None, bot_id=None, **filters):
-        owner_key = (user_id, bot_id)
+    async def delete_row(cls, **filters):
+        owner_key = (filters.pop("user_id", None), filters.pop("bot_id", None))
         with _transaction(cls, *owner_key, write=True, account=True) as db:
             predicate, params = _where(owner_key, filters)
             tables = _tables(db)
@@ -640,7 +648,8 @@ class GsBind:
         return _insert_binding(cls, user_id, bot_id, data, unconditional=False)
 
     @classmethod
-    async def full_insert_data(cls, *, user_id, bot_id, **data):
+    async def full_insert_data(cls, **data):
+        user_id, bot_id = data.pop("user_id", None), data.pop("bot_id", None)
         if "id" in data and data["id"] is None:
             del data["id"]
         return _insert_binding(cls, user_id, bot_id, data, unconditional=True)

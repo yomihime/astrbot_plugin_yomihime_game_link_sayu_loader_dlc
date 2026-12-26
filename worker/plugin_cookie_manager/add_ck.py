@@ -36,6 +36,14 @@ persist_cookie_keys = {
 }
 
 
+def __getattr__(name):
+    if name == "pic_path":
+        from gsuid_core.utils.image import COOKIE_TEXTURE_PATH
+
+        return COOKIE_TEXTURE_PATH
+    raise AttributeError(name)
+
+
 async def get_account_id(simp_dict):
     return get_cookie_value(simp_dict, id_list)
 

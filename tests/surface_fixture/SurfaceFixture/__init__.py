@@ -251,6 +251,14 @@ async def pages(bot, event):
     forward_counts.append(counters(event)["values"]["send"])
 
 
+@service.on_fullmatch("paged", prefix=False)
+async def paged(bot, event):
+    await bot.send(Message("node", [
+        Message("at", "reader"), Message("text", "one"),
+        Message("image_size", (2, 3)), Message("text", "two"),
+    ]))
+
+
 queued = []
 
 

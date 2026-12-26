@@ -89,6 +89,26 @@ def _public_url(url, origins):
     return url
 
 
+def _open_session(sess):
+    # Legacy HTTPX is optional. As in GsCore, a client can only be present
+    # when its library has already been imported by the caller.
+    from httpx2 import AsyncClient
+
+    if isinstance(sess, AsyncClient):
+        return not sess.is_closed
+    if "httpx" in sys.modules:
+        from httpx import AsyncClient as LegacyClient
+
+        if isinstance(sess, LegacyClient):
+            return not sess.is_closed
+    if "aiohttp.client" in sys.modules:
+        from aiohttp.client import ClientSession
+
+        if isinstance(sess, ClientSession):
+            return not sess.closed
+    return False
+
+
 class Downloads:
     def __init__(
         self,
@@ -111,6 +131,7 @@ class Downloads:
         )
 
     def directory(self, path):
+        self._active()
         target = Path(path)
         if (
             not target.is_absolute()
@@ -132,14 +153,23 @@ class Downloads:
             raise Unsupported("static file outside profile")
         return target
 
-    async def _read(self, url, *, limit=MAX_BYTES):
+    async def _read(self, url, *, limit=MAX_BYTES, session_required=False):
         from httpx2 import AsyncClient, MockTransport
         from plugin_public_http import read_public_https
 
         if self.transport is None:
-            code, _, body = await settle_thread(
-                read_public_https, url, limit, accept="*/*", skip_error_body=True
-            )
+            if session_required:
+                from resource_broker import CLIENT
+
+                if CLIENT is None:
+                    raise Unsupported("session downloads require the resource broker")
+                # Capture the broker before yielding. Its retirement must not
+                # cause a session download to fall back to direct HTTPS.
+                code, _, body = await settle_thread(CLIENT.read, url, limit)
+            else:
+                code, _, body = await settle_thread(
+                    read_public_https, url, limit, accept="*/*", skip_error_body=True
+                )
             return code, body
         if not isinstance(self.transport, MockTransport):
             raise Unsupported("only an in-memory alternate transport is supported")
@@ -211,12 +241,24 @@ class Downloads:
         encoded = json.dumps(data, indent=4, ensure_ascii=False).encode("utf8")
         if len(encoded) > MAX_BYTES:
             raise Unsupported("JSON cache exceeds size limit")
-        await settle_thread(self._write, self._json_target(path), encoded)
+        await self._publish(self._json_target(path), encoded)
         return data
 
+    async def _publish(self, target, data):
+        def check():
+            if target.suffix.lower() == ".json":
+                self._json_target(target)
+            else:
+                self._file(target.parent, target.name)
+
+        await settle_thread(self._write, target, data, check=check)
+        self._active()
+
     @staticmethod
-    def _write(target, data, *, replace=True):
+    def _write(target, data, *, replace=True, check=None):
         # Preserve the upstream requirement for an existing destination directory.
+        if check is not None:
+            check()
         with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
             temp = Path(stream.name)
             try:
@@ -226,6 +268,8 @@ class Downloads:
                 temp.unlink(missing_ok=True)
                 raise
         try:
+            if check is not None:
+                check()
             if replace:
                 os.replace(temp, target)
                 return True
@@ -241,15 +285,17 @@ class Downloads:
         self._active()
         target = self._file(path, name)
         _public_url(url, self.origins)
-        if sess is not None:
-            raise Unsupported("caller-supplied HTTP client is unavailable")
+        # The caller owns the session. Honor its lifetime, never its
+        # headers, credentials, proxies, redirects or network transport.
+        if sess is not None and not _open_session(sess):
+            return None
         try:
-            code, data = await self._read(url)
+            code, data = await self._read(url, session_required=sess is not None)
             self._active()
             if code == 200:
                 await asyncio.to_thread(self._image, data)
                 self._active()
-                await settle_thread(self._write, target, data)
+                await self._publish(target, data)
             return code
         except (ssl.SSLError, PermissionError):
             raise
@@ -289,7 +335,7 @@ class Downloads:
             return Image.new("RGBA", (256, 256))
         image = await asyncio.to_thread(self._image, data, size)
         self._active()
-        await settle_thread(self._write, target, data)
+        await self._publish(target, data)
         return image
 
 
@@ -306,10 +352,9 @@ def install_downloads(package, data_root, *, transport=None):
     package("gsuid_core.utils.download_resource")
     core = package("gsuid_core.utils.download_resource.download_core")
     port.mirror.install(core)
-    core.download = port.download
     core.parse_autoindex_names = parse_autoindex_names
     files = package("gsuid_core.utils.download_resource.download_file")
-    files.download = port.download
+    core.download = files.download = port.download
     files.get_data_from_url = port.get_data_from_url
     package(
         "gsuid_core.utils.download_resource.download_image"

@@ -4,15 +4,18 @@ from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import sqlite3
+from tempfile import NamedTemporaryFile
+from threading import RLock
 from typing import Any, Callable, Literal, Sequence, Tuple, Union
 
 from plugin_data_store import storage_lifetime
 from port_errors import Unsupported
 from service_settings import _grant
 
-# Non-secret defaults in gsuid_core/config.py at c6d31c1b. The worker
+# Non-secret defaults in gsuid_core/config.py at 167b37c9. The worker
 # never discovers a gateway, copies host secrets, or provisions operator IDs.
 DEFAULTS = {
     "HOST": "localhost",
@@ -30,7 +33,7 @@ DEFAULTS = {
     # In-process worker ASGI has its own empty allowlist. No host policy is read.
     "web_cors_origins": [],
 }
-WRITABLE = {"LANGUAGE", "log", "command_start", "enable_empty_start"}
+WRITABLE = {"LANGUAGE", "log", "command_start", "enable_empty_start", "framework_aliases", "misfire_grace_time"}
 PROTECTED = {
     "REGISTER_CODE",
     "WS_TOKEN",
@@ -59,14 +62,58 @@ def _language_choices():
     return [(code, lang_display_name(code)) for code in available_language_codes()]
 
 
+def _validate(key, value):
+    if key == "LANGUAGE":
+        if not isinstance(value, str) or len(value) > 64:
+            raise ValueError("invalid profile language")
+    elif key in ("command_start", "framework_aliases"):
+        if not isinstance(value, list) or not all(isinstance(prefix, str) for prefix in value):
+            raise ValueError(f"{key} must be a list of strings")
+    elif key == "enable_empty_start":
+        if type(value) is not bool:
+            raise ValueError("enable_empty_start must be a boolean")
+    elif key == "log":
+        if (
+            not isinstance(value, dict)
+            or set(value) - {"level", "output", "module"}
+            or value.get("level", "INFO")
+            not in {
+                "TRACE",
+                "DEBUG",
+                "INFO",
+                "SUCCESS",
+                "WARNING",
+                "ERROR",
+                "CRITICAL",
+            }
+            or not isinstance(value.get("output", []), list)
+            or any(
+                sink not in ("stdout", "stderr", "file")
+                for sink in value.get("output", [])
+            )
+            or type(value.get("module", False)) is not bool
+        ):
+            raise ValueError("invalid profile log settings")
+    elif key == "misfire_grace_time":
+        if value is not None and (type(value) is not int or value <= 0):
+            raise ValueError("invalid task misfire grace period")
+    return deepcopy(value)
+
+
 class ProfileConfig:
+    _file_lock = RLock()
+
     def __init__(self, root, plugin_store=None):
         self.lock = False
         self._plugin_store = plugin_store
-        self.path = Path(root).resolve() / "framework-config.sqlite3"
+        self._root = Path(root).resolve()
         self.values = deepcopy(DEFAULTS)
         self.pending = {}
         self.update_config()
+
+    @property
+    def path(self):
+        return self._root / "resources" / "config.json"
 
     @property
     def config(self):
@@ -77,25 +124,68 @@ class ProfileConfig:
         if self._plugin_store is not None:
             self._plugin_store._check_active()
 
-    def _check_path(self):
+    def _check_path(self, path):
         self._check_active()
-        if self.path.resolve() != self.path or (
-            self.path.exists() and self.path.stat().st_nlink != 1
+        if (
+            not path.is_relative_to(self._root)
+            or path.resolve() != path
+            or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))
         ):
             raise Unsupported("framework configuration is outside private storage")
 
-    def update_config(self):
-        self._check_path()
+    def _read(self):
+        self._check_path(self.path)
         values = deepcopy(DEFAULTS)
         if self.path.exists():
-            with closing(
-                sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
-            ) as db:
-                for key, raw in db.execute("SELECT name,value FROM settings"):
-                    if key in WRITABLE:
-                        values[key] = json.loads(raw)
-        self.pending.clear()
-        self.values = values
+            if self.path.stat().st_size > 1024 * 1024:
+                raise ValueError("profile configuration is too large")
+            source = json.loads(self.path.read_bytes())
+            if not isinstance(source, dict) or source.keys() - DEFAULTS.keys():
+                raise Unsupported("unexpected fields in private framework configuration")
+        else:
+            # A previous Loader may have saved only its mutable settings in
+            # SQLite. Read that database once, leaving it intact for rollback.
+            legacy = self._root / "framework-config.sqlite3"
+            self._check_path(legacy)
+            source = {}
+            if legacy.exists():
+                with closing(sqlite3.connect(legacy.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                    source = {
+                        key: json.loads(raw) for key, raw in db.execute("SELECT name,value FROM settings")
+                        if key in WRITABLE
+                    }
+        for key in source.keys() & WRITABLE:
+            value = _validate(key, source[key])
+            if isinstance(values[key], dict):
+                values[key].update(value)
+            else:
+                values[key] = value
+        return values
+
+    def _publish(self, values):
+        data = json.dumps(values, indent=4, ensure_ascii=False, allow_nan=False).encode()
+        if len(data) > 1024 * 1024:
+            raise ValueError("profile configuration is too large")
+        self._check_path(self.path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        pending = None
+        try:
+            with NamedTemporaryFile(dir=self.path.parent, delete=False) as stream:
+                pending = Path(stream.name)
+                stream.write(data)
+            self._check_path(self.path)
+            os.replace(pending, self.path)
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+
+    def update_config(self):
+        with self._file_lock:
+            values = self._read()
+            if not self.path.exists():
+                self._publish(values)
+            self.pending.clear()
+            self.values = values
 
     def get_config(self, key):
         self._check_active()
@@ -116,57 +206,21 @@ class ProfileConfig:
 
     def lazy_set_config(self, key, value):
         if self._can_update(key):
-            if key == "LANGUAGE":
-                if not isinstance(value, str) or len(value) > 64:
-                    raise ValueError("invalid profile language")
-            elif key == "command_start":
-                if not isinstance(value, list) or not all(isinstance(prefix, str) for prefix in value):
-                    raise ValueError("command_start must be a list of strings")
-            elif key == "enable_empty_start":
-                if type(value) is not bool:
-                    raise ValueError("enable_empty_start must be a boolean")
-            elif key == "log":
-                if (
-                    not isinstance(value, dict)
-                    or set(value) - {"level", "output", "module"}
-                    or value.get("level", "INFO")
-                    not in {
-                        "TRACE",
-                        "DEBUG",
-                        "INFO",
-                        "SUCCESS",
-                        "WARNING",
-                        "ERROR",
-                        "CRITICAL",
-                    }
-                    or not isinstance(value.get("output", []), list)
-                    or any(
-                        sink not in ("stdout", "stderr", "file")
-                        for sink in value.get("output", [])
-                    )
-                    or type(value.get("module", False)) is not bool
-                ):
-                    raise ValueError("invalid profile log settings")
-            self.values[key] = deepcopy(value)
+            self.values[key] = _validate(key, value)
             self.pending[key] = deepcopy(value)
 
     def write_config(self):
         self._check_active()
         if not self.pending:
             return
-        for key in self.pending:
-            self._can_update(key)
-        self._check_path()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL)"
-            )
-            db.executemany(
-                "INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
-                [(k, json.dumps(v, allow_nan=False)) for k, v in self.pending.items()],
-            )
-        self.pending.clear()
+        with self._file_lock:
+            values = self._read()
+            for key, value in self.pending.items():
+                if not self._can_update(key):
+                    raise Unsupported("unrecognized framework setting")
+                values[key] = _validate(key, value)
+            self._publish(values)
+            self.pending.clear()
 
     def lazy_write_config(self):
         self.write_config()
@@ -190,6 +244,7 @@ class ProfileConfig:
 
 def install_core_config(module, data_root, plugin_store=None):
     check_generation = storage_lifetime()
+    module.OLD_CONFIG_PATH = Path(__file__).parent / "registry_api" / "config.json"
     module.CONFIG_PATH = Path(data_root).resolve() / "resources" / "config.json"
     # Type declarations describe the native keys. Reading or writing a protected
     # setting still goes through ProfileConfig's permission checks.

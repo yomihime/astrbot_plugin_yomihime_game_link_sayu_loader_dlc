@@ -1,5 +1,6 @@
 """Message construction and bounded media conversion for plugin callbacks."""
 
+import asyncio
 import base64
 import binascii
 from io import BytesIO
@@ -12,69 +13,21 @@ from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 from PIL import Image
 
 from plugin_adapter_log import log_segment
+from plugin_data_store import storage_lifetime
 from plugin_messages import Button, ButtonList, Message
 from target_transport import UnsupportedMessage, file_payload
 
 
-_data_root = None
-_source = None
 _Buttons = Optional[Union[List[Button], List[List[Button]]]]
 
 
-def configure_paths(source, data_root):
-    global _source, _data_root
-    _source, _data_root = source, data_root
-
-
-class MessageSegment:
+class _Segments:
     def __add__(self, other):
         return [self, other]
 
     @staticmethod
     def text(content: str) -> Message:
         return Message("text", content)
-
-    @staticmethod
-    def image(img: Union[str, Image.Image, bytes, Path]) -> Message:
-        if isinstance(img, Image.Image):
-            from gsuid_core.segment import pic_quality
-
-            data = _encode_image(img, rgb=True, quality=pic_quality, subsampling=0)
-        elif isinstance(img, str) and img.startswith("http"):
-            return Message("image", "link://" + img)
-        elif isinstance(img, str) and img.startswith("file://"):
-            return Message("image", img)
-        elif isinstance(img, str) and img.startswith("base64://"):
-            if not getattr(sys.modules.get("gsuid_core.segment"), "IS_UPLOAD", False):
-                return Message("image", img)
-            data = _decode_inline(img)
-        else:
-            data = _media_bytes(img)
-        return Message("image", "base64://" + base64.b64encode(data).decode("ascii"))
-
-    @staticmethod
-    def node(content_list: Union[List[Message], List[str], List[bytes]]) -> Message:
-        items = []
-        for part in content_list:
-            if isinstance(part, Message):
-                items.append(part)
-            elif isinstance(part, str) and part.startswith(("base64://", "file://")):
-                items.append(Message("image", part))
-            elif (
-                isinstance(part, bytes)
-                or isinstance(part, str)
-                and part.startswith("http")
-            ):
-                items.append(MessageSegment.image(part))
-            elif not isinstance(part, (bytearray, memoryview)):
-                items.append(MessageSegment.text(part))
-        return Message("node", items)
-
-    @staticmethod
-    def file(content: Union[Path, str, bytes], file_name: str) -> Message:
-        if isinstance(content, str) and content.startswith("http"):
-            return Message("file", f"{file_name}|link://{content}")
-        return Message("file", file_payload(_media_bytes(content), file_name))
 
     @staticmethod
     def buttons(buttons: _Buttons = None) -> Message:
@@ -122,13 +75,81 @@ class MessageSegment:
     ) -> Message:
         return log_segment(type, content)
 
-    @staticmethod
-    def record(content: Union[str, bytes, Path]) -> Message:
-        return Message("record", _media_uri(content))
 
-    @staticmethod
-    def video(content: Union[str, bytes, Path]) -> Message:
-        return Message("video", _media_uri(content))
+def _media_factory(check, read, segment=None):
+    class MessageSegment(_Segments):
+        @staticmethod
+        def image(img: Union[str, Image.Image, bytes, Path]) -> Message:
+            check()
+            settings = segment or sys.modules.get("gsuid_core.segment")
+            if isinstance(img, Image.Image):
+                data = _encode_image(img, rgb=True, quality=settings.pic_quality, subsampling=0)
+            elif isinstance(img, str) and img.startswith("http"):
+                return Message("image", "link://" + img)
+            elif isinstance(img, str) and img.startswith("file://"):
+                return Message("image", img)
+            elif isinstance(img, str) and img.startswith("base64://"):
+                if not getattr(settings, "IS_UPLOAD", False):
+                    return Message("image", img)
+                data = _decode_inline(img)
+            else:
+                data = _media_bytes(img, read)
+            return Message("image", "base64://" + base64.b64encode(data).decode("ascii"))
+
+        @staticmethod
+        def node(content_list: Union[List[Message], List[str], List[bytes]]) -> Message:
+            items = []
+            for part in content_list:
+                if isinstance(part, Message):
+                    items.append(part)
+                elif isinstance(part, str) and part.startswith(("base64://", "file://")):
+                    items.append(Message("image", part))
+                elif (
+                    isinstance(part, bytes)
+                    or isinstance(part, str)
+                    and part.startswith("http")
+                ):
+                    items.append(MessageSegment.image(part))
+                elif not isinstance(part, (bytearray, memoryview)):
+                    items.append(MessageSegment.text(part))
+            return Message("node", items)
+
+        @staticmethod
+        def file(content: Union[Path, str, bytes], file_name: str) -> Message:
+            check()
+            if isinstance(content, str) and content.startswith("http"):
+                return Message("file", f"{file_name}|link://{content}")
+            return Message("file", file_payload(_media_bytes(content, read), file_name))
+
+        @staticmethod
+        def record(content: Union[str, bytes, Path]) -> Message:
+            check()
+            return Message("record", _media_uri(content, read))
+
+        @staticmethod
+        def video(content: Union[str, bytes, Path]) -> Message:
+            check()
+            return Message("video", _media_uri(content, read))
+
+    MessageSegment.__qualname__ = "MessageSegment"
+    return MessageSegment
+
+
+# Internal callers can construct in-memory messages before installation.
+MessageSegment = _media_factory(lambda: None, None)
+
+
+def install_media_paths(segment, source, data_root):
+    check = storage_lifetime()
+    roots = (source, data_root)
+
+    def read(value):
+        check()
+        return _read_media(value, roots, check)
+
+    segment._check_media = check
+    segment._read_media = read
+    segment.MessageSegment = _media_factory(check, read, segment)
 
 
 def process_buttons(buttons: ButtonList) -> ButtonList:
@@ -158,20 +179,24 @@ def _decode_inline(value, *, validate=False):
     return raw
 
 
-def _read_media(value):
+def _read_media(value, roots, check):
     from sayu_compat import MAX_INPUT_IMAGE_BYTES
 
     if PureWindowsPath(value).drive.startswith("\\\\"):
         raise UnsupportedMessage("network media paths are unavailable")
     path = Path(abspath(value))
     if (
-        not any(root and path.is_relative_to(root) for root in (_source, _data_root))
+        not any(root and path.is_relative_to(root) for root in roots)
         or path.resolve() != path
         or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1))
     ):
         raise UnsupportedMessage("media path outside plugin directories")
+    check()
     with path.open("rb") as stream:
-        return stream.read(MAX_INPUT_IMAGE_BYTES + 1)
+        check()
+        data = stream.read(MAX_INPUT_IMAGE_BYTES + 1)
+    check()
+    return data
 
 
 def _image_bytes(value, *, animated=False):
@@ -185,7 +210,10 @@ def _image_bytes(value, *, animated=False):
         except (ValueError, binascii.Error) as exc:
             raise UnsupportedMessage("invalid encoded image") from exc
     if isinstance(value, PathLike):
-        value = _read_media(value)
+        read = getattr(sys.modules.get("gsuid_core.segment"), "_read_media", None)
+        if read is None:
+            raise UnsupportedMessage("media path outside plugin directories")
+        value = read(value)
     if not isinstance(value, bytes):
         if not isinstance(value, Image.Image):
             raise UnsupportedMessage("unsupported image source")
@@ -216,11 +244,13 @@ def _encode_image(image, *, rgb=False, **options):
     return stream.getvalue()
 
 
-def _media_bytes(value):
+def _media_bytes(value, read=None):
     from sayu_compat import MAX_INPUT_IMAGE_BYTES
 
     if isinstance(value, (str, PathLike)):
-        value = _read_media(value)
+        if read is None:
+            raise UnsupportedMessage("media path outside plugin directories")
+        value = read(value)
     if not isinstance(value, (bytes, bytearray, memoryview)):
         raise UnsupportedMessage("unsupported media payload")
     length = value.nbytes if isinstance(value, memoryview) else len(value)
@@ -229,35 +259,73 @@ def _media_bytes(value):
     return bytes(value)
 
 
-def _media_uri(value):
+def _media_uri(value, read):
     if isinstance(value, str) and value.startswith(("base64://", "file://")):
         return value
-    return "base64://" + base64.b64encode(_media_bytes(value)).decode("ascii")
+    return "base64://" + base64.b64encode(_media_bytes(value, read)).decode("ascii")
 
 
-def convert_img_sync(img, is_base64=False):
+def _convert(img, is_base64, read, module):
     from sayu_compat import MAX_INPUT_PIXELS
 
     if not isinstance(img, Image.Image):
-        return "base64://" + base64.b64encode(_media_bytes(img)).decode("ascii")
+        return "base64://" + base64.b64encode(_media_bytes(img, read)).decode("ascii")
     if not 0 < img.width * img.height <= MAX_INPUT_PIXELS:
         raise UnsupportedMessage("invalid image dimensions")
     stream = BytesIO()
     if img.format == "GIF":
         img.save(stream, format="GIF")
     else:
-        from gsuid_core.utils.image.convert import pic_quality
-
         with img.convert("RGB") as rgb:
-            rgb.save(stream, format="JPEG", quality=pic_quality)
+            rgb.save(stream, format="JPEG", quality=module.pic_quality)
     data = _media_bytes(stream.getvalue())
     return "base64://" + base64.b64encode(data).decode("ascii") if is_base64 else data
 
 
-async def convert_img(img, is_base64=False):
-    from gsuid_core.utils.image.convert import _convert_img_sync
+def convert_img_sync(img, is_base64=False):
+    return _convert(img, is_base64, None, sys.modules.get("gsuid_core.utils.image.convert"))
 
-    return await _convert_img_sync(img, is_base64)
+
+async def convert_img(img, is_base64=False):
+    return await asyncio.to_thread(convert_img_sync, img, is_base64)
+
+
+def install_conversions(module, segment):
+    from plugin_text_image import render_text
+
+    check, read = segment._check_media, segment._read_media
+
+    def convert_img_sync(
+        img: Union[Image.Image, str, Path, bytes], is_base64: bool = False,
+    ) -> Union[bytes, str]:
+        check()
+        value = _convert(img, is_base64, read, module)
+        check()
+        return value
+
+    async def convert_img(
+        img: Union[Image.Image, str, Path, bytes], is_base64: bool = False,
+    ) -> Union[bytes, str]:
+        check()
+        value = await asyncio.to_thread(module.convert_img_sync, img, is_base64)
+        check()
+        return value
+
+    def _text2pic_sync(text: str, max_size: int = 800, font_size: int = 24) -> bytes:
+        check()
+        image = render_text(text, max_size, font_size)
+        return module.convert_img_sync(image, is_base64=False)
+
+    async def text2pic(text: str, max_size: int = 800, font_size: int = 24) -> bytes:
+        check()
+        value = await asyncio.to_thread(module._text2pic_sync, text, max_size, font_size)
+        check()
+        return value
+
+    module.convert_img_sync = convert_img_sync
+    module.convert_img = convert_img
+    module._text2pic_sync = _text2pic_sync
+    module.text2pic = text2pic
 
 
 def worker_font(source, package_name, size):

@@ -19,6 +19,7 @@ from backup_archive_cases import (
     assert_invalid, common_cases, denied as forbidden_archive, loader_cases, make_zip, retire_while_packing,
 )
 from backup_upload_cases import denied_async, guards, pieces, retention, uploads
+from backup_tree_cases import tree_cases
 from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
 from native_contract import offline  # noqa: E402
 
@@ -113,6 +114,11 @@ def check_links(root, stats, denied):
         assert stats.dir_stats(directory) == (0, 0)
         denied(lambda: stats.dir_stats(redirect))
         with management_scope(writable=True):
+            from gsuid_core.webconsole import backup_api as api
+
+            assert not api.list_backup_dir("Example/links")["children"]
+            denied(lambda: api.list_backup_dir("Example/links/redirect"))
+            denied(lambda: api.list_backup_dir(".", root=outside))
             for target in (directory, directory / "alias", redirect / "foreign"):
                 forbidden_archive(lambda: backup_core.copy_and_rebase_paths([target], "link"))
                 relative = target.relative_to(root.parent).as_posix()
@@ -179,6 +185,7 @@ async def exercise(worker, *, links=False):
     details = metadata()
     sizes = directory_cases(root, stats)
     with management_scope(writable=True) if worker else nullcontext():
+        tree = await tree_cases(root, bool(worker))
         archives = await common_cases(root)
         chunks = await uploads()
         expired = retention()
@@ -243,6 +250,13 @@ async def exercise(worker, *, links=False):
 
         for path in (here, root.parent, root / ".." / "Example", root / "name:stream"):
             forbidden(lambda: stats.dir_stats(path))
+        from gsuid_core.webconsole import backup_api as api
+
+        forbidden(lambda: api.list_backup_dir("Example"))
+        forbidden(api._hint_entries)
+        with management_scope(writable=True):
+            forbidden(lambda: api.list_backup_dir("outside-fixture"))
+            assert (await api.get_backup_file_tree("../outside"))["status"] == 1
         if links:
             check_links(root, stats, forbidden)
         folder = root / "statistics"
@@ -267,6 +281,8 @@ async def exercise(worker, *, links=False):
                 from gsuid_core.utils.backup import restore as current
 
                 archive = backup_path / "legacy.zip"
+                forbidden(lambda: api.list_backup_dir("Example"))
+                forbidden(api._hint_entries)
                 forbidden_archive(lambda: retired.copy_and_rebase_paths([root]))
                 forbidden_archive(lambda: restore.preview_restore(archive))
                 forbidden_archive(lambda: restore.apply_restore(archive, "skip", ""))
@@ -281,7 +297,7 @@ async def exercise(worker, *, links=False):
         finally:
             await fresh.stop()
     return dict(errors=errors, remaining=files, retained=dated(6).name, metadata=details, sizes=sizes,
-                archives=archives, uploads=chunks, retention=expired)
+                archives=archives, uploads=chunks, retention=expired, tree=tree)
 
 
 def main():

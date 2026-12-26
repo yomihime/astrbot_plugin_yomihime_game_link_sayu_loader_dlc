@@ -1,7 +1,6 @@
 """MiniGG public queries and per-profile response cache used by gsuid_core plugins."""
 
 import asyncio
-import functools
 import json
 import re
 import tempfile
@@ -103,8 +102,7 @@ def _write_cache(path, result):
 
 
 def _cached(function):
-    @functools.wraps(function)
-    async def wrapped(self, *args, **kwargs):
+    async def wrapper(self, *args, **kwargs):
         # Native cache_data keys the result by function and name only, including
         # when the next request chooses different query/result languages.
         name = (
@@ -114,7 +112,7 @@ def _cached(function):
         path = self.cache_file(kwargs.get("cache_path"), function.__name__, name)
         return await cached_json(path, function, self, *args, **kwargs)
 
-    return wrapped
+    return wrapper
 
 
 async def cached_json(path, function, *args, **kwargs):

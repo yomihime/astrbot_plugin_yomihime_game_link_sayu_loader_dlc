@@ -79,6 +79,17 @@ class IssuedWriteTests(IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.db)) as db, db:
             return db.execute("SELECT derived_value FROM issuedaccount ORDER BY id").fetchall()
 
+    async def test_engine_refuses_a_grant_issued_for_another_store(self):
+        other = plugin_orm.PluginORM(self.root, "second", None)
+        with self.delivery():
+            access = plugin_orm.Access(
+                self.orm, self.db, True, False, plugin_bindings._current.get(), asyncio.current_task()
+            )
+            with self.assertRaisesRegex(Unsupported, "different store"):
+                async with other.open_engine(access):
+                    self.fail("foreign grant opened a database")
+        self.assertFalse(other.opened)
+
     async def test_canonical_model_and_field_types(self):
         accounts = {IssuedAccount: self.physical}
         def resolve(mapping, plugin="library", ambiguous=()):

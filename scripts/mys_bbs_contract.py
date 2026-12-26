@@ -10,8 +10,10 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
 from mys_account_contract import Capture, COOKIE
-from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
+from native_contract import ROOT, offline
 
 
 async def exercise(api, capture):
@@ -47,7 +49,7 @@ async def exercise(api, capture):
     return results
 
 
-async def run():
+async def run(worker):
     sys.addaudithook(offline)
     from gsuid_core.utils.api.mys_api import _MysApi
     import httpx2
@@ -102,7 +104,7 @@ async def run():
     return {
         "reference": REFERENCE_COMMIT,
         "worker_sha256": hashlib.sha256(
-            (ROOT / "worker/plugin_mys.py").read_bytes()
+            (worker if worker.is_file() else worker / "plugin_mys.py").read_bytes()
         ).hexdigest(),
         "cases": actual,
         "requests": native.calls,
@@ -116,14 +118,16 @@ if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf8")
     sys.stderr.reconfigure(encoding="utf8")
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference", type=Path, default=REFERENCE)
+    parser.add_argument("--worker", type=Path, default=ROOT / "worker")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sayu-bbs-") as tmp:
         work = Path(tmp)
-        copy_reference(ROOT / ".sayu-local/reference", work)
-        sys.path[:0] = [str(work), str(ROOT / "worker")]
+        copy_reference(args.reference, work)
+        sys.path[:0] = [str(work), str(args.worker.resolve())]
         try:
-            report = asyncio.run(run())
+            report = asyncio.run(run(args.worker.resolve()))
         finally:
             logging.shutdown()
             sys.excepthook = sys.__excepthook__

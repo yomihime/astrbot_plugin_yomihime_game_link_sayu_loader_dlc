@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 from threading import Lock
+import traceback
 from typing import Any, Optional, Protocol
 from zlib import crc32
 
@@ -83,6 +84,62 @@ def format_origin_badge(name: str) -> str:
     return format_plugin_name_badge(name, pad_width=18)
 
 
+def _build_console_renderer():
+    """Render explicit caller data only. Never attach this to a diagnostic sink."""
+    reset = "\x1b[0m"
+    colors = {
+        "trace": "\x1b[35m", "debug": "\x1b[36m", "info": "\x1b[34m", "success": "\x1b[1m\x1b[32m",
+        "warn": "\x1b[33m", "warning": "\x1b[33m", "error": "\x1b[31m", "exception": "\x1b[31m",
+        "critical": "\x1b[1m\x1b[31m", "fatal": "\x1b[1m\x1b[31m", "notset": "\x1b[2m\x1b[37m",
+    }
+
+    def render(logger, name, event_dict):
+        stack = event_dict.pop("stack", None)
+        exception = event_dict.pop("exception", None)
+        info = event_dict.pop("exc_info", None)
+        fields = []
+        if "timestamp" in event_dict:
+            fields.append(f"\x1b[2m{event_dict.pop('timestamp')}{reset}")
+        if "level" in event_dict:
+            label = str(event_dict.pop("level")).strip() or "info"
+            padded = label[:7] + "…" if len(label) > 8 else label.ljust(8)
+            color = colors.get(label, "\x1b[37m")
+            fields.append(f"[{color}{padded}{reset}]")
+        if "plugin" in event_dict:
+            plugin = event_dict.pop("plugin")
+            fields.append(format_origin_badge("" if plugin is None else str(plugin)))
+        if "event" in event_dict:
+            fields.append(f"\x1b[1m{str(event_dict.pop('event')):<30}{reset}")
+        for key in ("logger", "logger_name"):
+            if key in event_dict:
+                fields.append(f"[{reset}\x1b[1m\x1b[34m{event_dict.pop(key)}{reset}]{reset}")
+        for key, value in sorted(event_dict.items()):
+            text = value if isinstance(value, str) else repr(value)
+            fields.append(f"\x1b[36m{key}{reset}=\x1b[35m{text}{reset}")
+        result = " ".join(fields)
+        if stack is not None:
+            result += "\n" + stack
+            if info or exception is not None:
+                result += "\n\n" + "=" * 79 + "\n"
+        # Only follow an explicitly supplied exception. Never inspect ambient
+        # exceptions, load frame source or include absolute worker filenames.
+        if isinstance(info, BaseException):
+            info = (type(info), info, info.__traceback__)
+        if isinstance(info, tuple) and len(info) == 3 and isinstance(info[1], BaseException):
+            _, error, tb = info
+            if tb is not None:
+                result += "\nTraceback (most recent call last):"
+                for frame, line in traceback.walk_tb(tb):
+                    result += f'\n  File "<redacted>", line {line}, in {frame.f_code.co_name}'
+            message = error.msg if isinstance(error, SyntaxError) else str(error)
+            result += "\n" + type(error).__qualname__ + (f": {message}" if message else "")
+        elif exception is not None:
+            result += "\n" + exception
+        return result
+
+    return render
+
+
 class TraceCapableLogger(Protocol):
     def trace(self, event: Any, *args: Any, **kwargs: Any) -> None: ...
     def debug(self, event: Any, *args: Any, **kwargs: Any) -> None: ...
@@ -105,6 +162,7 @@ class ProfileDiagnostics:
         self.counts = Counter()
         self.lock = Lock()
         self.trace = None
+        self.history = None
 
     def record(self, level, caller):
         # Native history collects TRACE and above regardless of console thresholds.
@@ -122,6 +180,8 @@ class ProfileDiagnostics:
         with self.lock:
             self.recent.append((level, site))
             self.counts[level] = min(2**63 - 1, self.counts[level] + 1)
+            if self.history is not None:
+                self.history(level)
         if self.trace is not None:
             self.trace.severity(level)
 
@@ -216,16 +276,24 @@ def install_logger(module, core_config, *, source_root=None):
     module.resolve_plugin_from_pathname = resolve_plugin_from_pathname
     module.format_plugin_name_badge = format_plugin_name_badge
     module.format_origin_badge = format_origin_badge
+    module._build_console_renderer = _build_console_renderer
     module.emoji_for_origin = emoji_for_origin
     install_processors(module)
     if module.__name__ == "gsuid_core.logger":
-        from gsuid_core import data_store, i18n
+        from gsuid_core import data_store, i18n, models
+        from plugin_log_history import install_history
+        from plugin_logger_handlers import install_handlers
         from plugin_trace import install_trace
 
         diagnostics.trace = install_trace(module)
+        module.core_config = core_config
+        for name in ("Event", "Message", "HttpTraceDetail", "HttpTraceLogLine", "HttpTraceListItem"):
+            setattr(module, name, getattr(models, name))
         module.get_res_path = data_store.get_res_path
         module.error_mark_path = data_store.error_mark_path
         module.LOG_PATH = data_store.get_res_path() / "logs"
+        install_history(module, diagnostics)
+        install_handlers(module, diagnostics.trace)
         module.t = i18n.t
         module.starts_with_emoji = i18n.starts_with_emoji
         export_log_emoji(module, lambda: i18n.LOG_MODULE_EMOJI)

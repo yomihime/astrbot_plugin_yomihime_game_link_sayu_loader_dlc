@@ -210,6 +210,38 @@ class BrokerTest(TestCase):
             lock = {"package": "Fixture", "snapshot_sha256": sha256(archive.read_bytes()).hexdigest()}
             self.assertEqual(from_snapshot(archive, lock), ([url], []))
 
+    def test_directory_discovery_preserves_grants_across_build_modes(self):
+        source = """from gsuid_core.utils.download_resource import download_core as mirror
+OWNER = 'Notes'
+ICON = 'https://example.org/icon.png'
+async def warm():
+    async with operation():
+        roots = {'books': first, 'guides/pages': second, '../hidden': private}
+        await mirror.download_all_file(EPATH_MAP=roots, plugin_name=OWNER)
+        await mirror.download_all_file('Other', {'other/data': third})
+
+async def check(OWNER):
+    await mirror.download_all_file(OWNER, {'shadow/data': private})
+
+async def local():
+    from gsuid_core.utils.download_resource.download_core import download_all_file as sync
+    try:
+        roots: dict = {'music/art': folder}
+        await sync('Notes', EPATH_MAP=roots)
+    finally:
+        release()
+"""
+        with TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "plugin.zip"
+            with ZipFile(archive, "w") as package:
+                package.writestr("Notes.py", source)
+            lock = {"package": "Notes", "snapshot_sha256": sha256(archive.read_bytes()).hexdigest()}
+            expected = ["books", "guides/pages", "music/art"]
+            self.assertEqual(from_snapshot(archive, lock), (["https://example.org/icon.png"], expected))
+            self.assertEqual(from_snapshot(archive, lock, directories_only=True), ([], expected))
+            with self.assertRaises(ValueError):
+                from_snapshot(archive, dict(lock, snapshot_sha256="0" * 64), directories_only=True)
+
     def test_image_helpers_and_broker_use_the_same_exact_url_set(self):
         image = self.profile.STATIC_RESOURCE_URLS[0]
         catalog = PublishedImages(None, "Fixture", verified_urls=[image])

@@ -20,6 +20,7 @@ from port_errors import Unsupported
 
 def _install_sync_marker(supervisor, scope, storage):
     """Keep a real pending request under this profile, never the Host's repository."""
+    supervisor.REPO_ROOT = Path(storage).absolute().parent
     marker = Path(storage).absolute() / supervisor.PENDING_DEP_SYNC_FILE
 
     def pending_dep_sync_path():
@@ -130,13 +131,28 @@ def install_dependency_checks(server, layout, scope):
             return
         if "project" in config:
             project = config["project"]
-            process_dependencies(project.get("gscore_auto_update_dep", ()), update=True)
-            process_dependencies(project.get("gscore_auto_upgrade_dep", ()), always_upgrade=True)
-            dependencies = project.get("dependencies", ())
+            if not isinstance(project, dict):
+                logger.warning("Invalid plugin project table")
+                return
+            for field, update, upgrade in (
+                ("gscore_auto_update_dep", True, False),
+                ("gscore_auto_upgrade_dep", False, True),
+                ("dependencies", server.auto_update_dep, False),
+            ):
+                items = project.get(field, [])
+                if isinstance(items, list):
+                    process_dependencies(items, update=update, always_upgrade=upgrade)
+                else:
+                    logger.warning("Invalid plugin dependency list")
         else:
             dependencies = []
-            poetry = config.get("tool", {}).get("poetry", {})
-            for name, version in poetry.get("dependencies", {}).items():
+            poetry = config
+            for key in ("tool", "poetry", "dependencies"):
+                poetry = poetry.get(key, {})
+                if not isinstance(poetry, dict):
+                    logger.warning("Invalid Poetry dependency table")
+                    return
+            for name, version in poetry.items():
                 if name.lower() == "python":
                     continue
                 if isinstance(version, dict):
@@ -145,7 +161,7 @@ def install_dependency_checks(server, layout, scope):
                     if version.startswith("^"):
                         version = "~=" + version[1:]
                     dependencies.append(name if version == "*" else name + version)
-        process_dependencies(dependencies, update=server.auto_update_dep)
+            process_dependencies(dependencies, update=server.auto_update_dep)
 
     def has_pending_installs():
         scope.check()

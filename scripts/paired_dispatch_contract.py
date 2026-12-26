@@ -620,7 +620,8 @@ def main():
     modes.add_argument("--private-cards", action="store_true",
                        help="deliver empty owner binding cards before and after worker replacement")
     modes.add_argument("--reject-cards", action="store_true",
-                       help="verify rejection on hosts missing the direct conversation field")
+                       help="use a separate Core archive that omits the direct conversation field, "
+                            "then verify rejection. A current Core archive exercises --private-cards")
     for name in ("package", "output", "font", "core"):
         parser.add_argument("--" + name, required=True, type=Path)
     for name in ("core-commit", "sha256"):

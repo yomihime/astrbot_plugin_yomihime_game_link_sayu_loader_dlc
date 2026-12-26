@@ -9,7 +9,7 @@ from zipfile import ZipFile
 IMAGE = re.compile(
     r"https://[A-Za-z0-9.-]+/[A-Za-z0-9_./%~-]+\.(?:png|jpe?g|webp|gif|avif)", re.I
 )
-DIRECTORY = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)+")
+DIRECTORY = re.compile(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
 
 
 def published_images(snapshot, lock, policy, registry):
@@ -49,15 +49,83 @@ def published_images(snapshot, lock, policy, registry):
     return result
 
 
-def _values(fn, expression):
-    if not isinstance(expression, ast.Name):
-        return [expression]
-    return [
-        n.value
-        for n in ast.walk(fn)
-        if isinstance(n, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == expression.id for t in n.targets)
-    ]
+_DOWNLOAD_CORE = "gsuid_core.utils.download_resource.download_core"
+
+
+def _scope_nodes(scope):
+    """Look inside startup guards, try blocks and async contexts, never other scopes."""
+    pending = list(reversed(scope.body))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        yield node
+        pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def _declarations(scope):
+    """Only inspect direct declarations. Never import or evaluate plugin code."""
+    constants, imports, modules = {}, set(), set()
+    for node in _scope_nodes(scope):
+        if isinstance(node, ast.ImportFrom) and not node.level:
+            for item in node.names:
+                name = item.asname or item.name
+                if node.module == _DOWNLOAD_CORE and item.name == "download_all_file":
+                    imports.add(name)
+                elif node.module == _DOWNLOAD_CORE.rpartition(".")[0] and item.name == "download_core":
+                    modules.add(name)
+        elif isinstance(node, ast.Import):
+            for item in node.names:
+                if item.name == _DOWNLOAD_CORE and item.asname:
+                    modules.add(item.asname)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    constants[target.id] = node.value if target.id not in constants else None
+    return constants, imports, modules
+
+
+def _mirror_maps(tree, package):
+    """Match literal owner and directory arguments of the imported mirror API."""
+    globals_, imported, namespaces = _declarations(tree)
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        local, names, modules = _declarations(fn)
+        names.update(imported)
+        modules.update(namespaces)
+        if not names and not modules:
+            continue
+        bindings = {**globals_, **local}
+        for arg in [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]:
+            bindings[arg.arg] = None
+        names.difference_update(bindings)
+        modules.difference_update(bindings)
+        for call in _scope_nodes(fn):
+            if not isinstance(call, ast.Call):
+                continue
+            func = call.func
+            if isinstance(func, ast.Attribute):
+                if not (func.attr == "download_all_file" and isinstance(func.value, ast.Name)
+                        and func.value.id in modules):
+                    continue
+            elif not isinstance(func, ast.Name) or func.id not in names:
+                continue
+            if any(isinstance(arg, ast.Starred) for arg in call.args):
+                continue
+            params = dict(zip(("plugin_name", "EPATH_MAP"), call.args))
+            if any(kw.arg is None or kw.arg in params for kw in call.keywords):
+                continue
+            params.update((kw.arg, kw.value) for kw in call.keywords)
+            owner = params.get("plugin_name")
+            mapping = params.get("EPATH_MAP")
+            if isinstance(owner, ast.Name):
+                owner = bindings.get(owner.id)
+            if isinstance(mapping, ast.Name):
+                mapping = bindings.get(mapping.id)
+            if isinstance(owner, ast.Constant) and owner.value == package and isinstance(mapping, ast.Dict):
+                yield mapping
 
 
 def _constant_string(node, bindings):
@@ -238,7 +306,7 @@ def _collect_platform_indexes(keys, spec, origins, package, indexes):
 
 
 def from_snapshot(
-    path, lock, *, stream_objects=None, platform_indexes=None, policy=None
+    path, lock, *, stream_objects=None, platform_indexes=None, policy=None, directories_only=False
 ):
     images, directories = set(), set()
     with path.open("rb") as stream:
@@ -261,7 +329,7 @@ def from_snapshot(
                             body, declaration, policy["bulk_mirrors"], lock["package"]
                         )
                     )
-                if b"https://" not in body and b"download_all_file" not in body:
+                if b"download_all_file" not in body and (directories_only or b"https://" not in body):
                     continue
                 tree = ast.parse(body)
                 platform_spec = (policy or {}).get("platform_indexes", {})
@@ -271,6 +339,19 @@ def from_snapshot(
                 )
                 if platform_source:
                     _platform_binding(tree, body, platform_spec)
+                for mapping in _mirror_maps(tree, lock["package"]):
+                    if platform_source:
+                        _collect_platform_indexes(
+                            mapping.keys, platform_spec, policy["bulk_mirrors"],
+                            lock["package"], platform_indexes,
+                        )
+                    directories.update(
+                        key.value for key in mapping.keys
+                        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+                        and DIRECTORY.fullmatch(key.value)
+                    )
+                if directories_only:
+                    continue
                 images.update(_static_table_images(tree))
                 fragments = {
                     id(value)
@@ -286,51 +367,6 @@ def from_snapshot(
                     and isinstance(node.value, str)
                     and IMAGE.fullmatch(node.value)
                 )
-                imports = {
-                    a.asname or a.name
-                    for n in tree.body
-                    if isinstance(n, ast.ImportFrom)
-                    and n.level == 0
-                    and n.module == "gsuid_core.utils.download_resource.download_core"
-                    for a in n.names
-                    if a.name == "download_all_file"
-                }
-                if not imports:
-                    continue
-                for fn in ast.walk(tree):
-                    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        continue
-                    for call in ast.walk(fn):
-                        if not (
-                            isinstance(call, ast.Call)
-                            and isinstance(call.func, ast.Name)
-                            and call.func.id in imports
-                            and len(call.args) >= 2
-                        ):
-                            continue
-                        if not any(
-                            isinstance(owner, ast.Constant)
-                            and owner.value == lock["package"]
-                            for owner in _values(fn, call.args[0])
-                        ):
-                            continue
-                        for value in _values(fn, call.args[1]):
-                            if isinstance(value, ast.Dict):
-                                if platform_source:
-                                    _collect_platform_indexes(
-                                        value.keys,
-                                        platform_spec,
-                                        policy["bulk_mirrors"],
-                                        lock["package"],
-                                        platform_indexes,
-                                    )
-                                directories.update(
-                                    key.value
-                                    for key in value.keys
-                                    if isinstance(key, ast.Constant)
-                                    and isinstance(key.value, str)
-                                    and DIRECTORY.fullmatch(key.value)
-                                )
     if (policy or {}).get("stream_object") and len(stream_objects) != len(
         policy["bulk_mirrors"]
     ):

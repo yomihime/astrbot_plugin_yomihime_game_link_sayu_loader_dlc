@@ -17,7 +17,8 @@ import uuid
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from native_contract import offline
 
 
 UID = "100000001"
@@ -300,6 +301,7 @@ async def main_async(work, worker):
     from gsuid_core.utils.database import base_models as db
 
     await db.init_database()
+    from gsuid_core.utils._mihoyo_compat import ensure_legacy_mihoyo_tables
     from gsuid_core.utils.database.startup import ensure_core_database_tables
     from gsuid_core.utils.database.models import GsUser
     from gsuid_core.utils.api.mys_api import _MysApi
@@ -307,6 +309,7 @@ async def main_async(work, worker):
     from gsuid_core.utils.api.mys.api import ApiEndpoint, DAILY_NOTE
 
     await ensure_core_database_tables()
+    await ensure_legacy_mihoyo_tables()
     async with db.async_maker() as session:
         session.add(
             GsUser(
@@ -457,9 +460,9 @@ def main():
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
+        "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--worker", type=Path, default=ROOT / "worker")
+    parser.add_argument("--worker", type=Path, default=Path(__file__).resolve().parents[1] / "worker")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mys-reference-") as tmp:

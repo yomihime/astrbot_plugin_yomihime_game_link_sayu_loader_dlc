@@ -1,12 +1,13 @@
 """Plugin settings backed by the pinned GsCore tagged msgspec schema.
 
 plugin_config_models.py comes from gsuid_core/utils/plugins_config/models.py,
-commit c6d31c1b594718ed3934ca0c1508093e17b5811d, GPL-3.0. The worker ships
+commit 167b37c9b27d79baca419bbf812cb92726524317, GPL-3.0. The worker ships
 licenses/gsuid_core-COPYING.txt. Only plugin-owned configuration is registered.
 """
 
 from copy import deepcopy
 from datetime import date
+import errno
 from importlib import import_module
 import hashlib
 import os
@@ -16,6 +17,7 @@ import shutil
 import sys
 import tempfile
 from threading import RLock
+import time
 from types import MappingProxyType
 from typing import get_args
 
@@ -56,11 +58,22 @@ def _check_write():
         )
 
 
+def _diagnostic(level, event):
+    # Configuration models can contain secrets. Keep only the native severity
+    # and the kind of operation, never the key, file, failed value or exception.
+    module = sys.modules.get("gsuid_core.logger")
+    logger = getattr(module, "logger", None)
+    if logger is not None:
+        getattr(logger, level)(event)
+
+
 def reconcile_config(stored, default, *, config_name=""):
     output = {}
     for key, prototype in default.items():
         value = stored.get(key)
         if type(prototype) is not type(value):
+            if key in stored:
+                _diagnostic("warning", "configuration type mismatch")
             output[key] = deepcopy(prototype)
             continue
         value.title, value.desc = prototype.title, prototype.desc
@@ -108,17 +121,19 @@ def _group(raw, template):
 
 
 def _repair(saved, defaults):
+    _diagnostic("warning", "repair configuration schema")
     fixed = {}
     for key, value in saved.items():
         replacement = defaults.get(key)
         try:
-            typed = msgspec.convert(value, schema.GSC)
+            typed = msgspec.json.decode(msgspec.json.encode(value), type=schema.GSC)
             if replacement is not None and list(value) != list(
                 msgspec.to_builtins(replacement)
             ):
                 typed = deepcopy(replacement)
         except msgspec.ValidationError:
             if replacement is None:
+                _diagnostic("warning", "removed invalid configuration entry")
                 continue
             typed = deepcopy(replacement)
         fixed[key] = typed
@@ -144,7 +159,7 @@ def _assign(item, value):
             item.data = ((int(start[0]), int(start[1])), (int(end[0]), int(end[1])))
         except (TypeError, IndexError, ValueError):
             return False
-    elif isinstance(item, schema.GsFloatConfig) and type(value) is int:
+    elif isinstance(item, schema.GsFloatConfig) and isinstance(value, int) and not isinstance(value, bool):
         item.data = float(value)
     elif isinstance(item, schema.GsDateConfig) and isinstance(value, str):
         try:
@@ -184,7 +199,20 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
             pending = Path(file.name)
         try:
             pending.write_bytes(content)
-            os.replace(pending, path)
+            # Native writes withstand short-lived file locks. Retry only
+            # transient publication failures, and recheck authority each time.
+            for attempt in range(5):
+                _check_write()
+                if checked(path) != path:
+                    raise ValueError("configuration destination changed")
+                try:
+                    os.replace(pending, path)
+                    break
+                except OSError as exc:
+                    busy = exc.errno in (errno.EBUSY, errno.EAGAIN, errno.EINTR)
+                    if attempt == 4 or not (busy or getattr(exc, "winerror", None) in (32, 33)):
+                        raise
+                    time.sleep(0.25 * (attempt + 1))
         finally:
             pending.unlink(missing_ok=True)
 
@@ -222,11 +250,19 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
                         if old.is_file():
                             migrate_file(old, final)
                             break
-                self.CONFIG_PATH = final
-                self.config_name = config_name
-                self.plugin_name = plugin
-                self._defaults = deepcopy(config_list)
-                self.update_config()
+                # A same-name registration reuses the published instance.
+                # A failed load must not redirect its subsequent writes.
+                previous_state = vars(self).copy()
+                try:
+                    self.CONFIG_PATH = final
+                    self.config_name = config_name
+                    self.plugin_name = plugin
+                    self._defaults = deepcopy(config_list)
+                    self.update_config()
+                except BaseException:
+                    vars(self).clear()
+                    vars(self).update(previous_state)
+                    raise
                 if _writable():
                     instances[config_name] = self
 
@@ -304,16 +340,20 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
         def get_config(self, key, default_value=None):
             check_active()
             if key not in self._values and key in self._defaults:
+                _diagnostic("info", "reload missing configuration entry")
                 self.update_config()
             if key in self._values:
                 return self[key]
-            cls = {
-                str: schema.GsStrConfig,
-                bool: schema.GsBoolConfig,
-                list: schema.GsListStrConfig,
-                dict: schema.GsDictConfig,
-            }.get(type(default_value))
-            if cls is None:
+            _diagnostic("warning", "unknown configuration entry")
+            for kind, cls in (
+                (str, schema.GsStrConfig),
+                (bool, schema.GsBoolConfig),
+                (list, schema.GsListStrConfig),
+                (dict, schema.GsDictConfig),
+            ):
+                if isinstance(default_value, kind):
+                    break
+            else:
                 cls, default_value = schema.GsBoolConfig, False
             return cls("缺省值", "获取错误的配置项", default_value)
 
@@ -328,6 +368,7 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
                     return True
                 updated = deepcopy(item)
                 if not _assign(updated, value):
+                    _diagnostic("warning", "invalid configuration value")
                     return False
                 self._write_value(key, updated.data)
                 return True
@@ -599,6 +640,7 @@ def install_builtin_configs(namespace, module, check_generation):
         ("status_config", "GsCore状态配置", "status_config", "STATUS_CONIFG", "status_config"),
         ("backup_config", "GsCore备份配置", "backup_config", "BACKUP_CONFIG", "backup_config"),
         ("bm_config", "GsCore按钮和MD配置", "buttons_and_markdown_config", "BM_CONIFG_DEFAULT", "bm_config"),
+        ("dashboard_config", "GsCore数据看板配置", "dashboard_config", "DASHBOARD_CONFIG", "dashboard_config"),
     )
     with management_scope(writable=True):
         for attr, title, source, export, filename in definitions:
@@ -608,7 +650,7 @@ def install_builtin_configs(namespace, module, check_generation):
             template = getattr(import_module(name), export)
             setattr(module, export, template)
             final = CONFIGS_PATH / (filename + ".json")
-            paths = final if attr == "bm_config" else [RES / final.name, final]
+            paths = final if attr in {"bm_config", "dashboard_config"} else [RES / final.name, final]
             config = module.StringConfig(title, paths, template)
             config.plugin_name = None
             setattr(module, attr, config)

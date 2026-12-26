@@ -1,5 +1,6 @@
 {
   "GenshinUID": {
+    "ambr_assets": true,
     "published_images": {
       "source_ids": "GenshinUID/GenshinUID/utils/map/data/icon2Name_mapping_6.4.0.json",
       "origin_directory": "https://upload-os-bbs.mihoyo.com/game_record/genshin/equip",

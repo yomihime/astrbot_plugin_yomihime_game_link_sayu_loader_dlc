@@ -42,7 +42,7 @@ class BotInteractionTests(unittest.IsolatedAsyncioTestCase):
             task_id="invocation",
         )
         self.port = Conversation()
-        self.bot = host.Bot(ev=self.origin, interaction=self.port)
+        self.bot = host.Bot._bound(ev=self.origin, interaction=self.port)
 
     async def test_private_reference_cannot_be_exported_in_a_forward_node(self):
         marker = "ygls1_" + "a" * 64
@@ -74,7 +74,7 @@ class BotInteractionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(self.bot.ev, self.origin)
 
     async def test_one_waiter_per_instance_and_cleanup_after_cancellation(self):
-        other = host.Bot(ev=deepcopy(self.origin), interaction=Conversation())
+        other = host.Bot._bound(ev=deepcopy(self.origin), interaction=Conversation())
         waiting = asyncio.create_task(self.bot.receive_resp(timeout=2))
         await self.port.entered.wait()
         self.assertEqual(self.bot.receive_mode.value, "single")
@@ -151,6 +151,50 @@ class BoundConversationTests(unittest.IsolatedAsyncioTestCase):
                 await interrupted(bot, bot.ev)
             self.assertEqual(single.pop("other"), other)
             self.assertEqual((single, multi, groups), ({}, {}, {}))
+            self.assertFalse(bot.mutiply_tag)
+
+    async def test_real_task_cancellation_can_retire_both_waiters(self):
+        entered = asyncio.Event()
+        port, bot = self.pair()
+
+        @host.modify_func
+        async def blocked(bot, event):
+            bot.receive_tag = bot.mutiply_tag = True
+            bot.instances[bot.session_id] = bot.mutiply_instances[bot.session_id] = bot
+            bot.mutiply_map[bot.temp_gid] = bot.session_id
+            bot.mutiply_resp.append(event)
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def run():
+            with port.open(self.scope):
+                try:
+                    await blocked(bot, bot.ev)
+                finally:
+                    self.assertFalse(port.waiters.instances or port.waiters.mutiply_instances)
+                    self.assertFalse(port.waiters.mutiply_map or bot.mutiply_resp)
+                    self.assertFalse(bot.receive_tag or bot.mutiply_tag)
+
+        task = asyncio.create_task(run())
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    async def test_inherited_task_cannot_release_its_parents_waiters(self):
+        port, bot = self.pair()
+
+        async def retire():
+            bot.release_waiters()
+
+        with port.open(self.scope):
+            with bot.register_wait(True):
+                with self.assertRaises(UnsupportedMessage):
+                    await asyncio.create_task(retire())
+                self.assertTrue(bot.mutiply_tag)
+                self.assertIs(bot.mutiply_instances[bot.session_id], bot)
+            bot.release_waiters()
+            self.assertFalse(bot.mutiply_tag or bot.mutiply_map)
 
     async def test_chat_delivery_cannot_grant_moderation_or_recall(self):
         port, bot = self.pair()
@@ -171,7 +215,7 @@ class BoundConversationTests(unittest.IsolatedAsyncioTestCase):
             user_type="direct", user_id="actor", bot_id="adapter", bot_self_id=receiver,
             real_bot_id="adapter", WS_BOT_ID="", user_pm=6, group_id="", msg_id="start",
         )
-        return port, host.Bot(ev=event, interaction=port)
+        return port, host.Bot._bound(ev=event, interaction=port)
 
     def frame(self, text="response", **kwargs):
         return json.dumps({

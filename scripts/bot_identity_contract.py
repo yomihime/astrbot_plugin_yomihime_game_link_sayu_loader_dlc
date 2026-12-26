@@ -175,7 +175,7 @@ async def loader(work, worker):
             wire_results[name] = None
             continue
         events[name] = ev
-        wire_results[name] = observation(Bot(ev=ev), ev)
+        wire_results[name] = observation(Bot(None, ev), ev)
 
     captures = []
     service = SV("identity-probe")

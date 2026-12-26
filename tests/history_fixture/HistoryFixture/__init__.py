@@ -73,6 +73,11 @@ async def exercise(reopen):
     assert [item["content"] for item in older] == ["first"]
     latest = await cache.fetch_latest_rows([session, "absent"])
     assert latest[session].to_chat_message() == page[-1]
+    row_id = latest[session].id
+    exact = await messages.select_by_id(session, row_id)
+    assert exact is not None and exact.to_chat_message() == page[-1]
+    assert await messages.select_by_id("absent", row_id) is None
+    assert await messages.select_by_id(session, -1) is None
     await sessions.rebuild()
     summary = await cache.query_session_stats([session])
     assert summary == {session: {"count": 3, "last_time": 20}}

@@ -17,10 +17,18 @@ class PluginRegistry:
                 raise ValueError("invalid or duplicate plugin factory")
             for operation, audience in capabilities.items():
                 if audience not in ("public", "owner") or (
-                    operation in ("account", "direct", FORM_CAPABILITY)
+                    operation in ("account", "direct", "notify", FORM_CAPABILITY)
                     and audience != "owner"
                 ):
                     raise ValueError("invalid capability audience")
+            if "notify" in capabilities and capabilities.get("direct") != "owner":
+                raise ValueError("notifications require a private command")
+            if "notify_group" in capabilities and (
+                "notify" not in capabilities
+                or capabilities.get("query") != "public"
+                or capabilities["notify_group"] != "public"
+            ):
+                raise ValueError("group notifications require public commands")
             self._symbols[symbol] = key
             self._handlers[key] = dict(capabilities)
 

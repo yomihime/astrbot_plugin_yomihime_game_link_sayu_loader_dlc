@@ -73,6 +73,56 @@ class StaticDownloadsTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual((self.root / "other.png").read_bytes(), self.raw)
 
+    async def test_supplied_session_is_not_a_network_or_credential_grant(self):
+        import httpx2
+
+        def unexpected(request):
+            self.fail("caller transport must never run")
+
+        def authorized(request):
+            self.assertNotIn("authorization", request.headers)
+            self.assertNotIn("cookie", request.headers)
+            self.hits.append(str(request.url))
+            return httpx2.Response(302, headers={"location": "https://other.invalid/"})
+
+        self.port.transport = httpx2.MockTransport(authorized)
+        async with httpx2.AsyncClient(
+            headers={"authorization": "fixture", "cookie": "test=fixture"},
+            transport=httpx2.MockTransport(unexpected),
+            follow_redirects=True, trust_env=False,
+        ) as session:
+            args = self.url, self.root, "test.png", session
+            self.assertEqual(await self.port.download(*args, tag="example"), 302)
+            self.assertFalse(session.is_closed)
+            with self.assertRaises(Unsupported):
+                await self.port.download("https://other.invalid/test.png", *args[1:])
+            self.port.transport = object()
+            with self.assertRaises(Unsupported):
+                await self.port.download(*args)
+        self.assertIsNone(await self.port.download(*args))
+        self.assertEqual(self.hits, [self.url])
+        self.assertFalse((self.root / "test.png").exists())
+
+    async def test_supplied_session_uses_only_bound_broker(self):
+        import httpx2
+        import resource_broker
+
+        def read(url, limit):
+            self.hits.append(url)
+            self.assertGreaterEqual(limit, len(self.raw))
+            return 200, "image/png", self.raw
+
+        self.port.transport = None
+        with patch("plugin_public_http.read_public_https", side_effect=AssertionError("direct HTTPS")):
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(self.fail), trust_env=False) as session:
+                args = self.url, self.root, "test.png", session
+                with patch.object(resource_broker, "CLIENT", None), self.assertRaises(Unsupported):
+                    await self.port.download(*args)
+                with patch.object(resource_broker, "CLIENT", SimpleNamespace(read=read)):
+                    self.assertEqual(await self.port.download(*args), 200)
+        self.assertEqual(self.hits, [self.url])
+        self.assertEqual((self.root / "test.png").read_bytes(), self.raw)
+
     async def test_retired_callbacks_cannot_read_or_publish_during_reload(self):
         import httpx2
 

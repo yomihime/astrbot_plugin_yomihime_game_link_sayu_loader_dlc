@@ -31,13 +31,12 @@ from plugin_i18n import install_i18n
 from plugin_image_fetch import install_image_fetch
 from plugin_image_tools import install_image_tools
 from plugin_logger import install_logger
+from sayu_api import segments as media_api
 from sayu_api.segments import (
-    MessageSegment,
     _image_bytes as _image_bytes,
     _media_bytes as _media_bytes,
-    configure_paths,
-    convert_img,
-    convert_img_sync,
+    install_conversions,
+    install_media_paths,
     process_buttons,
     worker_font as worker_font,
 )
@@ -70,8 +69,6 @@ from plugin_public_api import API_VERSION, install_public_api
 from plugin_public_http import PublishedImages
 from plugin_qrlogin import install_qrlogin
 from sayu_api.services import (
-    SV as SV,
-    Plugins as Plugins,
     SVList as SVList,
     active_account_routes as active_account_routes,
     flush_loaded_service_settings as flush_loaded_service_settings,
@@ -102,6 +99,11 @@ def __getattr__(name):
     # Audit tools inspect the live lists, which change during scoped registration.
     if name in ("_routes", "_account_routes"):
         return getattr(services, name)
+    if name in ("SV", "Plugins"):
+        return getattr(sys.modules.get("gsuid_core.sv", services), name)
+    if name in ("MessageSegment", "convert_img", "convert_img_sync"):
+        module = "gsuid_core.segment" if name == "MessageSegment" else "gsuid_core.utils.image.convert"
+        return getattr(sys.modules.get(module), name, getattr(media_api, name))
     raise AttributeError(name)
 
 
@@ -116,9 +118,12 @@ def package(name, directory=None):
     return module
 
 
-def _install_message_api():
+def _install_message_api(source, data_root):
+    from typing import TypeVar
+
     messages = package("gsuid_core.message_models")
     messages.Button = Button
+    messages.T = TypeVar("T", bound=Button)
     messages.ButtonType = ButtonType
     messages.ButtonList = ButtonList
     messages.Message = Message
@@ -155,7 +160,7 @@ def _install_message_api():
     models.normalize_node_items = normalize_node_items
     models.format_node_preview = format_node_preview
     segments = package("gsuid_core.segment")
-    segments.MessageSegment = MessageSegment
+    install_media_paths(segments, source, data_root)
     segments.process_buttons = process_buttons
     return bot, segments
 
@@ -187,7 +192,7 @@ def _install_handler(core, core_config):
     return handler
 
 
-def _install_images(plugin, source, data_root, segments, pool):
+def _install_images(plugin, source, data_root, segments):
     package("gsuid_core.utils.image")
     profile = sys.modules.get("game_profile")
     verified_urls = None
@@ -215,16 +220,13 @@ def _install_images(plugin, source, data_root, segments, pool):
     conversion.pic_quality = segments.pic_quality = pic_gen_config.get_config(
         "PicQuality"
     ).data
-    conversion.convert_img = convert_img
-    conversion.convert_img_sync = convert_img_sync
-    conversion._convert_img_sync = pool.to_thread(convert_img_sync)
+    install_conversions(conversion, segments)
     for name in (
         "core_font",
         "draw_center_text_by_line",
         "str_lenth",
         "get_str_size",
         "get_height",
-        "text2pic",
         "number_to_chinese",
     ):
         setattr(conversion, name, getattr(plugin_text_image, name))
@@ -243,7 +245,6 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
         if source_root
         else (Path.cwd() / "source").resolve()
     )
-    configure_paths(source, data_root)
     owner = plugin
     if source_root and runtime_mode == "package":
         from plugin_meta import PackageLayout
@@ -259,7 +260,7 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
         data_root, owner, runtime_mode == "package", lifetime=core.app_life
     )
     triggers, sv, index = services.install_services(package, core, service_store)
-    bot, segments = _install_message_api()
+    bot, segments = _install_message_api(source, data_root)
     core_config = install_core_config(
         package("gsuid_core.config"), data_root, service_store
     )
@@ -278,9 +279,9 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     downloads = install_downloads(package, data_root)
     install_minigg(package, data_root)
     install_public_api()
-    pool = install_pool(package)
+    install_pool(package)
     install_settings(package, data_root, plugin)
-    install_ai(package, plugin)
+    install_ai(package, plugin, source=source)
     from plugin_segments import install_segments
 
     install_segments(package, segments, resource_path)
@@ -318,10 +319,10 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
     handler.get_trigger_index = index.get_trigger_index
     bot.MessageSend, bot.MessageSegment, bot.convert_message = (
         MessageSend,
-        MessageSegment,
+        segments.MessageSegment,
         segments.convert_message,
     )
-    _install_images(plugin, source, data_root, segments, pool)
+    _install_images(plugin, source, data_root, segments)
     install_help(package, data_root, source_root=source)
     exports.bind_messages()
     return downloads

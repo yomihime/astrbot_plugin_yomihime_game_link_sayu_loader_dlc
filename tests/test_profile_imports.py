@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
 from plugin_meta import PackageLayout
 from plugin_package_finder import ProfileImports
+from port_errors import Unsupported
 
 
 def package(name, directory=None):
@@ -19,6 +20,29 @@ def package(name, directory=None):
 
 
 class ProfileImportTests(unittest.TestCase):
+    def test_private_roots_are_atomic_and_retired_with_their_modules(self):
+        source = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        layout = PackageLayout(source, "RootProbe")
+        nested = layout.root / "extras"
+        (nested / "inner").mkdir(parents=True)
+        (nested / "name.py").write_text("VALUE = 7", encoding="utf8")
+        (nested / "inner/__init__.py").write_text("from ..name import VALUE", encoding="utf8")
+        finder = ProfileImports(package, layout)
+        try:
+            with self.assertRaises(Unsupported):
+                finder.install_plugin_package_finder({"probe_extras": nested, "other": source.parent})
+            self.assertIsNone(finder.find_spec("probe_extras"))
+            with self.assertRaises(Unsupported):
+                finder.install_plugin_package_finder({"gsuid_core": nested})
+            finder.install_plugin_package_finder({"probe_extras": nested})
+            module = import_module("probe_extras.inner")
+            self.assertEqual(module.VALUE, 7)
+        finally:
+            finder.retire()
+        self.assertFalse(any(name.startswith("probe_extras") for name in sys.modules))
+        with self.assertRaises(Unsupported):
+            finder.install_plugin_package_finder({"probe_extras": nested})
+
     def test_retire_absolute_namespace_imports_without_removing_shared_packages(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         shared = root / "other"

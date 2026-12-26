@@ -75,16 +75,22 @@ def command_reply(frames, view):
         or getattr(view, "grant_id", None) is not None
         or view.conversation_kind not in ("direct", "group")
         or not view.actor_id or not view.adapter_id or not view.conversation_id
-        or type(frames) is not list or not 1 <= len(frames) <= 32
     ):
         raise UnsupportedProjection("exact command reply unavailable")
+    return ordered_reply(frames, command_in_group=view.conversation_kind == "group")
+
+
+def ordered_reply(frames, *, command_in_group=False):
+    """Decode notifications without permitting references to a past command."""
+    if not supports_ordered_replies() or type(frames) is not list or not 1 <= len(frames) <= 32:
+        raise UnsupportedProjection("invalid message frames")
     messages = []
     visible = []
     total = files = count = characters = 0
     for frame in frames:
         if type(frame) is not list or not frame or count + len(frame) > 32:
             raise UnsupportedProjection("invalid command frame")
-        parts = tuple(_part(item, view.conversation_kind == "group") for item in frame)
+        parts = tuple(_part(item, command_in_group) for item in frame)
         content = False
         for outer in parts:
             entries = outer.data if outer.kind == "forward" else (outer,)

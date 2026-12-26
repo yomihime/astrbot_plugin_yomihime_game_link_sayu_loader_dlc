@@ -10,6 +10,199 @@ from unittest.mock import patch
 
 def probes(script):
     return (
+        ("ai_core.gate", script, "AIDisabledError is_ai_enabled is_module_loaded require_ai_enabled"),
+        ("ai_core.gs_agent", script, (
+            "create_agent GsCoreAIAgent GsCoreAIAgent.__init__ GsCoreAIAgent.run GsCoreAIAgent.is_running "
+            "GsCoreAIAgent.last_run_sent_visible_reply GsCoreAIAgent.last_run_sent_image "
+            "GsCoreAIAgent.last_run_tool_outcomes GsCoreAIAgent.last_run_visible_texts "
+            "GsCoreAIAgent.close_session_logger GsCoreAIAgent.get_assembled_capability_domains "
+            "GsCoreAIAgent.append_proactive_assistant_turn GsCoreAIAgent.extract_history "
+            "GsCoreAIAgent.refresh_model_if_changed GsCoreAIAgent.bind_budget_scope "
+            "GsCoreAIAgent.rotate_session_affinity_id"
+        )),
+        ("ai_core.configs.models", script, "get_model_for_task get_model_by_full_name"),
+        ("ai_core.handle_ai", script, "interactive_llm_in_use run_passive_interactive_chat handle_inbox_turn"),
+        ("ai_core.inbox.turn", script, "single_turn_from_event current_turn InboxTurn InboxTurn.primary"),
+        ("ai_core.inbox.scheduler", script, "TurnOutcome TurnOutcome.reached_model TurnOutcome.error TurnOutcome.answered"),
+        ("ai_core.image_understand.understand", script, "understand_image"),
+        ("ai_core.capability_agents.runner", script, "run_capability_agent"),
+        ("ai_core.buildin_tools.subagent", script, "create_subagent"),
+        ("ai_core.buildin_tools.self_info", script, "get_self_info get_self_persona_info read_persona_card update_self_note"),
+        ("ai_core.self_cognition", script, "add_self_note get_self_model default_self_ontology ensure_self_ontology"),
+        ("ai_core.outbound", script, "write_decision_memo"),
+        ("ai_core.cognition.distill", script, "distill_self_note"),
+        ("ai_core.memory.observer", script, (
+            "observe get_observation_queue ObservationRecord snapshot_pending_records pending_episodes_for_scopes "
+            "format_pending_line"
+        )),
+        ("ai_core.memory.startup", script, "get_ingestion_worker"),
+        ("ai_core.memory.retrieval.dual_route", script, "dual_route_retrieve"),
+        ("ai_core.memory.retrieval.prompt_render", script, "MemoryContext MemoryContext.to_prompt_text"),
+        ("ai_core.persona.persona", script, (
+            "Persona Persona.get Persona.exists Persona.files Persona.load_content Persona.save_content "
+            "Persona.get_audio_path Persona.get_image_path Persona.get_avatar_path Persona.get_metadata "
+            "Persona.save_avatar Persona.save_image Persona.save_audio"
+        )),
+        ("ai_core.persona.models", script, "PersonaFiles PersonaMetadata PersonaMetadata.to_dict"),
+        ("ai_core.persona.resource", script, (
+            "save_persona load_persona get_persona_metadata get_persona_avatar_path get_persona_image_path "
+            "get_persona_audio_path list_available_personas"
+        )),
+        ("ai_core.persona.config", script, (
+            "persona_config_manager PersonaConfigManager.get_all_configs PersonaConfigManager.get_persona_config_dict "
+            "PersonaConfigManager.set_chat_style PersonaConfigManager.set_keywords "
+            "PersonaConfigManager.get_persona_for_session PersonaConfigManager.set_enabled_tools "
+            "PersonaConfigManager.set_capability_agents"
+        )),
+        ("ai_core.persona.settings", script, "persona_name_from_event"),
+        ("ai_core.persona.processor", script, "build_persona_prompt"),
+        ("ai_core.meme.pack_model", script, "mount_default_pack DEFAULT_PACK_ID AiMemePack AiPersonaMemeBind"),
+        ("ai_core.command_aside.capture", script, (
+            "bind_command_key reset_command_key current_command_key run_with_command_key trigger_command_key"
+        )),
+        ("ai_core.command_aside.runner", script, "trigger_command_key"),
+        ("ai_core.configs.models", script, (
+            "VertexConfig get_vertex_config_by_name normalize_vertex_base_url VERTEX_OFFICIAL_BASE_URL"
+        )),
+        ("ai_core.configs.provider_config_manager", script, "PROVIDER_CONFIG_SEPARATOR SESSION_ID_HEADER_OPTIONS"),
+        ("ai_core.configs.provider_presets", script, "PROVIDER_PRESETS list_provider_presets"),
+        ("ai_core.configs.attribution", script, (
+            "AttributionRequest CallAttribution register_attribution_resolver unregister_attribution_resolver "
+            "get_attribution_resolver hash_end_user_id split_provider_config_name read_forward_config "
+            "default_attribution default_end_user_id resolve_attribution_headers resolve_attribution_settings"
+        )),
+        ("ai_core.configs.request_headers", script, (
+            "CLIENT_USER_AGENT is_valid_header_name validate_session_id_header is_valid_session_header_name "
+            "new_session_affinity_id format_session_header_value read_session_id_header merge_extra_headers "
+            "normalize_google_genai_headers resolve_model_request_settings"
+        )),
+        ("ai_core.control.lines", script, (
+            "format_rm_resource_hint extract_rm_image_ids_from_hint delivery_image_unsent_observation"
+        )),
+        ("ai_core.control.policy_ring", script, "delivery_image_unsent_directive sanitize_outbound_locally"),
+        ("ai_core.agent_run.support", script, "is_unbacked_fake_done"),
+        ("ai_core.mcp.transport", script, "DEFAULT_MCP_PATH normalize_mcp_path McpServerStatus"),
+        ("ai_core.mcp.config_manager", script, "suggest_shared_env_keys"),
+        ("ai_core.mcp.mcp_presets", script, "MCP_PRESETS"),
+        ("ai_core.mcp.credential_store", script, "mask_token_tail sanitize_creds looks_suspicious_token"),
+        ("ai_core.rag.chunking", script, (
+            "current_max_input_tokens embed_char_budget EMBED_CHAR_BUDGET MIN_CHUNK_SIZE EmbedPiece "
+            "EmbedPiece.body EmbedPiece.embed_text embed_prefix shrink_prefix chunk_method_hash should_skip_rebuild "
+            "logical_chunk_ids stored_hash_uniform keep_ids_after_rebuild chunk_body pieces_for_embed "
+            "document_bodies split_text chunker_stamp"
+        )),
+        ("ai_core.rag.tool_lexical", script, (
+            "has_cjk tokenize tokenize_tools ToolBM25Index ToolBM25Index.__init__ ToolBM25Index.rebuild "
+            "ToolBM25Index.size ToolBM25Index.scores rebuild_index ensure_index lexical_scores rrf_fuse"
+        )),
+        ("ai_core.rag.sparse", script, "sparse_embed_batch sparse_embed_batch_async sparse_embed_single"),
+        ("ai_core.rag.qmodels", script, "SparseVector SparseVector.indices SparseVector.values"),
+        ("ai_core.rag.shell", script, "ai_enabled SHELL_MODULES"),
+        ("ai_core.entity_index", script, (
+            "EntityRef EntityRef.canonical_for EntityRef.is_ambiguous register_entity_surface lookup_surface "
+            "find_entities_in_text format_alias_bindings PluginLock sole_background_plugin lock_plugin "
+            "plugins_in_text get_entity_index"
+        )),
+        ("ai_core.agent_node.semantic_routing", script, (
+            "build_node_retrieval_text aggregate_node_covers sync_agent_nodes semantic_match_nodes"
+        )),
+        ("ai_core.kits", script, "load_enabled_kits unload_all_kits"),
+        ("ai_core.kits.base", script, "AgentKit KIT_SLOTS slot_of is_known_slot"),
+        ("ai_core.kits.registry", script, (
+            "KitSlotError list_kits get_kit kits_for_slot register_agent_kit enable_kit occupants_of clear_kits "
+            "disable_kit disable_slot"
+        )),
+        ("ai_core.kits.compose", script, "compose_dynamic_context"),
+        ("ai_core.hooks.dispatch", script, "hooks_enabled"),
+        ("ai_core.hooks.registry", script, "hook_count hooks_for on_agent_hook"),
+        ("ai_core.hooks.models", script, (
+            "HookCapabilityError AgentHookContext.set_context_block AgentHookContext.append_user_hint "
+            "AgentHookContext.ensure_tools AgentHookContext.drop_tools"
+        )),
+        ("ai_core.rag.embedding.factory", script, "get_embedding_provider"),
+        ("ai_core.rag.embedding.openai", script, (
+            "OpenAIEmbeddingProvider OpenAIEmbeddingProvider.model_identifier OpenAIEmbeddingProvider.model_name "
+            "OpenAIEmbeddingProvider.base_url OpenAIEmbeddingProvider.embed_sync OpenAIEmbeddingProvider.embed "
+            "OpenAIEmbeddingProvider.embed_single OpenAIEmbeddingProvider.embed_single_sync "
+            "OpenAIEmbeddingProvider.embed_image OpenAIEmbeddingProvider.embed_image_sync"
+        )),
+        ("ai_core.interaction_scaffold", script, (
+            "extract_message_body extract_speaker_id list_speaker_ids recent_history_texts has_recent_tool_call "
+            "is_manage_ellipsis_form is_pure_stop_ellipsis detect_ellipsis_followup references_task_management "
+            "is_persistent_style_rule count_style_pushes is_addressed_to_self build_tool_search_query "
+            "TurnGraph TurnGraph.is_group TurnGraph.needs_task_tools TurnGraph.wants_tool_search build_turn_graph "
+            "admit_pre_router allow_group_speak scaffold_hints_from_graph message_has_media_handles"
+        )),
+        ("ai_core.agent_errors", script, (
+            "is_agent_error_text strip_framework_user_leaks classify_error_type sanitize_error_for_user "
+            "ERROR_RESULT_PREFIX ERROR_CONTENT_REJECTED ERROR_TIMEOUT_TEXT NO_RESULT_TEXT"
+        )),
+        ("ai_core.const", script, "ERROR_QUOTA_EXHAUSTED FOLLOWUP_MAXLEN_DEFAULT"),
+        ("ai_core.tool_safety", script, (
+            "format_tool_execute_error build_tool_safety_capability WIRE_TOOLS_SNAPSHOTS_KEY"
+        )),
+        ("ai_core.persona.settings", script, "default_phrase get_persona_setting get_master_title"),
+        ("ai_core.prompt_group.render", script, (
+            "render_text format_template_to_mustache unfold_wrapped_lines join_prompt_parts join_around_card "
+            "strip_embedded_answer_contract strip_hard_cap_clause split_json_output_contract strip_leading_rule "
+            "prefix_closing_rule"
+        )),
+        ("ai_core.register", script, (
+            "execute_guarded_tool run_tool_check_func find_tool_base get_registered_tools "
+            "main_persona_roster_ok format_capability_family_overview get_family_members "
+            "unregister_tool unregister_tools_of_plugin add_manual_knowledge update_manual_knowledge "
+            "delete_manual_knowledge get_manual_entities get_manual_entity get_image_entities get_image_entity "
+            "unregister_entities_of_plugin ai_tools ai_entity ai_image ai_skill ai_alias get_aliases_for_scope "
+            "is_core_only_category get_all_tools get_tools_by_capability_domain"
+        )),
+        ("ai_core.models", script, (
+            "ToolBase ToolBase.effective_pm ToolBase.retrieval_text ManualKnowledgeBase ManualKnowledgeUpdate"
+        )),
+        ("ai_core.evidence.capture", script, (
+            "EvidenceMark reset_evidence_mark take_evidence_mark current_evidence_mark"
+        )),
+        ("ai_core.tool_health", script, "is_tool_frozen frozen_tool_reply get_tool_health_snapshot"),
+        ("ai_core.tool_risk", script, (
+            "event_is_master node_requires_master refuse_master_only_node check_high_risk_operator "
+            "check_pm high_risk_block visible_to_master_operator strip_high_risk_tools"
+        )),
+        ("ai_core.buildin_tools.call_tool", script, (
+            "call_tool is_call_tool_allowed bind_run_context_caller format_compact_tool_schema "
+            "format_compact_tool_schema_from_tool EPHEMERAL_TOOLS_EXTRA_KEY"
+        )),
+        ("ai_core.buildin_tools.visibility", script, (
+            "context_has_url context_has_video visible_to_admin visible_when_timeline_query "
+            "mark_find_tools_recalled find_tools_recalled"
+        )),
+        ("ai_core.buildin_tools.get_time", script, "_get_current_date get_current_date"),
+        ("ai_core.buildin_tools.chart_svg", script, (
+            "chart_spec_to_svg register_chart_svg render_chart_spec resolve_chart_placeholders"
+        )),
+        ("ai_core.delivery", script, (
+            "handle_tool_result mention_names_in_text mention_names_from_event rewrite_nickname_mentions "
+            "pack_outbound_bubbles normalize_meme_query extract_pure_meme_query"
+        )),
+        ("ai_core.outbound", script, (
+            "normalize_mention_token is_mention_id iter_mentions sub_mentions strip_mention_tags rewrite_cq_at "
+            "topic_from_extra remember_outbound_topic proactive_directed_target"
+        )),
+        ("ai_core.utils", script, "sanitize_display_name"),
+        ("ai_core.control.outbound_detectors", script, "inspect_outbound_ooc ooc_rule_for build_ooc_warning"),
+        ("ai_core.control.directive", script, "GateDecision GateResult reason_text"),
+        ("ai_core.control.policy_ring", script, "evaluate_speech_ring run_outbound_gate evaluate_ooc_gate"),
+        ("ai_core.output_gate", script, (
+            "begin_response_batch pre_send_gate mark_ooc_reminded ooc_reminder_delivered set_fused is_fused"
+        )),
+        ("ai_core.agent_run.speech_policy", script, (
+            "SpeechContext resolve_speech_policy evaluate_speech_policy note_user_replied "
+            "note_async_dispatch_user turn_needs_async_ack"
+        )),
+        ("ai_core.mcp.pii", script, "mask_pii pii_hits apply_context_mask"),
+        ("ai_core.mcp.server", script, (
+            "register_mcp_token_verifier unregister_mcp_token_verifier register_mcp_event_enricher "
+            "unregister_mcp_event_enricher register_mcp_export_filter unregister_mcp_export_filter "
+            "get_mcp_exported_tool_count get_mcp_trigger_count"
+        )),
         ("ai_core.control", script, (
             "CONTROL_ENVELOPE_TAG Directive DirectiveKind Evidence Obligation ObligationKind "
             "obligation_satisfied render_control_envelope"
@@ -29,10 +222,14 @@ def probes(script):
         )),
         ("ai_core.time_display", script, "display_tz to_display display_now"),
         ("ai_core.control.lines", script, "recurring_delivery_root_line APPROVAL_RESUME_PREFIX approval_resume_line"),
-        ("ai_core.hooks.models", script, "AgentHookContext.delivered_text"),
+        ("ai_core.hooks.models", script, "AgentHookContext.delivered_text AgentHookContext.skip_observe"),
         ("ai_core.memory.retrieval.types", script, "Episode.is_chunk"),
-        ("ai_core.rag.base", script, "get_dense_score_scale scale_dense_threshold calibrate_dense_score"),
-        ("ai_core.rag.embedding.base", script, "EmbeddingProvider.dense_score_scale"),
+        ("ai_core.rag.base", script, (
+            "get_dense_score_scale scale_dense_threshold calibrate_dense_score DEFAULT_DIMENSION is_enable_ai "
+            "get_dimension get_strict_dimension ensure_embedding_dimension init_embedding_model get_rag_embed_batch_size "
+            "get_rag_upsert_batch_size embed_texts_with_backoff upsert_points_with_backoff"
+        )),
+        ("ai_core.rag.embedding.base", script, "EmbeddingProvider.dense_score_scale EmbeddingProvider.model_identifier"),
         ("ai_core.rag.embedding.local", script, "FastEmbedModelSpec resolve_fastembed_model_spec"),
         ("ai_core.rag.embedding.static_mmap", script, "KnownStaticModel find_known_static_model"),
         ("ai_core.capability_agents.registry", script, "CapabilityAgentProfile register_capability_agent"),
@@ -43,6 +240,7 @@ def probes(script):
         ("ai_core.memory.observer", script, "ObservationRecord parse_iso_or_unix_timestamp format_pending_line"),
         ("ai_core.memory.retrieval.types", script, "Episode Entity Edge"),
         ("ai_core.memory.privacy", script, (
+            "is_assistant_dialogue_line has_standard_speaker_header is_human_dialogue_line group_watermark_ok "
             "parse_group_from_scope parse_iso_ts utc_timestamp prefix_group_tag filter_records_for_user "
             "is_assistant_episode episode_belongs_to_user excise_group_episode_content_for_user "
             "filter_group_entities_by_watermark filter_group_episodes_by_watermark collect_dm_user_turns "
@@ -148,7 +346,7 @@ def multimodal_formats():
         for v, i, p, f in (
             (True, True, "gemini", "file"), (True, False, "openai", "file"),
             (True, False, "openai", "video_url"), (False, True, "other", "file"),
-            (True, False, "other", "file"),
+            (True, False, "other", "file"), (True, False, "vertex", "file"),
         )
     ]
     assert set(modes) == set(get_args(video.VideoDeliveryMode))
@@ -213,6 +411,7 @@ def embedding_scores():
     assert [spec.static_max_tokens for spec in specs] == [8192, 512]
     assert [spec.dense_score_scale for spec in specs] == [0.55, 0.70]
     assert base.embedding_provider is None and base.get_dense_score_scale() == MetadataOnly().dense_score_scale == 1.0
+    assert MetadataOnly().model_identifier.endswith(".MetadataOnly")
     scores = []
     for scale in (0, 2, 1, *(spec.dense_score_scale for spec in specs)):
         with patch.object(base, "embedding_provider", SimpleNamespace(dense_score_scale=scale)):
@@ -325,6 +524,8 @@ def protocol_content():
     assert plans[0].invalid_refs == (99,) and [g.seqs for g in plans[0].groups] == [(1,), (2,)]
     assert plans[-1].silence and not plans[-1].groups
     assert AgentHookContext(point=AgentHookPoint.AFTER_RUN).delivered_text == ""
+    assert not AgentHookContext(point=AgentHookPoint.AFTER_RUN).skip_observe
+    assert AgentHookContext(point=AgentHookPoint.AFTER_RUN, skip_observe=True).skip_observe
     delivered = "\n".join(group.text for group in plans[0].groups)
     hook = AgentHookContext(point=AgentHookPoint.AFTER_RUN, delivered_text=delivered)
     approval = lines.approval_resume_line(

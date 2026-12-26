@@ -15,6 +15,23 @@ from contract_inventory import (
 
 
 class ContractInventoryTests(unittest.TestCase):
+    def test_plugin_guides_resolve_source_names_without_running_examples(self):
+        from plugin_documents import import_examples
+
+        text = (
+            "Unfinished example\n"
+            "    import gsuid_core.sv as sv\n"
+            "    from gsuid_core.bot import (\n"
+            "        Bot as B,  # alias\n"
+            "        _Bot,\n"
+            "    )\n"
+            "    raise RuntimeError()\n"
+            "    from somewhere_else import Host\n"
+        )
+        self.assertEqual(list(import_examples(text)), [
+            ("gsuid_core.sv", 2), ("gsuid_core.bot.Bot", 3), ("gsuid_core.bot._Bot", 3),
+        ])
+
     def test_current_refresh_keeps_both_handler_comparisons(self):
         index = current_probes()
         for name in ("utils.cookie_manager.add_ck.get_ck_by_stoken",
@@ -36,9 +53,12 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertNotIn(prefix + "get_restart_command", index)
         for path in ("app_life", "web_app"):
             self.assertEqual(index["gsuid_core." + path + ".app"], ["scripts/app_life_contract.py"])
+
     def test_persistent_cache_has_its_own_probe_separate_from_in_memory_delivery(self):
         index = current_probes()
-        for name in ("utils.database.models.Subscribe.send", "message_history.manager.HistoryManager.get_before",
+        self.assertEqual(index["gsuid_core.utils.database.models.Subscribe.send"],
+                         ["scripts/notification_contract.py", "scripts/subscribe_contract.py"])
+        for name in ("message_history.manager.HistoryManager.get_before",
                      "message_history.hub.HistoryHub.subscribe"):
             self.assertEqual(index["gsuid_core." + name], ["scripts/subscribe_contract.py"])
         for name in ("enqueue", "query_messages", "CoreMessageCacheSession.rebuild"):
@@ -58,13 +78,16 @@ class ContractInventoryTests(unittest.TestCase):
     def test_database_samples_do_not_imply_an_unrestricted_engine(self):
         index = current_probes()
         base = "gsuid_core.utils.database."
-        for key in ("bind.DatabaseBind.write_session", "bind.register_plugin_database",
-                    "startup.prepare_registered_plugin_databases"):
-            self.assertEqual(index[base + key], ["scripts/database_bind_contract.py"])
+        for key in ("bind.DatabaseBind.write_session", "bind.register_plugin_database"):
+            self.assertEqual(index[base + key], ["scripts/database_bind_contract.py", "scripts/database_engine_contract.py"])
+        self.assertEqual(index[base + "startup.prepare_registered_plugin_databases"], ["scripts/database_bind_contract.py"])
         self.assertEqual(index[base + "base_models.Bind.switch_uid_by_game"], [
-            "scripts/database_bind_contract.py", "scripts/orm_contract.py",
+            "scripts/database_bind_contract.py", "scripts/orm_contract.py", "scripts/orm_plugin_contract.py",
         ])
-        self.assertNotIn(base + "bind.DatabaseBind.override_for_test", index)
+        symbol = base + "bind.DatabaseBind.override_for_test"
+        self.assertEqual(index[symbol], ["scripts/database_engine_contract.py"])
+        row = contract_record(symbol, "FunctionDef", ast.parse("def override_for_test(): pass").body[0], index[symbol])
+        self.assertIn("scoped in-memory", row["scope_and_gap"])
         self.assertEqual(index[base + "base_models.User.mark_invalid"], ["scripts/stored_user_contract.py"])
 
     def test_current_probes_keep_model_ownership_and_distinct_routing_constraints(self):
@@ -102,7 +125,7 @@ class ContractInventoryTests(unittest.TestCase):
             row = contract_record(symbol, "AsyncFunctionDef", node, index[symbol])
             annotate_current(row)
             self.assertEqual(row["loader_status"], status)
-            self.assertIn("0.12.5", row["scope_and_gap"])
+            self.assertIn("0.12.6", row["scope_and_gap"])
         self.assertNotIn("gsuid_core.utils.api.mys.account_request.AccountMysApi.check_qrcode", index)
 
     def test_inherited_binding_operations_link_to_the_defining_classes(self):

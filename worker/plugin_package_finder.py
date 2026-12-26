@@ -8,7 +8,7 @@ from importlib.machinery import ModuleSpec, NamespaceLoader, PathFinder
 from importlib.util import spec_from_file_location
 from pathlib import Path
 import sys
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 
 from port_errors import Unsupported
 
@@ -19,20 +19,34 @@ class ProfileImports:
         self.source = layout.root.parent
         self.retired = False
         self.paths = []
+        self._roots = {}
         self.previous = sys.modules.get("plugins")
         self.existing = set(sys.modules)
         self.namespace = package("plugins", self.source)
         self.namespace.__spec__ = ModuleSpec("plugins", None, is_package=True)
         self.namespace.__spec__.submodule_search_locations = self.namespace.__path__
         module = package("gsuid_core.plugin_package_finder")
+        module._ROOTS = MappingProxyType(self._roots)
         module.install_plugin_package_finder = self.install_plugin_package_finder
         self.install_plugin_package_finder({"plugins": self.source})
 
     def install_plugin_package_finder(self, roots):
-        if self.retired or any(
-            name != "plugins" or Path(root).absolute() != self.source for name, root in roots.items()
-        ):
+        if self.retired:
             raise Unsupported("package roots must belong to the active plugin profile")
+        checked = {}
+        for name, directory in roots.items():
+            path = self.layout._checked(Path(directory).absolute())
+            # The default root resolves only this profile's top-level package.
+            # Additional namespaces must be inside its own source tree.
+            if not (
+                name == "plugins" and path == self.source
+                or name.isidentifier() and not name.startswith("_")
+                and name not in sys.stdlib_module_names and name != "gsuid_core"
+                and path.is_relative_to(self.layout.root)
+            ):
+                raise Unsupported("package roots must belong to the active plugin profile")
+            checked[name] = path
+        self._roots.update(checked)
         if self not in sys.meta_path:
             sys.meta_path.insert(0, self)
 
@@ -43,14 +57,19 @@ class ProfileImports:
             sys.path.append(value)
 
     def find_spec(self, fullname, path=None, target=None):
-        if self.retired or not fullname.startswith("plugins."):
+        if self.retired:
             return None
-        parts = fullname.split(".")[1:]
-        if parts[0] != self.layout.owner or any(not s or "/" in s or "\\" in s for s in parts):
+        head, *parts = fullname.split(".")
+        root = self._roots.get(head)
+        if root is None or any(not s or "/" in s or "\\" in s or ":" in s for s in parts):
+            return None
+        if head == "plugins" and parts and parts[0] == self.layout.owner:
+            root = self.source
+        elif root == self.source and parts:
             return None
         if PathFinder.find_spec(fullname, path) is not None:
             return None
-        directory = self.layout._checked(self.source.joinpath(*parts))
+        directory = self.layout._checked(root.joinpath(*parts))
         if not directory.is_dir():
             return None
         init = self.layout._checked(directory / "__init__.py")
@@ -66,6 +85,7 @@ class ProfileImports:
         if self.retired:
             return
         self.retired = True
+        self._roots.clear()
         if self in sys.meta_path:
             sys.meta_path.remove(self)
         # A worker can also be reinstalled in-process. Only release modules

@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -438,14 +439,17 @@ async def conversion_probe(*, loader):
     ):
         results[name] = await segment.convert_message(value, "onebot", "first")
     results["linked"] = await segment.convert_message(link, "qqgroup", "second")
-    for name, value in (("invalid_input", "base64://A"), ("unknown_image", Message("image", "invalid"))):
-        try:
-            await segment.convert_message(value, "onebot", "first")
-        except Exception as error:
-            results[name] = type(error).__name__
-        else:
-            raise AssertionError(name)
-    assert results["invalid_input"] == "Error" and results["unknown_image"] == "AssertionError"
+    # 0.12.6 treats base64:// as an opaque adapter frame in this conversion
+    # mode. The delivery boundary independently rejects malformed image data.
+    results["invalid_input"] = await segment.convert_message("base64://A", "onebot", "first")
+    assert results["invalid_input"] == [Message("image", "base64://A")]
+    try:
+        await segment.convert_message(Message("image", "invalid"), "onebot", "first")
+    except TypeError as error:
+        results["unknown_image"] = str(error)
+    else:
+        raise AssertionError("unknown image type accepted")
+    assert results["unknown_image"] == "不支持的图片数据类型: str"
     try:
         global_val.merge_dict({"group": {"a": 3}}, {"group": {"a": 4, "b": 1}})
     except KeyError as exc:
@@ -528,12 +532,15 @@ async def image_quality_probe(quality):
     caller = ContextVar("image_conversion_caller", default="worker thread")
     caller.set("calling task")
     contexts = []
+    event_loop_thread = get_ident()
+    on_loop = []
     with Image.new("RGBA", (29, 17)) as source:
         source.putdata([(i % 251, i * 71 % 251, i * 19 % 251, 80) for i in range(29 * 17)])
         original_convert = source.convert
 
         def observe_context(*args, **kwargs):
             contexts.append(caller.get())
+            on_loop.append(get_ident() == event_loop_thread)
             return original_convert(*args, **kwargs)
 
         source.convert = observe_context
@@ -548,7 +555,8 @@ async def image_quality_probe(quality):
             assert jpeg == expected.getvalue() and uri == "base64://" + base64.b64encode(jpeg).decode()
             converted.append(sha256(jpeg).hexdigest())
         assert converted[0] != converted[1]
-        assert contexts == ["calling task", "worker thread"] * 2
+        assert contexts == ["calling task"] * 4
+        assert on_loop == [True, False] * 2
         conversion_contexts = list(contexts)
         png = segment.MessageSegment.image(source)
         assert png.type == "image" and png.data.startswith("base64://")
@@ -556,15 +564,12 @@ async def image_quality_probe(quality):
         with Image.open(BytesIO(raw)) as decoded, original_convert("RGB") as rgb:
             assert decoded.format == "PNG" and decoded.mode == "RGB" and decoded.tobytes() == rgb.tobytes()
         shutdown_pools()
-        try:
-            await convert.convert_img(source)
-        except RuntimeError as exc:
-            assert "shutdown" in str(exc)
-        else:
-            raise AssertionError("conversion started in a retired thread pool")
+        # 0.12.6 uses the event loop's executor, independent of gsuid_core.pool.
+        after_shutdown = await convert.convert_img(source)
+        assert after_shutdown == jpeg and not on_loop[-1]
         return {
             "quality": quality, "jpeg": converted, "png": sha256(raw).hexdigest(),
-            "contexts": conversion_contexts, "after_shutdown": "RuntimeError",
+            "contexts": conversion_contexts, "after_shutdown": sha256(after_shutdown).hexdigest(),
         }
 
 

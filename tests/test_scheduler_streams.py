@@ -8,7 +8,7 @@ import sys
 import threading
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from apscheduler.events import (
     EVENT_JOB_ERROR,
@@ -20,7 +20,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
 from plugin_bindings import _current, binding_scope
-from plugin_scheduler import GenerationScheduler
+from plugin_scheduler import GenerationScheduler, _scheduler_type
 from port_errors import Unsupported
 from resource_httpx import _streams, static_httpx, stream_scope
 from service_settings import _grant, management_scope
@@ -53,6 +53,47 @@ class Channel:
 
 
 class JobStreamTests(IsolatedAsyncioTestCase):
+    async def test_nested_schedulers_use_private_stores_and_expire_with_parent(self):
+        owner = GenerationScheduler()
+        app = owner._lifetime = SimpleNamespace(retired=False)
+        owner._shutdown_event = asyncio.Event()
+        self.enterContext(patch.dict(sys.modules, {"gsuid_core.app_life": app}))
+        new = _scheduler_type(owner)
+        with self.assertRaises(Unsupported):
+            new({"apscheduler.executors.default.type": "threadpool"})
+        child = new(timezone="UTC")
+        child.configure(job_defaults={"coalesce": False}, timezone="Asia/Shanghai")
+        self.assertEqual(str(child.timezone), "Asia/Shanghai")
+        with self.assertRaises(Unsupported):
+            child.add_jobstore("memory", "other")
+        entered, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def active():
+            try:
+                entered.set()
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        child.add_job(active, "date")
+        child.start()
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            self.assertFalse(owner.running)
+        finally:
+            owner._shutdown_event.set()
+            await owner.stop_generation()
+        self.assertFalse(child.running)
+        await asyncio.wait_for(cancelled.wait(), 5)
+        for action in (new, child.start, lambda: child.add_job(active, "date")):
+            with self.assertRaises(Unsupported):
+                action()
+
+    def setUp(self):
+        # Packaged workers contain the shared source declarations at top level.
+        shared = Path(__file__).resolve().parents[1] / "packages/sayu_loader/sayu"
+        self.enterContext(patch.object(sys, "path", [*sys.path, str(shared)]))
+
     async def test_cancelled_async_job_cannot_open_again_before_exiting(self):
         scheduler = GenerationScheduler()
         opened, denied = asyncio.Event(), asyncio.Event()

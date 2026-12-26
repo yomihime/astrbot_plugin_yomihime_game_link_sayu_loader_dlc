@@ -9,7 +9,6 @@ from copy import deepcopy
 from functools import wraps
 
 import plugin_trigger
-from .bot import Bot
 from plugin_messages import Event
 from plugin_service_store import ROUTING_FIELDS
 from port_errors import IssuerUnavailable, Unsupported
@@ -23,6 +22,7 @@ _services = {}
 _service_store = None
 _prefix = ""
 _plugin = ""
+_IMPLICIT_PREFIX = object()
 
 
 def reset_services(plugin, prefix):
@@ -136,11 +136,6 @@ def modify_func(func):
     async def wrapper(bot, event):
         if generation is not None:
             _active_services(generation)
-        # Resolve before awaiting. After cancellation the conversation no
-        # longer grants access to the registries, even for cleanup.
-        single = Bot.get_instances()
-        multi = Bot.get_mutiply_instances()
-        groups = Bot.get_mutiply_map()
         try:
             return await func(bot, event)
         except (
@@ -160,12 +155,7 @@ def modify_func(func):
             if _dispatched_callback.get() is wrapper:
                 raise
         finally:
-            if single.get(bot.session_id) is bot:
-                single.pop(bot.session_id)
-            if bot.mutiply_tag and multi.get(bot.session_id) is bot:
-                multi.pop(bot.session_id)
-                if groups.get(bot.temp_gid) == bot.session_id:
-                    groups.pop(bot.temp_gid)
+            bot.release_waiters()
 
     return wrapper
 
@@ -204,6 +194,27 @@ def _active_services(generation):
         raise Unsupported("service registry belongs to a stopped generation")
 
 
+def _service_class(cls, base):
+    # Worker-internal constructors and plugin imports must yield the same
+    # public type. A saved constructor belongs to its original registry.
+    if cls is base:
+        cls = getattr(sys.modules["gsuid_core.sv"], base.__name__)
+    _active_services(cls._service_generation)
+    return cls
+
+
+def _trigger_method(mode):
+    """The six text decorators share a native call signature."""
+    def register(self, keyword, block=False, to_me=False, prefix=True, to_ai="", covers=None, aliases=None,
+                 aside=None, timeout=60.0, background=False, background_grace=5.0):
+        return self._on(mode, keyword, block, to_me, prefix, to_ai, covers, aliases,
+                        aside, timeout, background, background_grace)
+
+    register.__name__ = "on_" + mode
+    register.__qualname__ = "SV." + register.__name__
+    return register
+
+
 class SV:
     is_initialized = False
     aside = None
@@ -211,7 +222,7 @@ class SV:
     def __new__(cls, name=None, *args, **kwargs):
         if name is None:
             raise ValueError("SV.name is None!")
-        _active_services(sys.modules["gsuid_core.app_life"])
+        cls = _service_class(cls, SV)
         if _service_store is not None and name in _services:
             positional = dict(
                 zip(
@@ -227,9 +238,22 @@ class SV:
                     args,
                 )
             )
-            check_redeclaration(_services[name], {**positional, **kwargs})
-            return _services[name]
-        return super().__new__(cls)
+            existing = _services[name]
+            if existing.is_initialized:
+                check_redeclaration(existing, {**positional, **kwargs})
+            if kwargs.get("aside") is not None:
+                existing.aside = kwargs["aside"]
+            return existing
+        # Some extensions use SV.__new__ and populate the fields directly.
+        # Reserve the identity and bind its generation before any decorators run.
+        service = super().__new__(cls)
+        service.name = name
+        service._generation = cls._service_generation
+        service._registry = _routes
+        service.TL = {}
+        if _service_store is not None:
+            _services[name] = service
+        return service
 
     def __init__(
         self,
@@ -241,39 +265,40 @@ class SV:
         black_list=(),
         white_list=(),
         aside=None,
-        **options,
     ):
-        if options:
-            raise Unsupported("unsupported service options")
         if self.is_initialized:
             if aside is not None:
                 self.aside = aside
             return
-        self.name = name
-        self._generation = sys.modules["gsuid_core.app_life"]
-        self._registry = _routes
         self.pm = pm
         self.priority = priority
         self.area = area
         self.enabled = enabled
         self.aside = aside
-        self.TL = {}
-        self.self_plugin_name = _service_store.name if _service_store else _plugin
         self.white_list, self.black_list = list(white_list), list(black_list)
+        self._bind_declaration()
+
+    def _bind_declaration(self):
+        _active_services(self._generation)
+        if self._registry is not _routes or (
+            _service_store is not None and _services.get(self.name) is not self
+        ):
+            raise Unsupported("service declaration outside its original scope")
+        self.self_plugin_name = _service_store.name if _service_store else _plugin
         self._restrictions = {
-            "pm": pm,
-            "area": area,
-            "black_list": tuple(black_list),
-            "white_list": tuple(white_list),
+            "pm": self.pm,
+            "area": self.area,
+            "black_list": tuple(self.black_list),
+            "white_list": tuple(self.white_list),
         }
-        self._acl_blocked = bool(black_list or white_list)
+        self._acl_blocked = bool(self.black_list or self.white_list)
         if _service_store is not None:
             _service_store.restore("service", self)
-            _services[name] = self
             owner = self.self_plugin_name
-            self.plugins = _plugin_settings.get(owner) or Plugins(
-                owner, allow_empty_prefix=False, _implicit=True
-            )
+            if not hasattr(self, "plugins"):
+                self.plugins = _plugin_settings.get(owner) or Plugins(
+                    owner, allow_empty_prefix=_IMPLICIT_PREFIX
+                )
             sys.modules["gsuid_core.sv"].SL.detail_lst.setdefault(
                 self.plugins, []
             ).append(self)
@@ -313,6 +338,8 @@ class SV:
             _active_services(self._generation)
             if self._registry is not _routes:
                 raise Unsupported("service registration outside its original scope")
+            if not self.is_initialized:
+                self._bind_declaration()
             if options:
                 raise Unsupported("unsupported trigger options")
             if not to_ai.strip() and (
@@ -329,7 +356,9 @@ class SV:
             settings = getattr(self, "plugins", None) or _plugin_settings.get(
                 self.self_plugin_name
             )
-            prefixes = settings.prefixes if settings else (_prefix,)
+            # Native decorators deduplicate with a set. Overlapping prefixes
+            # can both match a regex, with insertion order breaking ties.
+            prefixes = tuple(set(settings.prefixes)) if settings else (_prefix,)
             for word in words:
                 if not isinstance(word, str):
                     raise ValueError("invalid trigger keyword")
@@ -363,6 +392,15 @@ class SV:
                     _routes.append(route)
                 plugin_trigger.bump_registry_version()
 
+            if to_ai.strip() and sys.modules["gsuid_core.ai_core"].local_tools:
+                from gsuid_core.ai_core.trigger_bridge import _register_trigger_as_ai_tool
+
+                _register_trigger_as_ai_tool(
+                    func=handler, keyword=commands, to_ai_doc=to_ai.strip(), sv=self,
+                    trigger_type=mode, covers=covers, aliases=aliases, timeout=timeout,
+                    background=background, background_grace=background_grace,
+                )
+
             @wraps(handler)
             async def decorated(bot, msg):
                 _active_services(self._generation)
@@ -375,34 +413,24 @@ class SV:
     def register(self, mode, commands, *args, **options):
         return self._on(mode, commands, *args, **options)
 
-    def on_command(self, keyword, *args, **options):
-        return self.register("command", keyword, *args, **options)
+    on_command = _trigger_method("command")
+    on_fullmatch = _trigger_method("fullmatch")
+    on_prefix = _trigger_method("prefix")
+    on_suffix = _trigger_method("suffix")
+    on_regex = _trigger_method("regex")
+    on_keyword = _trigger_method("keyword")
 
-    def on_fullmatch(self, keyword, *args, **options):
-        return self.register("fullmatch", keyword, *args, **options)
+    def on_file(self, file_type, block=False, to_me=False, prefix=True, to_ai="", covers=None, aliases=None,
+                aside=None, timeout=60.0, background=False, background_grace=5.0):
+        return self._on("file", file_type, block, to_me, prefix, to_ai, covers, aliases,
+                        aside, timeout, background, background_grace)
 
-    def on_prefix(self, keyword, *args, **options):
-        return self.register("prefix", keyword, *args, **options)
-
-    def on_suffix(self, keyword, *args, **options):
-        return self.register("suffix", keyword, *args, **options)
-
-    def on_regex(self, keyword, *args, **options):
-        return self.register("regex", keyword, *args, **options)
-
-    def on_keyword(self, keyword, *args, **options):
-        return self.register("keyword", keyword, *args, **options)
-
-    def on_file(self, file_type, *args, **options):
-        return self.register("file", file_type, *args, **options)
-
-    def on_message(self, unique_id=None, *args, **options):
-        return self.register(
-            "message",
-            str(uuid.uuid4()) if unique_id is None else unique_id,
-            *args,
-            **options,
-        )
+    def on_message(self, unique_id=None, block=False, to_me=False, prefix=True, to_ai="", covers=None,
+                   aliases=None, aside=None, timeout=60.0, background=False, background_grace=5.0):
+        if unique_id is None:
+            unique_id = str(uuid.uuid4())
+        return self._on("message", unique_id, block, to_me, prefix, to_ai, covers, aliases,
+                        aside, timeout, background, background_grace)
 
     def on_meta(self, event_name, block=False, aside=None):
         return self.register("meta", event_name, block=block, prefix=False, aside=aside)
@@ -426,7 +454,7 @@ class Plugins:
         raise AttributeError(key)
 
     def __setattr__(self, key, value):
-        if key in ROUTING_FIELDS:
+        if key in ROUTING_FIELDS and not self.__dict__.get("_unbound"):
             self.set(**{key: value})
         else:
             object.__setattr__(self, key, value)
@@ -447,8 +475,11 @@ class Plugins:
     def __new__(cls, name=None, *args, **kwargs):
         if name is None:
             raise ValueError("Plugins.name is None!")
-        _active_services(sys.modules["gsuid_core.app_life"])
+        cls = _service_class(cls, Plugins)
         if _service_store is not None and name in _plugin_settings:
+            current = _plugin_settings[name]
+            if current._unbound:
+                return super().__new__(cls) if kwargs.get("force") else current
             positional = dict(
                 zip(
                     (
@@ -464,10 +495,10 @@ class Plugins:
                     args,
                 )
             )
-            check_redeclaration(_plugin_settings[name], {**positional, **kwargs})
+            check_redeclaration(current, {**positional, **kwargs})
             if kwargs.get("force"):
                 return super().__new__(cls)
-            return _plugin_settings[name]
+            return current
         return super().__new__(cls)
 
     def __init__(
@@ -488,13 +519,16 @@ class Plugins:
         allow_empty_prefix=None,
         force=False,
         alias=(),
-        _implicit=False,
-        **options,
     ):
-        if options or (
-            name != _plugin and (_service_store is None or name != _service_store.name)
-        ):
+        if _service_store is None and name != _plugin:
             raise Unsupported("unsupported plugin configuration")
+        # GsCore accepts additional entries in SL.plugins. Only the source
+        # package owns an SV and its configuration. Other declarations are
+        # mutable in-memory metadata, never a new store or authority.
+        self._unbound = _service_store is not None and name != _service_store.name
+        implicit = allow_empty_prefix is _IMPLICIT_PREFIX
+        if implicit:
+            allow_empty_prefix = False
         prefix = (prefix,) if isinstance(prefix, str) else tuple(prefix)
         force_prefix = tuple(force_prefix)
         routing = {
@@ -508,7 +542,7 @@ class Plugins:
             ),
             "alias": tuple(alias),
         }
-        if getattr(self, "_initialized", False):
+        if not self._unbound and getattr(self, "_initialized", False):
             if _service_store is not None and name == _service_store.name:
                 _service_store.redeclare(self, routing, enabled, priority)
             return
@@ -520,6 +554,9 @@ class Plugins:
         self.enabled = enabled
         self._routing_defaults = routing
         self._routing = self._routing_defaults.copy()
+        if self._unbound:
+            for key, value in routing.items():
+                setattr(self, key, list(value) if isinstance(value, tuple) else value)
         self.sv = {}
         self.white_list, self.black_list = list(white_list), list(black_list)
         self.bot_white_list, self.bot_black_list = (
@@ -542,7 +579,7 @@ class Plugins:
                 # An omitted argument in a forced reconstruction takes its
                 # default value. Check those defaults as well as explicit ACLs.
                 check_redeclaration(_plugin_settings[name], self._restrictions)
-            _service_store.restore("plugin", self, declared=not _implicit)
+            _service_store.restore("plugin", self, declared=not implicit)
         _plugin_settings[name] = self
         self._initialized = True
 
@@ -550,14 +587,16 @@ class Plugins:
         _active_services(self._generation)
         if _service_store is None or _plugin_settings.get(self.name) is not self:
             raise Unsupported("plugin management requires the active package")
-        if self.name != _service_store.name:
+        if self._unbound or self.name != _service_store.name:
             raise KeyError(self.name)
         _service_store.update("plugin", self, changes, is_lazy)
 
 
 def plugin_settings(name):
     if name not in _plugin_settings:
-        raise ValueError(f"插件{name}不存在!")
+        from gsuid_core.i18n import t
+
+        raise ValueError(t("插件{plugin_name}不存在!", plugin_name=name))
     return _plugin_settings[name]
 
 
@@ -581,23 +620,34 @@ def install_services(package, core, store):
     global _service_store
     _service_store = store
     triggers = package("gsuid_core.trigger")
-    for name in (
-        "Trigger",
-        "dispatch_sort_key",
-        "registry_version",
-        "bump_registry_version",
-        "gap_chars",
-    ):
+    for name in ("Trigger", "dispatch_sort_key", "gap_chars"):
         setattr(triggers, name, getattr(plugin_trigger, name))
+
+    def bound(function):
+        @wraps(function)
+        def call(*args, **kwargs):
+            _active_services(core.app_life)
+            return function(*args, **kwargs)
+
+        return call
+
+    triggers.registry_version = bound(plugin_trigger.registry_version)
+    triggers.bump_registry_version = bound(plugin_trigger.bump_registry_version)
     sv = package("gsuid_core.sv")
     sv.SVList = SVList
     sv.SL = SVList()
     sv.SL.plugins = _plugin_settings
     sv.SL.lst = _services
-    sv.SV = SV
-    sv.modify_func = modify_func
+    for base in (SV, Plugins):
+        public = type(
+            base.__name__,
+            (base,),
+            {"__module__": sv.__name__, "_service_generation": core.app_life},
+        )
+        setattr(sv, base.__name__, public)
+    sv.modify_func = bound(modify_func)
     index = package("gsuid_core.trigger_index")
-    index.SL, index.SV, index.Event = sv.SL, SV, Event
+    index.SL, index.SV, index.Event = sv.SL, sv.SV, Event
     index.Trigger = triggers.Trigger
     index.gap_chars, index.registry_version = (
         triggers.gap_chars,
@@ -619,7 +669,6 @@ def install_services(package, core, store):
         registered,
         lambda: sys.modules.get(index.__name__) is index and not core.app_life.retired,
     )
-    sv.Plugins = Plugins
 
     def current_settings(plugin_name):
         _active_services(core.app_life)

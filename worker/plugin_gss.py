@@ -8,12 +8,13 @@ import re
 import sys
 import time
 from types import MappingProxyType
-from typing import Literal, Mapping
+from typing import Callable, Literal, Mapping
 
 from starlette.websockets import WebSocket
 
 from plugin_messages import Message, MessageReceive
 from port_errors import Unsupported
+from sayu_api.adapter_tasks import AdapterTasks
 
 BOT_RETAIN_TIMEOUT = 300.0
 _TargetType = Literal["group", "direct", "channel", "sub_channel"]
@@ -23,21 +24,25 @@ def normalize_name(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-class _Bot:
+class _Bot(AdapterTasks):
     """Connection identity retained across short host adapter outages."""
 
     __module__ = "gsuid_core.bot"
 
     def __init__(self, _id: str, ws: WebSocket | None = None):
+        super().__init__()
         self.bot_id = _id
-        self._shutdown_event = None
         self.bg_tasks = set()
         self._bind(ws)
 
     def _bind(self, transport):
         from plugin_adapter_log import GsLogger
+        from plugin_interaction import Waiters
 
         self.bot = transport
+        # A standalone adapter can coordinate local callbacks, but never
+        # shares their waiters with a host connection or a retained socket.
+        self._local_waiters = Waiters() if transport is None else None
         self.logger = GsLogger(self.bot_id, transport)
         self._disconnected_at = None
 
@@ -68,13 +73,29 @@ class _Bot:
 
         if type(self.bot) is CommandChannel:
             return RecallCapabilityState.UNSUPPORTED
+        if self._supports_recall is True:
+            return RecallCapabilityState.SUPPORTED
+        if self._supports_recall is False:
+            return RecallCapabilityState.UNSUPPORTED
         # Registration alone does not establish support for platform receipts.
         return RecallCapabilityState.PROBING
 
     def resolve_recall(self, msg: MessageReceive) -> bool:
-        # No native recall waiters are opened by the host transport. Unknown
-        # receipt frames still belong to the control channel, never to chat.
-        return len(msg.content) == 1 and msg.content[0].type == "recall_message_id"
+        if not msg.content or len(msg.content) != 1 or msg.content[0].type != "recall_message_id":
+            return False
+        data = msg.content[0].data
+        if isinstance(data, dict) and data.get("echo") is not None:
+            key = str(data["echo"])
+            record = self._echo_records.pop(key, None)
+            ids = data.get("id")
+            if record is not None and record.metadata is not None and ids is not None:
+                from gsuid_core.message_history import get_history_manager
+
+                get_history_manager().attach_msg_id(record, str(ids[0] if isinstance(ids, list) else ids))
+            waiter = self._recall_waiters.pop(key, None)
+            if waiter is not None and not waiter.done():
+                waiter.set_result([str(v) for v in ids] if isinstance(ids, list) else None if ids is None else str(ids))
+        return True
 
     def set_shutdown_event(self, event: asyncio.Event):
         self._shutdown_event = event
@@ -115,6 +136,14 @@ class _Bot:
     ) -> list[str] | None:
         from sayu_api.connection import CommandChannel
 
+        if task_event is not None:
+            from plugin_task_projection import capture_task
+
+            return await capture_task(
+                self, message, target_type, target_id, bot_id, bot_self_id, msg_id, at_sender,
+                sender_id, group_id, task_id, task_event, extra_metadata, wait_recall, quote_msg_id,
+                auto_decorate,
+            )
         if type(self.bot) is CommandChannel:
             return await self.bot.send_bound(
                 self, message, target_type, target_id, bot_id, bot_self_id,
@@ -155,18 +184,6 @@ class _ServerRegistry:
         self.active_bot = MappingProxyType(self._bots)
         self.active_ws = MappingProxyType(self._sockets)
         self.is_initialized = True
-
-    @classmethod
-    def on_bot_connect(cls, func):
-        cls.bot_connect_def.difference_update(
-            [
-                old
-                for old in cls.bot_connect_def
-                if (old.__module__, old.__name__) == (func.__module__, func.__name__)
-            ]
-        )
-        cls.bot_connect_def.add(func)
-        return func
 
     async def send(self, message, bot_id):
         adapter = self._sockets.get(bot_id)
@@ -211,7 +228,10 @@ class AdapterRegistry:
             await transport.close(code=1001)
             raise Unsupported("adapter generation stopped during handshake")
         bot = self.server._bots.get(bot_id)
+        expired = set()
         if bot is None or bot.connection_state is BotConnectionState.EXPIRED:
+            if bot is not None:
+                expired = bot._stop_queues() | bot._cancel_background()
             bot = _Bot(bot_id, transport)
         elif bot.bot is not None and bot.bot is not transport:
             self._cancel_inbound(bot.bot)
@@ -219,10 +239,21 @@ class AdapterRegistry:
             bot._bind(transport)
         self.server._bots[bot_id] = bot
         self.server._sockets[bot_id] = transport
+        bot._start_queues()
+        if expired:
+            await asyncio.gather(*expired, return_exceptions=True)
+            if self.retired or self.server._sockets.get(bot_id) is not transport:
+                raise Unsupported("adapter changed during reconnect")
         tasks = []
         for callback in tuple(self.server.bot_connect_def):
             if inspect.iscoroutinefunction(callback):
-                task = asyncio.create_task(callback())
+                # Calling an async hook can itself raise, e.g. if it declares
+                # a required argument. The connection has already succeeded.
+                try:
+                    task = asyncio.create_task(callback())
+                except Exception:
+                    self._report_failure("Adapter connection callback failed")
+                    break
                 self._callbacks.add(task)
                 task.add_done_callback(self._callbacks.discard)
                 tasks.append(task)
@@ -270,6 +301,7 @@ class AdapterRegistry:
         for bot in self.server._bots.values():
             if bot.bot is not None:
                 bot._unbind()
+            pending.update(bot._stop_queues())
             pending.update(bot._cancel_background())
         self.server._bots.clear()
         self.server.bot_connect_def.clear()
@@ -313,12 +345,15 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
     def get_plugin_import_memory():
         return {name: round(mb, 2) for name, mb in import_memory.items()}
 
-    def require_load():
+    def can_load():
         grant = _grant.get()
-        if (
-            registry.retired or import_profile is None or profile is None or not profile._active
-            or grant is None or not grant.writable or grant.profile is not profile
-        ):
+        return (
+            not registry.retired and import_profile is not None and profile is not None and profile._active
+            and grant is not None and grant.writable and grant.profile is profile
+        )
+
+    def require_load():
+        if not can_load():
             raise Unsupported("loading this profile requires active lifecycle permissions")
 
     class GsServer(_ServerRegistry):
@@ -331,6 +366,17 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
             if cls._instance is None:
                 cls._instance = super().__new__(cls)
             return cls._instance
+
+        @classmethod
+        def on_bot_connect(cls, func: Callable):
+            if registry.retired:
+                raise Unsupported("adapter generation has stopped")
+            cls.bot_connect_def.difference_update([
+                old for old in cls.bot_connect_def
+                if (old.__module__, old.__name__) == (func.__module__, func.__name__)
+            ])
+            cls.bot_connect_def.add(func)
+            return func
 
         async def load_plugins(self, dev_mode=False):
             require_load()
@@ -348,6 +394,19 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
                     from gsuid_core.i18n import discover_and_register_plugin_locales
 
                     discover_and_register_plugin_locales(layout.root, layout.owner)
+                    # Discovery is also a public read API. Only the owning load
+                    # scope can add requirements to this generation's queue.
+                    if can_load():
+                        project = layout._checked(layout.root / "pyproject.toml")
+                        if project.is_file():
+                            server_module.check_pyproject(project)
+                            if server_module.has_pending_installs():
+                                from gsuid_core.logger import logger
+
+                                logger.warning(
+                                    "Plugin dependency changes pending. Rebuild the private worker "
+                                    "environment to apply them. Automatic installation is disabled."
+                                )
                 source = layout.root.parent
                 registry.imports.add_path(source)
                 for name, path, kind in entries:
@@ -426,7 +485,9 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
         from plugin_package_finder import ProfileImports
 
         registry.imports = ProfileImports(package, layout)
-        server_module.install_plugin_package_finder = registry.imports.install_plugin_package_finder
+        from gsuid_core.plugin_package_finder import install_plugin_package_finder
+
+        server_module.install_plugin_package_finder = install_plugin_package_finder
 
     async def load_gss(dev_mode=False):
         if not instance.is_load:

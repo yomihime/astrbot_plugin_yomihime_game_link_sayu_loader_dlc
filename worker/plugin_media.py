@@ -1,5 +1,6 @@
 """Translate the adapter media API without widening a delivery's data grant."""
 
+import asyncio
 import base64
 import binascii
 from hashlib import sha256
@@ -13,8 +14,8 @@ from weakref import WeakSet
 
 from PIL import Image
 
-from plugin_image_io import encode_pil_image, decode_data_or_base64_uri, unwrap_image_url
-from plugin_image_tools import _pixels
+from plugin_image_io import _EncodedImage, encode_pil_image, decode_data_or_base64_uri, unwrap_image_url
+from plugin_image_tools import _pixels, bind_drawing
 from plugin_inbound import TrustedAdapterRoles, msg_process
 from port_errors import Unsupported
 
@@ -46,13 +47,15 @@ class _MediaStore(dict):
         return sum(owner == partition for owner in self.owners.values())
 
 
-def install_media(package, source, data, lifetime, history):
+def install_media(package, source, data, lifetime, history, *, upload_service=None):
+    from plugin_uploads import bind_uploads
     from gsuid_core import handler
     from gsuid_core.config import core_config
     from gsuid_core.utils import image
     from gsuid_core.utils.image.utils import sget
     from sayu_compat import MAX_INPUT_IMAGE_BYTES
 
+    uploads = bind_uploads(upload_service)
     scope = package("gsuid_core._media_scope")
     managers = WeakSet()
     root, resources = Path(source).resolve(), Path(data).resolve() / "resources"
@@ -67,7 +70,8 @@ def install_media(package, source, data, lifetime, history):
 
     def size(data):
         check()
-        if len(data) > MAX_INPUT_IMAGE_BYTES:
+        length = data.nbytes if isinstance(data, memoryview) else len(data)
+        if length > MAX_INPUT_IMAGE_BYTES:
             raise Unsupported("image exceeds the worker byte limit")
         return data
 
@@ -114,6 +118,7 @@ def install_media(package, source, data, lifetime, history):
     image.__path__.append(str(Path(__file__).parent / "plugin_utils/image"))
     image.qrcode = import_module("gsuid_core.utils.image.qrcode")
     drawing = import_module("gsuid_core.utils._drawing")
+    bind_drawing(image.image_tools, check)
     for name in ("easy_paste", "get_font_x", "shift_image_hue"):
         setattr(image.image_tools, name, getattr(drawing, name))
     codec = import_module("gsuid_core.utils._image_codec")
@@ -126,7 +131,7 @@ def install_media(package, source, data, lifetime, history):
     def decode_local_or_inline_image_bytes(source, *, allow_raw_base64=True):
         check()
         if isinstance(source, (bytes, bytearray, memoryview)):
-            return size(bytes(source)), None
+            return bytes(size(source)), None
         if isinstance(source, BytesIO):
             return size(source.getvalue()), None
         if isinstance(source, Image.Image):
@@ -169,7 +174,10 @@ def install_media(package, source, data, lifetime, history):
                 if url.startswith(("http://", "https://")):
                     results.append(size((await sget(url)).content))
                     continue
-            value, error = decode_local_or_inline_image_bytes(item)
+            value, error = await asyncio.to_thread(
+                decode_local_or_inline_image_bytes, item, allow_raw_base64=True
+            )
+            check()
             if value is None:
                 raise ValueError(error or "无法解码图片对象")
             results.append(value)
@@ -179,8 +187,14 @@ def install_media(package, source, data, lifetime, history):
         if isinstance(value, str) and len(value) > 4096:
             return None
         file = Path(value)
-        if isinstance(value, str) and not file.suffix and re.fullmatch("[a-zA-Z0-9+/=]*", value):
-            return None
+        if isinstance(value, str):
+            # Bare base64 and prefixed payloads are not local paths. Never
+            # stat arbitrary strings relative to the worker's current directory.
+            if not file.suffix and re.fullmatch("[a-zA-Z0-9+/=]*", value):
+                return None
+            if (not file.anchor and ".." not in file.parts
+                    and file.suffix.lower() not in codec._LOCAL_IMAGE_EXTS):
+                return None
         file = checked_path(file)
         if not file.is_file():
             return None
@@ -190,12 +204,22 @@ def install_media(package, source, data, lifetime, history):
 
     def image_to_base64(image):
         check()
+        try:
+            return encode_media(image)
+        except (Unsupported, PermissionError):
+            raise
+        except (OSError, ValueError, TypeError):
+            # The plugin API uses an empty string for a failed conversion
+            # (closed streams, malformed base64 and unsupported PNG modes).
+            return ""
+
+    def encode_media(image):
         mime = "image/png"
         if isinstance(image, str) and image.startswith("data:image"):
             return image
         if isinstance(image, Image.Image):
             _pixels(image.size)
-            buffer = BytesIO()
+            buffer = _EncodedImage()
             if image.mode in ("RGBA", "P"):
                 image = image.convert("RGB")
             image.save(buffer, format="PNG")
@@ -208,10 +232,7 @@ def install_media(package, source, data, lifetime, history):
             if isinstance(image, str):
                 if len(image) > 4 * ((MAX_INPUT_IMAGE_BYTES + 2) // 3) + 256:
                     raise Unsupported("image reference exceeds the worker byte limit")
-                try:
-                    data = size(base64.b64decode(image.split(",", 1)[-1]))
-                except (binascii.Error, ValueError):
-                    return ""
+                data = size(base64.b64decode(image.split(",", 1)[-1]))
             elif isinstance(image, (bytes, BytesIO)):
                 data = size(image if isinstance(image, bytes) else image.getvalue())
             else:
@@ -312,6 +333,7 @@ def install_media(package, source, data, lifetime, history):
                 event.reply = format_node_preview(event.node, media_ids=event.node_media_ids)
 
     async def close():
+        await uploads.close()
         for manager in tuple(managers):
             if manager._cleanup_task is not None:
                 await manager.stop_cleanup_loop()

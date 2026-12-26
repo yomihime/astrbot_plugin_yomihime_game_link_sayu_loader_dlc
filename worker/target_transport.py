@@ -30,7 +30,12 @@ class ReplyRoute:
     group: str
     ordered: bool
     frames: list = field(default_factory=list)
+    pending_parts: list | None = field(default=None, repr=False)
+    destinations: frozenset = field(default_factory=frozenset, repr=False)
+    unconfirmed_reply: bool = False
     connection: object | None = None
+    group_role: str | None = None
+    notification_accepted: bool = False
 
     @property
     def kind(self):
@@ -51,7 +56,7 @@ def command_reply(event, *, ordered):
     route = ReplyRoute(
         asyncio.current_task(), event.get("actor_id"), event.get("adapter_id"),
         event.get("bot_self_id") or "", event.get("message_id"),
-        event.get("group_id") or "", ordered,
+        event.get("group_id") or "", ordered, group_role=event.get("group_role"),
     )
     if (
         event.get("conversation_kind") != route.kind
@@ -142,6 +147,24 @@ def decode_attachment(value, remaining=MAX_FILE_BYTES):
     return raw
 
 
+def image_pixels(raw, *, used=0, animated=False):
+    """Decode the first frame within the worker's pixel budget before dispatch."""
+    from PIL import Image
+    from sayu_compat import MAX_INPUT_PIXELS
+
+    if re.search(rb"ygl[scl]1_[0-9a-f]{64}", raw):
+        raise UnsupportedMessage("invalid image content")
+    try:
+        with Image.open(BytesIO(raw), formats=("PNG", "JPEG", "GIF", "WEBP")) as image:
+            pixels = used + image.width * image.height
+            if pixels > MAX_INPUT_PIXELS or not animated and getattr(image, "is_animated", False):
+                raise UnsupportedMessage("target image exceeds image limits")
+            image.load()
+            return pixels
+    except (Image.DecompressionBombError, OSError, EOFError, SyntaxError) as exc:
+        raise UnsupportedMessage("invalid target image") from exc
+
+
 @dataclass(frozen=True)
 class BoundTarget:
     kind: str
@@ -154,7 +177,7 @@ class BoundTarget:
     @staticmethod
     def prepare(message, *, images=False):
         """Validate and detach a frame before any delivery in a batch."""
-        from sayu_compat import Message, MAX_INPUT_IMAGE_BYTES, MAX_INPUT_PIXELS, _image_bytes
+        from sayu_compat import Message, MAX_INPUT_IMAGE_BYTES, _image_bytes
 
         items = message if isinstance(message, list) else [message]
         if not 1 <= len(items) <= 32:
@@ -168,22 +191,13 @@ class BoundTarget:
             elif isinstance(item, str):
                 item = Message("text", item)
             if images and isinstance(item, Message) and item.type == "image":
-                from PIL import Image
-
                 if not isinstance(item.data, (bytes, str)):
                     raise UnsupportedMessage("expected an inline image")
                 raw = _image_bytes(item.data)
                 image_bytes += len(raw)
                 if image_bytes > MAX_INPUT_IMAGE_BYTES:
                     raise UnsupportedMessage("target images exceed response limit")
-                try:
-                    with Image.open(BytesIO(raw)) as image:
-                        pixels += image.width * image.height
-                        if pixels > MAX_INPUT_PIXELS or getattr(image, "is_animated", False):
-                            raise UnsupportedMessage("target image exceeds static image limits")
-                        image.load()
-                except (Image.DecompressionBombError, OSError) as exc:
-                    raise UnsupportedMessage("invalid target image") from exc
+                pixels = image_pixels(raw, used=pixels)
                 item = Message("image", "base64://" + base64.b64encode(raw).decode("ascii"))
                 parts.append({"type": item.type, "data": item.data})
                 continue

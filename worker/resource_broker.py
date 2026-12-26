@@ -144,7 +144,7 @@ def allowed(url, profile):
     pinned = getattr(profile, "PUBLISHED_IMAGE_DIGESTS", {}).get(url)
     if pinned is not None:
         return "pinned_png", pinned[0]
-    if profile.PACKAGE == "GenshinUID" and (kind := ambr_asset(url)):
+    if getattr(profile, "AMBR_ASSETS", False) and (kind := ambr_asset(url)):
         return kind, MAX_FILE
     if suffix in IMAGES:
         if url in profile.STATIC_RESOURCE_URLS:

@@ -74,34 +74,38 @@ def install_backup(package, data, plugin, orm):
             raise Unsupported("backup belongs to a stopped generation")
 
     def check_stats(path):
-        from gsuid_core.utils.path_safety import is_safe_relpath
-
         check_active()
-        path = Path(path).absolute()
-        if (not path.is_relative_to(root)
-                or (path != root and not is_safe_relpath(path.relative_to(root).as_posix()))
-                or path.resolve() != path or path.is_symlink() or path.is_junction()):
-            raise Unsupported("backup statistics require private plugin resources")
-        return path
+        return namespace._archives._path(path)
+
+    def visible(path):
+        check_active()
+        try:
+            namespace._archives._path(path)
+        except (Unsupported, OSError):
+            return False
+        return True
 
     for name in ("hints", "backup_core", "zip_manifest", "restore", "dir_stats"):
         sys.modules.pop("gsuid_core.utils.backup." + name, None)
     namespace = package("gsuid_core.utils.backup", Path(__file__).parent / "plugin_backup_ports")
     namespace._check_active = check_active
     namespace._check_stats = check_stats
+    namespace._visible = visible
     namespace._archives = PrivateArchives(root, check_active)
     retention = PrivateRetention(namespace._archives)
+    from gsuid_core.data_store import backup_path, error_mark_path
+    from gsuid_core.logger import LOG_PATH
     from gsuid_core.utils.backup import backup_core
 
-    backup_core.backup_path = namespace._archives.directory
+    backup_core.backup_path = backup_path
     backup_core.backup_task_lock = namespace._archives.lock
     backup_core.write_backup_zip = namespace._archives.write_backup_zip
     backup_core.copy_and_rebase_paths = namespace._archives.copy_and_rebase_paths
     backup_core.backup_and_package = namespace._archives.backup_and_package
     backup_core.remove_old_backups = retention.remove_old_backups
     files = package("gsuid_core.utils.backup.backup_files")
-    files.LOG_PATH = retention.logs
-    files.error_mark_path = retention.reports
+    files.LOG_PATH = LOG_PATH
+    files.error_mark_path = error_mark_path
     files.clean_log = retention.clean_log
     files.clear_path_all_file = clear_path_all_file
     files.backup_file = backup_file

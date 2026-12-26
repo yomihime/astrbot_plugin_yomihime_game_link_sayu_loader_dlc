@@ -24,6 +24,23 @@ class OwnerDialogue:
         self.sequence = 0
 
     async def reply(self, frame):
+        if "send_reply" in frame:
+            if (
+                frame.keys() != {"send_reply", "invocation", "seq"}
+                or frame["invocation"] != self.nonce
+                or type(frame["seq"]) is not int
+                or frame["seq"] != self.sequence + 1
+            ):
+                raise ValueError("invalid intermediate reply")
+            reply = command_reply(frame["send_reply"], self.scope.invocation)
+            self.sequence += 1
+            send = getattr(self.scope.message, "send_reply", None)
+            if not callable(send):
+                raise ygl.ServiceUnavailable()
+            status = await send(reply)
+            if type(status) is not ygl.NotificationStatus:
+                raise ygl.ServiceUnavailable()
+            return {"invocation": self.nonce, "seq": self.sequence, "status": status.value}
         if (
             frame.keys() != {"ask", "invocation", "seq", "timeout"}
             or frame["invocation"] != self.nonce
@@ -78,7 +95,7 @@ class InvocationBridge(NamedTuple):
     reads: AnonymousReads | None
 
     def callback(self, frame):
-        if "ask" in frame:
+        if "ask" in frame or "send_reply" in frame:
             if self.dialogue is None:
                 raise ValueError("prompt outside owner invocation")
             return self.dialogue
@@ -114,7 +131,8 @@ async def bind_invocation(module, request, owner_context, context):
         # Recheck Core's live owner proof after waiting for the worker.
         scope = await module.services.scopes.bind(owner_context)
         if (
-            scope.invocation is not owner_context
+            owner_context is not context
+            or scope.invocation is not owner_context
             or getattr(owner_context, "origin", None) != "command"
             or getattr(owner_context, "parent_id", None) is not None
             or request.get("private_image") is not True
@@ -165,7 +183,9 @@ async def bind_invocation(module, request, owner_context, context):
                 dialogue = OwnerDialogue(scope, module.salt)
                 request["dialogue_invocation"] = dialogue.nonce
     player = None
-    route = PLAYER_BINDINGS.get((module.key, request.get("capability_id")))
+    capability = request.get("capability_id")
+    policies = module.player_policies if capability == "account" else ()
+    route = module.key if policies else PLAYER_BINDINGS.get((module.key, capability))
     if owner_context is not None and route is not None:
         event = request["event"]
         if (
@@ -178,7 +198,7 @@ async def bind_invocation(module, request, owner_context, context):
         ):
             raise ygl.AccessDenied()
         nonce = os.urandom(16).hex()
-        player = PlayerReads(route, nonce, getattr(scope, "http", None))
+        player = PlayerReads(route, nonce, getattr(scope, "http", None), policies=policies)
         request["player_invocation"] = nonce
     reads = None
     route = route_for_read(module.key, context)

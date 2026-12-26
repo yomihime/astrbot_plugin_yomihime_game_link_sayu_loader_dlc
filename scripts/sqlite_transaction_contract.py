@@ -16,8 +16,9 @@ import tempfile
 from shutil import copytree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from environments import selected
-from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
+from current_reference import COMMIT, REFERENCE, copy_reference
+from environments import selected, verify_versions
+from native_contract import ROOT, offline
 
 LOCAL = ROOT / ".sayu-local"
 SCHEMA = "CREATE TABLE IF NOT EXISTS transaction_sample (label TEXT PRIMARY KEY, amount INTEGER NOT NULL)"
@@ -546,22 +547,34 @@ async def child(kind, phase, worker):
 
 
 def run(args):
-    freeze = json.loads(args.freeze.read_bytes())
-    lock = freeze["locked"][args.profile]
-    worker = LOCAL / "runtime" / f"{args.profile}-{lock['worker']}.pyz"
-    worker_hash = hashlib.sha256(worker.read_bytes()).hexdigest()
-    if worker_hash != lock["worker"]:
-        raise ValueError("frozen worker digest mismatch")
     requirements = (ROOT / "profiles" / f"{args.profile}-requirements.txt").read_bytes()
-    if hashlib.sha256(requirements).hexdigest() != lock["requirements"]:
-        raise ValueError("installed profile differs from the frozen requirements")
-    loader, _ = selected(LOCAL / args.profile, requirements)
+    requirement_hash = hashlib.sha256(requirements).hexdigest()
+    if args.freeze:
+        if args.worker or args.worker_sha256 or args.loader_python:
+            raise ValueError("select a freeze manifest or provide a single worker")
+        freeze = json.loads(args.freeze.read_bytes())
+        lock = freeze["locked"][args.profile]
+        if requirement_hash != lock["requirements"]:
+            raise ValueError("installed profile differs from the frozen requirements")
+        worker = LOCAL / "runtime" / f"{args.profile}-{lock['worker']}.pyz"
+        expected = lock["worker"]
+        loader, _ = selected(LOCAL / args.profile, requirements)
+        candidate = {"candidate": freeze["candidate"], "source_sha256": lock["source"]}
+    else:
+        if not (args.worker and args.worker_sha256 and args.loader_python):
+            raise ValueError("provide --worker, --worker-sha256 and --loader-python")
+        worker, expected = args.worker.resolve(), args.worker_sha256
+        loader = args.loader_python.resolve()
+        verify_versions(loader, requirements)
+        candidate = {}
+    worker_hash = hashlib.sha256(worker.read_bytes()).hexdigest()
+    if worker_hash != expected:
+        raise ValueError("frozen worker digest mismatch")
     report = {
-        "candidate": freeze["candidate"],
+        **candidate,
         "worker_sha256": worker_hash,
-        "source_sha256": lock["source"],
-        "requirements_sha256": lock["requirements"],
-        "reference": REFERENCE_COMMIT,
+        "requirements_sha256": requirement_hash,
+        "reference": COMMIT,
         "runs": {},
     }
     with tempfile.TemporaryDirectory(prefix="sayu-transaction-") as directory:
@@ -742,8 +755,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--profile", default="starrail", choices=("starrail", "genshin", "waves")
     )
-    parser.add_argument("--freeze", type=Path, default=LOCAL / "freeze-8.json")
-    parser.add_argument("--reference", type=Path, default=LOCAL / "reference")
+    parser.add_argument("--freeze", type=Path)
+    parser.add_argument("--reference", type=Path, default=REFERENCE)
+    parser.add_argument("--loader-python", type=Path)
+    parser.add_argument("--worker-sha256")
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

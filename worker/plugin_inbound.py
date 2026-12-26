@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import re
 from uuid import uuid4
 
-from msgspec import DecodeError, json
+from msgspec import DecodeError, ValidationError, json
 from plugin_messages import (
     Event,
     Message,
@@ -168,10 +168,13 @@ def _dedup_images(event, candidates, positions, resources):
     event.content = [part for i, part in enumerate(event.content) if i not in removed]
 
 
-def decode_inbound_frame(data, bot_id):
+def decode_inbound_frame(data: bytes, bot_id: str) -> MessageReceive | None:
     try:
         return json.decode(data, type=MessageReceive)
-    except DecodeError:
+    except (DecodeError, ValidationError) as exc:
+        from gsuid_core.handler import logger, t
+
+        logger.warning(t("log.core.ws_inbound_frame_skipped", bot_id=bot_id, reason=str(exc), size=len(data)))
         return None
 
 

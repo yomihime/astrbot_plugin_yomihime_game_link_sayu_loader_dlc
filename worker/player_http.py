@@ -11,7 +11,10 @@ import json
 import re
 import sys
 
-from player_sources import MAX_BODY, ROLE_JSON, matches, resolve_route, role_arguments, role_body
+from player_sources import (
+    MAX_BODY, ROLE_JSON, matches, player_policies, resolve_route, resource_policy,
+    role_arguments, role_body,
+)
 from port_errors import Unsupported
 
 
@@ -35,9 +38,13 @@ class Lease:
     write: object
     actor: str
     adapter: str
+    policies: tuple = field(default=(), kw_only=True)
     task: object = field(default_factory=asyncio.current_task)
     sequence: int = 0
     io_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def __post_init__(self):
+        self.policies = player_policies(self.module, self.policies)
 
 
 _current = ContextVar("player_http_lease", default=None)
@@ -65,10 +72,10 @@ def has_role_read_lease():
 
 
 @contextmanager
-def player_scope(module, nonce, write, actor, adapter):
+def player_scope(module, nonce, write, actor, adapter, *, policies=()):
     if type(nonce) is not str or not re.fullmatch("[0-9a-f]{32}", nonce):
         raise MissingPlayerAuthority()
-    lease = Lease(module, nonce, write, actor, adapter)
+    lease = Lease(module, nonce, write, actor, adapter, policies=policies)
     token = _current.set(lease)
     try:
         yield lease.io_lock
@@ -90,11 +97,14 @@ def read_target(url, query, account_id, cookie, *, unsigned=False):
         or type(url) is not str
     ):
         raise MissingPlayerAuthority()
-    module = lease.module
-    route = resolve_route(module, url, unsigned=unsigned)
-    if route is None:
+    candidates = {
+        route for policy in lease.policies
+        if (route := resolve_route(policy, url, unsigned=unsigned)) is not None
+    }
+    if len(candidates) != 1:
         raise MissingPlayerAuthority()
-    source, (_, _, _, kind) = route
+    source, (_, _, _, kind) = candidates.pop()
+    module = resource_policy(lease.policies, source)
     if not has_player_lease() and (kind != "role" or source in ROLE_JSON):
         raise MissingPlayerAuthority()
     fields = {}
@@ -124,7 +134,7 @@ async def read_account(url, query, account_id, cookie, *, application_sha256=Non
     from player_sources import APPLICATION_READS, REQUIRED_APPLICATION_READS
 
     lease, source, role, region, fields = read_target(url, query, account_id, cookie, unsigned=unsigned)
-    module = lease.module
+    module = resource_policy(lease.policies, source)
     if (module, source) in REQUIRED_APPLICATION_READS and application_sha256 is None:
         raise MissingPlayerAuthority()
     if application_sha256 is not None:
@@ -179,14 +189,14 @@ async def read_form(module, source, choice, digest, deadline_ns):
 async def exchange_player_reference(kind, account_id, value, *, territory="os", account_tokens=False, game_session=False, role_cookie=False, role_session=None, standalone=False):
     from plugin_account_intake import require_account_owner
     from player_sources import (
-        MODULES, SOURCES, ROLE_COOKIES, REFERENCE_KINDS, DEVICE_OPERATIONS, GAME_SESSION,
+        SOURCES, ROLE_COOKIES, REFERENCE_KINDS, DEVICE_OPERATIONS, GAME_SESSION,
         ACCOUNT_PROJECTIONS, ROLE_SESSIONS, ROLE_PROFILE, ROLE_DEVICE, digits,
     )
 
     lease = _current.get()
     if (
         not has_player_lease()
-        or lease.module not in MODULES.values()
+        or not lease.policies
         or type(kind) is not str
         or (territory != "cn" if kind in DEVICE_OPERATIONS else kind not in REFERENCE_KINDS)
         or type(territory) is not str
@@ -196,10 +206,10 @@ async def exchange_player_reference(kind, account_id, value, *, territory="os", 
         ))
         or (account_tokens and (game_session or (territory, kind) not in ACCOUNT_PROJECTIONS))
         or (role_session is not None and (
-            lease.module != "sayugs" or kind != "session" or not digits(role_session)
+            "sayugs" not in lease.policies or kind != "session" or not digits(role_session)
             or account_tokens or role_cookie or game_session
         ))
-        or (role_cookie and (lease.module != "sayugs" or kind != "cookie" or account_tokens or game_session))
+        or (role_cookie and ("sayugs" not in lease.policies or kind != "cookie" or account_tokens or game_session))
         or (game_session and (territory, kind) != ("cn", "session"))
         or not digits(account_id)
         or type(value) is not str
@@ -298,7 +308,7 @@ async def _owner_form(operation, role, region, digest, deadline_ns, fields):
 async def _exchange(lease, source, frame):
     from player_sources import ROUTES
 
-    spec = ROUTES.get((lease.module, source))
+    spec = ROUTES.get((resource_policy(lease.policies, source), source))
     role_get = (
         frame.get("player_get") == source and spec is not None
         and spec[3] == "role" and source not in ROLE_JSON

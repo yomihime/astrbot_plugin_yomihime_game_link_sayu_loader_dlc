@@ -1,8 +1,8 @@
 """A plain plugin for the DLC's private HTTP subprotocol test."""
 
 import asyncio
+from hashlib import sha256
 
-from game_profile import MODULE_ROUTE
 from gsuid_core.sv import Plugins, SV
 from player_http import has_player_lease, read_account
 
@@ -13,7 +13,7 @@ service = SV("private-read-probe")
 
 @service.on_command("read")
 async def read(bot, ev):
-    command = ev.text.strip()
+    game, command = ev.text.strip().split(" ", 1)
     if command == "thread":
         await bot.send(str(await asyncio.to_thread(has_player_lease)))
         return
@@ -24,7 +24,7 @@ async def read(bot, ev):
         else "api-takumi-record.mihoyo.com"
     )
     base = "/game_record/" if territory == "os" else "/game_record/app/"
-    sr = MODULE_ROUTE == "sayusr"
+    sr = game == "hkrpg"
     region = (
         ("prod_official_asia" if sr else "os_asia")
         if territory == "os"
@@ -43,7 +43,13 @@ async def read(bot, ev):
         host = "example.invalid"
     if command == "wrong-region":
         query["server"] = "unapproved"
-    request = read_account("https://" + host + path, query, "42", "fixture-only-cookie")
+    application = None
+    if territory == "cn" and "role_id" in query and command != "missing-application":
+        application = sha256(b"synthetic-application").hexdigest()
+    request = read_account(
+        "https://" + host + path, query, "42", "fixture-only-cookie",
+        application_sha256=application,
+    )
     if command == "child-task":
         raw = await asyncio.create_task(request)
     else:

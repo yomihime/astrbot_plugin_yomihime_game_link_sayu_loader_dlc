@@ -4,6 +4,7 @@ Each alias points to the original object of this worker generation. Resolve
 only explicitly listed exports after both sides of the import are installed.
 """
 
+from importlib import import_module
 from io import BytesIO
 from pathlib import Path
 import sys
@@ -13,6 +14,47 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 def _module(name):
     return sys.modules["gsuid_core." + name]
+
+
+def bind_imports(namespace):
+    """Resolve native from-imports against this generation's translated modules."""
+    from .imports import IMPORTS
+
+    name = namespace["__name__"]
+    if namespace.get("_sayu_imports_bound"):
+        return
+    namespace["_sayu_imports_bound"] = True
+    links = {}
+    for alias, (source, member) in IMPORTS[name].items():
+        if alias in namespace:
+            continue
+        module = sys.modules.get(source)
+        if module is not None and (member is None or member in vars(module)):
+            namespace[alias] = module if member is None else vars(module)[member]
+        else:
+            links[alias] = (source, member)
+    if not links:
+        return
+    previous = namespace.get("__getattr__")
+    listing = namespace.get("__dir__")
+
+    def resolve(key):
+        if key not in links:
+            if previous is not None:
+                return previous(key)
+            raise AttributeError(f"module {name!r} has no attribute {key!r}")
+        if name not in sys.modules or vars(sys.modules[name]) is not namespace:
+            raise AttributeError(f"module {name!r} has been retired")
+        source, member = links[key]
+        module = import_module(source)
+        value = module if member is None else getattr(module, member)
+        namespace[key] = value
+        return value
+
+    def directory():
+        return sorted(set(listing() if listing is not None else namespace) | links.keys())
+
+    namespace.update(__getattr__=resolve, __dir__=directory)
 
 
 def _publish(source, names, *targets):
@@ -43,13 +85,12 @@ def bind_messages():
     _publish("utils.plugins_config.gs_config", "pic_gen_config", "utils.image.convert")
     _publish("utils.plugins_config.gs_config", "log_config", "handler")
     _publish("utils.image.convert", "text2pic", "segment")
-    _publish("pool", "to_thread", "utils.image.convert")
     common = (
         "sv", "bot", "handler", "load_template", "global_val", "utils.image.convert",
         "utils.image.utils", "utils.image.image_tools", "utils.download_resource.download_file",
     )
     _publish("i18n", "t", *common, "pool", "segment")
-    _publish("logger", "logger", *common)
+    _publish("logger", "logger", *common, "segment")
     _module("bot").i18n = _module("i18n")
     for target in ("segment", "utils.image.convert", "utils.image.image_tools"):
         module = _module(target)
@@ -91,3 +132,7 @@ def bind_runtime():
     models.i18n_t = _module("i18n").t
     for name in ("SQLModel", "Field", "col", "and_", "delete", "select", "update"):
         setattr(models, name, getattr(sqlmodel, name))
+    from .imports import IMPORTS
+
+    for name in IMPORTS.keys() & sys.modules.keys():
+        bind_imports(vars(sys.modules[name]))

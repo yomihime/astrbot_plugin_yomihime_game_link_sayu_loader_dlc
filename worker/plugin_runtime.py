@@ -1,13 +1,15 @@
 """Import a pinned plugin package and own its hooks and scheduled jobs for one generation."""
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
+import importlib
 import inspect
 import sys
 import time
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
+from typing import Any, Callable, Optional, TypeVar
 
 from sayu_compat import package
 from plugin_ai import retire_ai
@@ -47,9 +49,14 @@ def module_entries(source, plugin):
 
 
 class PluginRuntime:
-    def __init__(self, data, *, on_import_error=None, inventory_admins=(), inventory_reader=None):
+    def __init__(
+        self, data, *, on_import_error=None, inventory_admins=(), inventory_reader=None,
+        upload_service=None, mcp_credentials=None,
+    ):
         self.inventory_admins = frozenset(inventory_admins)
         self.inventory_reader = inventory_reader
+        self.upload_service = upload_service
+        self._mcp_credentials = mcp_credentials
         self.data = data
         self.request_restart = None
         self.delivery_gate = asyncio.Lock()
@@ -57,12 +64,14 @@ class PluginRuntime:
         self.shutdown_started = False
         self.shutdown_event = asyncio.Event()
         self.web_lifespan = AsyncExitStack()
+        self._lifespan_owner = None
         self.modules = {}
         self.on_import_error = on_import_error
         self.before_hooks = set()
         self.start_hooks = set()
         self.shutdown_hooks = set()
         self.hook_errors = {}
+        self._unfinished_hooks = {}
         from apscheduler.events import EVENT_JOB_ERROR
 
         self.scheduler = GenerationScheduler()
@@ -72,6 +81,7 @@ class PluginRuntime:
     def install(self, source, plugin):
         import plugin_bot_hooks
         from gsuid_core.pool import shutdown_pools
+        from plugin_ai.credentials import bind_cipher
         from plugin_orm import install_orm
         from plugin_record_tasks import install as install_record_tasks
         from plugin_render import install_render
@@ -88,9 +98,14 @@ class PluginRuntime:
             if not name.startswith("_"):
                 setattr(bot.Bot, name, method)
         server = package("gsuid_core.server")
+        server.F = TypeVar("F", bound=Callable[..., Any])
+        server.discover_and_register_plugin_locales = sys.modules["gsuid_core.i18n"].discover_and_register_plugin_locales
+        server.core_plugins_config = sys.modules["gsuid_core.utils.plugins_config.gs_config"].core_plugins_config
         self.web = sys.modules["gsuid_core.app_life"]
         self.buttons = sys.modules["gsuid_core.utils.plugins_config.button_action"]
         self.ai = sys.modules["gsuid_core.ai_core"]
+        self.ai._mcp_cipher = bind_cipher(self.ai, self._mcp_credentials)
+        self._mcp_credentials = None
         install_render(package, source, self.data, self.web)
         self.meta = install_meta(package("gsuid_core.meta_plugins"), server, plugin)
         plugin_bindings.install(package, self.data)
@@ -161,10 +176,29 @@ class PluginRuntime:
             ("shutdown", self.shutdown_hooks),
         ):
             setattr(server, "core_" + name + "_def", hooks)
-            setattr(server, "on_core_" + name, self.hook(hooks))
-            setattr(server, "core_" + name + "_execute", self.manage_hooks(name, hooks))
+            register = self.hook(hooks)
+            if name == "start":
+                register.__annotations__["func"] = Optional[server.F]
+                register.__annotations__["return"] = server.F | Callable[[server.F], server.F]
+            for key, callback in (
+                ("on_core_" + name, register),
+                ("core_" + name + "_execute", self.manage_hooks(name, hooks)),
+            ):
+                callback.__module__ = server.__name__
+                callback.__name__ = callback.__qualname__ = key
+                setattr(server, key, callback)
         self.aps = install_scheduler(package("gsuid_core.aps"), self.scheduler)
-        self.media = install_media(package, source, self.data, self.web, self.orm.history)
+        self.web._lifecycle = self._lifespan
+        self.web.start_scheduler = self.aps.start_scheduler
+        self.web.shutdown_scheduler = self.aps.shutdown_scheduler
+        self.web.shutdown_event = self.shutdown_event
+        self.web.core_start_execute = server.core_start_execute
+        self.web.core_start_before_execute = server.core_start_before_execute
+        self.web.core_shutdown_execute = server.core_shutdown_execute
+        self.media = install_media(
+            package, source, self.data, self.web, self.orm.history,
+            upload_service=self.upload_service,
+        )
         install_inbound(sys.modules["gsuid_core.handler"], self.adapters)
         from sayu_api.exports import bind_runtime
 
@@ -174,12 +208,12 @@ class PluginRuntime:
         self.failed_jobs.add(event.job_id)
 
     def hook(self, hooks):
-        def decorate(func=None, /, priority=0):
-            def register(callback):
+        def decorate(func: Optional[Callable] = None, /, priority: int = 0):
+            def register(f):
                 if self.web.retired or self.shutdown_event.is_set() or not self.orm.live():
                     raise Unsupported("lifecycle generation has stopped")
-                hooks.add(Hook(priority, callback))
-                return callback
+                hooks.add(Hook(priority, f))
+                return f
 
             return register if func is None else register(func)
 
@@ -209,7 +243,7 @@ class PluginRuntime:
         priority = None
         try:
             for priority, group in groupby(sorted(hooks), key=lambda hook: hook.priority):
-                tasks = [self.orm.spawn_hook(invoke, hook.func) for hook in group]
+                tasks = {self.orm.spawn_hook(invoke, h.func): h.func for h in group}
                 try:
                     await asyncio.gather(*tasks)
                 except asyncio.CancelledError:
@@ -218,6 +252,14 @@ class PluginRuntime:
                     for task in tasks:
                         task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+                except Exception:
+                    # As in native gather, a failing hook doesn't cancel its
+                    # peers. Keep unfinished peers owned until retirement.
+                    for task, callback in tasks.items():
+                        if not task.done():
+                            self._unfinished_hooks[task] = callback
+                            task.add_done_callback(self._unfinished_hooks.pop)
                     raise
         except Exception as exc:
             self.hook_errors[name] = type(exc).__name__
@@ -275,6 +317,28 @@ class PluginRuntime:
             server.bind_loaded_meta_plugin(info, entries)
         flush_loaded_service_settings()
 
+    @asynccontextmanager
+    async def _lifespan(self):
+        # Hook code may itself import app_life or attempt a second startup.
+        # Only the host's activation task can consume this one-shot grant.
+        if self._lifespan_owner is not asyncio.current_task() or self.shutdown_event.is_set():
+            raise Unsupported("application lifecycle is owned by the worker")
+        self._lifespan_owner = None
+        await self.run_hooks("start_before", self.before_hooks)
+        await self.aps.start_scheduler()
+        if sys.modules["gsuid_core.ai_core"].local_tools:
+            from gsuid_core.ai_core.gate import is_ai_enabled
+            from gsuid_core.ai_core.register import run_ai_register_hooks
+
+            if is_ai_enabled():
+                importlib.import_module("gsuid_core.ai_core.buildin_tools")
+            await run_ai_register_hooks()
+        await self.run_hooks("start", self.start_hooks)
+        try:
+            yield
+        finally:
+            await self.shutdown_once()
+
     async def start(self, source, plugin):
         started = time.perf_counter()
         self.install(source, plugin)
@@ -290,9 +354,13 @@ class PluginRuntime:
                 # run a broken plugin's hooks or publish a ready generation.
                 if not any(error is None for error in self.modules.values()):
                     raise ImportError("no plugin entry point loaded")
-                await self.run_hooks("start_before", self.before_hooks)
-                await self.aps.start_scheduler()
-                await self.run_hooks("start", self.start_hooks)
+                self._lifespan_owner = asyncio.current_task()
+                try:
+                    await self.web_lifespan.enter_async_context(
+                        self.web.lifespan(vars(self.web).get("app"))
+                    )
+                finally:
+                    self._lifespan_owner = None
                 # Only enter apps materialized by this generation's plugin.
                 # FastAPI merges router lifespan handlers on include_router.
                 app = vars(self.web).get("app")
@@ -302,8 +370,11 @@ class PluginRuntime:
             if self.scheduler.running:
                 await self.stop()
             else:
-                await self._retire()
                 self.shutdown_event.set()
+                try:
+                    await self.scheduler.stop_generation()
+                finally:
+                    await self._retire()
             raise
 
     async def collect_status(self, models=()):
@@ -334,21 +405,23 @@ class PluginRuntime:
         self.shutdown_event.set()
         self.status.retired = True
         self.status.plugins_status.clear()
-        if self.scheduler.running:
-            self.scheduler.shutdown(wait=False)
-            # AsyncIOScheduler schedules shutdown on the event loop.
-            await asyncio.sleep(0)
-        try:
-            try:
-                await self.web_lifespan.aclose()
-            finally:
-                await self.shutdown_once()
-        finally:
-            await self._retire()
+        async with AsyncExitStack() as close:
+            close.push_async_callback(self._retire)
+            close.push_async_callback(self.shutdown_once)
+            close.push_async_callback(self.web_lifespan.aclose)
+            await self.scheduler.stop_generation()
+            await self.orm.history.stop_conversations()
 
     async def _retire(self):
         try:
             try:
+                pending = tuple(self._unfinished_hooks.items())
+                for task, callback in pending:
+                    # Cancelling a to_thread wrapper does not stop its thread.
+                    if inspect.iscoroutinefunction(callback):
+                        task.cancel()
+                if pending:
+                    await asyncio.gather(*(task for task, _ in pending), return_exceptions=True)
                 await self.orm.history.cache.close()
             finally:
                 await self._retire_services()
@@ -356,31 +429,30 @@ class PluginRuntime:
             self.adapters.imports.retire()
 
     async def _retire_services(self):
-        self.enumeration.retire()
-        try:
-            try:
-                await self.buttons._close()
-            finally:
-                try:
-                    await self.adapters.retire()
-                finally:
-                    try:
-                        await self.media.close()
-                    finally:
-                        close = vars(self.web).get("_close_day_store")
-                        if close is not None:
-                            await asyncio.to_thread(close)
-        finally:
-            self.web.retired = True
-            retire_ai(self.ai)
-            self.error_assets.cleanup()
-            self.shutdown_pools()
-            self.adapters.server.is_load = False
-            self.orm.retired = True
-            self.orm.databases.retire()
-            self.orm.history.retire()
-            self.registry_scope.retired = True
-            self.meta.retire()
-            from gsuid_core.i18n import unregister_plugin_locales
+        from gsuid_core.i18n import unregister_plugin_locales
+        from plugin_ai.retrieval import close_all
 
-            unregister_plugin_locales(self.plugin)
+        # Reverse registration preserves the shutdown order and still runs
+        # every release when an adapter or a plugin's close callback fails.
+        async with AsyncExitStack() as close:
+            close.callback(unregister_plugin_locales, self.plugin)
+            close.callback(self.meta.retire)
+            close.callback(setattr, self.registry_scope, "retired", True)
+            close.callback(self.orm.history.retire)
+            close.callback(self.orm.databases.retire)
+            close.callback(setattr, self.orm, "retired", True)
+            close.callback(setattr, self.adapters.server, "is_load", False)
+            close.callback(self.shutdown_pools)
+            close.callback(self.error_assets.cleanup)
+            close.callback(retire_ai, self.ai)
+            close.push_async_callback(close_all, self.ai)
+            close.callback(setattr, self.web, "retired", True)
+            close.callback(setattr, self.web, "_lifecycle", None)
+            store = vars(self.web).get("_close_day_store")
+            if store is not None:
+                close.push_async_callback(asyncio.to_thread, store)
+            close.push_async_callback(self.media.close)
+            close.push_async_callback(self.web._close_web_images)
+            close.push_async_callback(self.adapters.retire)
+            close.push_async_callback(self.buttons._close)
+            close.callback(self.enumeration.retire)

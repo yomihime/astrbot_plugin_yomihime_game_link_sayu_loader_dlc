@@ -11,7 +11,10 @@ import tempfile
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-from build_local import ROOT, archive, digest, worker_archive
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from build_local import MANIFEST, ROOT, archive, digest, worker_archive  # noqa: E402
+from plugin_profiles import enable_account_apis, local_module, registry  # noqa: E402
 
 
 class Services:
@@ -25,7 +28,10 @@ class Services:
         self.requests = []
 
     async def bind(self, context):
-        return SimpleNamespace(invocation=context, http=self.http)
+        return SimpleNamespace(invocation=context, http=self.http, message=self)
+
+    async def command_input(self):
+        return self.sdk.CommandInput()
 
     async def fetch(self, *args, **kwargs):
         raise AssertionError("protected request reached ordinary HTTP service")
@@ -48,7 +54,10 @@ class Services:
         ]
         if request.path == "/game_record/card/wapi/getGameRecordCard":
             assert expected.role_id is None and expected.region is None
+            assert expected.application_sha256 is None
         else:
+            application = digest(b"synthetic-application") if territory == "cn" else None
+            assert expected.application_sha256 == application
             note = {"sayugs": "genshin/api/dailyNote", "sayusr": "hkrpg/api/note"}[
                 self.route
             ]
@@ -79,7 +88,20 @@ class Services:
         return self.sdk.HttpResponse(200, headers, body, url)
 
 
-async def exercise(sdk, loader, runtime, root, interpreter, key, route):
+def local_probe(route, families):
+    catalog = json.loads((ROOT / MANIFEST).read_bytes())
+    lock = dict(
+        module_id=route, package="probe", prefix="pr", public=False, account=True, local_plugin=True
+    )
+    module = local_module(lock, 0, catalog["package_version"])
+    manifest = {"modules": [module], "module_order": [route]}
+    locks = {route: lock}
+    enable_account_apis(locks, manifest, catalog, [f"{route}={name}" for name in families])
+    return lock, module, registry(locks, manifest)
+
+
+async def exercise(sdk, loader, runtime, root, interpreter, key, route, *, custom=None):
+    family = {"sayusr": "hkrpg", "sayugs": "hk4e"}[route]
     services = Services(sdk, route)
     source = archive(
         {
@@ -88,9 +110,14 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
             ).read_bytes()
         }
     )
-    worker = worker_archive(
-        {"package": "probe", "prefix": "pr", "module_id": route}, offline=True
-    )
+    lock = {"package": "probe", "prefix": "pr", "module_id": route}
+    declaration = None
+    policies = ()
+    if custom:
+        lock, declaration = custom
+        route = key
+        policies = lock["player_policies"]
+    worker = worker_archive(lock, offline=True, module=declaration)
     source_path, worker_path = root / "source.zip", root / "worker.pyz"
     source_path.write_bytes(source)
     worker_path.write_bytes(worker)
@@ -121,7 +148,7 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
     async def observe(process):
         frame = await read_frame(process)
         if "player_get" in frame:
-            assert set(frame) == {
+            required = {
                 "player_get",
                 "invocation",
                 "seq",
@@ -130,6 +157,9 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
                 "region",
                 "credential_sha256",
             }
+            if frame["player_get"].endswith("_note_cn"):
+                required.add("application_sha256")
+            assert set(frame) == required
             assert b"fixture-only-cookie" not in json.dumps(frame).encode()
             frames.append(frame)
         return frame
@@ -137,7 +167,7 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
     async def send(command, *, owner=context, event_context=context):
         return await module.exchange(
             {
-                "text": "prread " + command,
+                "text": f"prread {family} {command}",
                 "capability_id": "account",
                 "private_image": True,
                 "event": module.event(event_context, True),
@@ -147,7 +177,7 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
         )
 
     def success(reply):
-        assert reply.get("parts") == [{"text": '{"complete":true}'}], reply
+        assert reply == {"frames": [[{"text": '{"complete":true}'}]]}, reply
 
     await module.start()
     try:
@@ -162,6 +192,7 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
                 "other-host",
                 "extra-query",
                 "other-account",
+                "missing-application",
                 "child-task",
             ):
                 assert (await send(name)).get("error") == "player_read_unavailable", (
@@ -188,7 +219,7 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
                         "unbound private identity entered the player port"
                     )
             assert len(frames) == len(services.requests) == 4
-            assert (await send("thread")).get("parts") == [{"text": "False"}]
+            assert await send("thread") == {"frames": [[{"text": "False"}]]}
 
             for mode, expected in (
                 ("credentials_unavailable", "player_read_unavailable"),
@@ -200,9 +231,7 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
                 services.mode = mode
                 assert (await send("note-cn")).get("error") == expected
             services.mode = "empty"
-            assert (await send("note-cn")).get("parts") == [
-                {"text": "empty complete body"}
-            ]
+            assert await send("note-cn") == {"frames": [[{"text": "empty complete body"}]]}
             services.http = SimpleNamespace(fetch=services.fetch)
             assert (await send("note-cn")).get("error") == "player_read_unavailable"
 
@@ -232,7 +261,7 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
             assert len(services.requests) == count + 1
 
             # The host must independently reject forged, repeated and stale callback frames.
-            owner = loader.PlayerReads(route, frames[-1]["invocation"], services)
+            owner = loader.PlayerReads(route, frames[-1]["invocation"], services, policies=policies)
             sample = frames[-1]
             for delta in (
                 {"invocation": "0" * 32},
@@ -260,8 +289,9 @@ async def exercise(sdk, loader, runtime, root, interpreter, key, route):
     return {
         "worker_sha256": digest(worker),
         "profile": route,
+        "family": family,
         "approved_routes": sorted(set(services.requests)),
-        "unapproved_inputs": 11,
+        "unapproved_inputs": 12,
         "old_sdk_rejected": True,
         "cancelled_read_replayed": False,
     }
@@ -276,6 +306,10 @@ async def run(core, interpreter):
 
     runtime = ModuleType("sayu_loader.sayu.runtime")
     runtime.PLUGINS = sample_plugins()
+    custom = "independent"
+    lock, declaration, capabilities = local_probe(custom, ("hk4e", "hkrpg"))
+    runtime.PLUGINS.update(capabilities)
+    runtime.PLAYER_POLICIES = {custom: lock["player_policies"]}
     runtime.WORKERS = {}
     sys.modules[runtime.__name__] = runtime
     loader = importlib.import_module("sayu_loader.sayu.module")
@@ -285,6 +319,13 @@ async def run(core, interpreter):
             results.append(
                 await exercise(
                     sdk, loader, runtime, Path(work), interpreter, key, route
+                )
+            )
+        with tempfile.TemporaryDirectory(prefix="sayu-custom-player-") as work:
+            results.append(
+                await exercise(
+                    sdk, loader, runtime, Path(work), interpreter, custom, route,
+                    custom=(lock, declaration),
                 )
             )
     return results

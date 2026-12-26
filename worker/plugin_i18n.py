@@ -7,6 +7,8 @@ from enum import Enum
 from functools import cache, cached_property
 from pathlib import Path
 
+from plugin_data_store import storage_lifetime
+
 
 class Lang(str, Enum):
     ZH_CN = "zh-cn"
@@ -25,16 +27,23 @@ def _framework():
         # Source-tree diagnostics run without the zipapp. Use the same verified,
         # offline build inputs as production without fetching anything at runtime.
         root = Path(__file__).resolve().parents[1]
-        reference = root / ".sayu-local/reference"
-        builder = root / "scripts/locale_assets.py"
-        if not reference.is_dir() or not builder.is_file():
+        builder = root / "scripts/sayu_build/locale.py"
+        if not builder.is_file():
             raise
+        import sys
         from importlib.util import module_from_spec, spec_from_file_location
 
         spec = spec_from_file_location("_sayu_locale_assets", builder)
         module = module_from_spec(spec)
-        spec.loader.exec_module(module)
-        raw = module.verified_locales(reference)[module.MEMBER]
+        # The build helpers use sibling imports. Do not keep the scripts
+        # directory on the plugin's import path after the source-only read.
+        scripts = str(builder.parent.parent)
+        sys.path.insert(0, scripts)
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(scripts)
+        raw = module.verified_locales(offline=True)[module.MEMBER]
     if raw is None:
         raise RuntimeError("missing worker locale data")
     return json.loads(raw)
@@ -50,6 +59,7 @@ def _configured_language():
 
 class Catalog:
     def __init__(self, source_root, data=None, read_language=_configured_language):
+        self._check = storage_lifetime()
         self.root = Path(source_root).resolve()
         self.framework = data
         self.read_language = read_language
@@ -63,6 +73,7 @@ class Catalog:
             self.load_catalogs()
 
     def load_catalogs(self):
+        self._check()
         if self.framework is None:
             self.framework = _framework()
         self.leading = re.compile(self.framework["leading"])
@@ -79,6 +90,8 @@ class Catalog:
             self.register_plugin_locales(name, root)
 
     def strip_leading_emoji(self, text):
+        if not text:
+            return text
         self._ready()
         for _ in range(2):
             text = self.leading.sub("", text, count=1)
@@ -140,15 +153,17 @@ class Catalog:
         lang = lang if self.is_supported(lang) else self.get_lang()
         cat = self.catalogs.get(lang, {})
         bare = self.strip_leading_emoji(key)
-        alias = self.aliases.get(lang, {}).get(bare)
+        aliases = self.aliases.get(lang, {})
+        alias = aliases.get(key) or aliases.get(bare)
         template = cat.get(key, cat.get(bare, cat.get(alias, key)))
         return self.ensure_log_emoji(
             key, template.format(**params) if params else template
         )
 
     def _path(self, value):
+        self._check()
         path = Path(value).resolve()
-        if not path.is_relative_to(self.root):
+        if not path.is_relative_to(self.root) or (path.is_file() and path.stat().st_nlink != 1):
             raise ValueError("locale path outside this profile")
         return path
 

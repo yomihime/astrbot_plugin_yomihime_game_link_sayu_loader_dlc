@@ -8,7 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
 import sayu_compat as host
-from declarations import Unsupported
+from port_errors import Unsupported
 from service_settings import management_scope
 
 
@@ -18,6 +18,40 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         host.install("Example", "ex", self.root, runtime_mode="package")
+
+    async def test_manually_populated_service_keeps_its_scope_and_first_policy(self):
+        from gsuid_core.handler import _sv_authorized
+        from gsuid_core.models import Event
+        from gsuid_core.sv import Plugins, SL, SV
+        from gsuid_core.trigger_index import get_trigger_index
+
+        manual = SV.__new__(SV, "manual")
+        self.assertIs(SL.lst["manual"], manual)
+        manual.pm = 2
+        manual.priority = 3
+        manual.area = "GROUP"
+        manual.enabled = True
+        manual.black_list = []
+        manual.white_list = []
+        manual.plugins = Plugins("Example", prefix=["ex"])
+
+        @manual.on_command("check")
+        async def callback(bot, ev):
+            await bot.send(ev.command)
+
+        self.assertIs(SV("manual"), manual)
+        manual.pm = 6
+        event = Event("test", "self", "id", "group", "room", "actor", {}, 2)
+        event.text = event.raw_text = "excheck"
+        index = get_trigger_index()
+        triggers = list(index.candidates(event))
+        self.assertTrue(any(index.owner_of(t) is manual for t in triggers))
+        self.assertTrue(_sv_authorized(manual, event, 2))
+        self.assertFalse(_sv_authorized(manual, event, 6))
+        stale = SV.__new__(SV, "pending")
+        host.install("Example", "ex", self.root, runtime_mode="package")
+        with self.assertRaises(Unsupported):
+            stale.on_command("late")(callback)
 
     async def test_saved_decorator_and_service_index_do_not_cross_reload(self):
         from gsuid_core.sv import SL, SV, get_plugin_prefixs
@@ -46,6 +80,35 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(fresh, owner)
         self.assertEqual(fresh, owner)
         self.assertIs(SL.plugins["Example"], fresh)
+
+    async def test_extra_declaration_has_no_store_or_dispatch_authority(self):
+        from gsuid_core.sv import Plugins, SL, SV, config_plugins
+
+        owner = Plugins("Example", prefix="owner")
+        label = Plugins("Display", pm=0, force_prefix=["first"])
+        label.force_prefix.append("second")
+        self.assertEqual(label.prefixes, ("first", "second"))
+        self.assertIs(Plugins("Display", enabled=False), label)
+        self.assertFalse(label.enabled)
+        service = SV("sample")
+        self.assertIs(service.plugins, owner)
+
+        @service.on_fullmatch("text")
+        async def send(bot, event):
+            await bot.send("displayed")
+
+        with management_scope(writable=True):
+            with self.assertRaises(KeyError):
+                label.set(enabled=True)
+            self.assertEqual(set(config_plugins), {"Example"})
+        self.assertEqual(await host.dispatch("ownertext"), [{"text": "displayed"}])
+        self.assertIs(SL.plugins["Display"], label)
+        host.install("Example", "ex", self.root, runtime_mode="package")
+        from gsuid_core import sv
+
+        self.assertNotIn("Display", sv.SL.plugins)
+        with self.assertRaises(Unsupported):
+            label.set(enabled=True)
 
     async def test_forced_owner_controls_existing_services_without_erasing_restrictions(self):
         owner = host.Plugins("Example")
@@ -168,11 +231,12 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         async def handler(bot, event):
             self.fail("unsupported registration executed")
 
-        with self.assertRaises(Unsupported):
+        with self.assertRaisesRegex(TypeError, "unknown"):
             service.on_fullmatch("run", unknown=False)(handler)
         self.assertEqual(host.registered_triggers(), [])
-        with self.assertRaises(Unsupported):
+        with self.assertRaisesRegex(TypeError, "unknown"):
             host.SV("limited", unknown=True)
+        self.assertEqual(host.registered_triggers(), [])
 
     async def test_failed_registration_restores_replaced_and_indexed_routes(self):
         service = host.SV("transaction")

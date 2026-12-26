@@ -9,8 +9,8 @@
 ```powershell
 git clone --no-checkout https://github.com/Genshin-bots/gsuid_core.git .sayu-local/reference
 git -C .sayu-local/reference -c core.autocrlf=false checkout --detach 96cd7353be3100ff982bccc33e554961837c778e
-git clone --no-checkout .sayu-local/reference .sayu-local/gs-dc76579f/reference
-git -C .sayu-local/gs-dc76579f/reference -c core.autocrlf=false checkout --detach dc76579f125cbca3a93a7c6b339d339b90d2a85b
+git clone --no-checkout .sayu-local/reference .sayu-local/gs-167b37c9/reference
+git -C .sayu-local/gs-167b37c9/reference -c core.autocrlf=false checkout --detach 167b37c9b27d79baca419bbf812cb92726524317
 
 py -3.12 scripts/prepare.py --plugin .sayu-local/Notes --route notes
 py -3.12 scripts/build_local.py --plugin notes --offline
@@ -23,6 +23,26 @@ py -3.12 scripts/build_local.py --plugin notes --offline
 - 本地路由默认只声明私聊 `direct`。只有确认指令允许公开调用和展示时才在准备阶段添加 `--public`，开放 `query`。不会自动继承样本的账号、网络来源或资源授权。
 - 构建时用 `--plugin` 选已准备的路由，用 `--profile` 选样本。二者都可重复，只有列出的插件会装入同一个包。`--fresh-data` 分配新的空数据目录。`--offline` 禁用外网，省略时上游代码可能直接联网。`--public-resources-only` 仅用于带有固定资源策略的样本，与 `--offline` 互斥。
 - ZIP 引用本机解释器、worker 和源码快照的绝对路径，不能跨机器分发。回退需要保留旧 ZIP、基础 Python、原私有环境和归档。重装旧包不会撤销数据写入。
+
+## 按需开放能力
+
+以下选项面向可信插件。准备时加 `--account` 才会为本地插件声明私聊账号入口。下列构建选项按路由分别生效，宿主仍会独立检查权限。
+
+| 构建选项 | 用途 |
+| --- | --- |
+| `--account-api notes=hk4e` | 为已声明 `account` 的路由加入固定来源策略。也可选 `hkrpg`，需要两项时重复传入。不会导入样本的账号或授权。 |
+| `--mcp-vault notes` | 允许账号入口使用系统保管库加密 MCP 凭据。私有依赖须包含 `cryptography` 和支持系统后端的 `keyring`。 |
+| `--local-ai-tools notes` | 仅配合 `--offline`，允许插件使用 PydanticAI 在本地注册和调用工具，包括 `to_ai` 与 `on_ai_register`。新配置默认开启，已保存的 AI 开关优先。不会连接模型或开启外部服务。 |
+| `--notifications notes` | 开放私聊 `notify`。带公开 `query` 的路由另开放群管理命令 `notify_group`。需要含 `MessageAccess.request_notifications` 的 YGL Core 和支持主动发送的适配器。 |
+| `--upload-policy 路径` | 读取本地 JSON 上传许可。仅用于联网构建，不能与 `--offline` 或 `--public-resources-only` 并用。 |
+
+本地 AI 工具可以读取当前授权范围内的会话、记忆和资料。写入需要对应的数据权限。依赖模型推理、远程向量库、外部 MCP 服务或全局后台任务的操作还需要独立的宿主能力，开启本地工具不会授予这些权限。
+
+启用 MCP 保管库前，在运行 worker 的系统用户下，为服务 `Yomihime.SayuLoader.MCP.notes`、条目 `v1` 独立配置一个随机 32 字节的 URL 安全 Base64 值，保留填充。将 `notes` 换成实际路由。支持 Windows 凭据管理器、macOS 钥匙串和 Linux Secret Service。请备份此条目，丢失后无法解密旧记录。不要将值写入构建参数、仓库或聊天消息。
+
+上传许可按模块 ID 列出目标，例如 `{"notes":[{"provider":"custom","endpoint":"https://upload.example.org/images","operations":["upload"]}]}`。目标必须是精确 HTTPS 地址，不含查询串或凭据。`s3` 另需 `bucket`，`smms` 限 `https://sm.ms/api/v2`。后两者需要删除时另加 `delete` 操作。许可只约束 Loader 提供的上传接口。
+
+发送 `/ygl notes notify on` 并按宿主提示确认，用 `status` 查询、`off` 关闭。一个私聊收件人仅保留最近确认的会话。群内用 `notify_group`，须由群主或管理员确认。授权最长 24 小时，停用、重载或进程退出后失效。适配器接收不保证终端已读，发送结果不明时不会重放。
 
 ## 可选样本
 
@@ -50,6 +70,7 @@ py -3.12 scripts/build_local.py --profile starrail --profile genshin --profile w
 需要原生图文顺序、附件和多轮对话时，请使用提供 `CommandInput`、`CommandReply` 和 `MessageAccess.ask` 的 YGL Core。旧版显示接口只适合可由文档或卡片表达的内容。
 
 - 消息按原插件的发送顺序投回当前会话。WebChat 会将合并转发中的文字和图片逐条保存。文件、语音、视频和群聊引用取决于平台支持。宿主无法确认的投递不会自动重发。
+- 同一回调先回复当前会话、再发送通知时，需要 Core 的 `MessageAccess.send_reply`。中途投递和问答共用每条命令的 8 轮上限。上一次投递无法确认时，后续通知会被拒绝。
 - 插件等待回复时，由原发送者在同一会话向同一机器人发送 `/ygl !<提示中的一次性代码> <回答>`。每轮使用新代码，超时或停用后失效。群聊里的回答对群成员可见。
 - 单次命令最多接收 8 个附件。回复最多 32 段、16,384 个文字字符。输入与输出分别限制为 4 MiB 媒体，其中普通文件合计不超过 1 MiB。
 

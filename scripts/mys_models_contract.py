@@ -15,7 +15,7 @@ from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mys_schema_assets import SCHEMA, model_samples, schema_files
+from sayu_build.mys_schema import SCHEMA, model_samples, schema_files
 from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE
 from native_contract import ROOT
 

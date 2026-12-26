@@ -11,6 +11,16 @@ def _apply(processor, **fields):
     return fields
 
 
+def _render_columns(log):
+    render = log._build_console_renderer()
+    rows = []
+    for level in ("debug", "critical", "exception", "unknown-level"):
+        fields = dict(timestamp="00:00", level=level, plugin="GsCore", event="probe", logger="fixture",
+                      extra=[1, 2], count=3, stack="stack", exception="plain")
+        rows.append((render(None, "error", fields), fields))
+    return rows
+
+
 def _formats(log):
     original = log.IS_DEBUG_LOG
     origins = []
@@ -35,6 +45,7 @@ def _formats(log):
     for fields in emojis:
         assert _apply(log.ensure_event_emoji_processor, **fields) == fields
     return {
+        "console_columns": _render_columns(log),
         "origin_processor": origins,
         "callsite": [
             _apply(log.format_callsite_processor),
@@ -98,6 +109,18 @@ def processor_cases(log, Event, Message):
 
 def private_cases(log, Event):
     from port_errors import Unsupported
+
+    render = log._build_console_renderer()
+    captured = StringIO()
+    with (redirect_stdout(captured), redirect_stderr(captured),
+          patch("builtins.open", side_effect=AssertionError), patch("io.open", side_effect=AssertionError)):
+        try:
+            raise RuntimeError("explicit exception")
+        except RuntimeError as exc:
+            assert "explicit exception" not in render(None, "error", {"exc_info": True})
+            text = render(None, "error", {"event": "failure", "exc_info": (type(exc), exc, exc.__traceback__)})
+            assert "\nTraceback (most recent call last):\n" in text and "RuntimeError: explicit exception" in text
+            assert __file__ not in text and not captured.getvalue()
 
     for error in (PermissionError(), Unsupported(), ExceptionGroup("fixture", [PermissionError()])):
         class FailCopy:

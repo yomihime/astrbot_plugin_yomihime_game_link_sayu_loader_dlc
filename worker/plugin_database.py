@@ -6,7 +6,6 @@ from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 from sqlalchemy import event
 from sqlalchemy.engine import make_url
@@ -15,19 +14,22 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import SQLModel
 
 import plugin_orm as orm
+from plugin_database_engine import ManagedEngine, override, publish
 from plugin_sqlite import SQLiteMaintenance
 from port_errors import Unsupported
 
 
 class DatabaseScope:
     def __init__(self, package, base, primary):
-        from gsuid_core.data_store import gs_data_path
+        from gsuid_core.data_store import backup_path, gs_data_path
 
         self.resources: Path = gs_data_path.resolve()
+        self.test_engines = set()
+        self.overrides = set()
         self.primary = primary
         self.stores = {}
         key = package.__name__ + ".bind"
-        for name in ("bind", "admin_api", "csv_import", "auth_models", "model_modules"):
+        for name in ("bind", "admin_api", "csv_import", "auth_models", "model_modules", "global_val_models"):
             sys.modules.pop(package.__name__ + "." + name, None)
             vars(package).pop(name, None)
         api = self.api = import_module(key)
@@ -35,22 +37,27 @@ class DatabaseScope:
         base.DB_PATH = self.resources / "GsData.db"
         primary.database = api.core_db = api.DatabaseBind(
             "core", db_type="sqlite", db_path=base.DB_PATH, metadata=SQLModel.metadata,
-            dsn="sqlite+aiosqlite:///" + base.DB_PATH.as_posix(), exec_list=primary.migrations,
+            dsn="sqlite+aiosqlite:///" + str(base.DB_PATH), exec_list=primary.migrations,
             write_gate=primary.writer, is_core=True,
         )
-        api.core_db._engine = base.engine
+        api.core_db._engine = base.engine = ManagedEngine(self, api.core_db.dsn, primary)
         api.core_db._read_semaphore = primary.readers
         api.DatabaseBind._scope = self
         api.core_db._initialized = True
         base.BaseIDModel.__db_bind__ = api.core_db
+        # Keep class-name resolution local to this generation. SQLModel's
+        # global metadata still contains the built-in tables.
+        base.BaseIDModel._sa_registry = api.core_db._orm_registry
+        self.original_tables = set(SQLModel.metadata.tables.values())
         base.core_db = api.core_db
         base.DatabaseBind = api.DatabaseBind
         base.async_maker = api.core_db.async_maker
         base.init_database = self.init_database
         base.is_live_sqlite = api.is_registered_live_sqlite
         base.is_live_sqlite_sidecar = api.is_registered_live_sqlite_sidecar
+        publish(self, base)
         self.sqlite = SQLiteMaintenance(self)
-        base.backup_path = self.sqlite.backups
+        base.backup_path = backup_path
         base.sqlite_consistent_snapshot = self.sqlite.sqlite_consistent_snapshot
         base.apply_pending_db_restore = self.sqlite.apply_pending_db_restore
         base._session_wrapper = orm.session_decorator
@@ -67,7 +74,7 @@ class DatabaseScope:
         boot.require()
 
     def publish_api(self, startup):
-        from gsuid_core.utils.database import auth_models, model_modules
+        from gsuid_core.utils.database import auth_models, base_models, model_modules
 
         self.primary.partition_models["console"] = frozenset({auth_models.WebUser})
         startup.CORE_DATABASE_MODEL_MODULES = model_modules.CORE_DATABASE_MODEL_MODULES
@@ -75,7 +82,9 @@ class DatabaseScope:
         startup.import_database_models = self.import_database_models
         startup.purge_uuid4_command_stats = self.purge_uuid4_command_stats
         startup.exec_list = self.primary.migrations
-        startup.DB_PATH = self.primary.database.db_path
+        startup.DB_PATH = base_models.DB_PATH
+        startup.db_url = base_models.db_url
+        startup.engine, startup.async_maker = base_models.engine, base_models.async_maker
         startup.global_val_path = self.sqlite.statistics
         startup.move_database = self.move_database
         if counts := sys.modules.get("gsuid_core.global_val"):
@@ -171,7 +180,14 @@ class DatabaseScope:
 
     async def dispose(self):
         self.lifecycle()
+        if self.overrides:
+            raise Unsupported("cannot dispose bindings during a test override")
         self.close_binds()
+
+    def unregister(self, name):
+        self.lifecycle()
+        if self.api.get_database_bind(name) in self.overrides:
+            raise Unsupported("cannot unregister an overridden database")
 
     def close_binds(self):
         for bind in self.targets(None):
@@ -189,6 +205,8 @@ class DatabaseScope:
 
     def registration(self, path, dsn):
         self.lifecycle()
+        if self.overrides:
+            raise Unsupported("cannot register a database during a test override")
         url = make_url(dsn)
         if path is None or url.drivername not in {"sqlite", "sqlite+aiosqlite"} or url.query:
             raise Unsupported("only private persistent SQLite databases are available")
@@ -200,9 +218,26 @@ class DatabaseScope:
                 or path.exists() or path.is_symlink()):
             # Never adopt, truncate or shadow an existing unsplit SQLite database.
             raise Unsupported("expected an unused logical path in private plugin resources")
-        for other in self.api.iter_database_binds():
-            if self.api.is_sidecar_of(path, other.db_path) or self.api.is_sidecar_of(other.db_path, path):
+        self._check_sidecars(path)
+
+    def _check_sidecars(self, path):
+        paths = [other.db_path for other in self.api.iter_database_binds() if other.db_path is not None]
+        paths.extend(self.api._AUX_LIVE_SQLITE_PATHS.values())
+        for other in paths:
+            if self.api.is_sidecar_of(path, other) or self.api.is_sidecar_of(other, path):
                 raise Unsupported("database sidecar conflicts with a registered path")
+
+    def auxiliary(self, path):
+        """Mark an auxiliary resource as live, without granting a DB session or restore."""
+        self.sqlite.check()
+        if self.overrides:
+            raise Unsupported("cannot register a live path during a test override")
+        path = Path(path).absolute()
+        if (not path.is_relative_to(self.resources) or path == self.resources
+                or path.is_relative_to(self.sqlite.backups) or path.name.casefold().endswith(".restore-pending")):
+            raise Unsupported("expected a private auxiliary SQLite path")
+        self.sqlite._exists(path)
+        self._check_sidecars(path)
 
     def active(self, store):
         bind = store.database
@@ -255,6 +290,22 @@ class DatabaseScope:
             store.publish_empty_schema()
 
     def retire(self):
+        for engine in self.test_engines:
+            engine._close()
+        self.test_engines.clear()
+        # Plugin modules are reimported in a fresh runtime even when the
+        # interpreter survives. Remove only their own declarative tables.
+        core = self.primary.database
+        prefix = (self.primary.plugin, "plugins." + self.primary.plugin)
+        for mapper in list(core._orm_registry.mappers) + list(SQLModel._sa_registry.mappers):
+            cls, table = mapper.class_, mapper.local_table
+            if (table in self.original_tables or getattr(table, "metadata", None) is not SQLModel.metadata
+                    or SQLModel.metadata.tables.get(table.key) is not table
+                    or not any(cls.__module__ == p or cls.__module__.startswith(p + ".") for p in prefix)):
+                continue
+            if getattr(cls, "__db_bind__", core) is core:
+                cls.__db_bind__ = core
+                SQLModel.metadata.remove(table)
         for bind, store in list(self.stores.items()):
             store.retired = True
             bind._reset()
@@ -262,6 +313,7 @@ class DatabaseScope:
         for bind in self.api.iter_database_binds(include_core=False):
             bind.unregister_backup_hint()
         self.api._PLUGIN_BINDS.clear()
+        self.api._AUX_LIVE_SQLITE_PATHS.clear()
         self.primary.database._reset()
 
 
@@ -277,20 +329,43 @@ def _guard_rows(session, access):
 class SessionFactory:
     """Acquire the owner's real SQLAlchemy session only inside its managed lifetime."""
 
-    def __init__(self, bind):
+    class_ = AsyncSession
+
+    _options = frozenset({
+        "expire_on_commit", "autoflush", "info", "autobegin", "enable_baked_queries", "join_transaction_mode",
+    })
+
+    @classmethod
+    def _settings(cls, values):
+        params = dict(values)
+        for name in ("close_resets_only", "twophase", "autocommit"):
+            if params.pop(name, False) is not False:
+                raise Unsupported("session option is incompatible with an owner transaction")
+        if params.keys() - cls._options:
+            raise Unsupported("session must keep its owner engine and transaction controls")
+        return params
+
+    def __init__(self, bind, *, expire_on_commit=False, autoflush=True, info=None, **options):
         self.bind = bind
         self.store = bind._scope.resolve(bind=bind)
+        self.kw = dict(bind=bind.engine, expire_on_commit=expire_on_commit, autoflush=autoflush,
+                       close_resets_only=False, **self._settings(options))
+        if info is not None:
+            self.kw["info"] = dict(info)
 
     @asynccontextmanager
-    async def __call__(self, *, expire_on_commit=False, autoflush=True):
+    async def __call__(self, **local_kw):
         store = self.bind._scope.resolve(bind=self.bind)
         if store is not self.store:
             raise Unsupported("expired session factory")
         if orm._bound.get() is not None:
             raise Unsupported("raw sessions cannot join an open write transaction")
         access = store.access()
+        params = {key: self.kw[key] for key in self._options if key in self.kw}
+        params.update(self._settings(local_kw))
+        params["info"] = {**self.kw.get("info", {}), **(local_kw.get("info") or {})}
         async with store.connection_engine(access) as engine, AsyncSession(
-            engine, expire_on_commit=expire_on_commit, autoflush=autoflush, close_resets_only=False
+            engine, close_resets_only=False, **params
         ) as session:
             _guard_rows(session, access)
             yield session
@@ -304,6 +379,9 @@ class SessionFactory:
 
 class ScopedDatabase:
     """Driver for the verified DatabaseBind declarations in plugin_db_ports."""
+
+    def override_for_test(self, engine, *, db_type="sqlite", db_path=None):
+        return override(self, engine, db_type, db_path)
 
     @property
     def async_maker(self):
@@ -334,8 +412,7 @@ class ScopedDatabase:
         store.account_models = scope.primary.account_models
         store.readers = self._read_semaphore = asyncio.Semaphore(self._read_concurrency)
         store.migrations = self.exec_list
-        self._engine = SimpleNamespace(begin=store.begin, connect=store.connect,
-                                       dialect=orm.SQLiteDialect_aiosqlite())
+        self._engine = ManagedEngine(scope, "sqlite+aiosqlite:///" + str(self.db_path), store)
         scope.stores[self] = store
         try:
             scope.sqlite.apply_pending_db_restore(self.db_path, archive_tag=self.name)
@@ -354,7 +431,7 @@ class ScopedDatabase:
         self._applied_migrations.clear()
 
     async def dispose(self):
-        self._scope.lifecycle()
+        self._scope.unregister(self.name)
         self._close()
 
     def _close(self):
@@ -402,6 +479,7 @@ class ScopedDatabase:
         async with store.readers, store.connection_engine(access) as db, AsyncSession(
             db, expire_on_commit=False, close_resets_only=False
         ) as session:
+            await session.connection()
             yield session
             access.check()
 
@@ -454,10 +532,15 @@ class ScopedDatabase:
                     if deadline.expired():
                         raise TimeoutError
                     await session.commit()
-            except (TimeoutError, OperationalError) as exc:
+            except BaseException as exc:
                 # SQLite can return SQLITE_INTERRUPT before the watchdog gets
                 # to reschedule the timeout. External cancellation stays intact.
-                if not timed_out or (isinstance(exc, OperationalError) and "interrupted" not in str(exc).lower()):
+                interrupted = isinstance(exc, OperationalError) and "interrupted" in str(exc).lower()
+                if not timed_out or not (isinstance(exc, TimeoutError) or interrupted):
+                    watchdog.cancel()
+                    # Rollback expires persistent instances before session.close
+                    # detaches them. Do not leave uncommitted values readable.
+                    await budget._run_driver_op("rollback", session.rollback())
                     raise
                 from gsuid_core.i18n import t
 

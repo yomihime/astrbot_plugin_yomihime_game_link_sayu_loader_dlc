@@ -76,6 +76,7 @@ def delivery_scope(
                 uid_read=owner,
                 uid_write=owner,
                 account_records=account or remote,
+                mcp_credentials=account and getattr(profile, "MCP_VAULT", False) is True,
                 # Only the local account command can store subscription preferences.
                 subscription_event=(
                     event.get("bot_self_id", ""),
@@ -97,6 +98,7 @@ def delivery_scope(
                     player_write,
                     event["actor_id"],
                     event["adapter_id"],
+                    policies=getattr(profile, "PLAYER_POLICIES", ()),
                 )
             )
         if dialogue is not None:

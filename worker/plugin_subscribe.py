@@ -12,8 +12,12 @@ from types import SimpleNamespace
 from sqlalchemy import delete, update
 
 from port_errors import Unsupported
-from target_transport import BoundTarget, UnsupportedMessage
-from plugin_orm import with_session
+from target_transport import BoundTarget, UnsupportedMessage, current_reply
+from plugin_orm import subscription_writer, with_session
+from plugin_notifications import PreparedNotice, job_delivery, prepare_notice
+from plugin_subscription_delivery import (
+    broadcast, registered_target, subscriptions, verify_row, with_command_storage,
+)
 
 
 _target = ContextVar("subscription_target", default=None)
@@ -28,7 +32,9 @@ class SubscriptionRoute:
     receiver: str
     kind: str
     recipient: str
-    emit: Callable[[list, dict], Awaitable[None]]
+    emit: Callable[[list | PreparedNotice, dict], Awaitable[None]]
+    images: bool = False
+    ordered: bool = False
 
 
 @contextmanager
@@ -91,7 +97,12 @@ class _SubscriptionBot:
             self.check()
             self.sent = True
 
-        await BoundTarget(route.kind, route.recipient, deliver).send(kind, recipient, message)
+        if route.ordered:
+            if (kind, recipient) != (route.kind, route.recipient):
+                raise UnsupportedMessage("subscription recipient mismatch")
+            await deliver(await prepare_notice(message, adapter, receiver, kind))
+        else:
+            await BoundTarget(route.kind, route.recipient, deliver, route.images).send(kind, recipient, message)
 
 
 def _subscriber_key(kind, event):
@@ -130,7 +141,8 @@ def install_owner_guard(model):
             or type(select_data) is not dict or set(select_data) != {"task_name", "uid"}
             or type(update_data) is not dict
             or set(update_data) != {"user_id", "bot_id", "bot_self_id", "user_type", "group_id", "WS_BOT_ID"}
-            or any(type(v) is not str for v in update_data.values())
+            or any(type(v) is not str and not (k == "group_id" and v is None)
+                   for k, v in update_data.items())
         ):
             raise Unsupported("subscription reassignment requires the current private receiver")
         event = SimpleNamespace(**update_data, msg_id=owner.subscription_event[1])
@@ -149,20 +161,31 @@ async def _private_change(cls, session, action, event, task_name, uid, ws, messa
 
     owner = require_owner(event.user_id, event.bot_id)
     receiver = (event.bot_self_id, event.msg_id)
+    command = current_reply()
+    socket = command.adapter if command and command.connection else ""
+    group = command.group if command else ""
+    group_id = group or (None if command else "")
     if (
         event.bot_id != owner.adapter or owner.subscription_event != receiver
-        or event.user_type != "direct" or event.group_id != "" or event.WS_BOT_ID != "" or ws
+        or event.user_type != ("group" if group else "direct") or event.group_id != group_id
+        or event.WS_BOT_ID != socket or ws and ws != socket
+        or command and (
+            command.task is not subscription_writer(session, owner) or command.task.cancelling()
+            or (command.actor, command.adapter) != (owner.actor, owner.adapter)
+            or (command.receiver, command.message) != receiver
+        )
+        or group and owner.subscription_target is None
         or not task_name or task_name == "主人用户"
         or any(type(value) is not str for value in (task_name, *receiver))
         or any(value is not None and type(value) not in (str, int) for value in (uid, message, data))
     ):
         raise Unsupported("subscription change outside the current private command")
 
-    # The current command has no websocket identity. Never address a record
-    # belonging to another connection, bot, group or owner in a migrated file.
+    # Match the actual registered connection. Empty IDs from an unconnected
+    # fixture cannot reassign an existing live adapter's subscriptions.
     where = dict(
         user_id=owner.actor, bot_id=owner.adapter, bot_self_id=receiver[0],
-        user_type="direct", group_id=event.group_id, WS_BOT_ID="", task_name=task_name,
+        user_type=event.user_type, group_id=group_id, WS_BOT_ID=socket, task_name=task_name,
     )
     if action in ("add", "refresh") or uid:
         where["uid"] = uid
@@ -214,6 +237,7 @@ class SubscriptionManager:
     def _private(self, event):
         return not self._owner(event=event).writable
 
+    @with_command_storage
     async def add_subscribe(
         self, subscribe_type, task_name, event, extra_message=None, uid=None, extra_data=None,
     ):
@@ -276,7 +300,6 @@ class SubscriptionManager:
         uid=None,
         WS_BOT_ID=None,
     ):
-        owner = self._owner(user_id=user_id, bot_id=bot_id)
         where = {"task_name": task_name}
         if user_id and bot_id and user_type:
             where.update(user_id=user_id, bot_id=bot_id, user_type=user_type)
@@ -284,12 +307,9 @@ class SubscriptionManager:
             where["uid"] = uid
         if WS_BOT_ID:
             where["WS_BOT_ID"] = WS_BOT_ID
-        rows = await self.model.select_rows(distinct=False, **where)
-        for row in rows:
-            if (row.user_id, row.bot_id) != (owner.actor, owner.adapter):
-                raise Unsupported("foreign subscription row in private storage")
-        return rows
+        return await subscriptions(self, where, user_id, bot_id)
 
+    @with_command_storage
     async def delete_subscribe(
         self, subscribe_type, task_name, event, uid=None, WS_BOT_ID=None
     ):
@@ -304,6 +324,7 @@ class SubscriptionManager:
             where["WS_BOT_ID"] = WS_BOT_ID
         await self.model.delete_row(task_name=task_name, **where)
 
+    @with_command_storage
     async def _update(self, subscribe_type, task_name, event, uid, values):
         if self._private(event):
             return await _private_change(
@@ -342,8 +363,12 @@ class SubscriptionManager:
         from sayu_compat import Message
 
         private, groups = {}, {}
+        delivery = job_delivery()
         for row in datas:
-            owner = self._owner(event=row)
+            if delivery is None:
+                owner = self._owner(event=row)
+            else:
+                target = await verify_row(self, row, delivery)
             value = getattr(row, attr)
             if not value:
                 continue
@@ -352,7 +377,10 @@ class SubscriptionManager:
             # outlive the delivery that authorized this batch.
             if asyncio.current_task().cancelling():
                 raise asyncio.CancelledError
-            if self._owner(event=row) is not owner:
+            if delivery is not None:
+                if await verify_row(self, row, delivery) != target:
+                    raise Unsupported("subscription callback outlived its grant")
+            elif self._owner(event=row) is not owner:
                 raise Unsupported("subscription callback outlived its owner")
             if row.user_type == "group":
                 key = f"{row.WS_BOT_ID}_{row.group_id}"
@@ -399,7 +427,9 @@ def install_broadcast(package, manager):
         if not private and not groups:
             return
         bound = _target.get()
-        if not bound or not bound[1]:
+        if bound is None:
+            return await broadcast(private, groups)
+        if not bound[1]:
             raise Unsupported("broadcast requires pre-bound adapter targets")
         owner, routes = bound
 
@@ -438,7 +468,7 @@ def install_broadcast(package, manager):
 
 
 def install_subscribe(package, orm):
-    """Install after ORM initialization. The host supplies no proactive transport."""
+    """Bind stored preferences separately from the host's live transport grants."""
     from gsuid_core.utils.database.models import Subscribe
     from plugin_history import install_history
     from plugin_subscription_send import send as send_subscription
@@ -453,7 +483,7 @@ def install_subscribe(package, orm):
     orm.subscription_write = _private_change.__wrapped__
 
     async def send(
-        row,
+        self,
         reply=None,
         option_list=None,
         unsuported_platform=False,
@@ -463,6 +493,15 @@ def install_subscribe(package, orm):
         force_direct=False,
         extra_metadata=None,
     ):
+        args = (self, reply, option_list, unsuported_platform, sep, command_tips, command_start_text,
+                force_direct, extra_metadata)
+        if _target.get() is None:
+            async with registered_target(manager, self, force_direct):
+                return await send_bound(*args)
+        return await send_bound(*args)
+
+    async def send_bound(row, reply, option_list, unsuported_platform, sep, command_tips,
+                         command_start_text, force_direct, extra_metadata):
         bound = _target.get()
         if bound is None or manager._owner(event=row) is not bound[0]:
             raise Unsupported("subscription delivery requires a bound target")

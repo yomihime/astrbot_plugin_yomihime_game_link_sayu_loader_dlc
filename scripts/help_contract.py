@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_local import worker_archive  # noqa: E402
 import current_reference  # noqa: E402
-from help_assets import HASHES  # noqa: E402
+from sayu_build.help import HASHES  # noqa: E402
 from image_contract_fixture import set_image_quality  # noqa: E402
 from native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
 
@@ -131,6 +131,9 @@ async def observe(mode, archive, image_quality=False, current=False):
 
     result = {"models": [sorted(t.__required_keys__) for t in (PluginHelp, PluginSV)]}
     if current:
+        from help_public_fixture import observe_public_help
+
+        result["public"] = await observe_public_help()
         result["icons"] = observe_icons(work, mode)
     sample = Image.new("RGB", (64, 64), "#273871")
     register_help("Fixture", "fxhelp", sample)
@@ -199,27 +202,35 @@ async def observe(mode, archive, image_quality=False, current=False):
         result["status"] = await observe_status(runtime, work)
         clean_plugin_help("Fixture")
         assert not plugins_help["插件帮助一览"]["data"]
-        assert not list(get_res_path("help").glob("Fixture*.jpg"))
+        help_dir = get_res_path("help")
+        assert not list(help_dir.glob("Fixture*.jpg"))
         if mode == "loader":
             from gsuid_core.help.draw_core_help import get_help_data
             from gsuid_core.help.draw_new_plugin_help import find_icon
             from gsuid_core.help.draw_plugin_help import get_icon
             from gsuid_core.status.draw_status import draw_ring
+            from gsuid_core.utils.fonts import fonts
             from help_status_fixture import denied
             from port_errors import Unsupported
 
             await runtime.stop()
             await denied(get_help_data())
+            await denied(get_new_help(*args, **opts))
+            await denied(get_help(*old, column=3))
+            assert not list(help_dir.glob("Fixture*.jpg"))
             for callback in (
                 lambda: find_icon("unknown"),
                 lambda: get_icon("unknown", None),
+                lambda: register_help("Fixture", "stale", sample),
+                lambda: clean_plugin_help("Fixture"),
+                lambda: fonts.FONT_ORIGIN_PATH,
                 lambda: draw_ring(10),
             ):
                 try:
                     callback()
                 except Unsupported:
                     continue
-                raise AssertionError("retired icon lookup allowed")
+                raise AssertionError("retired help or drawing callback allowed")
     if image_quality or current:
         return result
     from bs4 import BeautifulSoup

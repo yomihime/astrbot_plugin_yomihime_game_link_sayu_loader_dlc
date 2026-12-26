@@ -1,7 +1,7 @@
 """History, optional message cache and counters scoped to the delivery and generation."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from importlib import import_module
@@ -44,6 +44,7 @@ class HistoryStore:
         self.orm = orm
         self.classes = history.HistoryManager, hub.HistoryHub
         self.partitions = {}
+        self.stopping = False
         self.new_statistics = import_module("gsuid_core.message_history.statistics").new_state
         self.unbound_statistics = self.new_statistics()
         self.manager, self.hub = _View(self, 0), _View(self, 1)
@@ -82,8 +83,11 @@ class HistoryStore:
         now = time.monotonic()
         if now >= self.next_sweep:
             cutoff = now - self.classes[0].RETAIN_SECONDS
-            for old, (last, _) in tuple(self.partitions.items()):
+            for old, (last, pair) in tuple(self.partitions.items()):
                 if last < cutoff:
+                    from plugin_ai.conversation import expire
+
+                    expire(pair[0])
                     del self.partitions[old]
             self.next_sweep = now + 60
         if key in self.partitions:
@@ -130,7 +134,7 @@ class HistoryStore:
             self.manager.mark_command_hit(event, str(event.msg_id) if event.msg_id else None)
 
     def prepare_commands(self, record, commands):
-        from gsuid_core.ai_core.command_aside.runner import trigger_command_key
+        from gsuid_core.ai_core.command_aside.capture import trigger_command_key
 
         by_route = {route: trigger_command_key(route) for route in commands}
         if record is not None and by_route:
@@ -140,7 +144,7 @@ class HistoryStore:
         return by_route
 
     @contextmanager
-    def command(self, record, key, bot, event):
+    def command(self, record, bot, event):
         from gsuid_core.ai_core.command_aside import capture
         from gsuid_core.message_history.outbound import record_reply
         from gsuid_core.models import Message
@@ -179,7 +183,6 @@ class HistoryStore:
             record_reply(event.WS_BOT_ID, message, event.user_type, recipient,
                          event.real_bot_id, event.bot_self_id, "" if targeted else event.user_id, converted, metadata)
 
-        token = capture.bind_command_key(key) if key else None
         if record is not None:
             bot._record_reply = reply
             bot._record_followup = followup
@@ -188,8 +191,19 @@ class HistoryStore:
         finally:
             bot._record_reply = None
             bot._record_followup = None
-            if token is not None:
-                capture.reset_command_key(token)
+
+    async def stop_conversations(self):
+        from plugin_ai.conversation import expire
+
+        pending = set()
+        try:
+            with ExitStack() as close:
+                for _, (manager, _) in self.partitions.values():
+                    close.callback(expire, manager, pending)
+        finally:
+            self.stopping = True
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     def retire(self):
         self.partitions.clear()

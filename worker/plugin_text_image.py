@@ -120,11 +120,9 @@ def get_height(content: str, size: int) -> int:
     return (line_count + 1) * size
 
 
-async def text2pic(text: str, max_size: int = 800, font_size: int = 24):
+def render_text(text: str, max_size: int, font_size: int):
     if text.endswith("\n"):
         text = text[:-1]
-
-    from sayu_compat import convert_img
 
     size = (max_size, len(text) * font_size // 3)
     if size[1]:
@@ -140,8 +138,9 @@ async def text2pic(text: str, max_size: int = 800, font_size: int = 24):
         max_size - 80,
         True,
     )
-    img = img.crop((0, 0, max_size, int(y + 80)))
-    return await convert_img(img)
+    output_size = (max_size, int(y + 80))
+    _pixels(output_size)
+    return img.crop((0, 0, *output_size))
 
 
 def number_to_chinese(num):

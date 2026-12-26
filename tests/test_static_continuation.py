@@ -12,7 +12,8 @@ from PIL import Image
 import httpx2
 import httpx
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "worker"))
 from plugin_downloads import Downloads  # noqa: E402
 from plugin_public_api import public_get  # noqa: E402
 from port_errors import StartupTransferLimit, Unsupported  # noqa: E402
@@ -39,6 +40,7 @@ class StaticTransport(IsolatedAsyncioTestCase):
             b"file not found",
         )
         with (
+            patch.object(sys, "path", [str(ROOT / "packages/sayu_loader/sayu"), *sys.path]),
             static_httpx(profile, reader),
             patch(
                 "plugin_public_http.read_public_https", return_value=response
@@ -84,7 +86,8 @@ class StaticTransport(IsolatedAsyncioTestCase):
 
     async def test_only_ambr_static_declarations_use_reader(self):
         profile = SimpleNamespace(
-            PACKAGE="GenshinUID",
+            PACKAGE="IllustrationProbe",
+            AMBR_ASSETS=True,
             STATIC_RESOURCE_URLS=(),
             PUBLIC_IMAGE_ORIGINS=(),
             PUBLIC_BULK_MIRRORS=(),
@@ -135,7 +138,8 @@ class StaticTransport(IsolatedAsyncioTestCase):
                     resource_broker.allowed(origin + path, profile)
             with self.assertRaises(Unsupported):
                 await public_get(origin + "/assets/data/event.json", params={"uid": 1})
-            profile.PACKAGE = "Other"
+            profile.PACKAGE = "GenshinUID"
+            profile.AMBR_ASSETS = False
             with self.assertRaises(Unsupported):
                 await public_get(origin + "/assets/data/event.json")
         self.assertEqual(len(calls), 3)

@@ -1,4 +1,4 @@
-"""One APScheduler and in-memory queue per plugin generation."""
+"""In-memory schedulers and isolated execution contexts for one plugin generation."""
 
 import asyncio
 from contextlib import contextmanager
@@ -6,6 +6,8 @@ from contextvars import Context
 from functools import wraps
 import sys
 from threading import RLock
+from weakref import WeakSet
+
 from apscheduler.executors.asyncio import AsyncIOExecutor
 from apscheduler.job import Job
 from apscheduler.jobstores.memory import MemoryJobStore
@@ -140,16 +142,40 @@ class _StreamExecutor(AsyncIOExecutor):
 
 
 class GenerationScheduler(AsyncIOScheduler):
-    def __init__(self):
+    _owner = None
+
+    def __init__(self, gconfig=None, **options):
         self._sealed = False
-        self._lifetime = self._shutdown_event = None
-        super().__init__(
-            timezone="Asia/Shanghai",
-            jobstores={"default": MemoryJobStore()},
-            executors={"default": _StreamExecutor()},
-            job_defaults=dict(_DEFAULTS),
-        )
-        self._sealed = True
+        self._children = WeakSet()
+        if self._owner is None:
+            self._lifetime = self._shutdown_event = None
+            options.setdefault("timezone", "Asia/Shanghai")
+            options.setdefault("job_defaults", dict(_DEFAULTS))
+        else:
+            self._lifetime = self._owner._lifetime
+            self._shutdown_event = self._owner._shutdown_event
+        super().__init__(gconfig or {}, **options)
+        if self._owner is not None:
+            self._owner._children.add(self)
+
+    async def stop_generation(self):
+        """Retire explicit schedulers too, even if plugin startup failed."""
+        # A plugin can request shutdown immediately before relinquishing control.
+        # Run any pending APScheduler shutdown callbacks before issuing our own.
+        await asyncio.sleep(0)
+        for scheduler in (self, *self._children):
+            if scheduler.running:
+                scheduler.shutdown(wait=False)
+        # AsyncIOScheduler defers shutdown to its event loop.
+        await asyncio.sleep(0)
+
+    def _apply_profile(self, config):
+        # The supervisor allocates this scheduler before importing the
+        # profile. Capture its defaults once, before exposing it to plugins.
+        if self.running or self._lifetime is not None:
+            raise Unsupported("scheduler is already bound to a plugin generation")
+        self._job_defaults["misfire_grace_time"] = config.get_config("misfire_grace_time")
+        return {key: self._job_defaults[key] for key in _DEFAULTS}
 
     def _active(self):
         return self._lifetime is None or (
@@ -181,8 +207,23 @@ class GenerationScheduler(AsyncIOScheduler):
             raise Unsupported("the worker owns its in-memory scheduler configuration")
 
     def configure(self, *args, **kwargs):
-        self._private_only()
+        if self._owner is None:
+            self._private_only()
+        else:
+            self._owner._check_active()
         return super().configure(*args, **kwargs)
+
+    def _configure(self, config):
+        # Check the merged configuration, including APScheduler's dotted keys.
+        if config.get("jobstores") or config.get("executors") or config.get("event_loop"):
+            raise Unsupported("the worker owns scheduler stores, executors and event loops")
+        config["jobstores"] = {"default": MemoryJobStore()}
+        config["executors"] = {"default": _StreamExecutor()}
+        self._sealed = False
+        try:
+            super()._configure(config)
+        finally:
+            self._sealed = True
 
     def add_jobstore(self, *args, **kwargs):
         self._private_only()
@@ -223,16 +264,30 @@ class GenerationScheduler(AsyncIOScheduler):
             self._timeout = loop.call_later(wait_seconds, self.wakeup, context=Context())
 
 
+def _scheduler_type(owner):
+    """Bind plugin-created schedulers to the same lifetime without host grants."""
+    class _GsScheduler(GenerationScheduler):
+        _owner = owner
+        __module__ = "gsuid_core.aps"
+
+    return _GsScheduler
+
+
 def install_scheduler(module, scheduler):
     from gsuid_core import app_life
+    from gsuid_core.config import core_config
     from gsuid_core.shutdown import shutdown_event
     from plugin_scheduler_helpers import bind
 
+    module.job_defaults = scheduler._apply_profile(core_config)
     scheduler._lifetime, scheduler._shutdown_event = app_life, shutdown_event
     module.scheduler = scheduler
+    module._GsScheduler = _scheduler_type(scheduler)
+    module._GsAsyncIOExecutor = _StreamExecutor
+    module.AsyncIOScheduler = AsyncIOScheduler
+    module.AsyncIOExecutor = AsyncIOExecutor
     module.Job = Job
-    module.job_defaults = dict(_DEFAULTS)
-    module.misfire_grace_time = _DEFAULTS["misfire_grace_time"]
+    module.misfire_grace_time = module.job_defaults["misfire_grace_time"]
     for name, value in bind(scheduler).items():
         setattr(module, name, value)
     return module

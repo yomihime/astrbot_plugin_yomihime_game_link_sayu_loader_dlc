@@ -362,6 +362,33 @@ for name, path in CALCULATOR_PATHS.items():
     ROUTES["sayugs", f"sayu_gs_{name}_cn"] = (CALCULATOR_HOSTS["cn"], path, "cn", "role")
 
 
+def player_policies(module, declared):
+    """Resolve approved issuer families without replacing the live module ID."""
+    if not declared:
+        return (module,) if module in MODULES.values() else ()
+    if (
+        module in (*MODULES.values(), FORM_MODULE)
+        or not module or type(declared) is not tuple
+        or any(name not in MODULES.values() for name in declared)
+        or len(set(declared)) != len(declared)
+    ):
+        raise ValueError("invalid player API binding")
+    return declared
+
+
+def resource_policy(policies, source):
+    """The only shared resources are identical publisher account lookups."""
+    names = [name for name in policies if (name, source) in ROUTES]
+    if not names:
+        return None
+    spec = ROUTES[names[0], source]
+    if len(names) > 1 and (
+        spec[3] != "account" or any(ROUTES[name, source] != spec for name in names)
+    ):
+        raise ValueError("ambiguous player API binding")
+    return names[0]
+
+
 def resolve_route(module, url, *, unsigned=False):
     for (owner, resource), spec in ROUTES.items():
         host, path, _, _ = spec
@@ -599,19 +626,6 @@ FORM_CAPABILITY = "account_remote"
 FORM_HOST = "api.kurobbs.com"
 FORM_PATH = "/gamer/role/list"
 ROLE_SESSION_PATH = "/aki/roleBox/requestToken"
-ROLE_SESSION_WRITEBACK = {
-    "plugin": "XutheringWavesUID",
-    "model_module": "plugins.XutheringWavesUID.XutheringWavesUID.utils.database.models",
-    "model": "WavesUser",
-    "table": "wavesuser",
-    "role": "uid",
-    "partition": ("game_id", 3),
-    "user": "user_id",
-    "adapter": "bot_id",
-    "token": "cookie",
-    "device": "did",
-    "value": "bat",
-}
 
 
 def role_session_target(role, region):

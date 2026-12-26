@@ -1,8 +1,10 @@
 """Owner-scoped, read-only game record queries for Sayu package plugins."""
 
 import asyncio
+from abc import abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 from importlib import import_module
@@ -12,7 +14,7 @@ import random
 import string
 import sys
 import time
-from typing import Callable
+from typing import Callable, Literal
 import uuid
 
 import plugin_bindings
@@ -22,10 +24,10 @@ from plugin_mys_records import _RandomSelection, _StoredRecordMethods, _StoredSe
 from plugin_mys_schema import api as endpoint_schema
 from plugin_mys_schema.api import ApiEndpoint
 from plugin_mys_transport import _ConnectionNotEstablished, _read_response, _response_error_detail
+from port_errors import Unsupported
 
 
 RECORD_BASE = "https://api-takumi-record.mihoyo.com"
-BBS_URL = "https://bbs-api.mihoyo.com"
 RECORD_BASE_OS = "https://bbs-api-os.hoyolab.com"
 SERVER = dict(
     zip(
@@ -70,8 +72,8 @@ ENDPOINTS = {
     for name in ("DAILY_NOTE", "PLAYER_INFO", "PLAYER_ABYSS_INFO", "GCG_INFO", "GCG_DECK")
 }
 PUBLIC_BBS_READ_ROUTES = {
-    "BBS_DETAIL": BBS_URL + "/post/api/getPostFull",
-    "BBS_COLLECTION": BBS_URL + "/post/wapi/getPostFullInCollection",
+    endpoint.name: endpoint.get().partition("?")[0]
+    for endpoint in (endpoint_schema.BBS_DETAIL, endpoint_schema.BBS_COLLECTION)
 }
 SIGNED_RECORDS = (endpoint_schema.POETRY_ABYSS, endpoint_schema.SEASON_POST)
 SIGNED_RECORD_URLS = {url for endpoint in SIGNED_RECORDS for url in (endpoint.cn, endpoint.os)}
@@ -255,6 +257,14 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.5563.116 Safari/537.36",
     }
 
+    @abstractmethod
+    async def _upass(self, header):
+        raise Unsupported("external verification requires a host login transport")
+
+    @abstractmethod
+    async def _pass(self, gt, ch, header):
+        raise Unsupported("external verification requires a host login transport")
+
     def check_os(self, uid, game_name="gs"):
         if game_name in ("gs", "sr"):
             return int(str(uid)[0]) >= 6
@@ -288,6 +298,17 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
 
     def generate_model_name(self):
         return self.generate_ID(6)
+
+    async def generate_fake_fp(self, device_id: str, seed_id: str, seed_time: str):
+        # Only get_user_fp can resolve an approved fingerprint for the current
+        # role. A standalone call has neither a role nor an enrollment grant.
+        raise Unsupported("standalone device fingerprints require a host identity issuer")
+
+    async def generate_fp(
+        self, device_id: str, model_name: str, device: str, device_type: str,
+        board: str, oaid: str, device_info: str, seed_id: str, seed_time: str,
+    ) -> str:
+        raise Unsupported("standalone device fingerprints require a host identity issuer")
 
     @staticmethod
     def get_overseas_device_id(account_id):
@@ -577,6 +598,15 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
         game = game_name or "gs"
         module = ROLE_MODULES.get(game)
         target = (base_url or "") + url
+        if target in {
+            endpoint_schema.CREATE_ORDER.get(), endpoint_schema.CHECK_ORDER.get(),
+            endpoint_schema.FETCH_GOODS.get(),
+        }:
+            raise Unsupported("shop operations require a separate host payment grant")
+        if target == endpoint_schema.RECEIVE.get():
+            raise Unsupported("collecting a drawing requires a host activity write grant")
+        if target == endpoint_schema.GET_FP.get():
+            raise Unsupported("standalone device fingerprints require a host identity issuer")
         if method == "POST" and isinstance(data, dict) and "uid" in data:
             from plugin_sign import is_sign_target, post_sign
 
@@ -588,8 +618,6 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
             endpoint_schema.VERIFICATION.get(), endpoint_schema.BBS_VERIFICATION.get(),
             endpoint_schema.VERIFY.get(), endpoint_schema.BBS_VERIFY.get(),
         }:
-            from port_errors import Unsupported
-
             raise Unsupported("interactive account requests require a host login transport")
         route = resolve_route(module, target, unsigned=True)
         if route and route[0] in ORDERED_GETS:
@@ -922,6 +950,13 @@ class PassMysApi(BaseMysApi):
 class AccountMysApi(AccountExchangeMethods, PassMysApi):
     """Account operations provided to public MysApi subclasses."""
 
+    async def _exchange_token_cn(
+        self, stoken: str, mid: str, dst_token_type: int, device_id: str, device_fp: str,
+    ):
+        # The authorized high-level exchange binds to an account and operation.
+        # This low-level helper lacks that binding.
+        raise Unsupported("standalone passport token exchanges require a host login issuer")
+
     async def get_authkey_by_cookie(self, uid: str, game_biz="hk4e_cn", server_id="", game_name="gs"):
         from plugin_role_history import authorize
 
@@ -933,7 +968,56 @@ class AccountMysApi(AccountExchangeMethods, PassMysApi):
         return await exchange_role_cookie(self, uid)
 
 
-class BBSMysApi(AccountMysApi):
+class TopupMysApi(AccountMysApi):
+    """GsCore dc76579f shop request builders. Account reads never grant payments."""
+
+    async def get_fetchgoods(self):
+        from gsuid_core.utils.api.mys.topup_request import FETCH_GOODS
+
+        result = await self._mys_request(
+            url=FETCH_GOODS.get(), method="POST", game_name="gs",
+            data={"released_flag": True, "game": "hk4e_cn", "region": "cn_gf01", "uid": "1", "account": "1"},
+        )
+        return result if isinstance(result, int) else result["data"]["goods_list"]
+
+    async def topup(self, uid: str, goods, method: Literal["weixin", "alipay"] = "alipay"):
+        from gsuid_core.utils.api.mys.topup_request import gen_payment_sign
+
+        device = str(uuid.uuid4())
+        cookie = await self.get_ck(uid, "OWNER", "gs")
+        if cookie is None:
+            return -51
+        account = cookie.split("account_id=")[1].split(";")[0]
+        order = {
+            "account": account, "region": "cn_gf01", "uid": uid, "delivery_url": "",
+            "device": device, "channel_id": 1, "client_ip": "", "client_type": 4,
+            "game": "hk4e_cn", "amount": goods["price"], "goods_num": 1,
+            "goods_id": goods["goods_id"],
+            "goods_title": (f"{goods['goods_name']}×{goods['goods_unit']}"
+                            if int(goods["goods_unit"]) > 0 else goods["goods_name"]),
+            "price_tier": goods["tier_id"], "currency": "CNY", "pay_plat": method,
+        }
+        # Stop at the issuer boundary even if a plugin replaces the helper.
+        # A value returned by a caller is not permission to place an order.
+        gen_payment_sign(order)
+        raise Unsupported("payment order creation is not authorized")
+
+    async def check_order(self, order, uid: str):
+        from gsuid_core.utils.api.mys.topup_request import CHECK_ORDER
+
+        header = deepcopy(self._HEADER)
+        cookie = await self.get_ck(uid, "OWNER", "gs")
+        if cookie is None:
+            return -51
+        header["Cookie"] = cookie
+        result = await self._mys_request(
+            url=CHECK_ORDER.get(), method="GET", header=header, game_name="gs",
+            params={"order_no": order["order_no"], "game": "hk4e_cn", "region": "cn_gf01", "uid": uid},
+        )
+        return result if isinstance(result, int) else result["data"]
+
+
+class BBSMysApi(TopupMysApi):
     _authorize_public_bbs = None
 
     async def get_regtime_data(self, uid: str):
@@ -951,6 +1035,26 @@ class BBSMysApi(AccountMysApi):
 
     async def get_draw_calendar(self, uid: str):
         return await self._draw_record(uid, endpoint_schema.CALENDAR, year=2023)
+
+    async def post_draw(self, uid: str, role_id: int):
+        from gsuid_core.utils.api.mys.bbs_request import RECEIVE
+
+        region = self.RECOGNIZE_SERVER.get(uid[0])
+        cookie = await self.get_ck(uid, "OWNER", "gs")
+        if cookie is None:
+            return -51
+        badge = await self.get_hk4e_token(uid)
+        result = await self._mys_request(
+            RECEIVE.get(), "POST", {"Cookie": f"{cookie};{badge}"},
+            {"lang": "zh-cn", "badge_uid": uid, "badge_region": region,
+             "game_biz": "hk4e_cn", "activity_id": 20220301153521},
+            {"role_id": role_id}, game_name="gs",
+        )
+        if isinstance(result, dict):
+            return result
+        if result == -512009:
+            return {"data": None, "message": "这张画片已经被收录啦~", "retcode": -512009}
+        return -999
 
     async def _draw_record(self, uid, endpoint, **extra):
         region = self.RECOGNIZE_SERVER.get(uid[0])
@@ -1097,6 +1201,10 @@ def md5(text):
 
 
 def install_mys(package):
+    import ssl
+
+    import certifi
+
     regions = package("gsuid_core.utils.database.utils")
     regions.SERVER, regions.SR_SERVER, regions.ZZZ_SERVER = (
         SERVER,
@@ -1127,20 +1235,19 @@ def install_mys(package):
     endpoints = import_module(prefix + ".api")
     api.api = endpoints
     ENDPOINTS.update({name: getattr(endpoints, name) for name in ENDPOINTS})
+    api.tools = import_module(prefix + ".tools")
     api.base_request = base = import_module(prefix + ".base_request")
     BaseMysApi.__module__ = base.__name__
-    signing = package(prefix + ".tools")
-    signing.mys_version = BaseMysApi.mysVersion
-    signing.random_hex, signing.random_text, signing.md5 = random_hex, random_text, md5
-    # Package modules import these eagerly, even for tasks that never sign.
-    # Only a complete, owner-bound request can receive host authorization.
-    signing.get_ds_token = _query_proof_intent
-    signing.get_web_ds_token = _web_proof_intent
-    signing.generate_os_ds = _overseas_proof_intent
     api.pass_request = verification = import_module(prefix + ".pass_request")
     PassMysApi.__module__ = verification.__name__
+    # The public contexts are independent of each other and of the host
+    # transports. Mutating either one cannot change issuer verification.
+    for module in (base, verification):
+        module.ssl_context = ssl.create_default_context(cafile=certifi.where())
     api.account_request = account = import_module(prefix + ".account_request")
     AccountMysApi.__module__ = account.__name__
+    api.topup_request = shop = import_module(prefix + ".topup_request")
+    TopupMysApi.__module__ = shop.__name__
     api.bbs_request = bbs = import_module(prefix + ".bbs_request")
     BBSMysApi.__module__ = bbs.__name__
     api.sign_request = import_module(prefix + ".sign_request")
@@ -1219,7 +1326,9 @@ def _query_proof_intent(q="", b=None, salt_id="25"):
     return _unbound_signature()
 
 
-def _overseas_proof_intent():
+def _overseas_proof_intent(salt: str = ""):
+    if salt != "":
+        return _unbound_signature()
     owner = plugin_bindings._current.get()
     if owner is not None:
         intent = _IssuerProofIntent(owner)

@@ -70,8 +70,11 @@ def prepare_plugin(
     requirements=DEFAULT_REQUIREMENTS,
     package=None,
     public=False,
+    account=False,
 ):
     check_route(route)
+    if type(account) is not bool or type(public) is not bool:
+        raise ValueError("plugin permissions must be explicit booleans")
     source = source.resolve(strict=True)
     package = package or (source.stem if source.is_file() else source.name)
     check_package(package)
@@ -93,6 +96,7 @@ def prepare_plugin(
         "module_id": route,
         "snapshot_sha256": sha,
         "public": public,
+        "account": account,
         "environment": env,
         "requirements": inputs.decode(),
     }
@@ -116,6 +120,8 @@ def local_lock(local, route):
     if (
         record["module_id"] != route
         or type(record["public"]) is not bool
+        or type(record.get("account", False)) is not bool
+        or record.keys() & {"player_policies", "player_api", "role_session_writeback", "mcp_vault", "local_ai_tools"}
         or not re.fullmatch(r"[0-9a-f]{64}", sha)
     ):
         raise ValueError("invalid local plugin binding")
@@ -137,8 +143,25 @@ def local_module(spec, index, version):
     route = spec["module_id"]
     capabilities, commands = [], []
     operations = [("direct", "owner", "私聊执行原插件指令")]
+    if spec.get("account") is True:
+        operations.append(("account", "owner", "私聊执行本插件的个人账号指令"))
     if spec["public"]:
         operations.append(("query", "public", "公开执行原插件指令"))
+    _declare_commands(capabilities, commands, operations)
+    return {
+        "module_id": route,
+        "route": route,
+        "category": "platform",
+        "factory_entry": f"sayu.module:Plugin{index}Factory",
+        "module_version": version,
+        "display": {"default_name": spec["package"]},
+        "capabilities": capabilities,
+        "commands": commands,
+        "sources": [],
+    }
+
+
+def _declare_commands(capabilities, commands, operations):
     for operation, audience, help_text in operations:
         capabilities.append(
             {
@@ -166,17 +189,99 @@ def local_module(spec, index, version):
                 "help_text": help_text,
             }
         )
-    return {
-        "module_id": route,
-        "route": route,
-        "category": "platform",
-        "factory_entry": f"sayu.module:Plugin{index}Factory",
-        "module_version": version,
-        "display": {"default_name": spec["package"]},
-        "capabilities": capabilities,
-        "commands": commands,
-        "sources": [],
+
+
+def enable_notifications(manifest, selected):
+    """Opt in to consent commands. No destination or transport is granted here."""
+    if len(set(selected)) != len(selected) or set(selected) - set(manifest["module_order"]):
+        raise ValueError("notifications must name distinct selected module IDs")
+    for module in manifest["modules"]:
+        if module["module_id"] not in selected:
+            continue
+        capabilities = module["capabilities"]
+        audience = {cap["capability_id"]: cap["privacy_floor"] for cap in capabilities}
+        if audience.get("direct") != "owner" or {"notify", "notify_group"} & audience.keys():
+            raise ValueError("unexpected notification command declarations")
+        operations = [("notify", "owner", "私聊通知授权 on / off / status")]
+        if audience.get("query") == "public":
+            operations.append(("notify_group", "public", "本群管理员通知授权 on / off / status"))
+        _declare_commands(capabilities, module["commands"], operations)
+
+
+def _account_capability(module):
+    for capability in module["capabilities"]:
+        if (
+            capability["capability_id"] == "account"
+            and capability["effect"] == "write"
+            and capability["privacy_floor"] == "owner"
+            and capability["invocation_policy"] == "command_only"
+        ):
+            return capability
+    raise ValueError("account APIs require a private --account command")
+
+
+def enable_local_ai_tools(locks, routes, *, offline):
+    """Allow private tool registration without granting model or network access."""
+    if routes and not offline:
+        raise ValueError("local AI tools require an offline worker")
+    if len(set(routes)) != len(routes):
+        raise ValueError("duplicate local AI tools route")
+    for route in routes:
+        if not locks.get(route, {}).get("local_plugin"):
+            raise ValueError("local AI tools require a selected local plugin")
+        locks[route]["local_ai_tools"] = True
+
+
+def enable_mcp_vaults(locks, manifest, routes):
+    """Allow an operator-provisioned OS credential only on a private local command."""
+    if len(set(routes)) != len(routes):
+        raise ValueError("duplicate MCP vault")
+    modules = {row["module_id"]: row for row in manifest["modules"]}
+    for route in routes:
+        if not locks.get(route, {}).get("local_plugin") or route not in modules:
+            raise ValueError("MCP vaults require a selected local plugin")
+        _account_capability(modules[route])
+        locks[route]["mcp_vault"] = True
+
+
+def enable_account_apis(locks, manifest, catalog, selections):
+    """Declare fixed issuer policies without sharing a profile, data or grants."""
+    modules = {row["module_id"]: row for row in manifest["modules"]}
+    policies = {row["module_id"]: row for row in catalog["modules"]}
+    families = {
+        sample["player_api"]: sample["module_id"]
+        for sample in sample_locks().values() if "player_api" in sample
     }
+    selected = {}
+    for binding in selections:
+        route, _, family = binding.partition("=")
+        if not locks.get(route, {}).get("local_plugin") or family not in families:
+            raise ValueError("expected a selected local MODULE_ID=" + "|".join(sorted(families)))
+        choices = selected.setdefault(route, set())
+        if family in choices:
+            raise ValueError("duplicate account API")
+        choices.add(family)
+    for route, choices in selected.items():
+        module = modules[route]
+        account = _account_capability(module)
+        if module["sources"] or "required_sources" in account:
+            raise ValueError("local module already has sources")
+        names = tuple(families[name] for name in sorted(choices))
+        sources = {}
+        for name in names:
+            policy = policies[name]
+            declared = {item["source_id"]: item for item in policy["sources"]}
+            for source in _account_capability(policy)["required_sources"]:
+                item = declared[source]
+                if item.get("authorization_only") is not True or item.get("max_redirects") != 0:
+                    raise ValueError("expected fixed, authorization-only account sources")
+                if sources.setdefault(source, dict(item)) != item:
+                    raise ValueError("conflicting account source definitions")
+        if not sources:
+            raise ValueError("empty account API policy")
+        module["sources"] = list(sources.values())
+        account["required_sources"] = list(sources)
+        locks[route]["player_policies"] = names
 
 
 def select_profiles(local, manifest, *, profiles=(), plugins=()):

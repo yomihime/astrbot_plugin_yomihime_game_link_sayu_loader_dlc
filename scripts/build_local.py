@@ -10,11 +10,21 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from catalog_assets import catalog_index, public_ids
+from sayu_build.catalog import catalog_index, public_ids
 from environments import selected
-from plugin_profiles import local_binding, registry, sample_locks, select_profiles
+from plugin_profiles import (
+    enable_account_apis,
+    enable_local_ai_tools,
+    enable_mcp_vaults,
+    enable_notifications,
+    local_binding,
+    registry,
+    sample_locks,
+    select_profiles,
+)
 from snapshot import file_digest, pinned_snapshot, zip_entry
-from worker_assets import worker_files
+from sayu_build.worker import worker_files
+from worker_policy import upload_policy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,13 +46,23 @@ def archive(files):
 
 
 def worker_archive(
-    lock, *, offline=False, public_resources_only=False, snapshot=None, module=None
+    lock, *, offline=False, public_resources_only=False, snapshot=None, module=None,
+    upload_grants=(),
 ):
+    if upload_grants and (offline or public_resources_only):
+        raise ValueError("upload permissions require an online worker")
+    local_ai_tools = lock.get("local_ai_tools") is True
+    if local_ai_tools and not (offline and lock.get("local_plugin")):
+        raise ValueError("local AI tools require an offline local plugin")
     if public_resources_only and (offline or snapshot is None):
         raise ValueError(
             "public resource mode needs a pinned snapshot and cannot be offline"
         )
     files = worker_files(LOCAL / "reference")
+    if local_ai_tools:
+        from sayu_build.ai.trigger import enable_tool_schemas
+
+        enable_tool_schemas(files)
     if not offline and snapshot is not None and not lock.get("local_plugin"):
         index = catalog_index(snapshot, lock)
         if index is not None:
@@ -79,15 +99,37 @@ def worker_archive(
             platform_indexes=platform_indexes,
             policy=policy,
         )
+    elif snapshot is not None:
+        # Directory declarations also drive validation and cache layout
+        # without a broker. This never enables a network transport.
+        from resource_policy import from_snapshot
+
+        _, directories = from_snapshot(snapshot, lock, directories_only=True)
     frozen_indexes = {
         key: tuple(sorted(urls)) for key, urls in sorted(platform_indexes.items())
     }
+    writeback = None
+    if not lock.get("local_plugin") and lock.get("role_session_writeback"):
+        spec = lock["role_session_writeback"]
+        if spec["plugin"] != lock["package"] or "account_remote" not in owner_writes:
+            raise ValueError("role session writeback needs a matching private form profile")
+        writeback = dict(spec, partition=tuple(spec["partition"]))
+    vault = lock.get("mcp_vault") is True
+    if vault and (not lock.get("local_plugin") or "account" not in owner_writes):
+        raise ValueError("MCP vault requires a private local account operation")
     files["game_profile.py"] = (
         f"PACKAGE = {lock['package']!r}\nPREFIX = {lock['prefix']!r}\n"
         f"RUNTIME_MODE = {lock.get('runtime_mode', 'package')!r}\n"
         f"OFFLINE = {offline!r}\n"
         f"MODULE_ROUTE = {lock.get('module_id', '')!r}\n"
-        f"OWNER_WRITES = {owner_writes!r}\n"
+        f"PLAYER_POLICIES = {lock.get('player_policies', ())!r}\n"
+        f"ROLE_SESSION_WRITEBACK = {writeback!r}\n"
+        f"AMBR_ASSETS = {policy.get('ambr_assets') is True!r}\n"
+        f"OWNER_WRITES = {tuple(name for name in owner_writes if name != 'notify')!r}\n"
+        f"NOTIFICATIONS = {'notify' in owner_writes!r}\n"
+        f"MCP_VAULT = {vault!r}\n"
+        f"LOCAL_AI_TOOLS = {local_ai_tools!r}\n"
+        f"UPLOAD_GRANTS = {tuple(upload_grants)!r}\n"
         f"PUBLIC_RESOURCES_ONLY = {public_resources_only!r}\n"
         f"STATIC_RESOURCE_URLS = {tuple(static_urls)!r}\n"
         f"PUBLISHED_IMAGE_DIGESTS = {pinned_images!r}\n"
@@ -111,6 +153,7 @@ def prepare(
     data_root=None,
     offline=False,
     public_resources_only=False,
+    upload_grants=(),
 ):
     runtime = local / "runtime"
     if lock.get("local_plugin"):
@@ -127,6 +170,7 @@ def prepare(
         public_resources_only=public_resources_only,
         snapshot=snapshot,
         module=module,
+        upload_grants=upload_grants,
     )
     sha = digest(blob)
     target = runtime / f"{key}-{sha}.pyz"
@@ -167,6 +211,11 @@ def build(
     plugins=(),
     local=None,
     target=None,
+    upload_policy_path=None,
+    notifications=(),
+    account_apis=(),
+    mcp_vaults=(),
+    local_ai_tools=(),
 ):
     local = local or LOCAL
     source_manifest = json.loads((ROOT / MANIFEST).read_bytes())
@@ -175,7 +224,15 @@ def build(
     )
     if public_resources_only and plugins:
         raise ValueError("local plugins have no pinned public resource policy")
+    enable_account_apis(locks, manifest, source_manifest, account_apis)
+    enable_mcp_vaults(locks, manifest, mcp_vaults)
+    enable_local_ai_tools(locks, local_ai_tools, offline=offline)
+    enable_notifications(manifest, notifications)
     definitions = registry(locks, manifest)
+    uploads = upload_policy(
+        upload_policy_path, manifest["module_order"],
+        offline=offline, public_resources_only=public_resources_only,
+    )
     data_root = (
         Path(tempfile.mkdtemp(prefix="acceptance-", dir=local)) if fresh_data else None
     )
@@ -188,6 +245,7 @@ def build(
             data_root=data_root,
             offline=offline,
             public_resources_only=public_resources_only,
+            upload_grants=uploads.get(module["module_id"], ()),
         )
         for (key, spec), module in zip(locks.items(), manifest["modules"], strict=True)
     }
@@ -215,9 +273,13 @@ def assemble_payload(workers, definitions, manifest, locks, offline):
             files[file.relative_to(ROOT).as_posix()] = file.read_bytes()
     if manifest != json.loads(files[MANIFEST]):
         files[MANIFEST] = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
+    player_policies = {
+        key: spec["player_policies"] for key, spec in locks.items() if spec.get("player_policies")
+    }
     files["packages/sayu_loader/sayu/runtime.py"] = (
         "WORKERS = " + pprint.pformat(workers, width=100) + "\n"
         "PLUGINS = " + pprint.pformat(definitions, width=100) + "\n"
+        "PLAYER_POLICIES = " + pprint.pformat(player_policies, width=100) + "\n"
     ).encode()
     samples = {
         key: binding
@@ -278,6 +340,26 @@ if __name__ == "__main__":
     parser.add_argument(
         "--plugin", action="append", default=[], help="prepared local route, repeatable"
     )
+    parser.add_argument(
+        "--account-api", action="append", default=[], metavar="MODULE_ID=FAMILY",
+        help="declare private hk4e or hkrpg issuer APIs for a local --account plugin (repeatable)",
+    )
+    parser.add_argument(
+        "--local-ai-tools", action="append", default=[], metavar="MODULE_ID",
+        help="enable local AI tool declarations on an offline plugin, without model access",
+    )
+    parser.add_argument(
+        "--mcp-vault", action="append", default=[], metavar="MODULE_ID",
+        help="allow private MCP credentials with a separately provisioned OS vault entry",
+    )
+    parser.add_argument(
+        "--notifications", action="append", default=[], metavar="MODULE_ID",
+        help="enable revocable, per-conversation notification consent commands",
+    )
+    parser.add_argument(
+        "--upload-policy", type=Path,
+        help="private JSON file of allowed upload destinations by module ID",
+    )
     network = parser.add_mutually_exclusive_group()
     network.add_argument(
         "--offline",
@@ -300,4 +382,9 @@ if __name__ == "__main__":
         fresh_data=options.fresh_data,
         offline=options.offline,
         public_resources_only=options.public_resources_only,
+        upload_policy_path=options.upload_policy,
+        notifications=options.notifications,
+        mcp_vaults=options.mcp_vault,
+        local_ai_tools=options.local_ai_tools,
+        account_apis=options.account_api,
     )

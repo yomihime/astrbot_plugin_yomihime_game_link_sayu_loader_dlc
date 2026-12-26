@@ -34,7 +34,8 @@ from .player_sources import (
     OWNER_FORMS,
     REQUIRED_APPLICATION_READS,
     APPLICATION_READS,
-    MODULES,
+    player_policies,
+    resource_policy,
     REFERENCE_KINDS,
     DEVICE_OPERATIONS,
     valid_device_result,
@@ -63,12 +64,17 @@ def complete_json(headers):
 
 
 class PlayerReads:
-    def __init__(self, module, nonce, http):
+    def __init__(self, module, nonce, http, *, policies=()):
         self.module = module
+        self.declared = policies
         self.nonce = nonce
         self.http = http
         self.sequence = 0
         self.pending_sessions = set()
+
+    @property
+    def policies(self):
+        return player_policies(self.module, self.declared)
 
     async def _exchange_reference(self, frame, source, digest, seq):
         kind, account = frame["kind"], frame["account_id"]
@@ -78,16 +84,16 @@ class PlayerReads:
         device = kind in DEVICE_OPERATIONS
         standalone = source == ROLE_DEVICE and kind == "device_initialize" and not fields
         if (
-            self.module not in MODULES.values()
+            not self.policies
             or (not standalone and source not in SOURCES.values() and not (
-                role_profile or source in ROLE_COOKIES.values() and self.module == "sayugs" and kind == "cookie" and not fields
+                role_profile or source in ROLE_COOKIES.values() and "sayugs" in self.policies and kind == "cookie" and not fields
             ))
             or type(kind) is not str
             or (not standalone and (source != SOURCES["cn"] if device else kind not in REFERENCE_KINDS))
             or not digits(account)
             or (profile and kind != "session")
             or (role_profile and (
-                self.module != "sayugs" or source not in ROLE_SESSIONS.values() or not digits(frame.get("role_id"))
+                "sayugs" not in self.policies or source not in ROLE_SESSIONS.values() or not digits(frame.get("role_id"))
             ))
             or (profile and not role_profile and source != SOURCES["cn"])
             or (fields and not profile and not any(
@@ -304,9 +310,10 @@ class PlayerReads:
                 frame["role_id"],
                 frame["region"],
             )
-            if not matches(self.module, source, account, role, region):
+            policy = resource_policy(self.policies, source)
+            if policy is None or not matches(policy, source, account, role, region):
                 raise ValueError("unapproved player read")
-            host, path, territory, kind = ROUTES[self.module, source]
+            host, path, territory, kind = ROUTES[policy, source]
             if source in ROLE_JSON:
                 fields = role_body(source, frame.get("role_json"))
                 # Fixed GET fields are for comparison only. The issuer verifies
@@ -319,17 +326,17 @@ class PlayerReads:
                 query = role_arguments(source, frame.get("arguments", {}))
             if "arguments" in frame and not query:
                 raise ValueError("unexpected player query")
-            if (self.module, source) in DIRECT_ROLE_GETS:
+            if (policy, source) in DIRECT_ROLE_GETS:
                 source_id = source
             else:
                 source_id = CALCULATOR_SOURCES.get(source, SOURCES[territory])
             compare = {"account_id": account, "role_id": role, "region": region}
-            if (self.module, source) in REQUIRED_APPLICATION_READS and "application_sha256" not in frame:
+            if (policy, source) in REQUIRED_APPLICATION_READS and "application_sha256" not in frame:
                 raise ValueError("missing application comparison")
             if "application_sha256" in frame:
                 application = frame["application_sha256"]
                 if (
-                    (self.module, source) not in APPLICATION_READS
+                    (policy, source) not in APPLICATION_READS
                     or type(application) is not str
                     or not re.fullmatch("[0-9a-f]{64}", application)
                 ):

@@ -77,7 +77,7 @@ async def compare(core, work):
                  conversation_kind="direct")
     view = SimpleNamespace(**event, conversation_id="actor", origin="command")
     with command_reply(event, ordered=True) as route:
-        bot = host.Bot(ev=host.command_event("read", **event), is_command=True)
+        bot = host.Bot(None, host.command_event("read", **event), is_command=True)
         bot._reply_route = route
         bot._dispatched = True
         await send(bot, host.MessageSegment)

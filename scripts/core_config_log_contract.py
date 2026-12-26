@@ -15,6 +15,7 @@ from types import ModuleType
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from config_log_checks import history_cases, locale_cases, private_history_cases, setting_cases  # noqa: E402
 from log_processor_cases import private_cases, processor_cases  # noqa: E402
 from native_contract import offline  # noqa: E402
 
@@ -120,14 +121,19 @@ async def observe(mode, worker):
     results = {
         "defaults": {k: [CONFIG_DEFAULT[k], core_config.get_config(k)] for k in keys}
     }
-    from gsuid_core import data_store, i18n
+    from gsuid_core import config, data_store, i18n
 
+    assert config.CONFIG_PATH == data_store.get_res_path() / "config.json"
+    assert config.OLD_CONFIG_PATH.parent == data_store.core_path
+    assert config.OLD_CONFIG_PATH.name == config.CONFIG_PATH.name
+    assert config.CONFIG_PATH.is_file()
     assert log.error_mark_path is data_store.error_mark_path and log.get_res_path is data_store.get_res_path
     assert log.LOG_MODULE_EMOJI is i18n.LOG_MODULE_EMOJI
     assert log.t is i18n.t and log.starts_with_emoji is i18n.starts_with_emoji
     results["paths"] = [p.relative_to(data_store.get_res_path()).as_posix()
                         for p in (log.LOG_PATH, log.error_mark_path)]
     results["module_emoji"] = dict(i18n.LOG_MODULE_EMOJI)
+    results["catalogs"] = locale_cases(worker, mode == "native")
     i18n.LOG_MODULE_EMOJI["sample_fixture"] = "🎯"
     try:
         i18n.load_catalogs()
@@ -165,8 +171,23 @@ async def observe(mode, worker):
                 restored.get_config("enable_empty_start"),
             ]
         )
+        saved = {"framework_aliases": ["Fixture", "Test"], "misfire_grace_time": 135}
+        for key, value in saved.items():
+            assert core_config.set_config(key, value)
+        on_disk = json.loads(config.CONFIG_PATH.read_bytes())
+        other = rebuild()
+        results["profile_file"] = {key: other.get_config(key) for key in (*saved, "command_start")}
+        assert all(on_disk[key] == value for key, value in results["profile_file"].items())
+        assert other.get_config("misfire_grace_time") == 135
+        if mode == "loader":
+            assert not ({"REGISTER_CODE", "WS_TOKEN", "TRUSTED_IPS"} & on_disk.keys())
+            from plugin_scheduler import GenerationScheduler
+
+            scheduler = GenerationScheduler()
+            assert scheduler._apply_profile(other)["misfire_grace_time"] == 135
     if mode == "native":
         log_history.clear()
+        log.log_history_chars = 0
     bound = logger.bind(category="fixture")
     labels = ("", " GsCore ", "CORE", "help", "global-val", "svc名", "X" * 20)
     results["labels"] = [
@@ -270,6 +291,11 @@ async def observe(mode, worker):
             logger.error(marker, metadata=marker, exc_info=RuntimeError(marker))
         assert len(diag.recent) == 64 and diag.counts["ERROR"] >= 100
         assert marker not in repr(diag.recent) and marker not in repr(diag.counts)
+    with ctx():
+        results["typed_defaults"] = setting_cases()
+        results["history"] = await history_cases(log, mode == "native")
+    if mode == "loader":
+        await private_history_cases(log, i18n, ctx)
     return results
 
 

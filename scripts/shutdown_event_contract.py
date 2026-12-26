@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_local import ROOT, worker_archive
+import current_reference
 from native_contract import REFERENCE_COMMIT, copy_reference, offline
 
 PROBE = "shutdown_probe"
@@ -49,12 +50,12 @@ async def native():
             await asyncio.sleep(0)
 
 
-def compare(reference, python, output):
+def compare(reference, python, output, *, current=False):
     source = ROOT / "tests/shutdown_fixture" / PROBE
     archive = worker_archive({"package": PROBE, "prefix": "probe"}, offline=True)
     result = {
         "worker_sha256": hashlib.sha256(archive).hexdigest(),
-        "reference": REFERENCE_COMMIT,
+        "reference": current_reference.COMMIT if current else REFERENCE_COMMIT,
     }
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -64,7 +65,10 @@ def compare(reference, python, output):
             work = root / mode
             work.mkdir()
             if mode == "native":
-                copy_reference(reference, work)
+                if current:
+                    result.update(current_reference.copy_reference(reference, work))
+                else:
+                    copy_reference(reference, work)
                 shutil.copytree(source, work / "gsuid_core/plugins" / PROBE)
                 cmd = [sys.executable, "-IB", "-X", "utf8", __file__, "--native"]
             else:
@@ -130,15 +134,15 @@ def compare(reference, python, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument(
-        "--reference", type=Path, default=ROOT / ".sayu-local/reference"
-    )
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--current", action="store_true", help="compare against the current native release")
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.native:
         asyncio.run(native())
     elif args.output:
-        compare(args.reference.resolve(), args.python.resolve(), args.output)
+        default = current_reference.REFERENCE if args.current else ROOT / ".sayu-local/reference"
+        compare((args.reference or default).resolve(), args.python.resolve(), args.output, current=args.current)
     else:
         parser.error("--output is required")

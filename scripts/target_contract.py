@@ -74,8 +74,29 @@ async def registry_cases(bot, event_type):
     assert [p.text for p in pair] == ["first", "last"] and bot.ev is reply
     assert mapping[bot.temp_gid] == bot.session_id and not bot.mutiply_resp
     assert observed == [[True, True, False], [True, False, True]]
-    return dict(wakeups=observed, single=reply.text, multi=[p.text for p in pair],
-                current=bot.ev.text, flags=[bot.receive_tag, bot.mutiply_tag])
+    state = dict(wakeups=observed, single=reply.text, multi=[p.text for p in pair],
+                 current=bot.ev.text, flags=[bot.receive_tag, bot.mutiply_tag])
+    replacement = type(bot)(bot.bot, bot.ev)
+    assert replacement.session_id == bot.session_id
+    bot.receive_tag = True
+    bot.mutiply_resp.append(reply)
+    singles[bot.session_id] = multis[bot.session_id] = replacement
+    bot.release_waiters()
+    assert not bot.receive_tag and not bot.mutiply_tag and not bot.mutiply_resp
+    assert singles[bot.session_id] is replacement and multis[bot.session_id] is replacement
+    assert mapping[bot.temp_gid] == replacement.session_id
+    replacement.release_single_waiter()
+    assert bot.session_id not in singles and multis[bot.session_id] is replacement
+    mapping[bot.temp_gid] = "newer-group-session"
+    replacement.release_mutiply_waiter()
+    assert bot.session_id not in multis and mapping.pop(bot.temp_gid) == "newer-group-session"
+    multis[bot.session_id] = bot
+    mapping[bot.temp_gid] = bot.session_id
+    bot.release_waiters()
+    bot.release_waiters()
+    assert bot.temp_gid not in mapping and bot.session_id not in multis
+    state["released"] = [bot.receive_tag, bot.mutiply_tag, replacement.receive_tag, replacement.mutiply_tag]
+    return state
 
 
 async def interaction_cases(bot, deliver):
@@ -210,8 +231,6 @@ async def native():
 
         probe = Bot(transport, interaction_event(Event, "probe"))
         registry = await registry_cases(probe, Event)
-        probe.get_mutiply_instances().pop(probe.session_id)
-        probe.get_mutiply_map().pop(probe.temp_gid)
         responses = await interaction_cases(bot, deliver)
         participant = await other_participant_case(bot, deliver)
         saved_frames = frames.copy()
@@ -340,10 +359,10 @@ async def loader(worker):
         adapter_id="astrbot", bot_self_id="fixture", actor_id="probe", message_id="reg",
         group_id="inbound-room", conversation_kind="group",
     )):
-        registry = await registry_cases(Bot(ev=interaction_event(Event, "probe"), interaction=port), Event)
+        registry = await registry_cases(Bot._bound(ev=interaction_event(Event, "probe"), interaction=port), Event)
     assert not port.waiters.mutiply_instances and not port.waiters.mutiply_map
     conversation = Interaction()
-    bound = Bot(
+    bound = Bot._bound(
         ev=interaction_event(Event),
         target_transport=BoundTarget("group", RECIPIENT, emit, images=True),
         interaction=conversation,
@@ -351,7 +370,7 @@ async def loader(worker):
     await targeted_cases(bound, MessageSegment)
     responses = await interaction_cases(bound, conversation.deliver)
     participant = await other_participant_case(bound, conversation.deliver)
-    production = Bot()
+    production = Bot(None, Event())
     refused = []
     for name, operation in (
         ("unbound_target", production.target_send("test", "group", RECIPIENT)),
@@ -372,7 +391,7 @@ async def loader(worker):
         else:
             raise AssertionError(f"unexpected success for {name}")
     assert not production.messages and not bound.messages and len(frames) == 3
-    direct = Bot(ev=Event(user_type="direct", user_id="origin-user"))
+    direct = Bot(None, Event(user_type="direct", user_id="origin-user"))
 
     def as_wire(part):
         kind, data = next(iter(part.items()))

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 with patch.object(
     sys, "path", [str(ROOT / "scripts"), str(ROOT / "worker"), *sys.path]
 ):
-    import plugin_local_assets as assets
+    from sayu_build import plugin_local as assets
     from plugin_address_defaults import AddressDefaults
     from port_errors import Unsupported
 

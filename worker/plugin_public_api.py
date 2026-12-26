@@ -4,13 +4,12 @@ import asyncio
 from hashlib import sha256
 import json
 from pathlib import Path
-from functools import wraps
 from importlib import import_module
 import sys
 from urllib.parse import urlsplit
 
 
-API_VERSION = "0.12.5"
+API_VERSION = "0.12.6"
 HEADER = {"User-Agent": f"gsuid-utils/{API_VERSION}"}
 MAX_BODY = 8 * 1024 * 1024
 
@@ -61,6 +60,7 @@ def install_public_api():
     if local not in core.__path__:
         core.__path__.append(local)
     sys.modules.pop("gsuid_core.security_manager", None)
+    sys.modules.pop("gsuid_core.utils.playwright_autofix", None)
     ambr = sys.modules.get("gsuid_core.utils.api.ambr")
     if ambr is not None:
         vars(ambr).pop("utils", None)
@@ -111,24 +111,23 @@ def install_provider_facades():
                 setattr(facade, leaf, getattr(bound, leaf))
 
 
-def cache_data(function):
+def cache_data(func):
     from plugin_data_store import storage_lifetime
 
     check_generation = storage_lifetime()
 
-    @wraps(function)
-    async def wrapped(*args, **kwargs):
+    async def wrapper(*args, **kwargs):
         check_generation()
         from gsuid_core.data_store import get_res_path
         from plugin_minigg import MiniGG, cached_json
 
         identifier = (
-            kwargs.get("id", kwargs.get("name", args[0] if args else function.__name__))
-            or function.__name__
+            kwargs.get("id", kwargs.get("name", args[0] if args else func.__name__))
+            or func.__name__
         )
         root = Path(get_res_path()).resolve()
         path = MiniGG(root).cache_file(
-            kwargs.get("cache_path"), function.__name__, identifier
+            kwargs.get("cache_path"), func.__name__, identifier
         )
         from plugin_bindings import _current
         from port_errors import Unsupported
@@ -138,7 +137,7 @@ def cache_data(function):
                                  or owner.uid_write or owner.preferences):
             async def public_result():
                 check_generation()
-                value = await function(*args, **kwargs)
+                value = await func(*args, **kwargs)
                 check_generation()
                 return value
 
@@ -171,7 +170,7 @@ def cache_data(function):
 
         async def compute():
             check()
-            value = await function(*args, **kwargs)
+            value = await func(*args, **kwargs)
             check()
             return value
 
@@ -179,4 +178,4 @@ def cache_data(function):
         check()
         return value
 
-    return wrapped
+    return wrapper

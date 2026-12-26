@@ -48,6 +48,7 @@ async def exercise(cache_name):
         from gsuid_core.utils.api.ambr import request as ambr
         from gsuid_core.utils.api.enka import request as enka
         from gsuid_core.utils.api.hhw import request as hhw
+        from gsuid_core.utils.api.utils import cache_data
 
         cache = get_res_path(cache_name)
         daily = '{"code":200,"data":{"monday":{"alpha":{"id":11},"beta":{"id":12}}}}'
@@ -60,6 +61,18 @@ async def exercise(cache_name):
         )
 
         results = []
+        calls = []
+
+        async def sample(name, *, cache_path):
+            calls.append(name)
+            return {"title": name}
+
+        cached = cache_data(func=sample)
+        assert cached.__name__ == "wrapper"
+        for _ in range(2):
+            assert await cached(name="chapter", cache_path=cache) == {"title": "chapter"}
+        assert calls == ["chapter"]
+        results.append({"case": "cache_decorator", "calls": calls})
         for label, function, text in (
             (
                 "abyss",

@@ -17,7 +17,22 @@ import time
 PROBE = "scripts/trace_metadata_contract.py"
 _METHODS = "start_trace get_active_traces collect get_short_id get_trace_meta get_trace_logs finalize_trace reclaim_stale"
 PROBES = (
-    ("trace_archive", PROBE, "write_trace_meta get_trace_from_jsonl list_traces_from_jsonl "
+    ("logger", PROBE, "DailyNamedFileHandler DailyNamedFileHandler.__init__ DailyNamedFileHandler.stream "
+     "DailyNamedFileHandler.doRollover CollectLogHandler CollectLogHandler.emit save_error_report_processor "
+     "handle_exception clean_log TraceCollector.__init__ HttpTraceCollector.__init__ "
+     "TraceLogEntry.level TraceLogEntry.timestamp TraceLogEntry.event HttpTraceLogEntry.timestamp "
+     "HttpTraceLogEntry.level HttpTraceLogEntry.event HttpTraceLogEntry.plugin "
+     "Event Message TraceContext HttpTraceContext HttpTraceDetail HttpTraceLogLine HttpTraceListItem core_config"),
+    ("logger", "scripts/core_config_log_contract.py", (
+        "auto_exc_info_processor log_history log_history_chars log_seq log_to_history read_log "
+        "clean_trace_collector LOG_HISTORY_MAXLEN LOG_HISTORY_MAX_CHARS SSE_KEEPALIVE_SEC "
+        "LogRecord.level LogRecord.gevent LogRecord.timestamp LogRecord.plugin "
+        "LogEntry.id LogEntry.时间 LogEntry.日志等级 LogEntry.内容 LogEntry.来源 get_all_log_path parse_history_logs_sync "
+        "get_parse_logs HistoryLogData HistoryLogData.__init__ HistoryLogData.get_parse_logs"
+    )),
+    ("http_trace_middleware", PROBE, "norm_http_path is_api_http_path is_http_trace_excluded "
+     "redact_query_string preview_response_body HttpTraceMiddleware HttpTraceMiddleware.__call__"),
+    ("trace_archive", PROBE, "TRACE_JSONL_PATH COMMAND_TRACES_DIRNAME write_trace_meta get_trace_from_jsonl list_traces_from_jsonl "
      "count_traces_from_jsonl daily_trace_counts"),
     ("http_trace_archive", PROBE, "write_http_trace_meta get_http_trace_from_jsonl iter_http_list_items "
      "list_http_traces_from_jsonl count_http_traces_from_jsonl daily_http_trace_counts "
@@ -62,6 +77,10 @@ def common():
     assert result["counts"] == [3, 3]
     result["calendar"] = [command.daily_trace_counts(2), http.daily_http_trace_counts(2)]
     result["command"] = command.get_trace_from_jsonl(tid)
+    directory = command.TRACE_JSONL_PATH
+    assert isinstance(directory, Path) and directory.is_dir()
+    assert directory.name == command.COMMAND_TRACES_DIRNAME
+    result["directory"] = directory.name
     assert result["command"]["plugin"] == "Example"
     result["detail"] = http.jsonl_record_to_detail(http.get_http_trace_from_jsonl(tid), [])
     assert result["detail"]["status_code"] == 500
@@ -98,6 +117,13 @@ def common():
         stale = type(collector)(stale_running_sec=0)
         stale.start_trace(meta)
         assert stale.reclaim_stale() == 1
+        # Evict a live oldest trace, then verify that its detached bucket is gone.
+        newer = contexts(9)[int(key == "http_trace_id")]
+        collector.start_trace(meta)
+        collector.start_trace(newer)
+        assert collector.get_trace_logs(tid) is None
+        assert list(collector.get_active_traces()) == [newer.trace_id]
+        collector.finalize_trace(newer.trace_id, *args[1:])
 
     ctx, request = contexts(5)
     tid = ctx.trace_id
@@ -112,7 +138,8 @@ def common():
         return [len(c.get_trace_logs(tid)) for c in active]
 
     before = counts()
-    log.trace_collect_processor(None, "info", {"trace_id": tid, "http_trace_id": tid, "level": "info"})
+    item = {"trace_id": tid, "http_trace_id": tid, "level": "info", "event": "sample", "plugin": "Example"}
+    assert log.trace_collect_processor(None, "info", item) is item
     log.bind_trace_context(ctx)
     log.bind_http_trace_context(request)
     log.logger.info("probe")
@@ -153,7 +180,7 @@ def install(data, source):
 
     @app.get("/api/probe/{item}")
     async def probe(item: str):
-        raise AssertionError
+        return {"echo": item}
 
     return runtime
 
@@ -190,6 +217,8 @@ def check_links(data, shard, command, tid):
 
 
 async def restrictions(runtime, data, source, links):
+    from trace_http_checks import check_middleware_boundaries
+    from trace_log_checks import handler_boundaries
     from gsuid_core import logger as log, day_jsonl_store as day, http_trace_archive as http, trace_archive as command
     from plugin_bindings import binding_scope
     from service_settings import management_scope
@@ -197,14 +226,25 @@ async def restrictions(runtime, data, source, links):
     ctx, req = contexts(6)
     tid = ctx.trace_id
     trace_root, = (data / "managed_traces").iterdir()
+    stale_middleware = await check_middleware_boundaries()
+    handler_boundaries(denied, links)
     for manager in (nullcontext(), management_scope(), binding_scope("actor", "local", True)):
         with manager:
             denied(log.TraceCollector)
+            denied(getattr, command, "TRACE_JSONL_PATH")
             denied(command.list_traces_from_jsonl)
             denied(http.get_http_trace_from_jsonl, tid)
             denied(http.write_http_trace_meta, req, "completed", 0)
 
     with management_scope(writable=True):
+        assert command.TRACE_JSONL_PATH == trace_root / "traces"
+        original_name = command.COMMAND_TRACES_DIRNAME
+        try:
+            command.COMMAND_TRACES_DIRNAME = str(data / "elsewhere")
+            denied(getattr, command, "TRACE_JSONL_PATH")
+            assert not (data / "elsewhere").exists()
+        finally:
+            command.COMMAND_TRACES_DIRNAME = original_name
         denied(command.get_trace_logs_from_daily_log, tid)
         denied(http.get_http_trace_logs_from_daily_log, tid)
         denied(http.jsonl_record_to_detail, http.get_http_trace_from_jsonl(contexts(1)[0].trace_id),
@@ -253,6 +293,10 @@ async def restrictions(runtime, data, source, links):
         assert command.get_trace_from_jsonl(tid)["session_id"] == ""
         log.http_trace_collector.start_trace(req)
         log.bind_http_trace_context(req)
+        item = {"http_trace_id": tid, "event": "sensitive", "level": "info", "detail": "sensitive"}
+        denied(log.trace_collect_processor, None, "info", dict(item, plugin="Other"))
+        assert log.trace_collect_processor(None, "info", item) is item
+        assert len(log.http_trace_collector.get_trace_logs(tid)) == 1
         log.logger.error("sensitive", detail="sensitive")
         log.clear_http_trace_context()
         detail = log.http_trace_collector.memory_detail(tid)
@@ -276,7 +320,18 @@ async def restrictions(runtime, data, source, links):
         suspended = http.iter_http_list_items()
         next(suspended)
         await runtime.stop()
+        await stale_middleware()
+        denied(log.DailyNamedFileHandler, log.LOG_PATH)
+        denied(log.save_error_report_processor, None, "error", {})
+        from port_errors import Unsupported
+        try:
+            await log.clean_log()
+        except Unsupported:
+            pass
+        else:
+            raise AssertionError("retired cleanup accepted")
         denied(next, suspended)
+        denied(getattr, command, "TRACE_JSONL_PATH")
         denied(command.get_trace_from_jsonl, tid)
         denied(log.TraceCollector)
     fresh = install(data, source)
@@ -293,6 +348,8 @@ async def restrictions(runtime, data, source, links):
 
 async def observe(worker, links):
     from native_contract import offline
+    from trace_http_checks import middleware_checks
+    from trace_log_checks import handler_cases
 
     sys.addaudithook(offline)
     work = Path.cwd()
@@ -309,6 +366,8 @@ async def observe(worker, links):
         try:
             with management_scope(writable=True):
                 result = common()
+                result["middleware"] = await middleware_checks()
+                result["handlers"] = await handler_cases()
             await restrictions(runtime, data, source, links)
         finally:
             if not runtime.web.retired:
@@ -317,7 +376,10 @@ async def observe(worker, links):
     from gsuid_core.day_jsonl_store import drain_day_jsonl_writes
 
     try:
-        return common()
+        result = common()
+        result["middleware"] = await middleware_checks()
+        result["handlers"] = await handler_cases()
+        return result
     finally:
         drain_day_jsonl_writes()
 

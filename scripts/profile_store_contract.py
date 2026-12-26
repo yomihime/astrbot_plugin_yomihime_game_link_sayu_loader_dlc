@@ -171,6 +171,36 @@ def observe(work, archive, existing):
         )
         registered = runpy.run_path(str(source))
         plugin, service = registered["p"], registered["s"]
+        from gsuid_core.sv import Plugins, SL, SV, get_plugin_available_prefix
+
+        service.aside = False
+        result["repeated_aside"] = [
+            SV("trace", 0, 5, True, "ALL", [], [], True).aside,
+            SV("trace", aside=True).aside,
+            SV("trace", aside=None).aside,
+            SV("trace", aside=False).aside,
+        ]
+
+        label = Plugins("Display", prefix="initial", alias=["alternate"])
+        label.alias.append("secondary")
+        metadata = [list(label.prefix), list(label.alias)]
+        again = Plugins("Display", pm=2, force_prefix=["second"])
+        metadata.extend([again is label, label.pm, get_plugin_available_prefix("Display")])
+        try:
+            label.set(enabled=False)
+        except KeyError as error:
+            metadata.append(error.args)
+        else:
+            raise AssertionError("unbound declaration wrote a plugin setting")
+        replacement = Plugins("Display", force=True, prefix="replacement")
+        metadata.extend([
+            SL.plugins["Display"] is replacement,
+            replacement is not label,
+            service.plugins is plugin,
+            service.self_plugin_name,
+            sorted(store.get_all()),
+        ])
+        result["unbound_declarations"] = metadata
         store.save_all()
         stored_priority = disk()["sv"]["trace"]["priority"]
         service.set(priority=11)

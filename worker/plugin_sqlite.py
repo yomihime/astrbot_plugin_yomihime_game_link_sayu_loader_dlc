@@ -95,7 +95,7 @@ class SQLiteMaintenance:
     def _store(self, logical):
         self.check()
         bind = next((b for b in self.scope.api.iter_database_binds() if b.db_path == logical), None)
-        if bind is None:
+        if bind is None or bind in self.scope.overrides:
             raise Unsupported("expected a registered logical SQLite path")
         return self.scope.resolve(bind=bind)
 

@@ -26,6 +26,10 @@ def main():
     parser.add_argument(
         "--public", action="store_true", help="also allow public queries"
     )
+    parser.add_argument(
+        "--account", action="store_true",
+        help="allow the account command to access this plugin's private owner records",
+    )
     args = parser.parse_args()
     if args.plugin:
         if args.profile or not args.route:
@@ -38,6 +42,7 @@ def main():
                 requirements=args.requirements or DEFAULT_REQUIREMENTS,
                 package=args.package,
                 public=args.public,
+                account=args.account,
             )
         )
         return
@@ -47,6 +52,7 @@ def main():
         or args.package
         or args.requirements
         or args.public
+        or args.account
     ):
         parser.error("select a sample or provide --plugin and --route")
     key = args.profile

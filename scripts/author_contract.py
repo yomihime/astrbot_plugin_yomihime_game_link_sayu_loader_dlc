@@ -1,0 +1,191 @@
+"""Verify the imports and callable forms used in GsCore guides and unmodified plugins."""
+
+import argparse
+import asyncio
+from contextlib import nullcontext
+import hashlib
+import importlib
+import inspect
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from contract_inventory import consumers  # noqa: E402
+from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from sayu_build.imports import verified_exports  # noqa: E402
+from native_contract import offline  # noqa: E402
+from plugin_documents import documented_imports  # noqa: E402
+
+
+def declaration(item):
+    try:
+        signature = inspect.signature(item)
+    except (ValueError, TypeError):
+        return None
+    params = list(signature.parameters.values())
+    # A variadic __new__ in front of a typed __init__ hides the real contract
+    # from inspect.signature(cls). Use the initializer on both sides.
+    if (inspect.isclass(item) and item.__init__ is not object.__init__
+            and inspect.isfunction(item.__init__) and inspect.isfunction(item.__new__)):
+        params = list(inspect.signature(item.__init__).parameters.values())[1:]
+    # A wrapped database method's original function receives an extra argument
+    # from the framework. It is never supplied by the plugin at the call site.
+    if params and params[0].name == "session":
+        def injector(value):
+            fn = getattr(value, "__code__", None)
+            return fn and fn.co_qualname in ("_session_wrapper.<locals>.wrapper", "session_decorator.<locals>.wrapper")
+
+        if injector(inspect.unwrap(item, stop=injector)):
+            params = params[1:]
+    return {
+        "async": inspect.iscoroutinefunction(item),
+        "args": [[p.name if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD) else None, p.kind.name,
+                  p.default is inspect.Parameter.empty] for p in params],
+    }
+
+
+def load(symbol):
+    path, _, name = symbol.rpartition(".")
+    module = importlib.import_module(path)
+    try:
+        return getattr(module, name)
+    except AttributeError:
+        # A from-import can also load a submodule from its package.
+        return importlib.import_module(symbol)
+
+
+def observe(names):
+    result = {}
+    for name in names:
+        try:
+            value = load(name)
+        except ModuleNotFoundError as error:
+            if error.name != name:
+                raise
+            result[name] = {"error": "missing export"}
+            continue
+        entry = result[name] = {"callable": callable(value)}
+        if callable(value):
+            entry["signature"] = declaration(value)
+        if inspect.isclass(value):
+            methods = entry["methods"] = {}
+            for key in dict.fromkeys(key for base in value.__mro__ for key in vars(base)):
+                if key.startswith("_"):
+                    continue
+                member = inspect.getattr_static(value, key)
+                if isinstance(member, (staticmethod, classmethod)):
+                    member = member.__get__(None, value)
+                if inspect.isfunction(member) or inspect.ismethod(member):
+                    methods[key] = declaration(member)
+    return result
+
+
+def observe_aliases():
+    """Re-exported loggers, models, registries and other values must be shared."""
+    results = {}
+    for module, exports in verified_exports().items():
+        for name, (source, member) in exports.items():
+            path = f"{module}.{name}"
+            original = importlib.import_module(source) if member is None else load(f"{source}.{member}")
+            results[path] = load(path) is original
+    return results
+
+
+async def child(side, worker, names):
+    sys.addaudithook(offline)
+    if side == "loader":
+        sys.path.insert(0, str(worker))
+        from plugin_runtime import PluginRuntime
+        from sayu_compat import install
+        from service_settings import management_scope
+
+        data = Path.cwd() / "data"
+        install("fixture", "", data, runtime_mode="package")
+        runtime = PluginRuntime(data)
+        runtime.install(Path.cwd(), "fixture")
+        scope = management_scope(writable=True)
+    else:
+        sys.path.insert(0, str(Path.cwd()))
+        from gsuid_core.utils.database import base_models
+
+        await base_models.init_database()
+        scope = nullcontext()
+    try:
+        with scope:
+            return {"imports": observe(names), "aliases": observe_aliases()}
+    finally:
+        if side == "loader":
+            await runtime.stop()
+        else:
+            await base_models.engine.dispose()
+
+
+def compare(reference, actual):
+    for name, item in reference.items():
+        other = actual[name]
+        if "error" in item or "error" in other:
+            if item != other:
+                yield name, "import"
+            continue
+        if item["callable"] != other["callable"]:
+            yield name, "callable"
+        elif item.get("signature") and item["signature"] != other.get("signature"):
+            yield name, "signature"
+        for method, signature in item.get("methods", {}).items():
+            if signature and signature != other.get("methods", {}).get(method):
+                yield name + "." + method, "method"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--worker-sha256", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.add_argument("--child", choices=("native", "loader"), help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    worker = args.worker.resolve()
+    if hashlib.sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
+        parser.error("unexpected worker")
+    if args.child:
+        names = json.loads(Path("imports.json").read_bytes())
+        result = asyncio.run(child(args.child, worker, names))
+        args.output.write_text(json.dumps(result), encoding="utf8")
+        return
+
+    names = sorted(set(documented_imports(REFERENCE)) | set(consumers()))
+    payload = {"reference": COMMIT, "worker_sha256": args.worker_sha256}
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        copy_reference(REFERENCE, root / "native")
+        (root / "loader").mkdir()
+        for side, exe in (("native", sys.executable), ("loader", args.loader_python.resolve())):
+            path = root / side
+            (path / "imports.json").write_text(json.dumps(names), encoding="utf8")
+            output = root / (side + ".json")
+            subprocess.run([
+                exe, "-IB", "-X", "utf8", Path(__file__).resolve(), "--child", side, "--worker", worker,
+                "--worker-sha256", args.worker_sha256, "--output", output,
+            ], cwd=path, check=True, timeout=120)
+            observed = json.loads(output.read_bytes())
+            payload[side] = observed["imports"]
+            payload[side + "_aliases"] = observed["aliases"]
+    differences = dict(compare(payload["native"], payload["loader"]))
+    for path, shared in payload["native_aliases"].items():
+        if payload["loader_aliases"][path] != shared:
+            differences[path] = "re-export identity"
+    payload["differences"] = differences
+    args.output.write_text(json.dumps(payload), encoding="utf8")
+    missing = [name for name, entry in payload["native"].items() if "error" in entry]
+    methods = sum(len(entry.get("methods", {})) for entry in payload["native"].values())
+    print(len(names), "imports,", len(missing), "absent upstream,", methods, "methods,",
+          len(payload["native_aliases"]), "re-exports,", len(differences), "differences")
+    if differences:
+        raise SystemExit("plugin author interface mismatch")
+
+
+if __name__ == "__main__":
+    main()

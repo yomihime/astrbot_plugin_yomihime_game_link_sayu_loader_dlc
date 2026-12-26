@@ -27,8 +27,9 @@ def callback_channel(bot):
 class CommandChannel:
     """One adapter per worker generation, with a new authorization on each command."""
 
-    def __init__(self, logs):
+    def __init__(self, logs, notifications=None):
         self.logs = logs
+        self.notifications = notifications
         self.application_state = WebSocketState.CONNECTING
 
     async def accept(self):
@@ -55,9 +56,19 @@ class CommandChannel:
         msg_id, at_sender, sender_id, group_id, task_id, task_event, extra_metadata,
         wait_recall, quote_msg_id, auto_decorate,
     ):
-        """The registry can only address the active callback's exact reply route."""
+        """Require the live callback or an explicitly authorized scheduled target."""
         bot = _callback.get()
         route = current_reply()
+        if self.notifications is not None and route is None and bot is None:
+            from plugin_notifications import job_delivery
+
+            if (job_delivery() is not self.notifications or connection.bot is not self
+                    or connection.bot_id != bot_id or self.application_state != WebSocketState.CONNECTED
+                    or msg_id or sender_id or at_sender or task_id or task_event is not None
+                    or extra_metadata or wait_recall or quote_msg_id or auto_decorate
+                    or group_id and (target_type != "group" or group_id != target_id)):
+                raise UnsupportedMessage("unbound scheduled delivery")
+            return await self.notifications.send(message, bot_id, bot_self_id, target_type, target_id)
         if (
             bot is None or bot._retired or route is None or not route.ordered
             or route is not bot._reply_route or route.connection is not connection
@@ -71,29 +82,40 @@ class CommandChannel:
             or auto_decorate or quote_msg_id
         ):
             raise UnsupportedMessage("unbound adapter delivery")
+        if target_type == "direct" and route.group:
+            if extra_metadata:
+                raise UnsupportedMessage("unsupported direct metadata")
+            return await bot.target_send(
+                message, target_type, target_id, at_sender, sender_id, group_id, wait_recall
+            )
         require_reply(route, bot.ev, target_type, target_id)
         return await bot._send(
             message, bool(at_sender and sender_id), extra_metadata, wait_recall, targeted=True
         )
 
 
-async def bind_adapter(registry, route):
+async def bind_adapter(registry, route, notifications=None):
     """Connect once, outside the message's account, I/O and reply contexts."""
-    from .bot import adapter_log
-
     if registry.retired or route.task is not asyncio.current_task() or current_reply() is not route:
         raise Unsupported("command adapter outside its generation")
-    connection = registry.server.active_bot.get(route.adapter)
+    route.connection = await connect_adapter(registry, route.adapter, notifications)
+
+
+async def connect_adapter(registry, adapter, notifications):
+    from .bot import adapter_log
+
+    connection = registry.server.active_bot.get(adapter)
     if connection is None:
         task = asyncio.create_task(
-            registry.attach(route.adapter, CommandChannel(adapter_log())), context=Context()
+            registry.attach(adapter, CommandChannel(adapter_log(), notifications)), context=Context()
         )
         connection = await task
     if (
         registry.retired
-        or registry.server.active_bot.get(route.adapter) is not connection
+        or registry.server.active_bot.get(adapter) is not connection
         or type(connection.bot) is not CommandChannel
+        or connection.bot.notifications is not notifications
         or connection.bot.application_state != WebSocketState.CONNECTED
     ):
         raise Unsupported("adapter identity is already in use or retired")
-    route.connection = connection
+    return connection

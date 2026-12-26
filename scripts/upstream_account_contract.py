@@ -1155,7 +1155,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
         "--ordered-reply", action="store_true",
         help="Require structured worker frames for the ordinary account comparison.",
     )
-    parser.add_argument("--current", action="store_true", help="Compare against the 0.12.5 source pin")
+    parser.add_argument("--current", action="store_true", help="Compare against the 0.12.6 source pin")
     parser.add_argument(
         "--historical-forward", action="store_true",
         help="Report the legacy worker's delivered synthetic credential node as a difference.",

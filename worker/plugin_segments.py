@@ -4,6 +4,8 @@ Derived from gsuid_core 96cd7353, GPL-3.0. See licenses/gsuid_core-COPYING.txt.
 Conversion is separate from permission to send a segment on an adapter.
 """
 
+import asyncio
+from base64 import b64encode
 from collections.abc import MutableMapping, MutableSet
 from copy import deepcopy
 from functools import wraps
@@ -15,7 +17,7 @@ from typing import Dict, List, Optional, Tuple, TypedDict, Union
 from plugin_data_store import storage_lifetime
 from plugin_messages import Button, ButtonList, Message
 from port_errors import Unsupported
-from sayu_api.segments import _decode_inline
+from sayu_api.segments import _decode_inline, _media_bytes
 
 
 class MarkdownTemplates(TypedDict):
@@ -252,17 +254,44 @@ class _UnavailablePublisher:
         raise Unsupported("image deletion requires a host image service")
 
 
-async def _image_to_local_url(image: Union[bytes, str]) -> List[Message]:
+def _to_image_bytes(image):
+    if isinstance(image, str):
+        if not image.startswith("base64://"):
+            raise ValueError("仅支持 base64:// 图片字符串或字节数据")
+        return _decode_inline(image)
+    if not isinstance(image, (bytes, memoryview, bytearray)):
+        raise TypeError(f"不支持的图片数据类型: {type(image).__name__}")
+    return _media_bytes(image)
+
+
+def _encode_image_b64_sync(data):
+    return "base64://" + b64encode(_to_image_bytes(data)).decode("ascii")
+
+
+def _prepare_remote_image_sync(image):
+    from io import BytesIO
+    from PIL import Image
+    from plugin_image_tools import _pixels
+
+    data = _to_image_bytes(image)
+    with Image.open(BytesIO(data)) as frame:
+        _pixels(frame.size)
+        return data, frame.size
+
+
+async def _image_to_local_url(image: Union[bytes, bytearray, memoryview, str]) -> List[Message]:
     if isinstance(image, str) and not image.startswith("base64://"):
         return [Message("image", image.replace("link://", ""))]
     raise Unsupported("serving local images requires a host image service")
 
 
-async def _image_to_remote_url(image: Union[bytes, str]) -> List[Message]:
-    raise Unsupported("publishing images requires a host image service")
+async def _image_to_remote_url(image: Union[bytes, bytearray, memoryview, str]) -> List[Message]:
+    from plugin_uploads import remote_image
+
+    return await remote_image(image)
 
 
-async def _image_to_url(image: Union[str, bytes], send_type: str, message: Message):
+async def _image_to_url(image: Union[bytes, bytearray, memoryview, str], send_type: str, message: Message):
     from gsuid_core import segment
 
     if send_type == "link_remote":
@@ -280,12 +309,21 @@ async def _linked_image(segment, url):
 
     # A publisher attachment can expire or be revoked independently of a
     # worker. Only immutable, explicitly declared static URLs are shareable.
-    public = url in segment._published_urls and attachment(url) is None
+    bound = attachment(url)
+    public = bound is None and url in segment._published_urls
     cache = segment.URL_MAP
     if public and url in cache:
         return Message("image", cache[url])
-    response = await segment.sget(url)
-    image = segment.MessageSegment.image(response.content)
+    # sget routes live attachments to the invocation's ticket cache. Never
+    # enable its persistent URL cache for other links.
+    if bound is not None:
+        response = await segment.sget(url, use_cache=True)
+    else:
+        response = await segment.sget(url)
+    segment._check_media()
+    data = await asyncio.to_thread(segment._encode_image_b64_sync, response.content)
+    segment._check_media()
+    image = Message("image", data)
     if public:
         cache[url] = image.data
         while (
@@ -305,9 +343,11 @@ async def _convert_image(message, bot_id, bot_self_id):
         from gsuid_core.utils.image.convert import text2pic
 
         message = Message("image", await text2pic(message.data))
+        segment._check_media()
     if message.type != "image":
         return [message]
     counters = await segment.get_global_val(bot_id, bot_self_id)
+    segment._check_media()
     counters["image"] += 1
     data = message.data
     if isinstance(data, str) and data.startswith("file://"):
@@ -315,21 +355,27 @@ async def _convert_image(message, bot_id, bot_self_id):
     if isinstance(data, str) and data.startswith("link://"):
         if mode != "base64":
             return [Message("image", data)]
-        return [await _linked_image(segment, data.removeprefix("link://"))]
+        return [await _linked_image(segment, data.replace("link://", ""))]
     if isinstance(data, str) and data.startswith("base64://"):
-        raw = _decode_inline(data)
+        from sayu_compat import MAX_INPUT_IMAGE_BYTES
+
+        if len(data) - 9 > 4 * ((MAX_INPUT_IMAGE_BYTES + 2) // 3):
+            raise Unsupported("image exceeds the worker byte limit")
         if mode == "base64":
             return [Message("image", data)]
-        data = raw
-    elif not isinstance(data, bytes):
-        raise AssertionError
-    elif mode == "base64":
-        return [segment.MessageSegment.image(data)]
+        return await _image_to_url(data, mode, message)
+    if not isinstance(data, (bytes, memoryview, bytearray)):
+        raise TypeError(f"不支持的图片数据类型: {type(data).__name__}")
+    if mode == "base64":
+        encoded = await asyncio.to_thread(segment._encode_image_b64_sync, data)
+        segment._check_media()
+        return [Message("image", encoded)]
+    data = _to_image_bytes(data)
     return await _image_to_url(data, mode, message)
 
 
 async def _convert_message(message, bot_id, bot_self_id):
-    from gsuid_core.segment import MessageSegment
+    from gsuid_core.segment import MessageSegment, _check_media
 
     if isinstance(message, Message):
         if message.data is None:
@@ -339,6 +385,7 @@ async def _convert_message(message, bot_id, bot_self_id):
             for part in message.data:
                 if part.type == "image":
                     parts.extend(await _convert_image(part, bot_id, bot_self_id))
+                    _check_media()
                 else:
                     parts.append(part)
             return [MessageSegment.node(parts)]
@@ -359,7 +406,7 @@ async def convert_message(
     bot_id: str,
     bot_self_id: str,
 ) -> List[Message]:
-    from gsuid_core.segment import MessageSegment
+    from gsuid_core.segment import MessageSegment, _check_media
 
     if not isinstance(message, list):
         return await _convert_message(message, bot_id, bot_self_id)
@@ -368,6 +415,7 @@ async def convert_message(
     parts = []
     for item in message:
         parts.extend(await _convert_message(item, bot_id, bot_self_id))
+        _check_media()
     return parts
 
 
@@ -470,6 +518,7 @@ async def to_markdown(
 
 
 def install_segments(package, segment, resource):
+    from plugin_uploads import install_uploads
     from gsuid_core.utils.plugins_config.gs_config import (
         bm_config,
         pic_upload_config,
@@ -493,11 +542,8 @@ def install_segments(package, segment, resource):
     segment.pic_srv = pic_upload_config.get_config("PicSrv").data
     segment.SERVER = pic_upload_config.get_config("PicUploader").data
     segment.IS_UPLOAD = pic_upload_config.get_config("EnablePicSrv").data
-    segment.pclient = (
-        _UnavailablePublisher()
-        if segment.IS_UPLOAD and segment.SERVER in {"smms", "custom", "s3"}
-        else None
-    )
+    provider = install_uploads(package, segment)
+    segment.pclient = _UnavailablePublisher() if provider is not None else None
     segment.URL_MAP = {}
     segment._published_urls = frozenset()
     segment.Message = Message
@@ -510,10 +556,23 @@ def install_segments(package, segment, resource):
         @wraps(method)
         async def call(*args, **kwargs):
             check()
-            return await method(*args, **kwargs)
+            result = await method(*args, **kwargs)
+            check()
+            return result
 
         return call
 
+    segment._to_image_bytes = _to_image_bytes
+    segment._encode_image_b64_sync = _encode_image_b64_sync
+    segment._prepare_remote_image_sync = _prepare_remote_image_sync
+
+    def save_local_image(image):
+        from gsuid_core.webconsole import _images
+
+        check()
+        return _images.save(image)
+
+    segment._save_local_image_sync = save_local_image
     segment._image_to_local_url = active(_image_to_local_url)
     segment._image_to_remote_url = active(_image_to_remote_url)
     segment._image_to_url = active(_image_to_url)

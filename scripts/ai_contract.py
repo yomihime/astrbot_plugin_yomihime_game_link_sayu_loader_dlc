@@ -19,6 +19,13 @@ from ai_local_checks import (  # noqa: E402
     control_directives, display_times, embedding_scores, local_content, local_profiles, local_scope, mcp_declarations,
     multimodal_formats, protocol_content,
 )
+from ai_message_checks import message_checks  # noqa: E402
+from ai_gate_checks import gate_checks, provider_checks  # noqa: E402
+from ai_extension_checks import extension_checks  # noqa: E402
+from ai_agent_checks import agent_checks  # noqa: E402
+from ai_service_checks import service_checks  # noqa: E402
+from ai_skill_checks import guide_exports, skill_checks  # noqa: E402
+from ai_tool_checks import tool_checks, verify_tool_shutdown  # noqa: E402
 from build_local import worker_archive  # noqa: E402
 from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
 from native_contract import offline  # noqa: E402
@@ -36,7 +43,7 @@ def model_settings():
     assert tasks.register_ai_task_kind(fast) is fast and tasks.is_fast_task_kind(name)
     assert [k for k in tasks.list_ai_task_kinds() if k.id == name] == [fast]
     configs = {}
-    for provider in ("openai", "anthropic", "gemini"):
+    for provider in ("openai", "anthropic", "gemini", "vertex"):
         key = models.format_provider_config_name(provider, name)
         assert models.parse_provider_config_name(key) == (provider, name)
         assert providers.is_provider_type(provider)
@@ -94,6 +101,7 @@ def model_settings():
                           "https://example.invalid/v1beta/keep"]
     return dict(
         name=models.normalize_provider_config_name("fixture"), rejected=rejected,
+        vertex=provider_checks(name),
         kinds=[k.id for k in tasks.list_ai_task_kinds()], providers=configs,
         routes=routes, refs=models.list_active_provider_config_refs("gemini++fixture"),
         graph=asdict(saved), changed=asdict(changed),
@@ -101,6 +109,70 @@ def model_settings():
         methods=[models.to_request_method(s) for s in ("chat_completions", "responses", "invalid")],
         base=normalized,
     )
+
+
+async def provider_routing(sdk_tools):
+    """Use real private configs and the request gates, without a model client."""
+    from gsuid_core.ai_core.configs import provider_config_manager as providers
+    from gsuid_core.ai_core.configs.provider_router import (
+        ProviderRouter, looks_like_provider_failure, priority_for_create_by,
+    )
+    from gsuid_core.ai_core.quota_guard import QuotaBreaker, classify_provider_error
+
+    primary, secondary = "anthropic++fixture", "gemini++fixture"
+    config = providers.get_provider_config("anthropic", "fixture")
+    assert config.set_config("max_concurrency", 2)
+    router = ProviderRouter()
+    task = "capability_agent"
+    assert router.pick_route("high", task_kind=task) == primary
+    router.mark_failure(primary)
+    assert not router.is_available(primary)
+    assert router.pick_route("high", task_kind=task) == secondary
+    router.mark_success(primary)
+    async with router.request_slot(primary, priority="background") as provider:
+        assert provider == primary
+        assert not router.has_capacity(primary, "background") and router.has_capacity(primary)
+        async with router.slot("high", task_kind=task) as chosen:
+            assert chosen == primary and not router.has_capacity(primary)
+            waiter = asyncio.create_task(router.acquire_request_slot(primary))
+            await asyncio.sleep(0)
+            assert not waiter.done()
+            waiter.cancel()
+            try:
+                await waiter
+            except asyncio.CancelledError:
+                pass
+            # Native provider timeout admits the request. This is separate
+            # from the host's hard deadline for the enclosing command.
+            assert await router.acquire_request_slot(primary, timeout=0)
+            await router.release_request_slot(primary)
+        assert router.has_capacity(primary)
+    assert router.has_capacity(primary, "background")
+    legacy = await router.acquire("high", task_kind=task)
+    assert legacy == primary
+    router.release(legacy)
+    assert config.set_config("max_concurrency", 32)
+    signals = [looks_like_provider_failure(text) for text in ("503", "配额", "plain")]
+    lanes = [priority_for_create_by(src, is_subagent=sub) for src in ("Chat", "TurnRouter") for sub in (False, True)]
+    breaker = QuotaBreaker()
+    breaker.configure(break_seconds=30.0, notify_seconds=30.0)
+    breaker.note_hit(primary, "rate_limit")
+    assert not breaker.is_open(primary)
+    breaker.note_hit(primary, "quota")
+    assert breaker.is_open(primary) and 0 < breaker.remaining_break_seconds(primary) <= 30
+    notifications = [breaker.should_notify(key) for key in (primary, primary, secondary)]
+    breaker.reset(primary)
+    assert not breaker.is_open(primary) and breaker.should_notify(primary)
+    breaker.clear()
+    errors = []
+    if sdk_tools:
+        from pydantic_ai.exceptions import ModelHTTPError
+
+        errors = [classify_provider_error(ModelHTTPError(429, "local", body={"code": code}))
+                  for code in (2056, 2062, 2064, 12056)]
+        assert errors == ["quota", "rate_limit", "overloaded", "other"]
+        assert classify_provider_error(RuntimeError("2056")) == "other"
+    return [signals, lanes, notifications, errors]
 
 
 async def local_declarations():
@@ -223,7 +295,7 @@ async def local_declarations():
     return observation
 
 
-async def observe(kind, archive):
+async def observe(kind, archive, sdk_tools=False):
     sys.addaudithook(offline)
     if kind == "native":
         sys.path.insert(0, str(Path.cwd()))
@@ -250,6 +322,7 @@ async def observe(kind, archive):
     assert flag.data is False
     with management_scope(writable=True) if kind == "loader" else nullcontext():
         settings = model_settings()
+        settings["routing"] = await provider_routing(sdk_tools)
         times = display_times()
     calls = []
 
@@ -287,7 +360,7 @@ async def observe(kind, archive):
         if isinstance(value, Path) and name != "AI_CORE_PATH"
     }
     memory_db = Path(resource.MEM_DB_URL)
-    assert len(paths) == 16 and all(item[1] for item in paths.values())
+    assert len(paths) == 17 and paths["VERTEX_CONFIGS_PATH"][1] and all(item[1] for item in paths.values())
     assert memory_db.parent == resource.MEM_PATH and not memory_db.exists()
     random.seed(29)
     helpers = [random_hex(n) for n in (0, 1, 6, 8)]
@@ -331,11 +404,26 @@ async def observe(kind, archive):
     }
     with management_scope(writable=True) if kind == "loader" else nullcontext():
         observation["mcp"] = mcp_declarations()
+    observation["tools_local"] = await tool_checks(sdk_tools)
+    observation["turns"] = await message_checks(sdk_tools)
+    observation["gate"] = await gate_checks()
+    with management_scope(writable=True) if kind == "loader" else nullcontext():
+        observation["extensions"] = await extension_checks(sdk_tools)
+        observation["agents"] = await agent_checks(runtime if kind == "loader" else None, sdk_tools)
+        observation["services"] = await service_checks(sdk_tools)
+        observation["skills"] = await skill_checks(kind == "loader")
+        observation["absent_examples"] = guide_exports()
+    from gsuid_core.ai_core import multimodal
+    from gsuid_core.ai_core.multimodal import gemini_files, openai_files
+
+    observation["media_exports"] = [
+        sorted(module.__all__) for module in (multimodal, gemini_files, openai_files)
+    ]
     if kind == "loader":
         from importlib import import_module
 
         from gsuid_core.ai_core import agent_node as nodes, trigger_bridge as bridge
-        from gsuid_core.ai_core import capability_agents as agents, mcp, multimodal, time_display
+        from gsuid_core.ai_core import capability_agents as agents, mcp, time_display
         from gsuid_core.ai_core.rag.embedding.local import LocalEmbeddingProvider, resolve_fastembed_model_spec
         from gsuid_core.ai_core.mcp.mcp_tools_config import mcp_tools_config
         from gsuid_core.ai_core.configs import models, task_kinds
@@ -372,16 +460,40 @@ async def observe(kind, archive):
         else:
             raise AssertionError("tool configuration writable outside management scope")
         assert mcp.get_mcp_tool_id_optional("websearch_mcp_tool_id") == "local - find_book"
-        for key in ("MCPClient", "MCPConfigManager", "call_mcp_tool_checked", "get_mcp_server"):
-            assert not hasattr(mcp, key)
+        assert mcp.get_mcp_server() is None and not mcp.get_mcp_server_status()["running"]
+        assert isinstance(mcp.mcp_config_manager, mcp.MCPConfigManager)
+        catalogue = mcp.mcp_config_manager
+        from gsuid_core.ai_core.capability_agents.persistence import save_mcp_overlay, delete_mcp_overlay
+        from unittest import TestCase
+
+        with TestCase().assertRaises(Unsupported):
+            save_mcp_overlay("mcp_books", {"display_name": "fixture"})
+        with TestCase().assertRaises(Unsupported):
+            delete_mcp_overlay("mcp_books")
+        try:
+            catalogue.create_config("foreign", mcp.MCPConfig("denied"))
+        except Unsupported:
+            pass
+        else:
+            raise AssertionError("catalogue writable outside management scope")
+        with management_scope(writable=True):
+            for key in ("../escape", "nested/name", "path:stream"):
+                with TestCase().assertRaises(Unsupported):
+                    save_mcp_overlay(key, {})
+                try:
+                    catalogue.create_config(key, mcp.MCPConfig("denied"))
+                except Unsupported:
+                    continue
+                raise AssertionError("unsafe catalogue name accepted")
+        try:
+            await mcp.MCPClient(name="fixture").list_tools()
+        except Unsupported:
+            pass
+        else:
+            raise AssertionError("MCP transport without host authority")
         for key in ("upload_media_for_task", "extract_frames_ffmpeg", "transcribe_audio",
                     "video_bytes_to_openai_content", "image_bytes_to_provider_part"):
-            assert key not in multimodal.__all__ and not hasattr(multimodal, key)
-        assert set(multimodal.gemini_files.__all__) == {"GEMINI_FILE_URI_PREFIX", "is_gemini_file_uri"}
-        assert set(multimodal.openai_files.__all__) == {
-            "OpenAIChatVideoUrlPart", "OpenAIVideoInputFormat", "VideoDeliveryMode",
-            "parse_video_part_extra", "openai_chat_video_url_part", "video_delivery_mode", "video_filename",
-        }
+            assert key in multimodal.__all__ and callable(getattr(multimodal, key))
         try:
             multimodal.decode_local_or_inline_image_bytes(Path.cwd().parent / "outside.png")
         except Unsupported:
@@ -406,7 +518,7 @@ async def observe(kind, archive):
         pending = asyncio.create_task(bridge.run_trigger_via_mockbot(None, None, suspended))
         try:
             await asyncio.wait_for(entered.wait(), timeout=3)
-            await runtime.stop()
+            await verify_tool_shutdown(runtime, sdk_tools)
         finally:
             resume.set()
         try:
@@ -417,7 +529,7 @@ async def observe(kind, archive):
             raise AssertionError("retired AI replay returned a result")
         assert not nodes.registry._NODES
         for action in (
-            task_kinds.list_ai_task_kinds, models.get_task_model_graph, nodes.list_nodes,
+            task_kinds.list_ai_task_kinds, models.get_task_model_graph, nodes.list_nodes, catalogue.list_configs,
             agents.export_all_profiles_as_dto, time_display.display_tz,
             lambda: agents.register_capability_agent(nodes.AgentNode("old", "Old", "")),
             lambda: mcp.build_mcp_arguments("websearch_mcp_tool_id", {}),
@@ -459,6 +571,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.add_argument("--sdk-tools", action="store_true",
+                        help="Also exercise real PydanticAI tool schemas without creating a model.")
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
@@ -467,7 +581,7 @@ def main():
     parser.add_argument("--archive-sha256")
     args = parser.parse_args()
     if args.child:
-        result = asyncio.run(observe(args.child, args.archive))
+        result = asyncio.run(observe(args.child, args.archive, args.sdk_tools))
     else:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -503,6 +617,7 @@ def main():
                         __file__,
                         "--child",
                         kind,
+                        *(["--sdk-tools"] if args.sdk_tools else []),
                         "--archive",
                         str(archive),
                         "--output",

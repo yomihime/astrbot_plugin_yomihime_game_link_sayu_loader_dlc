@@ -69,14 +69,17 @@ def install_image_fetch(package, data_root, *, transport=None, published=None):
     def write_cache(url, content):
         path = cached_path(url)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-            pending = Path(stream.name)
+        pending = None
         try:
-            pending.write_bytes(content)
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                pending = Path(stream.name)
+                stream.write(content)
+            cached_path(url)
             check()
             os.replace(pending, path)
         finally:
-            pending.unlink(missing_ok=True)
+            if pending is not None:
+                pending.unlink(missing_ok=True)
 
     async def sget(url, use_cache=False):
         from linked_media_reader import attachment, read_image
@@ -138,12 +141,21 @@ def install_image_fetch(package, data_root, *, transport=None, published=None):
             check()
         return result
 
+    def _open_loaded_image(content):
+        image = Image.open(BytesIO(content))
+        try:
+            if image.width * image.height > MAX_INPUT_PIXELS:
+                raise Unsupported("image dimensions exceed the worker limit")
+            image.load()
+        except BaseException:
+            image.close()
+            raise
+        return image
+
     async def download_pic_to_image(url):
         result = await sget(url)
-        image = Image.open(BytesIO(result.content))
-        if image.width * image.height > MAX_INPUT_PIXELS:
-            image.close()
-            raise Unsupported("image dimensions exceed the worker limit")
+        image = await asyncio.to_thread(_open_loaded_image, result.content)
+        check()
         return image
 
     module = package("gsuid_core.utils.image.utils")

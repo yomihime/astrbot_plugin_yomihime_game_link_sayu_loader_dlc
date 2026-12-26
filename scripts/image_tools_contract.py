@@ -15,7 +15,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from current_reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from image_assets import verified_assets  # noqa: E402
+from sayu_build.image import verified_assets  # noqa: E402
 from native_contract import offline  # noqa: E402
 
 
@@ -99,6 +99,12 @@ async def compare_cases(kind, work, archive, font_file):
         from gsuid_core.utils.image import image_tools
 
         assert port is image_tools
+
+    from gsuid_core.utils.image.utils import download_pic_to_image
+
+    with await download_pic_to_image("https://fixture.invalid/loaded") as loaded:
+        assert loaded.fp is None
+        result["loaded"] = fingerprint(loaded)
 
     for mode in ("RGBA", "RGB", "L", "P"):
         img = sample.convert(mode)
@@ -184,6 +190,9 @@ async def compare_cases(kind, work, archive, font_file):
         for mask, full in ((False, False), (True, False), (False, True)):
             result[f"bg/{i}/{mask}/{full}"] = fingerprint(
                 await port.get_color_bg(41, 23, path, mask, full)
+            )
+            result[f"bg-sync/{i}/{mask}/{full}"] = fingerprint(
+                port.get_color_bg_sync(41, 23, path, mask, full)
             )
     result["missing-directory"] = failure(
         lambda: port.CustomizeImage(work / "missing").get_image(None, 7, 7)

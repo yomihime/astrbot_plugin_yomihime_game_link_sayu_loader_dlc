@@ -109,17 +109,21 @@ def secret_mask_cases():
 
     fields = {
         " Api-Key ": {"title": "sample", "data": ["abcdef", "abc", "", None]},
+        "service_account_json": {"data": "sample"},
         "items": [{"secret": True, "data": "sample"}, {"label": "visible"}],
     }
     masked = mask_mapping(fields)
     assert is_secret_key_name(" Api-Key ") and not is_secret_key_name("items")
     assert masked[" Api-Key "]["data"] == ["ab****ef", "****", "", None]
+    assert is_secret_key_name(" Service-Account-Json ")
+    assert masked["service_account_json"]["data"] == "sa****le"
     assert masked["items"][0]["data"] == "sa****le"
     assert masked["items"][1] == fields["items"][1]
     assert mask_secret_value(7) == "****" and looks_masked(masked)
     masked[" Api-Key "]["data"][1:] = ["changed", "appended"]
     restored = unmask_against(masked, fields)
     assert restored[" Api-Key "]["data"] == ["abcdef", "changed", "appended"]
+    assert restored["service_account_json"] == fields["service_account_json"]
     assert fields[" Api-Key "]["data"] == ["abcdef", "abc", "", None]
     assert unmask_against("****", None) == "****"
     return {"edited": restored, "retained": looks_masked(restored)}

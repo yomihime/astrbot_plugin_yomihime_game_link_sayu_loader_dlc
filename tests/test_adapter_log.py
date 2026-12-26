@@ -46,7 +46,7 @@ class AdapterLogTests(unittest.TestCase):
             from gsuid_core.gs_logger import GsLogger as PublicLogger
             from gsuid_core.logger import logger
 
-            old_logger = compat.Bot().logger
+            old_logger = compat.Bot(None, compat.Event()).logger
             self.assertIsInstance(old_logger, PublicLogger)
             before = list(logger._diagnostics.recent)
             marker = "synthetic-log-only-marker"

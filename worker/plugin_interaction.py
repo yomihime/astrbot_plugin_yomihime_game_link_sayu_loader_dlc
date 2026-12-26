@@ -1,6 +1,6 @@
 """Invocation-local Bot waiters for an adapter that owns both ends of a dialogue.
 
-State transitions follow gsuid_core.bot and handler at 96cd7353 (GPL-3.0).
+State transitions follow gsuid_core.bot and handler at 167b37c9 (GPL-3.0).
 No command payload can install this transport or supply the next event.
 """
 
@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from plugin_messages import Event, Message
-from target_transport import BoundTarget, UnsupportedMessage, confirm_followup
+from target_transport import BoundTarget, UnsupportedMessage, confirm_followup, current_reply
 
 
 @dataclass
@@ -36,6 +36,9 @@ _active = ContextVar("sayu_conversation", default=None)
 _prompts = ContextVar("sayu_command_prompts", default=None)
 
 
+_local = ContextVar("sayu_local_waiters", default=None)
+
+
 class _Registry:
     def __set_name__(self, cls, name):
         self.name = name
@@ -43,8 +46,8 @@ class _Registry:
     def __get__(self, instance, cls):
         active = _active.get() or _prompts.get()
         if active is None:
-            # No ambient registry shared between unrelated platform commands.
-            return {}
+            local = _local.get() if instance is None else instance._local_waiters
+            return getattr(local, self.name) if local is not None and current_reply() is None else {}
         active.check()
         return getattr(active.waiters, self.name)
 
@@ -123,6 +126,19 @@ class Conversation:
         if self.closed or self.task is None or self.task.cancelling():
             raise UnsupportedMessage("conversation is closed")
         _deliver(self.waiters, self.seen, reply)
+
+    async def send_frames(self, event, frames):
+        """Check the entire split reply before sending its first frame."""
+        self.check()
+        if len(frames) > 1:
+            if self.sent + len(frames) > 64:
+                raise UnsupportedMessage("conversation output limit exceeded")
+            parts = [part for frame in frames for part in frame]
+            if not self.files and any(isinstance(p, Message) and p.type == "file" for p in parts):
+                raise UnsupportedMessage("attachment delivery is unavailable")
+            self.target.prepare(parts, images=self.target.images)
+        for frame in frames:
+            await self.send(event, frame)
 
     async def send(self, event, message):
         self.check()
@@ -207,8 +223,29 @@ class CommandDialogue:
         self.check()
         _deliver(self.waiters, self.seen, reply)
 
+    async def flush(self, route):
+        """Confirm ordinary replies before sending on a different channel."""
+        from sayu_api.replies import ordered_frames
+        from target_transport import current_reply
+
+        self.check()
+        if route is not current_reply() or route.pending_parts is None:
+            raise UnsupportedMessage("missing ordered command reply")
+        frames = ordered_frames(route, route.pending_parts)
+        if not frames:
+            raise UnsupportedMessage("empty intermediate command reply")
+        route.unconfirmed_reply = True
+        # Once submitted a batch never re-enters the final reply, even on
+        # cancellation, a partial adapter send or an invalid receipt.
+        route.pending_parts.clear()
+        route.frames = []
+        answer = await self._exchange({"send_reply": frames})
+        if answer.keys() != {"invocation", "seq", "status"} or answer["status"] != "accepted":
+            raise UnsupportedMessage("intermediate command reply unconfirmed")
+        self.sent += 1
+        route.unconfirmed_reply = False
+
     async def ask(self, bot, timeout):
-        from sayu_compat import command_event, dispatch_event
         from sayu_api.replies import ordered_frames
 
         self.check()
@@ -231,13 +268,17 @@ class CommandDialogue:
             prompt = "\n".join(part["text"] for part in bot.messages)
             if len(prompt) > 2048:
                 raise UnsupportedMessage("oversized command prompt")
+        bot.messages.clear()
+        if route is not None:
+            route.frames = []
+        answer = await self._exchange({"ask": prompt, "timeout": timeout})
+        return await self._accept_answer(bot, answer)
+
+    async def _exchange(self, payload):
         async with self.io_lock:
             self.check()
             self.sequence += 1
-            bot.messages.clear()
-            if route is not None:
-                route.frames = []
-            self.write({"ask": prompt, "timeout": timeout, "invocation": self.nonce, "seq": self.sequence})
+            self.write({**payload, "invocation": self.nonce, "seq": self.sequence})
             reading = asyncio.create_task(asyncio.to_thread(sys.stdin.buffer.readline, 6 * 1024 * 1024))
             try:
                 raw = await asyncio.shield(reading)
@@ -255,6 +296,11 @@ class CommandDialogue:
             or type(answer.get("seq")) is not int or answer["seq"] != self.sequence
         ):
             raise UnsupportedMessage("unconfirmed dialogue result")
+        return answer
+
+    async def _accept_answer(self, bot, answer):
+        from sayu_compat import command_event, dispatch_event
+
         if answer.keys() == {"invocation", "seq", "timeout"} and answer["timeout"] is True:
             self.sent += 1
             return False
@@ -313,6 +359,13 @@ class ReplyState:
         return cls.mutiply_map
 
     def init_replies(self):
+        self._local_waiters = getattr(self.bot, "_local_waiters", None)
+        if isinstance(self._local_waiters, Waiters):
+            # Class-level lookups in sibling tasks inherit the constructing
+            # context. Instance operations always use their own adapter.
+            _local.set(self._local_waiters)
+        else:
+            self._local_waiters = None
         self._record_followup = None
         self.resp = []
         self.mutiply_resp = []
@@ -339,11 +392,52 @@ class ReplyState:
         ):
             raise UnsupportedMessage("interactive reply outside the bound conversation")
 
+    def _can_wait_locally(self):
+        return (
+            self._local_waiters is not None
+            and self._local_waiters is self.bot._local_waiters
+            and not self.bot.stopping and self.bot.bot is None
+            and not self._retired and not self._dispatched
+            and self.ev.task_event is None
+            and self._reply_route is None and current_reply() is None
+            and _active.get() is None and _prompts.get() is None
+        )
+
     def set_event(self):
         self.event.set()
 
     def set_mutiply_event(self):
         self.mutiply_event.set()
+
+    def _cleanup_waiters(self):
+        # A cancelled handler must be able to unregister itself while its
+        # parent still owns the transport. Child tasks inherit the context
+        # but never the right to retire the parent's conversation.
+        active = _active.get() or _prompts.get()
+        if active is None:
+            return self._local_waiters
+        if active.task is None or active.task is not asyncio.current_task():
+            raise UnsupportedMessage("waiter cleanup outside its invocation")
+        return active.waiters
+
+    def release_single_waiter(self):
+        waiters = self._cleanup_waiters()
+        self.receive_tag = False
+        if waiters is not None and waiters.instances.get(self.session_id) is self:
+            del waiters.instances[self.session_id]
+
+    def release_mutiply_waiter(self):
+        waiters = self._cleanup_waiters()
+        self.mutiply_tag = False
+        self.mutiply_resp.clear()
+        if waiters is not None and waiters.mutiply_instances.get(self.session_id) is self:
+            del waiters.mutiply_instances[self.session_id]
+            if waiters.mutiply_map.get(self.temp_gid) == self.session_id:
+                del waiters.mutiply_map[self.temp_gid]
+
+    def release_waiters(self):
+        self.release_single_waiter()
+        self.release_mutiply_waiter()
 
     async def wait_for_key(self, timeout):
         try:
@@ -377,7 +471,8 @@ class ReplyState:
         if self._waiting:
             raise UnsupportedMessage("another interactive wait is active")
         registry = self.mutiply_instances if multi else self.instances
-        if self.session_id in registry and registry[self.session_id] is not self:
+        if (self.session_id in registry and registry[self.session_id] is not self
+                and (multi or self._local_waiters is None)):
             raise UnsupportedMessage("conversation waiter already registered")
         if multi:
             self.mutiply_tag = True
@@ -391,8 +486,7 @@ class ReplyState:
             with self._interaction.waiting() if isinstance(self._interaction, Conversation) else nullcontext():
                 yield
         finally:
-            self.receive_tag = False
             self._waiting = False
             if not multi:
-                registry.pop(self.session_id, None)
+                self.release_single_waiter()
                 self.resp.clear()

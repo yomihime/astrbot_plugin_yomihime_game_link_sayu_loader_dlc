@@ -29,6 +29,7 @@ def install_errors(data):
         image.image_tools.TEXT_PATH = image.TEXT_PATH
         image.image_tools.BG_PATH = _materialize(root / "default_bg", ("bg.jpg",))
         image.ACCOUNT_TEXTURE_PATH = _materialize(root / "account", CARD_TEXTURES)
+        image.COOKIE_TEXTURE_PATH = _materialize(root / "pic", ("ck_fg.png",))
         sys.modules.pop("gsuid_core.utils.error_reply", None)
         import_module("gsuid_core.utils.error_reply")
         return directory

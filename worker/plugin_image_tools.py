@@ -1,6 +1,6 @@
 """Local gsuid_core image helpers used by the three pinned plugin packages.
 
-Pixel behavior follows GsCore 96cd7353be3100ff982bccc33e554961837c778e
+Pixel behavior follows GsCore 0.12.6 (167b37c9)
 (GPL-3.0, see licenses/gsuid_core-COPYING.txt). The generation owns its
 source and data roots. Remote reads require a host-supplied bounded transport.
 """
@@ -13,8 +13,9 @@ import random
 import sys
 from io import BytesIO
 from pathlib import Path
+from typing import Optional, Tuple, Union
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from port_errors import Unsupported
 from plugin_image_io import install_image_io
@@ -27,6 +28,34 @@ def _pixels(size):
 
     if size[0] * size[1] > MAX_INPUT_PIXELS:
         raise Unsupported("image dimensions exceed the worker limit")
+
+
+def bind_drawing(module, check):
+    """Keep the verified helpers and their bundled font lazy until first use."""
+    def tint_image(input_image, color):
+        check()
+        _pixels(input_image.size)
+        from plugin_help_native.image_helpers import tint_image as tint
+
+        return tint(input_image, color)
+
+    def draw_color_badge(
+        text: str, color: Union[Tuple[int, int, int], str] = (252, 69, 69),
+        font: Optional[ImageFont.FreeTypeFont] = None,
+        font_color: Tuple[int, int, int] = (255, 255, 255),
+    ):
+        check()
+        from plugin_help_native.image_helpers import draw_color_badge as badge
+
+        if font is None:
+            font = module.core_font(30)
+        x1, y1, x2, y2 = font.getbbox(text)
+        width, height = x2 - x1, y2 - y1
+        _pixels((int(width + 2 * int(width * 0.3)), int(height + 2 * int(height * 0.5))))
+        return badge(text, color, font, font_color)
+
+    module.tint_image = tint_image
+    module.draw_color_badge = draw_color_badge
 
 
 def _decode(data):
@@ -283,7 +312,7 @@ class CustomizeImage:
         return tuple(adjusted)
 
 
-async def draw_pic_with_ring(pic, size, bg_color=None, is_ring=True):
+def _draw_pic_with_ring_sync(pic, size, bg_color, is_ring):
     _pixels((size, size))
     result = Image.new("RGBA", (size, size))
     face = crop_center_img(pic, size, size).convert("RGBA")
@@ -301,6 +330,7 @@ async def draw_pic_with_ring(pic, size, bg_color=None, is_ring=True):
 def install_image_tools(package, source_root, data_root, *, fetch=None):
     """Install the native import name and bind this generation's local/remote reads."""
     from gsuid_core.utils.image.utils import sget
+    from gsuid_core.data_store import get_res_path
     from plugin_data_store import storage_lifetime
     from plugin_help import core_font
 
@@ -316,6 +346,12 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
         live()
         if sys.modules.get(module.__name__) is not module:
             raise Unsupported("image tools were replaced")
+
+    async def offload(func, *args):
+        check()
+        result = await asyncio.to_thread(func, *args)
+        check()
+        return result
 
     def _inside(path):
         check()
@@ -367,9 +403,7 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
     ProfileImage.__module__ = module.__name__
     module.CustomizeImage = ProfileImage
 
-    async def get_pic(url, size=None):
-        status, content = await asyncio.to_thread(_response, url)
-        check()
+    def _decode_pic_sync(status, content, size):
         if size is not None:
             _pixels(size)
         if status != 200:
@@ -377,14 +411,17 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
         image = _decode(content)
         return image if size is None else image.resize(size)
 
+    async def get_pic(url, size=None):
+        status, content = await offload(_response, url)
+        return await offload(_decode_pic_sync, status, content, size)
+
     async def _avatar(url):
         import httpx2
 
         check()
         try:
             response = await sget(url, use_cache=True)
-            check()
-            return _decode(response.content)
+            return await offload(_decode, response.content)
         except (httpx2.HTTPError, OSError, TimeoutError):
             check()
             return None
@@ -401,6 +438,14 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
             return None
         return await _avatar(f"https://q.qlogo.cn/qqapp/{bot_id}/{qid}/100")
 
+    def _pick_avatar(path):
+        choices = list(_inside(path).iterdir())
+        return _local_image(random.choice(choices)) if choices else None
+
+    def _default_avatar():
+        with _asset("icon.jpg") as icon:
+            return icon.convert("RGBA")
+
     async def get_event_avatar(ev, avatar_path=None):
         check()
         image = None
@@ -415,11 +460,13 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
         elif image is None and ev.bot_id == "qqgroup":
             image = await get_qqgroup_avatar(ev.bot_self_id, ev.user_id)
         if image is None and avatar_path:
-            choices = await asyncio.to_thread(list, _inside(avatar_path).iterdir())
-            check()
-            if choices:
-                image = _local_image(random.choice(choices))
-        return _asset("icon.jpg").convert("RGBA") if image is None else image
+            image = await offload(_pick_avatar, avatar_path)
+        return await offload(_default_avatar) if image is None else image
+
+    async def draw_pic_with_ring(
+        pic: Image.Image, size: int, bg_color: Optional[Tuple[int, int, int]] = None, is_ring: bool = True,
+    ) -> Image.Image:
+        return await offload(_draw_pic_with_ring_sync, pic, size, bg_color, is_ring)
 
     async def get_avatar_with_ring(
         ev, size=300, avatar_path=None, bg_color=None, is_ring=True
@@ -427,19 +474,13 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
         image = await get_event_avatar(ev, avatar_path)
         return await draw_pic_with_ring(image, size, bg_color, is_ring)
 
-    async def get_color_bg(
-        based_w,
-        based_h,
-        bg_path=None,
-        without_mask=False,
-        is_full=False,
-        color=None,
-        full_opacity=200,
-    ):
+    def get_color_bg_sync(
+        based_w: int, based_h: int, bg_path: Optional[Path] = None,
+        without_mask: bool = False, is_full: bool = False,
+        color: Optional[Tuple[int, int, int]] = None, full_opacity: int = 200,
+    ) -> Image.Image:
         check()
         if bg_path is None:
-            from gsuid_core.data_store import get_res_path
-
             bg_path = get_res_path(["GsCore", "bg"])
         custom = ProfileImage(bg_path)
         image = custom.get_image(None, based_w, based_h)
@@ -454,7 +495,17 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
                 else _asset("bg_mask.png").resize(size)
             )
             image.paste(layer, (0, 0), mask)
+        check()
         return image
+
+    async def get_color_bg(
+        based_w: int, based_h: int, bg_path: Optional[Path] = None,
+        without_mask: bool = False, is_full: bool = False,
+        color: Optional[Tuple[int, int, int]] = None, full_opacity: int = 200,
+    ) -> Image.Image:
+        return await offload(
+            get_color_bg_sync, based_w, based_h, bg_path, without_mask, is_full, color, full_opacity,
+        )
 
     for helper in (
         get_status_icon,
@@ -466,6 +517,7 @@ def install_image_tools(package, source_root, data_root, *, fetch=None):
         draw_text_by_line,
         draw_pic_with_ring,
         get_color_bg,
+        get_color_bg_sync,
         get_qq_avatar,
         get_qqgroup_avatar,
         get_event_avatar,

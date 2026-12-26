@@ -6,6 +6,7 @@
     "version": "0.2.0",
     "package": "StarRailUID",
     "module_id": "sayusr",
+    "player_api": "hkrpg",
     "prefix": "sr",
     "runtime_mode": "package",
     "snapshot_sha256": "3bc706aa7eab83f83954e43bda7ebd5e5bcc725c40083d090567df8109e0ac5b"
@@ -17,6 +18,7 @@
     "version": "6.4.0",
     "package": "GenshinUID",
     "module_id": "sayugs",
+    "player_api": "hk4e",
     "prefix": "gs",
     "runtime_mode": "package",
     "snapshot_sha256": "dbaeba58de5d486864ccfb3097d4e126714a9f5604edcdef7e5c92af59ccda0f"
@@ -28,6 +30,19 @@
     "version": "3.8.1",
     "package": "XutheringWavesUID",
     "module_id": "sayuww",
+    "role_session_writeback": {
+      "plugin": "XutheringWavesUID",
+      "model_module": "plugins.XutheringWavesUID.XutheringWavesUID.utils.database.models",
+      "model": "WavesUser",
+      "table": "wavesuser",
+      "role": "uid",
+      "partition": ["game_id", 3],
+      "user": "user_id",
+      "adapter": "bot_id",
+      "token": "cookie",
+      "device": "did",
+      "value": "bat"
+    },
     "prefix": "ww",
     "runtime_mode": "package",
     "snapshot_sha256": "42a5c78d063e412815204e0d28461429b206e60df10c716000f708ebb09074b2"

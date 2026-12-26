@@ -71,17 +71,21 @@ class TraceScope(DayPaths):
             self.resources = self.profile._root / "managed_traces" / owner
         self.thread = threading.get_ident()
 
-    def check_active(self, owner=None):
-        from plugin_bindings import _current
-        from service_settings import _active_profile, _grant
-
-        grant = _grant.get()
+    def check_generation(self):
         shutdown = sys.modules.get("gsuid_core.shutdown")
         if (threading.get_ident() != self.thread or self.generation.retired
                 or sys.modules.get("gsuid_core.app_life") is not self.generation
                 or sys.modules.get("gsuid_core.logger") is not self.module
-                or (shutdown is not None and shutdown.shutdown_event.is_set())
-                or self.profile is None or self.profile is not _active_profile
+                or (shutdown is not None and shutdown.shutdown_event.is_set())):
+            raise Unsupported("trace operation belongs to a stopped generation")
+
+    def check_active(self, owner=None):
+        from plugin_bindings import _current
+        from service_settings import _active_profile, _grant
+
+        self.check_generation()
+        grant = _grant.get()
+        if (self.profile is None or self.profile is not _active_profile
                 or not grant or not grant.writable or grant.profile is not self.profile
                 or _current.get() is not None):
             raise Unsupported("trace metadata requires private profile management")
@@ -133,11 +137,13 @@ class TraceScope(DayPaths):
         ))
 
     def _route(self, method, path):
+        from plugin_log_http import declared_routes
+
         app = vars(self.generation).get("app")
         _require(type(method) is str and type(path) is str and "?" not in path
                  and "#" not in path and app is not None and any(
-                     path == route.path and method in (getattr(route, "methods", None) or ())
-                     for route in app.routes
+                     path == getattr(route, "path", None) and method in (getattr(route, "methods", None) or ())
+                     for route in declared_routes(app)
                  ))
 
     def metadata(self, ctx, expected):
@@ -223,6 +229,13 @@ class TraceScope(DayPaths):
                 _identifier(event[key])
         return event
 
+    def for_collection(self, event_dict):
+        # A structlog processor returns the original event to its caller, but
+        # sends only the trace identifiers and severity to the private buckets.
+        if "plugin" in event_dict:
+            _require(type(event_dict["plugin"]) is str and event_dict["plugin"] == self.profile.name)
+        return {key: event_dict[key] for key in ("trace_id", "http_trace_id", "level") if key in event_dict}
+
     def bind(self, ctx, http):
         state = self.check_active()
         if http:
@@ -262,15 +275,16 @@ class _CollectorView:
 
 
 def install_trace(module):
-    for child in ("trace_archive", "http_trace_archive", "_trace_jsonl", "_trace_collectors"):
+    for child in ("trace_archive", "http_trace_archive", "_trace_jsonl", "_trace_collectors", "http_trace_middleware"):
         sys.modules.pop("gsuid_core." + child, None)
+        vars(sys.modules["gsuid_core"]).pop(child, None)
     scope = module._trace = TraceScope(module)
     module.TraceContext = TraceContext
     module.HttpTraceContext = HttpTraceContext
 
     def resolve(name):
         if name not in {"TraceLogEntry", "HttpTraceLogEntry", "TraceCollector", "HttpTraceCollector",
-                        "trace_collect_processor", "format_trace_id_processor",
+                        "trace_collect_processor", "format_trace_id_processor", "clean_log",
                         "trace_collector", "http_trace_collector"}:
             raise AttributeError(name)
         if sys.modules.get("gsuid_core.logger") is not module or scope.generation.retired:

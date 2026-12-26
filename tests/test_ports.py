@@ -186,7 +186,7 @@ class PortsTests(unittest.TestCase):
         prompt = "请在60秒内做出选择..."
 
         async def send(**kwargs):
-            bot = host.Bot()
+            bot = host.Bot(None, host.Event())
             await bot.send_option(**kwargs)
             return [part["text"] for part in bot.messages]
 
@@ -216,7 +216,7 @@ class PortsTests(unittest.TestCase):
         self.assertNotEqual(asyncio.run(compute()), threading.get_ident())
 
     def test_adapter_log_is_separate_from_chat(self):
-        bot = host.Bot()
+        bot = host.Bot(None, host.Event())
         asyncio.run(bot.logger.info("fixture diagnostic"))
         self.assertEqual(bot.messages, [])
         self.assertEqual(host.adapter_log_counts(), {"INFO": 1})

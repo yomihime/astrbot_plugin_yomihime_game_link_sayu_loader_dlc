@@ -370,6 +370,19 @@ async def forwarding(plugin, runtime):
                 outputs[mode] = [m["data"] for f in frames for m in f["content"]]
         assert plugin.forward_counts == [3, 4, 5, 5], plugin.forward_counts
         assert plugin.queued == [["listener", 2, 2], ["first", 2], ["second", 2]], plugin.queued
+        for mode in ("1", "2", "3", "全部拆成单独消息"):
+            bot.enable_forward = mode
+            frame = plugin.MessageReceive(
+                bot_id="adapter", bot_self_id="paged", user_id="reader", user_type="direct",
+                msg_id=str(len(outputs)), content=[plugin.Message("text", "paged")],
+            )
+            if runtime:
+                result = await dispatch_event(msg_process(frame, EventResources()), mapped=True)
+                items = [] if result is HANDLED_NO_OUTPUT else [part["text"] for part in result]
+            else:
+                frames = await native_frames(plugin.invoke_adapter, frame)
+                items = [m["data"] for f in frames for m in f["content"]]
+            outputs["paged/" + mode] = items
         return dict(output=outputs, counts=plugin.forward_counts, queue=plugin.queued)
     finally:
         bot.enable_forward = original
@@ -454,11 +467,21 @@ async def command_attachments(plugin, runtime):
 async def observe(plugin, runtime=None):
     from contextlib import nullcontext
 
+    from gsuid_core.ai_core.gate import AIDisabledError
+
     results = {"timeline": await timeline(plugin, runtime), "dialogue": await dialogue(plugin, runtime),
                "adapter": await adapter_events(plugin, runtime),
                "attachments": await command_attachments(plugin, runtime),
                "admission": await admission(plugin, runtime), "traffic_models": await plugin.traffic_models(),
                "forwarding": await forwarding(plugin, runtime), "meta": await meta_replies(plugin, runtime)}
+    provider = plugin.embedding.OpenAIEmbeddingProvider("https://example.invalid", "", "test")
+    try:
+        await provider.embed(["test"])
+    except AIDisabledError as error:
+        assert error.capability == "embedding"
+        results["disabled_embedding"] = [type(error).__name__, str(error)]
+    else:
+        raise AssertionError("disabled embedding bypassed the AI gate")
     failures = []
     for run in (plugin.services, plugin.media, plugin.image_content, plugin.resources, plugin.colors, plugin.account_api,
                 plugin.agent_extensions, plugin.registration,
@@ -582,7 +605,6 @@ async def phase(mode, worker):
         saved_command = plugin.service.on_keyword("late")
         saved_prefixes = plugin.sv.get_plugin_prefixs(plugin_name=plugin.NAME)
         saved_tool = plugin.register.ai_tools()
-        remote = plugin.embedding.OpenAIEmbeddingProvider("https://example.invalid", "", "test")
         from gsuid_core.utils.api.mys_api import mys_api
 
         for run in (
@@ -594,7 +616,6 @@ async def phase(mode, worker):
             lambda: plugin.html.render_text_to_bytes("test", css_path=str(root / "outside.css")),
             lambda: plugin.html.render_md_to_bytes(md_path=str(root / "outside.md")),
             lambda: plugin.html.render_html_to_bytes('<pre class="mermaid">graph TD; A-->B</pre>'),
-            lambda: remote.embed(["test"]),
             plugin.webconsole.setup_frontend_b,
             lambda: plugin.image_tools.change_ev_image_to_bytes(str(root / "outside.png")),
         ):

@@ -17,6 +17,9 @@ from native_contract import offline  # noqa: E402
 
 class LocalAdapter:
     def __init__(self):
+        from starlette.websockets import WebSocketState
+
+        self.application_state = WebSocketState.CONNECTED
         self.frames = []
         self.accepted = False
         self.closed = []
@@ -130,7 +133,68 @@ async def exercise(server, module, attach, detach):
     assert not server.active_ws and len(server.active_bot) == 2
     result.update(states=states, retained=sorted(server.active_bot), replaced=newer.frames,
                   failures=sorted(trace[-4:]), closed=[s.closed for s in (a, b, other, newer, final)])
+    server.bot_connect_def.clear()
+
+    @server.on_bot_connect
+    async def bad_signature(required_argument):
+        raise AssertionError("invalid connection callback executed")
+
+    # Binding an async function's arguments can raise before a coroutine
+    # exists. Native GsServer keeps the accepted connection in this case.
+    bad = LocalAdapter()
+    accepted = await attach(bad, "bad-signature")
+    assert accepted is server.active_bot["bad-signature"] and bad.accepted
+    await detach("bad-signature", bad)
+    result["bad_signature"] = [bad.accepted, bad.closed]
     return result
+
+
+async def adapter_tasks(module):
+    from gsuid_core.models import TaskContext
+
+    connection = module._Bot("adapter", LocalAdapter())
+    seen = []
+
+    async def record(text):
+        seen.append(text)
+
+    # Submit all three before the consumer starts, so priority is observable.
+    for priority, name in ((4, "late"), (1, "early"), (3, "middle")):
+        connection.queue.put_nowait(TaskContext(coro=record(name), name=name, priority=priority))
+    await connection._enqueue_send(record("discarded"))
+    assert connection.clear_send_queue() == 1
+    consumer = asyncio.create_task(connection._process())
+    try:
+        await asyncio.wait_for(connection.queue.join(), 3)
+        assert seen == ["early", "middle", "late"]
+        connection.start_send_worker()
+        worker = connection._send_task
+        connection.start_send_worker()
+        assert worker is connection._send_task
+        for letter in "ABC":
+            await connection._enqueue_send(record(letter))
+        await asyncio.wait_for(connection._send_queue.join(), 3)
+        assert seen[-3:] == ["A", "B", "C"]
+        messages = []
+        for kind, target in (("direct", "actor"), ("group", "room")):
+            done = asyncio.Event()
+            await connection.target_send(
+                "payload", kind, target, "adapter", "self", "mid", True, "actor",
+                "room" if kind == "group" else None, "task", done,
+            )
+            assert done.is_set()
+            result = await connection.wait_task("task", done)
+            assert not connection.send_dict and not connection.bot.frames
+            messages.append([result.bot_id, result.bot_self_id, result.target_type, result.target_id,
+                             result.msg_id, result.echo, [[m.type, m.data] for m in result.content]])
+        return {"order": seen, "messages": messages}
+    finally:
+        tasks = [consumer]
+        if connection._send_task:
+            tasks.append(connection._send_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def native():
@@ -139,23 +203,40 @@ async def native():
     from gsuid_core import server
     from gsuid_core.gss import gss
 
-    return await exercise(gss, server, gss.connect, gss.disconnect)
+    result = await exercise(gss, server, gss.connect, gss.disconnect)
+    result["queues"] = await adapter_tasks(server)
+    return result
 
 
-async def loader(worker):
+async def loader(worker, work):
     sys.addaudithook(offline)
     sys.path.insert(0, str(worker))
-    from plugin_gss import install_gss
+    from plugin_runtime import PluginRuntime
+    from sayu_compat import install
+
+    data = work / "data"
+    install("fixture", "", data, runtime_mode="package")
+    runtime = PluginRuntime(data)
+    runtime.install(work, "fixture")
+    try:
+        return await exercise_registry(runtime.adapters)
+    finally:
+        await runtime.stop()
+
+
+async def exercise_registry(registry):
+    from gsuid_core import server as fixture
+    from plugin_bindings import binding_scope
     from port_errors import Unsupported
 
-    fixture = SimpleNamespace()
-    registry = install_gss(lambda name: SimpleNamespace(), fixture)
     server = registry.server
 
     async def attach(sock, key):
         return await registry.attach(key, sock)
 
     result = await exercise(server, fixture, attach, registry.detach)
+    with binding_scope("actor", "adapter", True):
+        result["queues"] = await adapter_tasks(fixture)
     raw = server.active_bot["adapter-a"]
     target = ("group", "room", "adapter", "receiver")
     for operation in (raw.target_send("forbidden", *target),
@@ -186,12 +267,41 @@ async def loader(worker):
     await asyncio.wait_for(started.wait(), 5)
     background = asyncio.create_task(asyncio.Event().wait())
     server.active_bot["adapter-a"]._add_bg_task(background)
+    from gsuid_core.models import TaskContext
+
+    queued = server.active_bot["adapter-a"]
+    running = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def worker():
+        running.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    queued.queue.put_nowait(TaskContext(worker(), "cancellation"))
+    await asyncio.wait_for(running.wait(), 3)
     await registry.retire()
+    assert cancelled.is_set() and queued._consumer.done() and queued._send_task.done()
+    late = worker()
+    try:
+        queued.queue.put_nowait(TaskContext(late, "stale"))
+    except Unsupported:
+        assert late.cr_frame is None and queued.queue.empty()
+    else:
+        raise AssertionError("retired queue accepted late work")
     assert background.cancelled()
     await asyncio.gather(connection, return_exceptions=True)
     assert connection.cancelled()
     assert live.closed == [1001] and not server.active_bot and not server.active_ws
     assert not server.bot_connect_def
+    try:
+        server.on_bot_connect(pending)
+    except Unsupported:
+        assert not server.bot_connect_def
+    else:
+        raise AssertionError("retired server retained a new registration")
     try:
         await attach(rejected, "new")
     except Unsupported:
@@ -221,8 +331,9 @@ def main():
             subprocess.run([sys.executable, "-IB", "-X", "utf8", __file__,
                             "--native-child", "--output", str(output)], cwd=work, timeout=120, check=True)
             expected = json.loads(output.read_bytes())
-        actual = asyncio.run(loader(args.worker.resolve()))
-        assert expected == actual
+        with tempfile.TemporaryDirectory() as tmp:
+            actual = asyncio.run(loader(args.worker.resolve(), Path(tmp)))
+        assert expected == actual, (expected["queues"], actual["queues"])
         result = dict(reference=COMMIT, worker_sha256=args.worker_sha256, native=expected, loader=actual)
     args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
 

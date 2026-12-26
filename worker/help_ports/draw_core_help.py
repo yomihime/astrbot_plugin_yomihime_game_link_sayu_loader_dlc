@@ -3,7 +3,10 @@
 import asyncio
 from contextlib import ExitStack
 import json
+from pathlib import Path as Path
 from typing import Dict, Literal
+
+from PIL import Image as Image
 
 from gsuid_core.help.draw_new_plugin_help import TEXT_PATH, get_new_help
 from gsuid_core.help.model import PluginHelp

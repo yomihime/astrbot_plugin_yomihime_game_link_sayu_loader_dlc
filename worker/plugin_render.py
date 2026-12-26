@@ -1,5 +1,6 @@
 """Scope HTML rendering to one plugin generation and its readable files."""
 
+import asyncio
 from pathlib import Path
 import sys
 
@@ -20,16 +21,41 @@ def install_render(package, source, data, lifetime):
             raise Unsupported("HTML renderer generation has stopped")
 
     def checked_file(value):
-        from gsuid_core.utils.fonts.fonts import FONT_ORIGIN_PATH
-
         check()
-        path = Path(value).absolute()
-        if ".." in path.parts:
+        path = Path(value)
+        if ".." in path.parts or (path.anchor and not path.is_absolute()):
             raise Unsupported("renderer input outside this plugin")
-        if path == FONT_ORIGIN_PATH or path.is_relative_to(source) or path.is_relative_to(resources):
+        path = source / path
+        if path.is_relative_to(source) or path.is_relative_to(resources):
             if path.resolve() == path and (not path.exists() or path.stat().st_nlink == 1):
                 return path
         raise Unsupported("renderer input outside this plugin")
 
+    def read_font(value):
+        check()
+        from plugin_help import asset_root, bundled_font
+
+        path = Path(value)
+        if path.parent == asset_root() / "fonts":
+            return bundled_font(path)
+        path = checked_file(path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Font file not found: {path}")
+        return path.read_bytes()
+
+    async def run(operation, *args, **kwargs):
+        def invoke():
+            check()
+            if isinstance(getattr(operation, "__self__", None), Path):
+                checked_file(operation.__self__)
+            return operation(*args, **kwargs)
+
+        check()
+        result = await asyncio.to_thread(invoke)
+        check()
+        return result
+
     scope.check = check
     scope.file = checked_file
+    scope.read_font = read_font
+    scope.run = run

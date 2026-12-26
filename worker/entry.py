@@ -30,10 +30,25 @@ class Worker:
     def __init__(self, source, data, *, inventory_admins=(), inventory_reader=None):
         self.source = source
         self.data = data
+        grants = getattr(game_profile, "UPLOAD_GRANTS", ())
+        uploads = None
+        if grants:
+            if OFFLINE or getattr(game_profile, "PUBLIC_RESOURCES_ONLY", False):
+                raise Unsupported("uploads require an explicitly authorized online worker")
+            from plugin_upload_transport import create_upload_service
+
+            uploads = create_upload_service(grants)
+        credentials = None
+        if getattr(game_profile, "MCP_VAULT", False):
+            from plugin_ai.vault import Vault
+
+            credentials = Vault(game_profile)
         self.plugin = PluginRuntime(
-            self.data, inventory_admins=inventory_admins, inventory_reader=inventory_reader
+            self.data, inventory_admins=inventory_admins, inventory_reader=inventory_reader,
+            upload_service=uploads, mcp_credentials=credentials,
         )
         self.reads = None
+        self.notifications = None
 
     async def start(self):
         self.downloads = sayu_compat.install(
@@ -54,7 +69,17 @@ class Worker:
             await self.plugin.start(self.source, PACKAGE)
 
     async def handle(self, request, *, player_write=None, conversation=None):
+        if request.get("op") == "notify_connect" and self.notifications is not None:
+            from sayu_api.connection import connect_adapter
+
+            adapter = request.get("adapter")
+            if request.keys() != {"op", "adapter"} or not isinstance(adapter, str) or not adapter:
+                raise Unsupported("invalid notification adapter")
+            await connect_adapter(self.plugin.adapters, adapter, self.notifications)
+            return {"connected": True}
         if request.get("op") == "inventory":
+            from gsuid_core import server
+
             report = {
                 "mode": RUNTIME_MODE,
                 "adapter_log_counts": sayu_compat.adapter_log_counts(),
@@ -65,6 +90,14 @@ class Worker:
                 "database_migrations": dict(self.plugin.orm.report),
                 "downloads": self.downloads.mirror.diagnostics(),
             }
+            if server.has_pending_installs():
+                # A requirement may embed a private index URL or local path.
+                # Report only the deduplicated batch sizes and recovery action.
+                report["dependency_changes"] = {
+                    "install": len(set(server._pending_install)),
+                    "update": len(set(server._pending_update)),
+                    "action": "rebuild_private_environment",
+                }
             if request.get("list_triggers"):
                 report["triggers"] = sayu_compat.registered_triggers()
             from resource_broker import CLIENT
@@ -83,7 +116,7 @@ class Worker:
             if route is not None and route.ordered and route.receiver:
                 from sayu_api.connection import bind_adapter
 
-                await bind_adapter(self.plugin.adapters, route)
+                await bind_adapter(self.plugin.adapters, route, self.notifications)
             parts = await sayu_compat.dispatch(
                 request["text"], attachments=request.get("attachments", ()), **event
             )
@@ -127,12 +160,25 @@ def error_code(exc):
     return "upstream_error"
 
 
-async def serve(output):
+async def serve(output, endpoint=None):
+    if endpoint is None:
+        return await _serve(output, None)
+    from plugin_notifications import Notifications
+
+    notifications = Notifications(*await asyncio.open_connection(sock=endpoint))
+    try:
+        await _serve(output, notifications)
+    finally:
+        await notifications.close()
+
+
+async def _serve(output, notifications):
     if OFFLINE or getattr(game_profile, "PUBLIC_RESOURCES_ONLY", False):
         from worker_storage import install_offline_guard
 
         install_offline_guard()
     worker = Worker(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    worker.notifications = worker.plugin.scheduler._notifications = notifications
     from plugin_restart import supervision_request
 
     worker.plugin.request_restart = supervision_request(
@@ -246,6 +292,11 @@ def main():
                 report["winerror"] = exc.winerror
             send(output, report)
             return
+        endpoint = None
+        if getattr(game_profile, "NOTIFICATIONS", False):
+            from plugin_notifications import receive_socket
+
+            endpoint = receive_socket()
         if os.environ.pop("SAYU_WAIT_FOR_ACTIVATION", None) == "1":
             # The ORM is mandatory for every profile. Do not claim the data
             # directory, start a broker or run plugin code until promoted.
@@ -269,28 +320,30 @@ def main():
             )
             return
         with lock:
+            from plugin_pool import activate_process_pool
             from resource_broker import activate
 
             resource_mode = getattr(game_profile, "PUBLIC_RESOURCES_ONLY", False)
+            archive = Path(sys.argv[0]).resolve()
+            source = Path(sys.argv[1]).resolve()
             with (
-                activate(Path(sys.argv[0]).resolve())
-                if resource_mode
-                else nullcontext()
+                activate_process_pool(archive, source, PACKAGE),
+                activate(archive) if resource_mode else nullcontext(),
             ):
-                install_write_guard(Path(sys.argv[1]).resolve().parent, sys.argv[2])
+                install_write_guard(source.parent, sys.argv[2])
                 if resource_mode:
                     from resource_broker import CLIENT
                     from resource_httpx import static_httpx
 
                     with static_httpx(game_profile, CLIENT):
-                        asyncio.run(serve(output))
+                        asyncio.run(serve(output, endpoint))
                 elif OFFLINE:
                     from offline_httpx import offline_httpx
 
                     with offline_httpx():
-                        asyncio.run(serve(output))
+                        asyncio.run(serve(output, endpoint))
                 else:
-                    asyncio.run(serve(output))
+                    asyncio.run(serve(output, endpoint))
 
 
 if __name__ == "__main__":

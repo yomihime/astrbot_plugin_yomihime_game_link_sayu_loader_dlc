@@ -1,9 +1,11 @@
 """Compare plugin-local address, counter and Ambr interfaces without a server."""
 
 import argparse
+import asyncio
 from dataclasses import asdict
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -129,7 +131,21 @@ def tables(ambr):
     return data
 
 
-def observe(mode, worker):
+async def browser_settings():
+    from gsuid_core.utils import playwright_autofix as browser
+
+    results = []
+    for setting in ("", "NO", "0", " off ", "False", "on", "1"):
+        with patch.dict(os.environ, {browser.ENV_AUTOFIX: setting}):
+            results.append(browser.autoinstall_enabled())
+    # The AI gate is closed, so even the enabled policy must not start
+    # a driver, attempt installation, or open a network connection.
+    with patch.dict(os.environ, {browser.ENV_AUTOFIX: "on"}):
+        assert await browser.ensure_chromium() is None
+    return [browser.ENV_AUTOFIX, results, asdict(browser.InstallResult(-1, "fixture"))]
+
+
+async def observe(mode, worker):
     sys.addaudithook(offline)
     root = Path.cwd()
     if mode == "native":
@@ -143,6 +159,7 @@ def observe(mode, worker):
     from gsuid_core.utils.api.ambr import utils as ambr
 
     report = {
+        "browser": await browser_settings(),
         "addresses": addresses(api),
         "counters": counters(api),
         "tables": tables(ambr),
@@ -187,7 +204,7 @@ def main():
     if sha256(worker.read_bytes()).hexdigest() != args.sha256:
         parser.error("worker hash mismatch")
     if args.mode:
-        report = observe(args.mode, worker)
+        report = asyncio.run(observe(args.mode, worker))
     else:
         report = {"reference": COMMIT, "worker_sha256": args.sha256}
         with tempfile.TemporaryDirectory(prefix="sayu-local-api-") as temp:

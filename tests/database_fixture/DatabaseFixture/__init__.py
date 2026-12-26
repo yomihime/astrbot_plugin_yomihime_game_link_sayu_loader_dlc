@@ -295,6 +295,44 @@ async def directory(reopen):
     return counts
 
 
+async def observe_sessions(bind, entry):
+    from sqlalchemy import inspect, select, text
+
+    async def state(session):
+        started = session.in_transaction()
+        mode = await session.scalar(text("PRAGMA journal_mode"))
+        query_only = await session.scalar(text("PRAGMA query_only"))
+        return [started, mode, query_only]
+
+    @bind.with_read_session
+    async def decorated(cls, session):
+        return await state(session)
+
+    async with bind.read_session() as reader:
+        initial = await state(reader)
+        cursor = await reader.stream(select(entry.value).order_by(entry.id).execution_options(yield_per=1))
+        try:
+            head = (await cursor.fetchone())[0]
+            async with bind.write_session() as writer:
+                assert writer is not reader
+                await writer.execute(text("UPDATE entry SET value='during' WHERE id=2"))
+            rest = [item[0] async for item in cursor]
+        finally:
+            await cursor.close()
+    async with bind.write_session() as writer:
+        assert await writer.scalar(text("SELECT value FROM entry WHERE id=2")) == "during"
+        await writer.execute(text("UPDATE entry SET value='explicit' WHERE id=2"))
+    try:
+        async with bind.write_session() as writer:
+            row = await writer.get(entry, 1)
+            row.value = "discarded"
+            await writer.flush()
+            raise ArithmeticError
+    except ArithmeticError:
+        expired = inspect(row).expired
+    return dict(explicit=initial, decorated=await decorated(None), stream=[head, *rest], expired=expired)
+
+
 async def exercise(models, reopen):
     from sqlalchemy import text
     from gsuid_core.utils.database import iter_live_sqlite_paths
@@ -365,6 +403,9 @@ async def exercise(models, reopen):
     async with first.read_session() as session:
         indexes = (await session.execute(text("PRAGMA index_list(entry)"))).all()
         assert any(row[1] == "value_idx" for row in indexes)
+    sessions = await observe_sessions(first, Entry)
+    assert sessions["explicit"] == sessions["decorated"] == [True, "wal", 1]
+    assert sessions["stream"] == ["updated", "explicit", "maker"] and sessions["expired"]
     roles = await Roles.get_uid_list_by_game("owner", "fixture")
     other = await OtherRoles.get_uid_list_by_game("owner", "fixture")
     stored = await Session.select_data_by_uid("222")
@@ -373,7 +414,7 @@ async def exercise(models, reopen):
     assert await values(None) == ["updated", "explicit", "maker"]
     return dict(roles=roles, independent=other, session_read=True, values=await values(None),
                 registration_errors=invalid, index=True, reopened=reopen, late_migration=True,
-                managed=await managed_tables(reopen), schema=tables)
+                managed=await managed_tables(reopen), schema=tables, sessions=sessions)
 
 
 MODELS = declare()
@@ -401,7 +442,7 @@ async def public_sample(name):
 
 @on_core_start()
 async def probe_start():
-    assert __version__ == "0.12.5" and _HEADER == {"User-Agent": "gsuid-utils/0.12.5"}
+    assert __version__ == "0.12.6" and _HEADER == {"User-Agent": "gsuid-utils/0.12.6"}
     assert PHASES == ["registered", "initialized", "tables", "migrated"]
     ids = await reload_registry()
     marker = data_cache_path / "public_sample" / "sample.json"

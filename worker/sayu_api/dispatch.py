@@ -252,6 +252,7 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
             raise NoMatch
     if missing_prefix or incoming.group_id in blocked or incoming.user_id in blocked:
         raise NoMatch
+    index = None
     if private:
         # Never send a reserved account input to a plugin's generic message listeners.
         from plugin_account_intake import require_account_owner
@@ -272,11 +273,16 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
     else:
         from gsuid_core.trigger_index import get_trigger_index
 
-        routes = dict.fromkeys(get_trigger_index().candidates(incoming))
+        index = get_trigger_index()
+        routes = dict.fromkeys(index.candidates(incoming))
     matched = []
     authorized = {}
     for route in routes:
         if is_meta != (route.type == "meta"):
+            continue
+        # A trigger's public sv attribute is mutable. Reassigning it must
+        # never transfer a cached callback to a less restricted service.
+        if index is not None and index.owner_of(route) is not route.sv:
             continue
         if route.sv not in authorized:
             # Text candidates may still contain entries from an older cache.
@@ -319,10 +325,25 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
     # command keys and counts are visible by the time a listener runs.
     conversation = current_conversation()
     http = conversation is not None and conversation.http
-    for index, route in enumerate(commands):
+    for position, route in enumerate(commands):
         if route.block or http:
-            commands = commands[: index + 1]
+            commands = commands[: position + 1]
             break
+    # GsCore constructs the queue before callbacks run. Freeze each selected
+    # callback and its parsed arguments so a listener's registration changes
+    # take effect on the next frame. Delivery stays on the authorized task.
+    queued = []
+    for route in (*listeners, *commands):
+        event = deepcopy(incoming)
+        if route.type == "meta":
+            event.command = route.keyword
+        else:
+            event = await route.get_command(event)
+        event.task_id = str(uuid.uuid4())
+        command = route.type not in ("message", "meta")
+        if http and command:
+            event.task_event = asyncio.Event()
+        queued.append((route, route.func, event, command))
     keys = {}
     if history is not None and not is_meta:
         keys = history.prepare_commands(record, commands)
@@ -340,23 +361,15 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
         conversation.admitted.set_result(True)
         await asyncio.sleep(0)
         conversation.check()
-    for route in (*listeners, *commands):
-        event = deepcopy(incoming)
-        if route.type == "meta":
-            event.command = route.keyword
-        else:
-            event = await route.get_command(event)
-        event.task_id = str(uuid.uuid4())
-        if http and route.type != "message":
-            event.task_event = asyncio.Event()
+    for route, callback, event, command in queued:
         # Meta callbacks use the ordinary Bot channel, without command reply
         # mentions or quotes, even when the event has a group and message ID.
         reply_route = current_reply()
         connection = reply_route.connection if reply_route else getattr(conversation, "connection", None)
-        bot = Bot(
+        bot = Bot._bound(
             bot=connection,
             ev=event,
-            is_command=route.type not in ("message", "meta"),
+            is_command=command,
             interaction=conversation,
         )
         bot._prompts = current_prompts()
@@ -365,16 +378,21 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
         bot.messages = parts
         bot.part_count = part_count
         bot.text_size, bot.image_size = text_used, bytes_used
-        dispatch_token = _dispatched_callback.set(route.func)
+        dispatch_token = _dispatched_callback.set(callback)
         try:
-            # Native command_with_aside awaits the callback for its effects.
-            # A returned object alone is never an outbound chat message.
+            # The AI-disabled path still binds a key for command replies.
+            # Listeners and meta handlers run without a command key.
             with callback_channel(bot), (
-                history.command(record, keys.get(route), bot, incoming)
+                history.command(record, bot, incoming)
                 if history and not is_meta
                 else nullcontext()
             ):
-                await route.func(bot, event)
+                if route in keys:
+                    from gsuid_core.ai_core.command_aside.capture import run_with_command_key
+
+                    await run_with_command_key(callback(bot, event), keys[route])
+                else:
+                    await callback(bot, event)
             delivery_attempted |= bot.delivery_attempted
         except (
             UnsupportedMessage,
@@ -399,6 +417,8 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
             raise first_error
         active = current_conversation() or current_prompts()
         if active is not None and active.sent:
+            return HANDLED_NO_OUTPUT
+        if (route := current_reply()) is not None and route.notification_accepted:
             return HANDLED_NO_OUTPUT
         if not commands:
             raise NoMatch

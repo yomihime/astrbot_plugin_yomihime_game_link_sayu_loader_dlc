@@ -1,4 +1,4 @@
-"""Inspect names statically, then resolve only explicit lazy imports in a disposable worker."""
+"""Check static declarations, then resolve requested public names in a disposable worker."""
 
 import importlib
 import inspect
@@ -58,20 +58,26 @@ async def inspect_surface():
                 "dynamic": {},
             }
             for member, state in statuses.items():
-                if (state == "dynamic_lookup_unchecked" and "." not in member
-                        and f"{name}.{member}" in imports):
+                if state == "dynamic_lookup_unchecked" and f"{name}.{member}" in imports:
                     pending.append((name, module, member))
     # Lazy resolution can populate module globals, so finish the entire static
     # pass first. Attribute availability does not establish callable behavior.
     for name, module, member in pending:
         try:
-            value = getattr(module, member)
+            # Resolve the public module alias, never a nested descriptor or
+            # property. Checking a field must not execute plugin code.
+            head, _, tail = member.partition(".")
+            value = getattr(module, head)
         except AttributeError:
             result = {"status": "missing"}
         except Exception as exc:
             result = {"status": "error", "error_type": type(exc).__name__}
         else:
-            result = {"status": "none" if value is None else "resolved", "callable": callable(value)}
+            if tail:
+                state = member_status(value, tail)
+                result = {"status": "resolved" if state in ("field_declared", "exported") else state}
+            else:
+                result = {"status": "none" if value is None else "resolved", "callable": callable(value)}
         observations[name]["dynamic"][member] = result
     output = get_res_path("surface_probe") / "observations.json"
     output.write_text(json.dumps(observations), encoding="utf8")

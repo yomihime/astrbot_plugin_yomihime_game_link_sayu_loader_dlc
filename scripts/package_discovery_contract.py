@@ -312,6 +312,52 @@ async def inspect_plugin_api(plugin):
     return result
 
 
+def inspect_load_dependencies(side, project):
+    """Compare discovery queues only. Never run native package installation."""
+    from gsuid_core import server
+    from gsuid_core.gss import gss
+
+    owner = project.parent.name
+    original = project.read_bytes()
+    flags = server.auto_install_dep, server.auto_update_dep
+    plans = {}
+    try:
+        for fmt, text in (
+            ("project", '[project]\ndependencies = ["Pillow>=1", "not a requirement", "orbit-test-absent==9"]\n'
+                        'gscore_auto_update_dep = ["Pillow>=99999"]\ngscore_auto_upgrade_dep = ["Pillow"]\n'
+                        '[project.optional-dependencies]\nextras = ["not-selected"]\n'),
+            ("poetry", '[tool.poetry.dependencies]\npython = "^3.12"\nPillow = {version = "^99999.0"}\n'
+                       'orbit-test-absent = "*"\n'),
+            ("invalid", "[project\n"),
+        ):
+            project.write_text(text, encoding="utf8")
+            for enabled in (False, True):
+                server.auto_install_dep = server.auto_update_dep = enabled
+                before = (len(server._pending_install), len(server._pending_update))
+                entries = gss.load_plugin(owner)
+                assert isinstance(entries, list) and entries
+                installs = server._pending_install[before[0]:]
+                updates = server._pending_update[before[1]:]
+                if not enabled or fmt == "invalid":
+                    assert not installs and not updates
+                elif fmt == "project":
+                    assert installs == ["orbit-test-absent==9"] and updates == ["Pillow>=99999", "Pillow"]
+                else:
+                    assert installs == ["orbit-test-absent"] and updates == ["Pillow~=99999.0"]
+                plans[f"{fmt}-{enabled}"] = [installs, updates]
+            if side == "loader":
+                from service_settings import management_scope
+
+                previous = (server._pending_install.copy(), server._pending_update.copy())
+                with management_scope():
+                    assert gss.load_plugin(project.parent) == entries
+                assert (server._pending_install, server._pending_update) == previous
+    finally:
+        project.write_bytes(original)
+        server.auto_install_dep, server.auto_update_dep = flags
+    return plans
+
+
 def inspect_management(side, source, runner, plugin):
     from gsuid_core import server
 
@@ -352,6 +398,7 @@ def inspect_management(side, source, runner, plugin):
         neighbour.mkdir()
         (neighbour / "__init__.py").write_text("raise AssertionError('foreign import')", encoding="utf8")
         (neighbour / "pyproject.toml").write_text('[project]\nversion="99"', encoding="utf8")
+        (neighbour / "index.html").write_text("private neighbouring page", encoding="utf8")
         assert not server.is_valid_plugin_entry(neighbour, scope="plugin")
         assert runner.run(api.resolve_plugin_on_disk(neighbour.name)) is None
         assert [row.name for row in runner.run(registry.refresh_all())] == ["ProviderProbe"]
@@ -372,12 +419,16 @@ def inspect_management(side, source, runner, plugin):
             original = plugin.page.static_dir
             try:
                 plugin.page.static_dir = neighbour
-                must_deny(lambda: plugin.pages.resolve_page_file(plugin.page, "pyproject.toml"))
+                # A stale page spec is a lookup miss, as for any path outside
+                # the registration. Check a permitted extension too.
+                for resource in ("pyproject.toml", "index.html", ""):
+                    assert plugin.pages.resolve_page_file(plugin.page, resource) is None
             finally:
                 plugin.page.static_dir = original
     with management_scope(writable=True) if side == "loader" else nullcontext():
         observations["pages"] = plugin.inspect_pages()
         observations["dependencies"] = plugin.inspect_dependencies()
+        observations["discovery_dependencies"] = inspect_load_dependencies(side, plugin.project)
         observations["plans"] = plugin.inspect_plans()
         if side == "loader":
             must_deny(server.flush_pending_installs, lambda: server.execute_cmd(["no-execution"]))
@@ -998,6 +1049,7 @@ def observe_layouts(side, worker, locks, source, runner):
         sys.path.insert(0, str(worker))
         import sayu_compat
         from plugin_runtime import PluginRuntime, module_entries
+        from service_settings import management_scope
 
     cases = {}
     for key, lock in locks.items():
@@ -1026,6 +1078,15 @@ def observe_layouts(side, worker, locks, source, runner):
             server.GsServer.load_dir_plugins(api, path / name, "plugins", nest=True)
             == entries
         )
+        # Use the real manifests but give both interpreters the same empty
+        # package inventory. Discovery alone never flushes the install plan.
+        server.installed_dependencies = {}
+        server.auto_install_dep, server.auto_update_dep = True, False
+        before = len(server._pending_install)
+        with management_scope(writable=True) if side == "loader" else nullcontext():
+            assert api.load_plugin(name) == entries
+        plan = server._pending_install[before:]
+        assert plan and not server._pending_update
         if side == "loader":
             assert module_entries(source, name) == [(n, p) for n, p, _ in entries]
             assert server.GsServer.resolve_plugin_path(name) == path
@@ -1033,6 +1094,8 @@ def observe_layouts(side, worker, locks, source, runner):
             assert sys.meta_path == finders
         cases[key] = {
             "owner": name,
+            "dependency_count": len(plan),
+            "dependency_order_sha256": hashlib.sha256(json.dumps(plan).encode()).hexdigest(),
             "load_by_mode": modes,
             "provides": None if meta is None else meta.provides,
             "entrypoints": [

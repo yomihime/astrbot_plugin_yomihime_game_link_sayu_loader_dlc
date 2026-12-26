@@ -10,6 +10,7 @@ from typing import Dict, List, Literal, Optional, Union, cast
 from plugin_mys import MysApi as _RecordBase
 from plugin_mys_cache import cache_decorator as gs_cache
 from .sign_request import SignMysApi
+from .tools import generate_os_ds as generate_os_ds
 from .api import (  # noqa: F401 - upstream also exposes these names to plugins
     ACHI, COMPUTE, BS_INDEX, GCG_DECK, GCG_INFO, DAILY_NOTE, CHAR_DETAIL, PLAYER_INFO,
     SEASON_POST, ACT_CALENDAR, POETRY_ABYSS, WIDGET_RESIN, GET_GACHA_LOG, CALCULATE_INFO,

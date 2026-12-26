@@ -1,5 +1,5 @@
 # Genshin-bots/gsuid_core 66095097a4ff6d8f92d47840d70c241dc49f408e, GPL-3.0, see licenses/gsuid_core-COPYING.txt.
-"""配置按钮仅在当前插件的管理作用域内分派，未对外开放 HTTP 路由。"""
+"""配置按钮绑定当前插件的管理作用域和进程内 WebConsole。"""
 
 from __future__ import annotations
 import asyncio
@@ -148,8 +148,8 @@ def register_config_button(endpoint: str, handler: ButtonHandler) -> None:
         return
     if existing is not None:
         raise ValueError(f"按钮回调地址已注册: {endpoint}")
-    _handlers[endpoint] = handler
     _mount(endpoint)
+    _handlers[endpoint] = handler
 
 
 _closed = False
@@ -176,10 +176,38 @@ async def _close():
 
 
 _routes = {}
+_web_ready = False
 
 
 def _mount(endpoint):
+    if _web_ready:
+        _mount_web(endpoint)
     _routes[endpoint] = {"POST": start_button, "GET": read_button}
+
+
+def _bind_web():
+    global _web_ready
+    if not _web_ready:
+        for endpoint in _routes:
+            _mount_web(endpoint)
+        _web_ready = True
+
+
+def _mount_web(endpoint):
+    from fastapi import Depends
+    from gsuid_core.webconsole.app_app import app
+    from gsuid_core.webconsole.web_api import require_admin
+
+    slug = endpoint.strip("/").replace("/", "_")
+    admin = [Depends(require_admin)]
+
+    @app.post(endpoint, operation_id=f"config_button_post_{slug}", dependencies=admin)
+    async def post_button() -> ButtonActionResult:
+        return await start_button(endpoint)
+
+    @app.get(endpoint, operation_id=f"config_button_get_{slug}", dependencies=admin)
+    async def get_button() -> ButtonActionResult:
+        return await read_button(endpoint)
 
 
 async def dispatch(method, endpoint):

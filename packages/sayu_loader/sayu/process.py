@@ -1,10 +1,12 @@
 """Stage a verified source archive and manage one private worker process."""
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
 import shutil
+import socket
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -58,7 +60,7 @@ async def cleanup_generation(folder):
     await finish_cleanup(asyncio.to_thread(folder.cleanup))
 
 
-async def spawn(exe, generation, data, *, parked=False):
+async def spawn(exe, generation, data, *, parked=False, notifications=None):
     env = {
         k: v
         for k, v in os.environ.items()
@@ -88,21 +90,54 @@ async def spawn(exe, generation, data, *, parked=False):
                 raise FileNotFoundError("private base interpreter unavailable")
             env["__PYVENV_LAUNCHER__"] = str(executable)
             exe = str(base)
-    process = await asyncio.create_subprocess_exec(
-        exe,
-        "-I",
-        "-B",
-        generation / "worker.pyz",
-        generation / "source",
-        data,
-        cwd=work,
-        env=env,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    process.recycle_marker = generation / (".recycle-" + tag)
-    return process
+    parent = peer = process = None
+    descriptors = {}
+    if notifications is not None:
+        parent, peer = socket.socketpair()
+        if os.name == "nt":
+            env["SAYU_NOTIFICATION_SOCKET"] = "share"
+        else:
+            descriptors["pass_fds"] = (peer.fileno(),)
+            env["SAYU_NOTIFICATION_SOCKET"] = str(peer.fileno())
+    try:
+        process = await asyncio.create_subprocess_exec(
+            exe,
+            "-I",
+            "-B",
+            generation / "worker.pyz",
+            generation / "source",
+            data,
+            cwd=work,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **descriptors,
+        )
+        process.recycle_marker = generation / (".recycle-" + tag)
+        if notifications is not None:
+            # RPC on stdin may be waiting for the result of the very same
+            # handler. Use a private, already connected full-duplex descriptor.
+            from .notifications import NotificationSession
+
+            if os.name == "nt":
+                process.stdin.write(base64.b64encode(peer.share(process.pid)) + b"\n")
+                await process.stdin.drain()
+            reader, writer = await asyncio.open_connection(sock=parent)
+            parent = None
+            process.notifications = NotificationSession(
+                reader, writer, lambda: notifications(process)
+            )
+        return process
+    except BaseException:
+        if process is not None:
+            await finish_cleanup(close_worker(process, abort=True))
+        raise
+    finally:
+        if peer is not None:
+            peer.close()
+        if parent is not None:
+            parent.close()
 
 
 async def read_frame(process):
@@ -128,6 +163,13 @@ async def _kill_and_reap(process):
 
 async def close_worker(process, *, abort=False):
     process.stdin.close()
+    session = getattr(process, "notifications", None)
+    if session is not None:
+        try:
+            await finish_cleanup(session.close())
+        except BaseException:
+            await finish_cleanup(_kill_and_reap(process))
+            raise
     if not abort:
         try:
             async with asyncio.timeout(5):

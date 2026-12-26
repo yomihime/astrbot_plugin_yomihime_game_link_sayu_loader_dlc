@@ -1,66 +1,66 @@
 """Profile-local SQLModel sessions. Owner data has a separate SQLite file per actor and adapter."""
 
 import asyncio
+import hashlib
+import inspect
+import json
+import os
+import sqlite3
+import sys
+import tempfile
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
-import hashlib
-import inspect
 from importlib import import_module
-import json
-import logging
-import os
 from pathlib import Path
-import re
-import sqlite3
-import sys
-import tempfile
 from types import SimpleNamespace
 
-from sqlalchemy import event
-from sqlalchemy.dialects.sqlite.aiosqlite import SQLiteDialect_aiosqlite
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.pool import NullPool
-from sqlmodel import SQLModel
-
-from port_errors import Unsupported
 import plugin_bindings
-from plugin_orm_bind import BIND_ERROR, guard_bind, permits_bind, uid_columns
-from plugin_orm_cache import (
-    RoleCacheCall, call_cache, check_cache_call, guard_maintenance, guard_sources, maintenance_permits,
-    role_column, standalone_sources,
-)
-from plugin_orm_cleanup import Cleanup, DeleteSession, declarations
-from plugin_orm_derived import DerivedWrite, FieldMapping, preserve_enrollment_keys, watch_enrollment
-from plugin_orm_receipts import pending as pending_receipt, scoped as issuance_scoped
-from plugin_orm_records import RecordWrite, declarations as record_declarations
-from plugin_orm_touch import AccountTouch, declarations as touch_declarations
-from plugin_record_tasks import RecordOwner, record_owner
+import plugin_orm_migrations
+import plugin_orm_sqlite
 from plugin_orm_accounts import (
     ACCOUNT_ERROR,
     account_columns,
-    guard_account,
-    is_role_record,
-    permits_account,
 )
-from plugin_orm_preferences import (
-    OWNER_ERROR,
-    guard_preferences,
-    permits,
-    preference_columns,
+from plugin_orm_bind import BIND_ERROR
+from plugin_orm_cache import (
+    RoleCacheCall,
+    call_cache,
+    check_cache_call,
+    standalone_sources,
 )
+from plugin_orm_cleanup import Cleanup, DeleteSession
+from plugin_orm_derived import (
+    DerivedWrite,
+    FieldMapping,
+    watch_enrollment,
+)
+from plugin_orm_receipts import pending as pending_receipt
+from plugin_orm_receipts import scoped as issuance_scoped
+from plugin_orm_records import RecordWrite
+from plugin_orm_touch import AccountTouch
+from plugin_record_tasks import RecordOwner, record_owner
+from port_errors import Unsupported
 from service_settings import _grant
+from sqlalchemy import event
+from sqlalchemy.dialects.sqlite.aiosqlite import SQLiteDialect_aiosqlite
+from sqlalchemy.ext.asyncio import AsyncSession
 
-logger = SimpleNamespace(trace=logging.getLogger("sayu.orm").debug)
+
+def _trace_rows(*args, **kwargs):
+    # Pinned select/delete methods format entire rows, including account
+    # material. Keep only the trace event in the profile's diagnostics.
+    from gsuid_core.logger import logger as profile_logger
+
+    profile_logger.trace("database row operation")
+
+
+logger = SimpleNamespace(trace=_trace_rows)
 _runtime = None
 _bound = ContextVar("plugin_orm_session", default=None)
 _suspended = ContextVar("plugin_suspended_databases", default=())
 _boot = ContextVar("plugin_orm_startup", default=None)
-_COLUMN_OP = re.compile(
-    r'ALTER\s+TABLE\s+"?(\w+)"?\s+(ADD|DROP)\s+COLUMN\s+"?(\w+)"?\b', re.I
-)
 
 
 @dataclass
@@ -158,6 +158,18 @@ class Access:
             raise Unsupported("database owner grant expired")
 
 
+def subscription_writer(session, owner):
+    """The database budget temporarily moves the owner to one managed write task."""
+    bound = _bound.get()
+    if bound is None or bound[0] is not session:
+        raise Unsupported("missing subscription transaction")
+    access = bound[1]
+    access.check()
+    if not access.subscription or access.origin is not owner:
+        raise Unsupported("foreign subscription transaction")
+    return access.write_caller or access.task
+
+
 def _validate_values(owner, values):
     for key, expected in (("user_id", owner.actor), ("bot_id", owner.adapter)):
         if values.get(key) is not None and values[key] != expected:
@@ -248,11 +260,13 @@ def independent_transaction(runtime):
         _bound.reset(token)
 
 
-def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, bind=None):
+def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, bind=None, scope=None):
     signature = inspect.signature(function)
 
     @wraps(function)
     async def wrapper(self, *args, **kwargs):
+        if scope is not None and not scope.live():
+            raise Unsupported("database generation has stopped")
         runtime = _runtime.databases.resolve(self, bind)
         with independent_transaction(runtime):
             return await invoke(runtime, self, *args, **kwargs)
@@ -293,13 +307,25 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
                 bound_args.apply_defaults()
             values = bound_args.arguments
         access = runtime.access(read_only, self, function, values)
-        if not access.startup and not access.partition:
+        if not access.startup and access.partition in (None, "ai-task", "ai-relationship"):
             if values is None:
                 values = signature.bind(self, None, *args, **kwargs).arguments
             _validate_values(access.origin, values)
             for key, parameter in signature.parameters.items():
                 if parameter.kind == parameter.VAR_KEYWORD:
                     _validate_values(access.origin, values.get(key, {}))
+            # Core UPDATE and SQLite ON CONFLICT execute directly, bypassing
+            # ORM before_flush. Check the identity fields of those payloads
+            # too, without interpreting arbitrary plugin dictionaries.
+            if function is runtime.derived_operation:
+                for key in ("select_data", "update_data"):
+                    if isinstance(values[key], dict):
+                        _validate_values(access.origin, values[key])
+            elif function is runtime.update_by_fields:
+                _validate_values(access.origin, values["by"])
+            elif function is runtime.upsert_chunk:
+                for row in values["datas"]:
+                    _validate_values(access.origin, vars(row))
         if bound is not None:
             session, previous = bound
             previous.check()
@@ -346,12 +372,16 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
                 token = _bound.set((session, access)) if bind_session else None
                 anchor = runtime.databases.anchor(runtime, session) if not read_only else None
                 try:
+                    if read_only:
+                        # Native sessions execute the read-only pragma before
+                        # entering the model callback, opening a transaction.
+                        await session.connection()
                     inserted = None
                     if access.issuance and function is access.root.enrollment_insert:
                         inserted = watch_enrollment(session, self, access.root.derived_mapping, access.issuance)
                     if access.record is not None:
                         access.record.observe(session)
-                    if not access.startup and not access.partition:
+                    if not access.startup and access.partition in (None, "ai-task", "ai-relationship"):
 
                         @event.listens_for(session.sync_session, "before_flush")
                         def validate_rows(sync_session, flush_context, instances):
@@ -419,41 +449,13 @@ def with_read_session(function):
     return session_decorator(function, True)
 
 
-_READ = {
-    sqlite3.SQLITE_SELECT,
-    sqlite3.SQLITE_READ,
-    sqlite3.SQLITE_FUNCTION,
-    sqlite3.SQLITE_TRANSACTION,
-    sqlite3.SQLITE_SAVEPOINT,
-    sqlite3.SQLITE_RECURSIVE,
-}
-_DML = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
-_SCHEMA = {
-    sqlite3.SQLITE_ALTER_TABLE,
-    sqlite3.SQLITE_CREATE_TABLE,
-    sqlite3.SQLITE_CREATE_INDEX,
-    sqlite3.SQLITE_DROP_TABLE,
-    sqlite3.SQLITE_DROP_INDEX,
-    sqlite3.SQLITE_REINDEX,
-}
-_INSPECTION = {
-    "table_info",
-    "table_xinfo",
-    "index_list",
-    "index_info",
-    "index_xinfo",
-    "foreign_key_list",
-    "database_list",
-    "read_uncommitted",
-}
-
-
 class PluginORM:
     def __init__(self, data, plugin, writer):
         self.root = Path(data).resolve() / "orm"
         self.plugin = plugin
         self.retired = False
         self.opened = False
+        self.test_key = self.test_grant = None
         self.database = None
         self.databases = None
         self.migrations = []
@@ -477,6 +479,8 @@ class PluginORM:
         self.touches = {}
         self.derived_model = None
         self.derived_operation = None
+        self.update_by_fields = None
+        self.upsert_chunk = None
         self.enrollment_insert = None
         self.derived_mapping = None
         self.cache_tables = set()
@@ -549,6 +553,10 @@ class PluginORM:
 
         return asyncio.create_task(run())
 
+    def partition_path(self, partition, key):
+        name = "lifecycle" if key is None else hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
+        return self.path(f"{partition}-{name}.sqlite3")
+
     def partition_access(self, partition, owner, read_only):
         # The native API can aggregate multiple bot IDs. Its entire database
         # here belongs to one delivery partition, including the permission set.
@@ -556,6 +564,10 @@ class PluginORM:
             raise Unsupported("plugin console records require lifecycle management")
         if partition == "messages":
             key, grant = self.history.cache.authorize(read_only)
+        elif partition.startswith("ai-"):
+            from plugin_ai.store import partition_owner
+
+            key, grant = partition_owner(self, partition, read_only)
         elif owner is None:
             grant = _boot.get()
             if self.history.partition(allow_unbound=True) is not None or grant is None:
@@ -569,8 +581,7 @@ class PluginORM:
             if not read_only and not (owner.writable or owner.preferences):
                 raise Unsupported("statistics write requires a private storage grant")
             grant = owner
-        name = "lifecycle" if key is None else hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
-        path = self.path(f"{partition}-{name}.sqlite3")
+        path = self.partition_path(partition, key)
         if partition == "messages" and read_only and owner is not None and path.exists():
             self.history.cache.watch(key)
         if not path.exists():
@@ -584,8 +595,16 @@ class PluginORM:
     def access(self, read_only=False, model=None, function=None, values=None):
         if not self.live():
             raise Unsupported("database generation has stopped")
+        if self.test_grant is not None:
+            if _boot.get() is not self.test_grant or plugin_bindings._current.get() is not None:
+                raise Unsupported("test database requires the creating startup task")
+            self.test_grant.require()
         partition = next((name for name, models in self.partition_models.items()
                           if isinstance(model, type) and model in models), None)
+        if partition is None and isinstance(model, type) and model.__module__.startswith("gsuid_core.ai_core."):
+            from plugin_ai.store import partition_for
+
+            partition = partition_for(self, model)
         if partition is None and isinstance(model, type) and model.__module__ in (
             "gsuid_core.message_history.cache", "gsuid_core.utils.database.global_val_models",
             "gsuid_core.utils.database.auth_models",
@@ -616,6 +635,14 @@ class PluginORM:
             return Access(
                 self, self.path("schema.sqlite3"), not read_only, True, grant, task
             )
+        target = owner.subscription_target
+        if target is not None and (
+            owner.actor != target.actor or owner.adapter != target.adapter
+            or owner.writable or owner.account_records or owner.uid_read or owner.preferences
+            or model is not None and model is not self.subscription_model
+            or not read_only and function is not self.subscription_write
+        ):
+            raise Unsupported("notification consent grants only scoped subscription access")
         if model is not None and getattr(model, "__tablename__", "").casefold() in {"coregroup", "coretag"}:
             raise Unsupported("profile directory requires plugin lifecycle permissions")
         borrowed = owner.task is not task
@@ -690,7 +717,10 @@ class PluginORM:
         if cache_operation and cache_user not in self.credential_users:
             raise Unsupported("cache operation requires a registered private account source")
         cache_sources = standalone_sources(self, function, values or {}) if cache and not cache_operation else ()
-        identity = json.dumps([owner.adapter, owner.actor], ensure_ascii=True).encode()
+        key = [owner.adapter, owner.actor]
+        if target is not None and target.kind == "group":
+            key.extend(("group", target.receiver, target.recipient))
+        identity = json.dumps(key, ensure_ascii=True).encode()
         path = self.path(hashlib.sha256(identity).hexdigest() + ".sqlite3")
         preference = None
         if (
@@ -708,7 +738,9 @@ class PluginORM:
             and function is self.subscription_write and not owner.writable
         )
         if subscription:
-            if not (owner.preferences and owner.account_records and owner.subscription_event):
+            if not owner.subscription_event or not (
+                owner.preferences and owner.account_records or target is not None
+            ):
                 raise Unsupported("subscription configuration requires its private command")
             account = account_columns(model.__table__)
             if account is None:
@@ -767,10 +799,12 @@ class PluginORM:
         )
 
     def owner_files(self):
+        if self.test_grant is not None:
+            return []
         return sorted(self.root.glob("[0-9a-f]" * 64 + ".sqlite3"))
 
     async def reconcile_owner_schemas(self):
-        from plugin_orm_schema import snapshot, reconcile
+        from plugin_orm_schema import reconcile, snapshot
 
         access = self.access()
         if not access.startup:
@@ -789,20 +823,25 @@ class PluginORM:
             async with self.connection_engine(access) as db, db.begin() as conn:
                 await conn.run_sync(lambda sync: reconcile(sync.exec_driver_sql, schema, models))
 
-    def publish_partition_schema(self, partition):
+    def create_partition_tables(self, db, partition, existing=()):
         from sqlalchemy.schema import CreateIndex, CreateTable
 
+        dialect = SQLiteDialect_aiosqlite()
+        for model in sorted(self.partition_models[partition], key=lambda m: m.__tablename__):
+            table = model.__table__
+            if table.name in existing:
+                continue
+            db.execute(str(CreateTable(table).compile(dialect=dialect)))
+            for index in sorted(table.indexes, key=lambda i: i.name):
+                db.execute(str(CreateIndex(index).compile(dialect=dialect)))
+
+    def publish_partition_schema(self, partition):
         empty = self.path(f"{partition}-empty.sqlite3")
         fd, name = tempfile.mkstemp(dir=self.root)
         os.close(fd)
         try:
-            dialect = SQLiteDialect_aiosqlite()
             with closing(sqlite3.connect(name)) as db, db:
-                for model in sorted(self.partition_models[partition], key=lambda m: m.__tablename__):
-                    table = model.__table__
-                    db.execute(str(CreateTable(table).compile(dialect=dialect)))
-                    for index in sorted(table.indexes, key=lambda i: i.name):
-                        db.execute(str(CreateIndex(index).compile(dialect=dialect)))
+                self.create_partition_tables(db, partition)
             os.replace(name, empty)
         finally:
             Path(name).unlink(missing_ok=True)
@@ -846,6 +885,7 @@ class PluginORM:
             ) as source:
                 with closing(sqlite3.connect(name)) as target:
                     source.backup(target)
+                    plugin_orm_sqlite.enable_wal(target)
             os.replace(name, destination)
         finally:
             Path(name).unlink(missing_ok=True)
@@ -880,220 +920,8 @@ class PluginORM:
         async with self.writer.hold(core=True, label=label):
             yield
 
-    @asynccontextmanager
-    async def open_engine(self, access):
-        access.check()
-        self.opened = True
-        # Schema changes and scoped row checks must share one transaction. For
-        # ordinary owner writes, let SQLite start it at the first DML, as in
-        # the pinned driver. A preceding read or savepoint need not start one.
-        guarded = bool(access.preference or access.binding or access.account or access.cache)
-        explicit_begin = access.immediate or guarded or (
-            access.cleanup is None and access.record is None and access.writable
-            and (access.startup or access.origin.account_records)
-        )
-        uri = access.path.as_uri() + ("?mode=rwc" if access.writable else "?mode=ro")
-        db = create_async_engine(
-            "sqlite+aiosqlite:///" + uri + "&uri=true",
-            poolclass=NullPool,
-            hide_parameters=True,
-            connect_args={"cached_statements": 0},
-        )
-        rejected = []
-        if access.startup:
-            @event.listens_for(db.sync_engine, "handle_error")
-            def check_authorization(context):
-                # Native migrations recover from SQLAlchemy errors. A refused
-                # operation is a host policy failure, never a duplicate column.
-                if rejected:
-                    raise Unsupported("SQL operation outside the plugin database grant")
-
-        # SQLite calls its authorizer on a driver thread. Capture the worker
-        # invocation here, before crossing that boundary.
-        protected = self.derived_mapping if issuance_scoped() and not access.startup else None
-
-        def authorize(action, first, second, database, trigger):
-            if not access.live() and not (
-                action == sqlite3.SQLITE_TRANSACTION and first == "ROLLBACK"
-            ):
-                rejected.append(action)
-                return sqlite3.SQLITE_DENY
-            allowed = action in _READ
-            if action == sqlite3.SQLITE_FUNCTION:
-                allowed = (second or "").lower() not in {
-                    "load_extension",
-                    "readfile",
-                    "writefile",
-                    "fts3_tokenizer",
-                }
-            elif action == sqlite3.SQLITE_PRAGMA:
-                allowed = (first or "").lower() in _INSPECTION
-            elif action in _DML:
-                allowed = access.writable and (
-                    access.startup or first not in {"_sayu_migrations", "sqlite_master"}
-                )
-            elif action in _SCHEMA:
-                allowed = access.startup and access.writable and not access.partition
-            if access.preference and (action in _DML or action == sqlite3.SQLITE_READ):
-                allowed = permits(
-                    access.preference, action, first, second, database, trigger
-                )
-            if action in _DML or action == sqlite3.SQLITE_READ:
-                if access.partition:
-                    allowed = (allowed and database == "main" and not trigger
-                               and any(first == m.__tablename__ for m in self.partition_models[access.partition]))
-                elif not access.startup and (first or "").casefold() in {"coregroup", "coretag"}:
-                    allowed = False
-                elif access.cache_operation:
-                    allowed = maintenance_permits(access, action, first, second, database, trigger)
-                elif access.derived is not None:
-                    allowed = access.derived.permits(action, first, second, database, trigger)
-                elif (protected and action == sqlite3.SQLITE_UPDATE
-                      and (first or "").casefold() == protected.table.casefold() and second == protected.value):
-                    allowed = False
-                elif access.touch is not None:
-                    allowed = access.touch.permits(action, first, second, database, trigger)
-                elif access.record is not None and (action in _DML or access.record.flushing or access.record.borrowed):
-                    allowed = access.record.permits(action, first, second, database, trigger)
-                elif access.cleanup is not None and (access.cleanup.executing or access.cleanup.used):
-                    allowed = access.cleanup.permits(action, first, second, database, trigger)
-                elif access.cleanup is not None and action in _DML:
-                    allowed = False
-                elif access.checking_cache_owner:
-                    allowed = (
-                        action == sqlite3.SQLITE_READ
-                        and database == "main"
-                        and (first or "").casefold() == access.checking_cache_owner
-                        and not trigger
-                        and (second in {"id", "user_id", "bot_id", "cookie"} or role_column(second))
-                    )
-                elif (
-                    not access.startup
-                    and not access.cache
-                    and (first or "").casefold() in self.cache_tables
-                ):
-                    allowed = False
-                elif access.account:
-                    allowed = permits_account(
-                        access, action, first, second, database, trigger
-                    )
-                    if allowed and access.subscription and action == sqlite3.SQLITE_UPDATE:
-                        allowed = second in {"msg_id", "bot_self_id", "extra_message", "extra_data"}
-                    if allowed and access.profile_write and action in _DML:
-                        fields = {"language"} if access.profile_write == "language" else {"user_name", "user_icon"}
-                        allowed = (
-                            action == sqlite3.SQLITE_INSERT and access.profile_write == "profile"
-                        ) or (action == sqlite3.SQLITE_UPDATE and second in fields)
-                elif (
-                    not access.startup
-                    and not access.origin.writable
-                    and (first or "").casefold() in self.account_tables
-                ):
-                    allowed = False
-                elif access.binding:
-                    allowed = permits_bind(
-                        access, action, first, second, database, trigger
-                    )
-                elif (
-                    not access.startup
-                    and not access.origin.writable
-                    and (first or "").casefold() in self.bind_tables
-                ):
-                    allowed = False
-            if not allowed:
-                rejected.append(action)
-            return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
-
-        @event.listens_for(db.sync_engine, "connect")
-        def configure(connection, record):
-            if access.cleanup is not None:
-                access.cleanup.authorizer = authorize
-            if access.record is not None:
-                access.record.authorizer = authorize
-            if explicit_begin or not access.writable or access.cleanup is not None or access.record is not None:
-                connection.isolation_level = None
-            if access.preference:
-                connection.run_async(lambda driver: guard_preferences(driver, access))
-            if access.binding:
-                connection.run_async(lambda driver: guard_bind(driver, access))
-            if (access.account and access.role is None and access.touch is None
-                    and access.derived is None and not access.profile_write and not access.subscription
-                    and not access.push_settings):
-                connection.run_async(lambda driver: guard_account(driver, access))
-                if access.issuance and access.writable:
-                    connection.run_async(lambda driver: preserve_enrollment_keys(driver, access.account[0], self.derived_mapping))
-            connection.run_async(lambda driver: driver.set_authorizer(authorize))
-
-        @event.listens_for(db.sync_engine, "begin")
-        def begin(conn):
-            # Native SQLite SELECTs see an intervening commit after their cursor
-            # closes. Owner/role validation and writes need a single snapshot.
-            if explicit_begin:
-                conn.exec_driver_sql("BEGIN IMMEDIATE" if access.immediate else "BEGIN")
-            if (access.role is not None or access.touch is not None or access.cache_operation
-                    or access.cache_sources or access.derived or access.profile_write or access.subscription
-                    or access.push_settings):
-                # Validate legacy schema and row ownership against the snapshot used by
-                # the actual role method. The trusted setup itself installs TEMP triggers.
-                async def guard_transaction(driver):
-                    await driver.set_authorizer(None)
-                    try:
-                        if access.cache_operation:
-                            await guard_maintenance(driver, access)
-                        elif access.cache_sources:
-                            await guard_sources(driver, access)
-                        elif access.derived is not None:
-                            await access.derived.guard(driver)
-                        elif access.touch is not None:
-                            await access.touch.guard(driver)
-                        else:
-                            await guard_account(driver, access)
-                    finally:
-                        await driver.set_authorizer(authorize)
-
-                conn.connection.dbapi_connection.run_async(guard_transaction)
-
-        @event.listens_for(db.sync_engine, "before_cursor_execute")
-        def current(conn, cursor, statement, parameters, context, executemany):
-            access.check()
-            if access.derived is not None and statement != "BEGIN":
-                access.derived.statement(statement, parameters, context, executemany)
-            if access.touch is not None and statement != "BEGIN":
-                access.touch.statement(statement, parameters, context, executemany)
-            if access.cleanup is not None and access.cleanup.executing:
-                access.cleanup.validate(statement, parameters, context, executemany)
-            if access.record is not None:
-                access.record.statement(conn, statement, parameters, context, executemany)
-
-        @event.listens_for(db.sync_engine, "commit")
-        def before_commit(conn):
-            access.check()
-            if access.derived is not None:
-                access.derived.finish()
-            if access.record is not None:
-                access.record.disabled = True
-
-        if access.record is not None:
-            @event.listens_for(db.sync_engine, "rollback")
-            def after_rollback(conn):
-                access.record.disabled = True
-
-        try:
-            yield db
-        except DBAPIError as exc:
-            if (access.account or access.record) and str(exc.orig) == ACCOUNT_ERROR:
-                raise Unsupported(ACCOUNT_ERROR) from exc
-            if access.binding and str(exc.orig) == BIND_ERROR:
-                raise Unsupported(BIND_ERROR) from exc
-            if access.preference and str(exc.orig) == OWNER_ERROR:
-                raise Unsupported(OWNER_ERROR) from exc
-            if rejected:
-                raise Unsupported(
-                    "SQL operation outside the plugin database grant"
-                ) from exc
-            raise
-        finally:
-            await db.dispose()
+    def open_engine(self, access):
+        return plugin_orm_sqlite.open_engine(self, access)
 
     @asynccontextmanager
     async def connect(self):
@@ -1109,224 +937,71 @@ class PluginORM:
             yield conn
 
     def tables(self):
-        prefix = (self.plugin + ".", "plugins." + self.plugin + ".")
-        models = sys.modules["gsuid_core.utils.database.models"]
-        accounts = self.account_models
-        base_id = sys.modules["gsuid_core.utils.database.base_models"].BaseIDModel
-        base_model = sys.modules["gsuid_core.utils.database.base_models"].BaseModel
-        bind = sys.modules["gsuid_core.utils.database.base_models"].Bind
-        user = sys.modules["gsuid_core.utils.database.base_models"].User
-        cache = sys.modules["gsuid_core.utils.database.base_models"].Cache
-        push = sys.modules["gsuid_core.utils.database.base_models"].Push
-        independent = self.database is not None and not self.database.is_core
-        tables = set(self.database.metadata.tables.values()) if independent else {model.__table__ for model in (
-            models.Subscribe, models.CoreUser, accounts.GsPush, models.CoreGroup, models.CoreTag
-        )}
-        todo = list(SQLModel.__subclasses__())
-        seen = set()
-        mapped_names = set()
-        ambiguous = set()
-        cleanups = {}
-        records = {}
-        touches = {}
-        push_models = {}
-        while todo:
-            cls = todo.pop()
-            if cls in seen:
-                continue
-            seen.add(cls)
-            todo.extend(cls.__subclasses__())
-            table = getattr(cls, "__table__", None)
-            if getattr(cls, "__db_bind__", self.database if not independent else None) is not self.database:
-                continue
-            if "__table__" in vars(cls) and table is not None:
-                physical_name = table.name.casefold()
-                if physical_name in mapped_names:
-                    ambiguous.add(physical_name)
-                mapped_names.add(physical_name)
-            if table is not None and (
-                independent or cls in (accounts.GsUser, accounts.GsUID, accounts.GsCache, accounts.GsPush)
-                or cls.__module__.startswith(prefix)
-                or cls.__module__ in (self.plugin, "plugins." + self.plugin)
-            ):
-                tables.add(table)
-                if issubclass(cls, push):
-                    push_models[cls] = table
-                if issubclass(cls, cache):
-                    self.cache_tables.add(table.name.casefold())
-                if is_role_record(cls, table, base_model):
-                    self.role_models.add(cls)
-                else:
-                    if methods := declarations(cls, base_model):
-                        cleanups[cls] = methods
-                    if methods := record_declarations(cls, base_model):
-                        records[cls] = methods
-                if issubclass(cls, (user, cache)) or cls is accounts.GsUID or cls in self.role_models:
-                    self.accounts[cls] = account_columns(table)
-                    self.account_tables.add(table.name.casefold())
-                    if (cls.__bases__ == (user,) and
-                            (operations := touch_declarations(cls, self.accounts[cls]))):
-                        touches[cls] = operations
-                if issubclass(cls, bind):
-                    self.bindings[cls] = uid_columns(table)
-                    self.bind_tables.add(table.name.casefold())
-                columns = preference_columns(cls, table, base_id)
-                if columns:
-                    self.preferences[cls] = (table.name, columns)
-        reserved = self.account_tables | self.bind_tables | ambiguous | {
-            models.Subscribe.__table__.name.casefold(), models.CoreUser.__table__.name.casefold()
-        }
-        self.push_models = {
-            model: account_columns(table) if (
-                table.name.casefold() not in reserved and "bot_id" in table.c
-                and not table.c.bot_id.nullable
-                and any(key == "uid" or key.endswith("_uid") for key in table.c.keys())
-            ) else None
-            for model, table in push_models.items()
-        }
-        self.credential_caches = {
-            model
-            for model, mapping in self.accounts.items()
-            if model in seen
-            and mapping is not None
-            and model.__bases__ == (cache,)
-            and mapping[0].casefold() not in ambiguous
-            and getattr(model.get_gameid_name, "__func__", None) is cache.get_gameid_name.__func__
-        }
-        # The shared selector implements these inherited User operations.
-        # Plugin-defined implementations still run through their own methods.
-        inputs = (
-            "user_exists", "select_data_by_uid", "cookie_validate",
-            "get_user_cookie_by_uid", "get_user_attr_by_uid", "get_all_user",
-        )
-        self.credential_users = {
-            model for model, mapping in self.accounts.items()
-            if model in seen and mapping is not None and model.__bases__ == (user,)
-            and mapping[0].casefold() not in ambiguous
-            and {"id", "user_id", "bot_id", "cookie", "status"} <= mapping[1].keys()
-            and getattr(model.get_gameid_name, "__func__", None) is user.get_gameid_name.__func__
-        }
-        self.default_cookie_users = {
-            model for model in self.credential_users
-            if model is accounts.GsUser or all(
-                getattr(getattr(model, key), "__func__", None) is getattr(user, key).__func__
-                for key in inputs
-            )
-        }
-        self.cleanups = {
-            model: ops for model, ops in cleanups.items()
-            if model.__table__.name.casefold() not in reserved
-        }
-        self.touches = {model: f for model, f in touches.items()
-                        if model.__table__.name.casefold() not in ambiguous}
-        from player_sources import ROLE_SESSION_WRITEBACK
-
-        mapping = FieldMapping(**ROLE_SESSION_WRITEBACK)
-        self.derived_mapping = mapping if self.plugin == mapping.plugin else None
-        self.derived_model = mapping.resolve(self.plugin, self.accounts, user, ambiguous)
-        self.derived_operation = base_model.update_data_by_data.__func__.__wrapped__
-        self.enrollment_insert = base_model.insert_data.__func__.__wrapped__
-        self.records = {
-            model: ops for model, ops in records.items()
-            if model.__table__.name.casefold() not in reserved
-        }
-        return sorted(tables, key=lambda t: t.name)
+        return plugin_orm_migrations.tables(self)
 
     async def migrate(self, *, create=True, statements=None, cascade=True):
-        access = self.access()
-        if not access.startup:
-            raise Unsupported("schema migration requires plugin startup")
-        self.report = {
-            "files": 0,
-            "applied": 0,
-            "already_applied": 0,
-            "schema_present": 0,
-            "reapplied": 0,
-            "failed": 0,
-        }
-        paths = [access.path, *self.owner_files()]
-        independent = self.database is not None and not self.database.is_core
-        metadata = self.database.metadata if independent else SQLModel.metadata
-        for path in paths:
-            access.path = self.path(path.name)
-            counts = dict.fromkeys(("applied", "already_applied", "schema_present", "reapplied"), 0)
-            try:
-                async with self.connection_engine(access) as db, db.begin() as conn:
-                    if create:
-                        await conn.run_sync(lambda sync: metadata.create_all(sync, tables=self.tables()))
-                    # create_all leaves existing account tables untouched. Make
-                    # the new nullable role available before startup callbacks.
-                    fields = await conn.exec_driver_sql("PRAGMA table_info(gsuser)")
-                    columns = {row[1].lower() for row in fields}
-                    if not independent and columns and "pp_uid" not in columns:
-                        await conn.exec_driver_sql("ALTER TABLE gsuser ADD COLUMN pp_uid VARCHAR")
-                    await conn.exec_driver_sql(
-                        "CREATE TABLE IF NOT EXISTS _sayu_migrations (digest TEXT PRIMARY KEY)"
-                    )
-                    ledger = set(
-                        (
-                            await conn.exec_driver_sql(
-                                "SELECT digest FROM _sayu_migrations"
-                            )
-                        ).scalars()
-                    )
-                    for statement in self.migrations if statements is None else statements:
-                        digest = hashlib.sha256(statement.encode()).hexdigest()
-                        recorded = digest in ledger
-                        match = _COLUMN_OP.match(statement.strip())
-                        already = False
-                        if match:
-                            name, operation, column = match.groups()
-                            info = await conn.exec_driver_sql(
-                                f'PRAGMA table_info("{name}")'
-                            )
-                            cols = {r[1].lower() for r in info}
-                            already = bool(cols) and (
-                                (column.lower() in cols) == (operation.upper() == "ADD")
-                            )
-                        if not already:
-                            # exec_list runs in order on every start. One declaration
-                            # can recreate a column needed only by the next declaration.
-                            try:
-                                await conn.exec_driver_sql(statement)
-                            except DBAPIError as exc:
-                                # SQLite reports repeated CREATE without IF NOT EXISTS
-                                # as a statement error. Never absorb a permission, IO,
-                                # constraint or syntax failure.
-                                if not (
-                                    recorded
-                                    and getattr(exc.orig, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
-                                    and re.fullmatch(r"(?:table|index|view|trigger) .+ already exists", str(exc.orig), re.S)
-                                ):
-                                    raise
-                                already = True
-                        if recorded:
-                            counts["already_applied" if already else "reapplied"] += 1
-                        else:
-                            counts["schema_present" if already else "applied"] += 1
-                            await conn.exec_driver_sql(
-                                "INSERT INTO _sayu_migrations VALUES (?)", (digest,)
-                            )
-                            ledger.add(digest)
-            except BaseException:
-                self.report["failed"] += 1
-                raise
-            for key, count in counts.items():
-                self.report[key] += count
-            self.report["files"] += 1
-        if cascade and self.databases is not None and not independent:
-            await self.databases.setup()
-        return dict(self.report)
+        return await plugin_orm_migrations.migrate(
+            self, create=create, statements=statements, cascade=cascade
+        )
+
+
+def _model_exports(base, models, native, primary):
+    """Expose the declaration helpers imported by the two pinned modules.
+
+    Use the same SQLModel and SQLAlchemy classes as plugin code. Physical
+    engines, driver settings and connection strings stay behind DatabaseScope.
+    """
+    from sqlalchemy import Row, UniqueConstraint, case, delete, distinct, func, text
+    from sqlmodel import Index
+
+    for name in (
+        "SQLModel", "Field", "and_", "col", "select", "delete", "update",
+        "MetaData", "inspect", "Connection", "AsyncEngine", "AsyncSession",
+        "InstrumentedAttribute", "CreateTable", "func", "null", "true",
+        "T", "T_BaseModel", "T_BaseIDModel", "T_Bind", "T_User", "T_Cache", "T_Push",
+    ):
+        setattr(base, name, getattr(native, name))
+    base.text = text
+    base.WriteBinding = primary.databases.api.WriteBinding
+    for name in ("Field", "col", "select", "update", "AsyncSession"):
+        setattr(models, name, getattr(native, name))
+    models.Index, models.Row, models.UniqueConstraint = Index, Row, UniqueConstraint
+    models.case, models.func, models.delete, models.distinct = case, func, delete, distinct
+
+    # User-defined methods can outlive the runtime that imported them. A
+    # saved decorator must never pick up the next owner's global session.
+    def with_session(func):
+        return session_decorator(func, False, scope=primary)
+
+    def with_read_session(func):
+        return session_decorator(func, True, scope=primary)
+
+    def with_session_budget(budget_s):
+        def decorate(func):
+            return session_decorator(func, False, budget_s, scope=primary)
+
+        return decorate
+
+    base.with_session = with_session
+    base.with_read_session = with_read_session
+    base.with_session_budget = with_session_budget
 
 
 def install_orm(package, data_root, plugin):
     global _runtime
     import plugin_orm_models as native
-    from plugin_account_models import CoreGroup, CoreTag, GsCache, GsPush, GsUser, GsUID
     from plugin_account_cookie import get_random_cookie
-    from plugin_core_user import CoreUser, PROFILE_WRITES
-
-    from plugin_account_models import Subscribe
+    from plugin_account_models import (
+        _GROUP_COUNT_UPDATE_CHUNK,
+        CoreGroup,
+        CoreTag,
+        GsCache,
+        GsPush,
+        GsUID,
+        GsUser,
+        Subscribe,
+    )
+    from plugin_core_user import PROFILE_WRITES, CoreUser
     from plugin_subscribe import install_owner_guard
 
     install_owner_guard(Subscribe)
@@ -1335,6 +1010,13 @@ def install_orm(package, data_root, plugin):
     database.__path__.append(str(Path(__file__).parent / "plugin_db_ports"))
     gate = import_module("gsuid_core.utils.database.write_gate")
     _runtime = PluginORM(data_root, plugin, gate.sqlite_write_gate)
+    profile = sys.modules.get("game_profile")
+    writeback = getattr(profile, "ROLE_SESSION_WRITEBACK", None)
+    if writeback is not None and profile.PACKAGE == plugin:
+        mapping = FieldMapping(**writeback)
+        if mapping.plugin != plugin:
+            raise Unsupported("role session writeback belongs to a different plugin")
+        _runtime.derived_mapping = mapping
     _runtime.native_cookie_selector = native.User.get_random_cookie.__func__.__wrapped__
     _runtime.index_model = GsUID
     _runtime.subscription_model = Subscribe
@@ -1352,9 +1034,6 @@ def install_orm(package, data_root, plugin):
         model = getattr(native, name)
         model.__module__ = base.__name__
         setattr(base, name, model)
-    base.with_session = with_session
-    base.with_read_session = with_read_session
-    base.with_session_budget = with_session_budget
     base._UPSERT_CHUNK = native._UPSERT_CHUNK
     from plugin_db_budget import DatabaseWriteTimeout
 
@@ -1363,9 +1042,6 @@ def install_orm(package, data_root, plugin):
     base.sqlite_write_gate = gate.sqlite_write_gate
     base.sqlite_read_semaphore = _runtime.readers
     base.WriteGateTimeout = gate.WriteGateTimeout
-    base.engine = SimpleNamespace(
-        begin=_runtime.begin, connect=_runtime.connect, dialect=SQLiteDialect_aiosqlite()
-    )
     base.is_sqlite_backend = native.is_sqlite_backend
     base.escape_like = native.escape_like
     from plugin_database import DatabaseScope
@@ -1375,17 +1051,25 @@ def install_orm(package, data_root, plugin):
     def reflect_schema(function):
         @wraps(function)
         async def inspect_engine(engine):
-            tables = await function(engine)
-            if any(engine is bind.engine for bind in scope.api.iter_database_binds()):
-                tables.pop("_sayu_migrations", None)
+            if engine is None or not any(engine is bind.engine for bind in scope.api.iter_database_binds()):
+                raise Unsupported("schema inspection requires a registered private engine")
+            # These pinned inspectors use SQLAlchemy's synchronous reflection
+            # internally. Never give the raw connection to a plugin callback.
+            store = engine._active()
+            tables = await function(SimpleNamespace(connect=store.connect, dialect=engine.dialect))
+            tables.pop("_sayu_migrations", None)
             return tables
 
         return inspect_engine
 
     base.get_all_table_ddl = reflect_schema(native.get_all_table_ddl)
     base.get_simple_schema_info = reflect_schema(native.get_simple_schema_info)
-    _runtime.databases.publish_api(package("gsuid_core.utils.database.startup"))
     models = sys.modules["gsuid_core.utils.database.models"]
+    models._GROUP_COUNT_UPDATE_CHUNK = _GROUP_COUNT_UPDATE_CHUNK
+    _model_exports(base, models, native, _runtime)
+    _runtime.databases.publish_api(package("gsuid_core.utils.database.startup"))
+    for name in ("BaseModel", "BaseIDModel", "BaseBotIDModel", "with_session", "with_read_session"):
+        setattr(models, name, getattr(base, name))
     for model in (GsUser, GsUID, GsCache, GsPush, CoreGroup, CoreTag, Subscribe, CoreUser):
         model.__module__ = models.__name__
         setattr(models, model.__name__, model)
@@ -1401,6 +1085,14 @@ def install_account_facade(package, orm):
     compat = import_module(helper)
     models = sys.modules["gsuid_core.utils.database.models"]
     legacy = package("gsuid_core.utils.database._legacy_mihoyo_models")
+    base = sys.modules["gsuid_core.utils.database.base_models"]
+    for name in ("Bind", "Push", "User", "Cache", "BaseIDModel", "with_session"):
+        setattr(legacy, name, getattr(base, name))
+    from sqlalchemy import update
+    from sqlmodel import or_
+
+    legacy.Field, legacy.col, legacy.select = base.Field, base.col, base.select
+    legacy.AsyncSession, legacy.update, legacy.or_ = base.AsyncSession, update, or_
     names = ("GsBind", "GsCache", "GsPush", "GsUID", "GsUser")
     legacy.__all__ = list(names)
     for name in names:

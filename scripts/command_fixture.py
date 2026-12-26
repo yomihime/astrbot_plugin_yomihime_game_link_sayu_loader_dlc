@@ -13,11 +13,15 @@ from build_local import MANIFEST, build
 from paired_dispatch_contract import sha
 
 
-def packaged_fixture(root, local, route, source, entry, *, public=False, check=None):
+def packaged_fixture(root, local, route, source, entry, *, public=False, check=None,
+                     account=False, notifications=False):
     from ygl_test_subject.extensions.hot_update_protocol import parse_release
 
     bundle = root / f"{route}.zip"
-    workers = build(local=local, plugins=[route], offline=True, fresh_data=True, target=bundle)
+    workers = build(
+        local=local, plugins=[route], offline=True, fresh_data=True, target=bundle,
+        notifications=[route] if notifications else [],
+    )
     assert list(workers) == [route]
     binding = workers[route]
     assert not Path(binding[-1]).exists()
@@ -40,9 +44,16 @@ def packaged_fixture(root, local, route, source, entry, *, public=False, check=N
     assert module.WORKERS == workers
     spec, = json.loads(raw)["modules"]
     assert spec["route"] == route and spec["sources"] == []
-    assert [cap["capability_id"] for cap in spec["capabilities"]] == (
-        ["direct", "query"] if public else ["direct"]
-    )
+    expected = ["direct"]
+    if account:
+        expected.append("account")
+    if public:
+        expected.append("query")
+    if notifications:
+        expected.append("notify")
+        if public:
+            expected.append("notify_group")
+    assert [cap["capability_id"] for cap in spec["capabilities"]] == expected
     return raw
 
 

@@ -1,32 +1,49 @@
-"""Message helpers from the GsCore 0.12.2 bot protocol (GPL-3.0)."""
+"""Message helpers from the GsCore bot protocol (GPL-3.0)."""
 
 from plugin_messages import Message
+from target_transport import UnsupportedMessage
 
 
-def forward_frames(parts, mode):
-    """Split converted nodes before the remaining frame, as in _Bot.target_send."""
+def forward_frames(message, mode, *, direct):
+    """Select original node positions before filtering or encoding any part."""
+    parts = message if isinstance(message, (list, tuple)) else [message]
     frames, tail = [], []
     for part in parts:
-        if "node" not in part or mode == "允许":
+        if not isinstance(part, Message) or part.type != "node" or mode == "允许":
             tail.append(part)
             continue
-        items = part["node"]
+        items = part.data
+        if not isinstance(items, list):
+            raise UnsupportedMessage("unsupported forward node")
         if mode == "合并为一条消息":
             for index, child in enumerate(items):
                 if index:
-                    tail.append({"text": "\n"})
+                    tail.append(Message("text", "\n"))
                 tail.append(child)
-        elif mode == "全部拆成单独消息":
-            frames.extend([child] for child in items)
-        elif mode.isdigit():
-            frames.extend([child] for child in items[:int(mode)])
+        elif mode == "全部拆成单独消息" or mode.isdigit():
+            selected = items if mode == "全部拆成单独消息" else items[:int(mode)]
+            frames.extend(
+                [child] for child in selected
+                if not isinstance(child, Message) or child.type != "image_size"
+            )
         elif mode != "禁止(不发送任何消息)":
-            from target_transport import UnsupportedMessage
-
             raise UnsupportedMessage("unknown forward mode")
     if tail:
         frames.append(tail)
-    return frames
+    if not direct:
+        return frames
+    cleaned = []
+    for frame in frames:
+        filtered = []
+        for part in frame:
+            if isinstance(part, Message):
+                kept, _ = without_direct_at([part])
+                filtered.extend(kept)
+            else:
+                filtered.append(part)
+        if any(not isinstance(part, Message) or part.type != "group" for part in filtered):
+            cleaned.append(filtered)
+    return cleaned
 
 
 def without_direct_at(messages, depth=0):

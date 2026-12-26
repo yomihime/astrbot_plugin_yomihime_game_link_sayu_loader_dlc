@@ -12,6 +12,7 @@ from . import runtime
 from .bridge import OwnerDialogue, bind_invocation
 from .events import profile_salt, project_event
 from .commands import Command, ERRORS, UnsupportedProjection, text_blocks
+from .notifications import NotificationCommand
 from .plugins import PluginRegistry
 from .process import (
     MAX_REPLY, cleanup_generation, close_worker, finish_cleanup, read_frame, spawn, stage,
@@ -32,6 +33,11 @@ SLOW_EXCHANGE = 1.0
 RECYCLE_CHECK_INTERVAL = 1.0
 
 
+def _needs_replacement(process):
+    session = getattr(process, "notifications", None)
+    return (session is not None and session.disconnected) or process.recycle_marker.is_file()
+
+
 class Factory:
     async def create(self, services):
         return Module(self.key, services)
@@ -40,6 +46,7 @@ class Factory:
 class Module:
     def __init__(self, key, services):
         self.key = key
+        self.player_policies = getattr(runtime, "PLAYER_POLICIES", {}).get(key, ())
         self.services = services
         self.generation = None
         self.tasks = set()
@@ -57,10 +64,10 @@ class Module:
         self.supervisor = None
 
     def handlers(self):
-        handlers = {
-            operation: Command(self, operation, privacy == "owner")
-            for operation, privacy in _plugins.capabilities(self.key).items()
-        }
+        handlers = {}
+        for operation, privacy in _plugins.capabilities(self.key).items():
+            handler = NotificationCommand if operation in ("notify", "notify_group") else Command
+            handlers[operation] = handler(self, operation, privacy == "owner")
         return ygl.ModuleHandlers(handlers, {}, {})
 
     def _arm_replacement(self, revision, process, deadline):
@@ -132,7 +139,14 @@ class Module:
             # Keep ownership even if cancellation wins the race with spawn's
             # return. The caller must reap this child before deleting its files.
             nonlocal process
-            process = await spawn(exe, root, data, parked=activate is not None)
+            options = {}
+            if "notify" in _plugins.capabilities(self.key):
+                options["notifications"] = lambda child: (
+                    self.revision == revision and self.generation is not None
+                    and self.process is child and child.returncode is None
+                    and not child.recycle_marker.is_file()
+                )
+            process = await spawn(exe, root, data, parked=activate is not None, **options)
 
         try:
             await finish_cleanup(asyncio.to_thread(stage, binding, root))
@@ -182,7 +196,7 @@ class Module:
             await asyncio.sleep(RECYCLE_CHECK_INTERVAL)
             process = self.process
             if (process is None or (self.recovery is not None and not self.recovery.done())
-                    or not await asyncio.to_thread(process.recycle_marker.is_file)):
+                    or not await asyncio.to_thread(_needs_replacement, process)):
                 continue
             async with self.io:
                 if (revision != self.revision or self.generation is None or self.process is not process):
@@ -286,7 +300,7 @@ class Module:
                 if self.recovery is not None and not self.recovery.done() and self.process is not None:
                     await asyncio.shield(self.recovery)
                 if (self.process is not None and self.process.returncode is None
-                        and self.process.recycle_marker.is_file()):
+                        and _needs_replacement(self.process)):
                     self._retire_for_recycle(self.process)
                 if self.process is None or self.process.returncode is not None:
                     try:
