@@ -73,6 +73,86 @@ async def writer_queue(bind, owner):
     return visits
 
 
+async def write_failures(bind, owner):
+    """Keep the write gate usable when a caller cancels or the driver stalls."""
+    from unittest.mock import patch
+
+    from aiosqlite import Connection
+    from sqlalchemy import text
+    from gsuid_core.utils.database.base_models import DatabaseWriteTimeout
+
+    async def cancel_writer():
+        with owner():
+            async with bind.write_session() as session:
+                await session.execute(text("INSERT INTO entry(value) VALUES ('cancelled')"))
+                asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+                await asyncio.sleep(1)
+
+    try:
+        await asyncio.create_task(cancel_writer())
+    except asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError("write swallowed external cancellation")
+
+    with owner():
+        try:
+            async with bind.write_session(budget_s=0.2) as session:
+                await session.execute(text("INSERT INTO entry(value) VALUES ('rejected')"))
+                try:
+                    await asyncio.sleep(2)
+                except asyncio.CancelledError:
+                    raise ValueError("plugin cleanup") from None
+        except ValueError as error:
+            assert str(error) == "plugin cleanup"
+        else:
+            raise AssertionError("write swallowed plugin exception")
+
+        pending = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+        overlap = []
+
+        async def stall(driver):
+            pending.set()
+            try:
+                await release.wait()
+            finally:
+                finished.set()
+
+        def watch(method):
+            async def invoke(driver):
+                if pending.is_set() and not finished.is_set():
+                    overlap.append(method.__name__)
+                await method(driver)
+
+            return patch.object(Connection, method.__name__, invoke)
+
+        with patch.object(Connection, "interrupt", stall), watch(Connection.close), watch(Connection.rollback):
+            held = None
+            try:
+                async with bind.write_session(budget_s=0.2) as session:
+                    held = session
+                    await session.execute(text("SELECT 1"))
+                    await asyncio.sleep(8)
+            except DatabaseWriteTimeout:
+                assert pending.is_set() and not finished.is_set()
+            else:
+                raise AssertionError("stalled interrupt suppressed the write timeout")
+            finally:
+                release.set()
+                if pending.is_set():
+                    await asyncio.wait_for(finished.wait(), timeout=2)
+                if held is not None:
+                    await held.close()
+            assert not overlap, f"driver operations overlapped an unfinished interrupt: {overlap}"
+
+        async with bind.write_session(immediate=True) as session:
+            assert not (await session.execute(text(
+                "SELECT 1 FROM entry WHERE value IN ('cancelled', 'rejected')"
+            ))).all()
+
+
 async def phase(mode, worker, reopen):
     sys.addaudithook(offline)
     here = Path.cwd()
@@ -149,6 +229,8 @@ async def phase(mode, worker, reopen):
         result = await plugin.exercise(models, reopen)
         result["startup"] = plugin.STARTED[0]
     result["writer_order"] = await writer_queue(first, owner)
+    if not reopen:
+        await write_failures(first, owner)
     if loader:
         from gsuid_core.utils.api.utils import cache_data
         from gsuid_core.utils.database import admin_api, csv_import

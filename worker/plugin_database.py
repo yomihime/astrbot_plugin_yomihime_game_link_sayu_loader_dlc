@@ -326,6 +326,18 @@ def _guard_rows(session, access):
                 orm._validate_values(access.origin, vars(row))
 
 
+async def _finish_write(session, *, rollback, pending):
+    """Serialize driver cleanup even when an interrupt outlives the write gate."""
+    if pending is not None:
+        await asyncio.wait({pending})
+    try:
+        if rollback:
+            # Expire dirty objects before detaching them from the session.
+            await session.rollback()
+    finally:
+        await session.close()
+
+
 class SessionFactory:
     """Acquire the owner's real SQLAlchemy session only inside its managed lifetime."""
 
@@ -505,23 +517,26 @@ class ScopedDatabase:
             raise Unsupported("explicit writes require private write authority")
         access.immediate = immediate
         seconds = budget._WRITE_BUDGET_S if budget_s is None else budget_s
-        async with store.connection_engine(access, read_only=False, label=label) as db, AsyncSession(
-            db, expire_on_commit=False, close_resets_only=False
-        ) as session:
+        async with store.connection_engine(access, read_only=False, label=label) as db:
+            session = AsyncSession(db, expire_on_commit=False, close_resets_only=False)
             _guard_rows(session, access)
             anchor = self._scope.anchor(store, session)
             token = orm._bound.set((session, access))
             deadline = asyncio.timeout(None)
             lease = budget._SqliteDriverLease()
             timed_out = False
+            finished = False
+            rollback = True
+            pending = None
 
             async def interrupt():
-                nonlocal timed_out
+                nonlocal timed_out, pending
                 await asyncio.sleep(seconds)
                 timed_out = True
                 if lease.connection is not None:
-                    await budget._run_driver_op("interrupt", budget._interrupt_driver(lease.connection))
-                deadline.reschedule(asyncio.get_running_loop().time())
+                    pending = await budget._run_driver_op("interrupt", budget._interrupt_driver(lease.connection))
+                if not finished:
+                    deadline.reschedule(asyncio.get_running_loop().time())
 
             watchdog = asyncio.create_task(interrupt(), name="sayu-database-deadline")
             try:
@@ -532,22 +547,29 @@ class ScopedDatabase:
                     if deadline.expired():
                         raise TimeoutError
                     await session.commit()
+                    rollback = False
             except BaseException as exc:
                 # SQLite can return SQLITE_INTERRUPT before the watchdog gets
                 # to reschedule the timeout. External cancellation stays intact.
                 interrupted = isinstance(exc, OperationalError) and "interrupted" in str(exc).lower()
                 if not timed_out or not (isinstance(exc, TimeoutError) or interrupted):
-                    watchdog.cancel()
-                    # Rollback expires persistent instances before session.close
-                    # detaches them. Do not leave uncommitted values readable.
-                    await budget._run_driver_op("rollback", session.rollback())
                     raise
                 from gsuid_core.i18n import t
 
                 message = t("log.database.write_timeout", budget=budget._budget_label(seconds), operation=label)
                 raise budget.DatabaseWriteTimeout(message) from None
             finally:
+                finished = True
+                access.revoked = True
                 orm._bound.reset(token)
                 self.write_session_var.reset(anchor)
-                watchdog.cancel()
+                # Once the interrupt has started, wait for its bounded result.
+                # Cancelling that wait loses ownership of the driver's task.
+                if not timed_out:
+                    watchdog.cancel()
                 await asyncio.gather(watchdog, return_exceptions=True)
+                cleanup = _finish_write(session, rollback=rollback, pending=pending)
+                if pending is not None and not pending.done():
+                    budget._track_close(asyncio.create_task(cleanup, name="sayu-database-close"))
+                else:
+                    await budget._run_driver_op("close", cleanup)
