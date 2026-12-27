@@ -4,7 +4,9 @@ import asyncio
 import inspect
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from enum import StrEnum
+from typing import Protocol, runtime_checkable
 
 from plugin_adapter_log import GsLogger, LocalLogAdapter
 from plugin_interaction import Conversation, ReplyState
@@ -16,6 +18,19 @@ from plugin_user_language import bot_get_lang, bot_t
 from target_transport import UnsupportedMessage, require_reply
 
 _adapter_log = LocalLogAdapter()
+
+
+@runtime_checkable
+class SessionWaiterProtocol(Protocol):
+    bot_id: str
+    session_id: str
+    receive_tag: bool
+    mutiply_tag: bool
+    resp: list[Event]
+    mutiply_resp: list[Event]
+
+    def set_event(self) -> None: ...
+    def set_mutiply_event(self) -> None: ...
 
 
 def adapter_log():
@@ -59,6 +74,15 @@ class BotReceiveMode(StrEnum):
     MULTI = "multi"
 
 
+@dataclass
+class ReplyUsage:
+    """One budget for all callbacks of the same input, including after a flush."""
+
+    parts: int = 0
+    text: int = 0
+    images: int = 0
+
+
 class Bot(ReplyState):
     get_lang = bot_get_lang
     t = bot_t
@@ -86,15 +110,25 @@ class Bot(ReplyState):
         self.receive_tag = False
         self.mutiply_tag = False
         self._waiting = False
-        self.init_replies()
+        self._init_replies()
         self.messages = []
         self.delivery_attempted = False
-        self.part_count = 0
+        self._usage = ReplyUsage()
         self._local_logger = (
             GsLogger(self.bot_id, _adapter_log) if bot is None else None
         )
-        self.image_size = 0
-        self.text_size = 0
+
+    @property
+    def part_count(self):
+        return self._usage.parts
+
+    @property
+    def text_size(self):
+        return self._usage.text
+
+    @property
+    def image_size(self):
+        return self._usage.images
 
     @classmethod
     def _bound(cls, bot=None, ev=None, *, is_command=False, interaction=None, target_transport=None):
@@ -157,7 +191,12 @@ class Bot(ReplyState):
     @staticmethod
     def _interaction_identity(event):
         return (
-            event._identity(),
+            event.WS_BOT_ID,
+            event.bot_id,
+            event.bot_self_id,
+            event.user_id,
+            event.group_id,
+            event.user_type,
             event.real_bot_id,
             event.user_pm,
             event.sender.get("role"),
@@ -175,6 +214,7 @@ class Bot(ReplyState):
     ):
         if self._retired:
             raise UnsupportedMessage("command has ended")
+        previous_attempt = self.delivery_attempted
         self.delivery_attempted = True
         if self._delegates_delivery:
             return await self.bot.target_send(
@@ -205,8 +245,9 @@ class Bot(ReplyState):
                     raise UnsupportedMessage("private delivery grant required")
                 return await delivery.send(message, route.adapter, route.receiver, target_type, target_id)
             require_reply(route, self.ev, target_type, target_id)
+            self.delivery_attempted = previous_attempt
             return await self._send(
-                message, bool(at_sender and sender_id), None, wait_recall, targeted=True
+                message, bool(at_sender and sender_id), None, wait_recall, target_sender=sender_id or ""
             )
         if at_sender or sender_id or send_source_group or wait_recall:
             raise UnsupportedMessage("target metadata or recall unsupported")
@@ -214,7 +255,8 @@ class Bot(ReplyState):
             target = self._interaction.target
             if (target_type, target_id) != (target.kind, target.recipient):
                 raise UnsupportedMessage("recipient is outside the active conversation")
-            return await self._send(message, False, None, False, targeted=True)
+            self.delivery_attempted = previous_attempt
+            return await self._send(message, False, None, False, target_sender="")
         if self._target_transport is None:
             raise UnsupportedMessage("host target delivery unavailable")
         await self._target_transport.send(target_type, target_id, message)
@@ -232,7 +274,6 @@ class Bot(ReplyState):
         command_start_text="",
         at_sender=False,
     ):
-        self.delivery_attempted = True
         if not is_mutiply and not is_recive:
             if option_list and reply is None:
                 reply = f"请在{timeout}秒内做出选择..."
@@ -245,10 +286,11 @@ class Bot(ReplyState):
                 command_start_text,
                 at_sender,
             )
+        self.delivery_attempted = True
         local = self._interaction is None and self._prompts is None
         if local and (reply or option_list or not self._can_wait_locally()):
             raise UnsupportedMessage("host interactive replies unavailable")
-        with self.register_wait(is_mutiply):
+        with self._register_wait(is_mutiply):
             if local or self._prompts is not None or isinstance(self._interaction, Conversation):
                 if not local:
                     (self._prompts or self._interaction).check()
@@ -264,12 +306,9 @@ class Bot(ReplyState):
                     at_sender,
                 )
                 if self._prompts is not None:
-                    if not await self._prompts.ask(self, timeout):
-                        if is_mutiply:
-                            raise TimeoutError
-                        return None
+                    return await self._prompts.receive(self, is_mutiply, timeout)
                 if is_mutiply:
-                    return await self.wait_multiple(timeout)
+                    return await self._wait_multiple(timeout)
                 return await self.wait_for_key(timeout)
 
             # The pull transport supplies one complete event at a time.
@@ -289,7 +328,7 @@ class Bot(ReplyState):
                 if is_mutiply:
                     raise
                 return None
-            self.validate_reply(event)
+            self._validate_reply(event)
             if not is_mutiply:
                 self.ev = event
             return event
@@ -333,24 +372,23 @@ class Bot(ReplyState):
             counters = get_platform_val(self.ev.real_bot_id, self.ev.bot_self_id)
             counters["send"] += frames
 
-    async def _send_interactive(self, original, message, frames, metadata, *, targeted=False):
-        await self._interaction.send_frames(self.ev, frames)
-        if self._record_reply is not None:
-            self._record_reply(original, message, metadata, targeted=targeted)
-        self._count_send(len(frames))
-
     async def send(
         self, message, at_sender=False, extra_metadata=None, wait_recall=False
     ):
-        return await self._send(message, at_sender, extra_metadata, wait_recall, targeted=False)
+        return await self._send(message, at_sender, extra_metadata, wait_recall)
 
-    async def _send(self, message, at_sender, extra_metadata, wait_recall, *, targeted):
+    async def _send(self, message, at_sender, extra_metadata, wait_recall, *, target_sender=None):
         if self._retired:
             raise UnsupportedMessage("command has ended")
+        previous_attempt = self.delivery_attempted
         self.delivery_attempted = True
         original = message
         ev = self.ev
-        automatic = not targeted and self._should_auto_decorate(extra_metadata)
+        if target_sender and target_sender != ev.user_id:
+            raise UnsupportedMessage("reply sender is outside the active command")
+        # An explicit target with no sender differs from an ordinary reply.
+        sender = ev.user_id if target_sender is None else target_sender
+        automatic = target_sender is None and self._should_auto_decorate(extra_metadata)
         if self._delegates_delivery:
             return await self.bot.target_send(
                 message,
@@ -395,9 +433,12 @@ class Bot(ReplyState):
         mode = sys.modules["gsuid_core.bot"].enable_forward if self._dispatched else "允许"
         selected = forward_frames(message, mode, direct=ev.user_type == "direct")
         if message and not selected:
-            self.delivery_attempted = False
+            self.delivery_attempted = previous_attempt
         if isinstance(self._interaction, Conversation):
-            await self._send_interactive(original, message, selected, extra_metadata, targeted=targeted)
+            await self._interaction.send_frames(ev, selected)
+            if self._record_reply is not None:
+                self._record_reply(original, message, extra_metadata, sender_id=sender)
+            self._count_send(len(selected))
             return
         encoder = FrameEncoder(
             bool(route and route.ordered), route, ev,
@@ -408,11 +449,11 @@ class Bot(ReplyState):
         if encoder.ordered:
             check_frames([*route.frames, *frames])
         if message and self._record_reply is not None:
-            self._record_reply(original, message, extra_metadata, targeted=targeted)
+            self._record_reply(original, message, extra_metadata, sender_id=sender)
         self._count_send(len(frames))
-        self.part_count = encoder.count
-        self.text_size = encoder.characters
-        self.image_size = encoder.image_bytes
+        self._usage.parts = encoder.count
+        self._usage.text = encoder.characters
+        self._usage.images = encoder.image_bytes
         if route is not None and route.ordered:
             if route.frames and route.pending_parts is not self.messages:
                 raise UnsupportedMessage("overlapping ordered reply buffers")
@@ -434,11 +475,11 @@ class Bot(ReplyState):
         command_start_text="",
         at_sender=False,
     ):
-        self.delivery_attempted = True
         if not option_list:
             if reply:
                 await self.send(reply, at_sender)
             return
+        self.delivery_attempted = True
         if reply is None:
             reply = "请在60秒内做出选择..."
         if self._dispatched:

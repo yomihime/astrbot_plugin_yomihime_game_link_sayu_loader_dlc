@@ -26,11 +26,11 @@ IMAGE = (
     "base64://iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC"
     "0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
-CASES = ("parcel", "inspect", "question", "upload", "channel", "motion")
+CASES = ("parcel", "inspect", "question", "upload", "channel", "motion", "inline", "attribution", "user-list")
 
 
 def cases(kind):
-    return (*CASES, "identity") if kind == "group" else CASES
+    return (*CASES, "identity", "followup", "group-list") if kind == "group" else CASES
 
 
 def component(kind, value):
@@ -38,7 +38,7 @@ def component(kind, value):
         return [kind, [component(entry["type"], entry["data"]) for entry in value]]
     if kind == "file":
         name, payload = value.split("|", 1)
-        return [kind, name, sha256(b64decode(payload, validate=True)).hexdigest()]
+        return [kind, name, sha256(b64decode(payload.removeprefix("base64://"), validate=True)).hexdigest()]
     if kind in ("image", "record", "video"):
         assert value.startswith("base64://")
         return [kind, sha256(b64decode(value[9:], validate=True)).hexdigest()]
@@ -59,7 +59,7 @@ async def native():
     assert server.cached_import(*entry) is not None
     observed = {}
 
-    async def deliver(text, receiver="fixture-bot"):
+    async def deliver(text, receiver="fixture-bot", actor="alice"):
         parts = [Message("text", text)]
         if text == "motion":
             parts.append(Message("video", Video.file))
@@ -72,7 +72,7 @@ async def native():
             ]
         role = {"role": "admin"} if kind == "group" else {}
         await handle_event(transport, MessageReceive(
-            bot_id="test-platform-1", bot_self_id=receiver, user_id="alice",
+            bot_id="test-platform-1", bot_self_id=receiver, user_id=actor,
             user_type=kind, user_pm=3 if role else 6, msg_id="message-" + text,
             sender={"nickname": "Example", **role},
             group_id="room" if kind == "group" else None, content=parts,
@@ -113,6 +113,9 @@ async def native():
                     await transport._send_queue.join()
                 frames = []
                 await deliver("channel", "blocked-bot")
+                await deliver("user-list", actor="bob")
+                if kind == "group":
+                    await deliver("group-list", actor="bob")
                 await transport.queue.join()
                 await transport._send_queue.join()
                 assert not frames, frames
@@ -243,7 +246,7 @@ async def exercise(root, checkout, local):
                     frames = observed[f"{kind}/{request}"] = []
                     task = asyncio.create_task(adapter.handle_event(event(f"/ygl parcel {operation} {request}")))
                     try:
-                        if request in ("question", "upload"):
+                        if request in ("question", "upload", "followup"):
                             async with asyncio.timeout(12):
                                 while len(frames) < 2 and not task.done():
                                     await asyncio.sleep(0.01)
@@ -268,11 +271,16 @@ async def exercise(root, checkout, local):
                         if not task.done():
                             task.cancel()
                             await asyncio.gather(task, return_exceptions=True)
-                refusals = ("wrong", "unbound", "channel") if kind == "group" else ("wrong", "unbound")
+                refusals = ("wrong", "unbound", "forged", "user-list")
+                if kind == "group":
+                    refusals += ("channel", "group-list")
                 for refused in refusals:
                     frames = []
-                    denied = event(f"/ygl parcel {operation} {refused}",
-                                   receiver="blocked-bot" if refused == "channel" else "fixture-bot")
+                    denied = event(
+                        f"/ygl parcel {operation} {refused}",
+                        actor="bob" if refused.endswith("-list") else "alice",
+                        receiver="blocked-bot" if refused == "channel" else "fixture-bot",
+                    )
                     action = adapter._bridge.parse(denied)
                     rejected = await fixture.core.invoke_command(
                         action.module_id, action.operation_path, action.parameters,
@@ -280,13 +288,13 @@ async def exercise(root, checkout, local):
                     )
                     from yomihime_game_link_sdk import ErrorCode
 
-                    if refused == "channel":
+                    if refused in ("channel", "group-list", "user-list"):
                         assert rejected.result.error.code is ErrorCode.NOT_FOUND, rejected
                     else:
                         assert rejected.result.error.code is ErrorCode.UNSUPPORTED, rejected
                     assert "escaped" not in str(frames) and "escaped" not in str(fixture.context.calls)
             await fixture.enable(False)
-    assert len(staged) == 2 and all(not path.exists() for path in staged), staged
+    assert len(staged) == 8 and all(not path.exists() for path in staged), staged
     return observed
 
 
@@ -303,9 +311,14 @@ if __name__ == "__main__":
     expected = reference(args.native.resolve())
     for target in ("direct", "group"):
         assert len(expected[target + "/parcel"]) == (3 if target == "direct" else 4), expected
+        assert expected[target + "/user-list"] == [[["text", "matched user-list"]]]
         assert len(expected[target + "/inspect"]) == 2, expected
         assert len(expected[target + "/question"]) == 3, expected
         assert len(expected[target + "/upload"]) == 3, expected
+        assert len(expected[target + "/attribution"]) == 4, expected[target + "/attribution"]
+        assert expected[target + "/inline"] == [
+            [["file", f"sample-{i}.txt", sha256(b"a").hexdigest()]] for i in range(3)
+        ]
         motion = expected[target + "/motion"]
         assert [frame[0][0] for frame in motion] == ["video", "node", "image"], motion
         assert motion[0][0] == component("video", Video.file), motion
@@ -313,6 +326,11 @@ if __name__ == "__main__":
         assert expected[target + "/channel"] == [
             [["text", text]] for text in ("no receipt", "same route", "connected unsupported")
         ], expected
+    assert expected["group/group-list"] == [[["text", "matched group-list"]]]
+    assert expected["group/followup"] == [
+        [["text", "which?"]],
+        [["reply", "message-followup"], ["text", "answer"]],
+    ], expected["group/followup"]
     assert expected["group/identity"][0] == [["text", "Example admin 3"]], expected
     with TemporaryDirectory() as temp:
         results = asyncio.run(exercise(Path(temp), args.core.resolve(), args.local.resolve()))

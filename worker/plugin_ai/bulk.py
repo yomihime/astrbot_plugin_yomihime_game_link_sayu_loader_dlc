@@ -5,13 +5,17 @@ from contextlib import asynccontextmanager
 from plugin_ai.identity import identity_session
 from plugin_ai.store import owner, state_session
 from port_errors import Unsupported
+from sayu_api.callbacks import command_task
 from target_transport import current_reply
 
 
 def available():
     current = owner()
     route = current_reply()
-    if route and (route.actor != current.actor or route.adapter != current.adapter or route.task is not current.task):
+    if route and (
+        route.actor != current.actor or route.adapter != current.adapter
+        or route.task is not command_task(current.task)
+    ):
         raise Unsupported("bulk route does not match the private delivery")
     if route and route.group:
         return (f"group:{route.group}", f"user_in_group:{current.actor}@{route.group}")

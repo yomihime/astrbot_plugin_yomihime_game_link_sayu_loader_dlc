@@ -10,11 +10,76 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from contract_inventory import (
     annotate_current, check_probe_targets, contract_record, current_probes, explicit_exports,
-    probes_by_symbol, proof_index, symbols,
+    import_guards, probes_by_symbol, proof_index, symbols,
 )
 
 
 class ContractInventoryTests(unittest.TestCase):
+    def test_default_values_are_distinct_without_retaining_plugin_objects(self):
+        from author_contract import declaration
+
+        def sample(first, none=None, flags=(), level=0, enabled=False, title="sample-text"):
+            pass
+
+        signature = declaration(sample)
+        defaults = [entry[-1] for entry in signature["args"]]
+        self.assertEqual(defaults[:3], ["required", "none", ["tuple", 0]])
+        self.assertNotEqual(defaults[3], defaults[4])
+        self.assertNotIn("sample-text", repr(signature))
+
+    def test_public_declarations_include_unused_apis_without_running_plugins(self):
+        from unittest.mock import patch
+
+        from author_contract import public_declarations
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            modules = {
+                "gsuid_core/logger.py": (
+                    "class Bound:\n    def emit(self): pass\n"
+                    "if TYPE_CHECKING:\n    class Alias: pass\n"
+                    "if __name__ == '__main__':\n    def script(): pass\n"
+                    "def _private(): pass\nraise AssertionError('executed')\n"
+                ),
+                "gsuid_core/utils/messages.py": "async def post(): pass\n",
+                "gsuid_core/utils/example_test.py": "def test(): pass\n",
+                "gsuid_core/webconsole/__init__.py": "def server(): pass\n",
+                "packages/gscore-sdk/gscore_sdk/plugin.py": "class Plugin: pass\n",
+            }
+            for path, source in modules.items():
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(source, encoding="utf8")
+            with patch("contract_inventory.files", return_value=[root / p for p in modules]):
+                self.assertEqual(set(public_declarations(root)), {
+                    "gsuid_core.logger.Bound", "gsuid_core.utils.messages.post", "gscore_sdk.plugin.Plugin",
+                })
+
+    def test_guards_belong_to_declarations_and_not_names(self):
+        tree = ast.parse(
+            "if typing.TYPE_CHECKING:\n"
+            "    from package import Model\n"
+            "else:\n"
+            "    Model = factory()\n"
+            "if __name__ == '__main__':\n"
+            "    class Main:\n"
+            "        def run(self): pass\n"
+            "if enabled:\n"
+            "    ordinary = True\n"
+        )
+        guards = import_guards(tree)
+        self.assertEqual([(name, guards.get(node)) for name, node, _ in symbols(tree.body)], [
+            ("Model", "type_checking"), ("Model", None), ("Main", "script_entry"),
+            ("Main.run", "script_entry"), ("ordinary", None),
+        ])
+
+    def test_sdk_definitions_and_core_reexports_are_distinct(self):
+        index = current_probes()
+        self.assertIn("scripts/sdk_plugin_contract.py", index["gscore_sdk.plugin.Plugin.on_command"])
+        self.assertIn("scripts/message_contract.py", index["gsuid_core.models.Event"])
+        self.assertIn("scripts/bot_identity_contract.py", index["gscore_sdk.wire.messages.Event.__eq__"])
+        self.assertNotIn("gsuid_core.models.Event.__eq__", index)
+
     def test_all_current_probes_have_a_scope(self):
         paths = sorted({path for probes in current_probes().values() for path in probes})
         node = ast.parse("def f(): pass").body[0]
@@ -35,24 +100,29 @@ class ContractInventoryTests(unittest.TestCase):
             "    )\n"
             "    raise RuntimeError()\n"
             "    from somewhere_else import Host\n"
+            "    from gscore_sdk import Plugin as SDK, Context\n"
+            "    import gscore_sdk.plugin as plugin\n"
         )
         self.assertEqual(list(import_examples(text)), [
             ("gsuid_core.sv", 2), ("gsuid_core.bot.Bot", 3), ("gsuid_core.bot._Bot", 3),
+            ("gscore_sdk.Plugin", 9), ("gscore_sdk.Context", 9), ("gscore_sdk.plugin", 10),
         ])
 
-    def test_current_refresh_keeps_both_handler_comparisons(self):
+    def test_current_refresh_keeps_handler_and_empty_role_comparisons(self):
         index = current_probes()
         for name in ("utils.cookie_manager.add_ck.get_ck_by_stoken",
                      "utils.cookie_manager.add_ck.refresh_ck_by_uid_list",
                      "buildin_plugins.core_command.user_login.send_refresh_ck_msg"):
             symbol = "gsuid_core." + name
             paths = index[symbol]
-            self.assertEqual(paths, ["scripts/account_refresh_contract.py",
-                                     "scripts/mys_domestic_enrollment_contract.py"])
+            checks = ["scripts/account_refresh_contract.py", "scripts/mys_domestic_enrollment_contract.py"]
+            if name.endswith(".refresh_ck_by_uid_list"):
+                checks.insert(0, "scripts/mys_empty_roles_contract.py")
+            self.assertEqual(paths, checks)
             record = contract_record(symbol, "AsyncFunctionDef", ast.parse("async def f(): pass").body[0], paths)
             annotate_current(record)
             self.assertEqual([item["probe"] for item in record["behavior_samples"]], paths)
-            self.assertIn("rejects", record["behavior_samples"][0]["scope_and_gap"])
+            self.assertIn("rejects", record["behavior_samples"][-2]["scope_and_gap"])
 
     def test_supervised_recycle_does_not_imply_host_or_shell_control(self):
         index = current_probes()
@@ -133,7 +203,7 @@ class ContractInventoryTests(unittest.TestCase):
             row = contract_record(symbol, "AsyncFunctionDef", node, index[symbol])
             annotate_current(row)
             self.assertEqual(row["loader_status"], status)
-            self.assertIn("0.12.6", row["scope_and_gap"])
+            self.assertIn("0.13.0", row["scope_and_gap"])
         self.assertNotIn("gsuid_core.utils.api.mys.account_request.AccountMysApi.check_qrcode", index)
 
     def test_inherited_binding_operations_link_to_the_defining_classes(self):

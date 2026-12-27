@@ -49,12 +49,26 @@ def native_pool(reference):
 async def process_cases(worker, reference, abrupt):
     sys.path.insert(0, str(worker))
     from plugin_pool import activate_process_pool, install_pool
+    from plugin_pool_process import _snapshot
     from port_errors import Unsupported
     from sayu_compat import package
     from worker_storage import install_offline_guard, install_write_guard
 
     source = Path.cwd() / "source"
     source.mkdir()
+    package_dir = source / "PoolPlugin"
+    nested = package_dir / "nested"
+    nested.mkdir(parents=True)
+    other = package_dir / "helpers.py"
+    other.write_bytes(b"def square(x): return x*x")
+    module = nested / "load.py"
+    module.write_bytes(b"# to_process")
+    candidates = (module.name,)
+    assert not _snapshot(source, package_dir.name, candidates)
+    module.write_bytes(b"from gsuid_core.pool import to_process as submit")
+    files = _snapshot(source, package_dir.name, candidates)
+    assert set(files) == {other, module} and files == _snapshot(source, package_dir.name)
+    assert files[other] == hashlib.sha256(other.read_bytes()).hexdigest()
     path = source / SOURCE.name
     path.write_bytes(b"# to_process in comments must not start a helper\n")
     with activate_process_pool(worker, source, SOURCE.stem) as idle:
@@ -62,7 +76,7 @@ async def process_cases(worker, reference, abrupt):
     path.write_bytes(SOURCE.read_bytes())
     sys.path.insert(0, str(source))
     install_offline_guard()
-    with activate_process_pool(worker, source, SOURCE.stem) as helper:
+    with activate_process_pool(worker, source, SOURCE.stem, candidates=(path.name,)) as helper:
         assert helper is not None
         install_write_guard(source.parent, source.parent)
         package("gsuid_core")

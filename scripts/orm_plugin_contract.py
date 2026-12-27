@@ -62,7 +62,7 @@ async def oracle():
     ns.update(with_session=session, with_read_session=session, DatabaseBind=SimpleNamespace,
               core_db=SimpleNamespace(db_type="sqlite"), logger=SimpleNamespace(trace=lambda *a: None),
               i18n_t=lambda *a, **kw: "", _UPSERT_CHUNK=400)
-    nodes = declarations("base_models", "dc3ba64fb588fe9f01dcdf63771e8252d71748ed7472ba3e161afbee740e17d8")
+    nodes = declarations("base_models", "91bf12e21616c91395ec7394e01c3f095dbc845e09b7972476d2f33c0ca018f8")
     with patch.dict(sys.modules, {base.__name__: base, models.__name__: models, plugin.__name__: plugin}):
         imports = [node for node in nodes if isinstance(node, ast.ImportFrom)
                    and node.module.split(".")[0] in {"typing", "sqlmodel", "sqlalchemy"}]

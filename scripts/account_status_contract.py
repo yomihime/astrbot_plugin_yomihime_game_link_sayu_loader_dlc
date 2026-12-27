@@ -81,6 +81,7 @@ async def exercise(profile, runtime, source):
         from gsuid_core.utils.database import base_models as db
     else:
         from plugin_bindings import binding_scope
+        from sayu_api.callbacks import run_callbacks
         from plugin_enumeration import EnumerationUnavailable
         from port_errors import Unsupported
 
@@ -110,7 +111,17 @@ async def exercise(profile, runtime, source):
             source.update({key: [r.model_dump() for r in records]
                            for key, records in zip(keys, (bindings, users), strict=True)})
             with binding_scope(*ADMIN, True, writable=True), runtime.enumeration.delivery():
-                rows = await runtime.collect_status((binding, user))
+                if populated:
+                    # Real SV handlers run in a child of the admitted command.
+                    collected = []
+
+                    async def collect(_):
+                        collected.append(await runtime.collect_status((binding, user)))
+
+                    await run_callbacks([1], collect, 1)
+                    rows, = collected
+                else:
+                    rows = await runtime.collect_status((binding, user))
                 try:
                     await asyncio.create_task(runtime.collect_status((binding, user)))
                 except EnumerationUnavailable:

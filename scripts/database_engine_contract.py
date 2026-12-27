@@ -85,11 +85,11 @@ async def transactions(bind, table, engine, factory, path):
 async def reference(base, path):
     import plugin_db_budget as budget
 
-    source = original("bind", "93e732cfa59292eb141a3f3e73e3c94a264fd19cdfcc8737a32ab251ba02d94f")
+    source = original("bind", "10ee31f56ce6e070d66b798468e956cf81b08add37c53b89cb1b305be177dc59")
     stop = next(i for i, node in enumerate(source) if getattr(node, "name", "") == "DatabaseBind")
     native = ModuleType("native_bind")
     exec(compile(ast.Module(source[:stop + 1], []), "bind.py", "exec"), vars(native))
-    source = original("base_models", "dc3ba64fb588fe9f01dcdf63771e8252d71748ed7472ba3e161afbee740e17d8")
+    source = original("base_models", "91bf12e21616c91395ec7394e01c3f095dbc845e09b7972476d2f33c0ca018f8")
     helpers = [n for n in source if getattr(n, "name", "") in {
         "_retry_db", "_is_pool_timeout", "_is_transient_db_error",
     }]

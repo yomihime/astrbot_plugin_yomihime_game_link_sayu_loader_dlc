@@ -99,6 +99,28 @@ def check_session_target(event, session_id=None):
         raise Unsupported("group context requires the matching command")
 
 
+def check_dynamic_target(user_id, bot_id, group_id, event, ctx, bot=None):
+    """Check the selected conversation both before and after plugin hooks."""
+    from target_transport import current_reply
+
+    grant = require_identity(user_id, bot_id, write=True)
+    route = current_reply()
+    target = (user_id, bot_id, group_id or "")
+    if grant.account_records or bot_id != grant.adapter:
+        raise Unsupported("the context requires a non-account command on this adapter")
+    if route is None:
+        if group_id:
+            raise Unsupported("group context requires the matching command")
+    elif (route.actor, route.adapter, route.group) != target:
+        raise Unsupported("the context differs from the active command")
+    for ev in (event, getattr(ctx, "ev", None), getattr(bot, "ev", None),
+               getattr(getattr(ctx, "bot", None), "ev", None)):
+        if ev is not None:
+            if (ev.user_id, ev.bot_id, ev.group_id or "") != target:
+                raise Unsupported("bound event differs from the requested context")
+            check_session_target(ev)
+
+
 async def context_blocks(*jobs, return_exceptions):
     """Run each projection on the caller task that owns the database transaction."""
     results = []

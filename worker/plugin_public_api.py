@@ -9,7 +9,7 @@ import sys
 from urllib.parse import urlsplit
 
 
-API_VERSION = "0.12.6"
+API_VERSION = "0.13.0"
 HEADER = {"User-Agent": f"gsuid-utils/{API_VERSION}"}
 MAX_BODY = 8 * 1024 * 1024
 
@@ -133,8 +133,11 @@ def cache_data(func):
         from port_errors import Unsupported
 
         owner = _current.get()
-        if owner is None or not (owner.account_records or owner.writable or owner.uid_read
-                                 or owner.uid_write or owner.preferences):
+        # A read-only dependency can query private plugin rows without any
+        # account grants. Its results must never enter the public resource tree,
+        # even after an inherited owner context has expired.
+        if owner is None or not (owner.private or owner.account_records or owner.writable
+                                 or owner.uid_read or owner.uid_write or owner.preferences):
             async def public_result():
                 check_generation()
                 value = await func(*args, **kwargs)
@@ -161,7 +164,11 @@ def cache_data(func):
                 raise Unsupported("private cache requires the current owner task")
 
         check()
-        rights = (owner.writable, owner.account_records, owner.uid_read, owner.uid_write, owner.preferences)
+        rights = (
+            owner.writable, owner.account_records, owner.uid_read, owner.uid_write,
+            owner.preferences, owner.plugin_data, owner.mcp_credentials,
+            owner.subscription_target is not None,
+        )
         identity = json.dumps([owner.adapter, owner.actor, rights, path.relative_to(root).as_posix()]).encode()
         target = root.parent / "owner_cache" / (sha256(identity).hexdigest() + ".json")
         if target.resolve() != target or (target.exists() and (

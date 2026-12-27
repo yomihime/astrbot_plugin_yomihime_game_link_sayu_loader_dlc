@@ -17,7 +17,11 @@ class _ScopedPaths(ast.NodeTransformer):
                 return node
             if {n.name for n in node.names} != _PATHS.keys():
                 raise ValueError("unexpected session directories")
-            return ast.parse("from plugin_ai.proactive import log_files as _files, require_session as _session").body
+            # Re-export the native package paths. The writer resolves its own
+            # per-conversation files at use time, independently of these names.
+            return [node, *ast.parse(
+                "from plugin_ai.proactive import log_files as _files, require_session as _session"
+            ).body]
         return node
 
     def visit_Name(self, node):

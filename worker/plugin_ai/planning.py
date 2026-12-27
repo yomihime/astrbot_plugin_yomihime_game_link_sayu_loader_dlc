@@ -121,13 +121,15 @@ def check_task_fields(fields):
 
 def private_session(partition, check, *, write):
     """Translate native classmethod session injection into owner-bound SQLite."""
+    read_only = not write
+
     def decorate(fn):
         @wraps(fn)
         async def invoke(cls, *args, **kwargs):
             check()
-            async with state_session(cls, partition=partition, write=write) as db:
+            async with state_session(cls, partition=partition, write=not read_only) as db:
                 result = await fn(cls, db, *args, **kwargs)
-                if write:
+                if not read_only:
                     await db.commit()
                 check()
                 return result

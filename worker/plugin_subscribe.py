@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from sqlalchemy import delete, update
 
 from port_errors import Unsupported
+from sayu_api.callbacks import command_task
 from target_transport import BoundTarget, UnsupportedMessage, current_reply
 from plugin_orm import subscription_writer, with_session
 from plugin_notifications import PreparedNotice, job_delivery, prepare_notice
@@ -170,7 +171,7 @@ async def _private_change(cls, session, action, event, task_name, uid, ws, messa
         or event.user_type != ("group" if group else "direct") or event.group_id != group_id
         or event.WS_BOT_ID != socket or ws and ws != socket
         or command and (
-            command.task is not subscription_writer(session, owner) or command.task.cancelling()
+            command.task is not command_task(subscription_writer(session, owner)) or command.task.cancelling()
             or (command.actor, command.adapter) != (owner.actor, owner.adapter)
             or (command.receiver, command.message) != receiver
         )

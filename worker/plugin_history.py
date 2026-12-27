@@ -175,13 +175,13 @@ class HistoryStore:
 
             get_platform_val(incoming.real_bot_id, incoming.bot_self_id)["receive"] += 1
 
-        def reply(message, parts, metadata, *, targeted=False):
+        def reply(message, parts, metadata, *, sender_id):
             self.partition()
             capture.note_outbound(message)
             recipient = event.user_id if event.user_type == "direct" else event.group_id
             converted = parts if all(isinstance(p, Message) for p in parts) else list(segments(parts))
             record_reply(event.WS_BOT_ID, message, event.user_type, recipient,
-                         event.real_bot_id, event.bot_self_id, "" if targeted else event.user_id, converted, metadata)
+                         event.real_bot_id, event.bot_self_id, sender_id, converted, metadata)
 
         if record is not None:
             bot._record_reply = reply

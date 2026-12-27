@@ -74,6 +74,21 @@ class SilentCallbackTests(IsolatedAsyncioTestCase):
             except host.UnsupportedMessage:
                 pass
 
+        @service.on_fullmatch("optional")
+        async def optional(bot, ev):
+            assert await bot.send_option(None, []) is None
+            assert await bot.receive_resp(is_recive=False) is None
+
+        @service.on_fullmatch("filtered")
+        async def filtered(bot, ev):
+            await bot.send(host.MessageSegment.at(ev.user_id))
+
+        @service.on_fullmatch("rejected")
+        async def rejected(bot, ev):
+            await caught(bot, ev)
+            await optional(bot, ev)
+            await filtered(bot, ev)
+
         @service.on_fullmatch("data")
         async def data(bot, ev):
             return b"unsubmitted"
@@ -86,7 +101,8 @@ class SilentCallbackTests(IsolatedAsyncioTestCase):
             await self.invoke("qabsent")
         with self.assertRaisesRegex(ValueError, "callback failed"):
             await self.invoke("qerror")
-        self.assertIs(await self.invoke("qdata"), host.HANDLED_NO_OUTPUT)
-        for text in ("qempty", "qcaught"):
+        for text in ("qdata", "qoptional", "qfiltered"):
+            self.assertIs(await self.invoke(text), host.HANDLED_NO_OUTPUT)
+        for text in ("qempty", "qcaught", "qrejected"):
             with self.assertRaises(host.UnsupportedMessage):
                 await self.invoke(text)

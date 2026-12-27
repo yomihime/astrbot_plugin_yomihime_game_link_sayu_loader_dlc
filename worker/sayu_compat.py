@@ -12,6 +12,7 @@ from plugin_app_life import install_app_life
 from sayu_api.bot import (
     Bot,
     BotReceiveMode,
+    SessionWaiterProtocol,
     adapter_log_counts as adapter_log_counts,
     call_bot,
     reset_adapter_log,
@@ -46,6 +47,7 @@ from plugin_messages import (
     NODE_MAX_MEDIA,
     Button,
     ButtonList,
+    ButtonT,
     ButtonType,
     Event,
     HttpTraceContext,
@@ -119,20 +121,19 @@ def package(name, directory=None):
 
 
 def _install_message_api(source, data_root):
-    from typing import TypeVar
-
     messages = package("gsuid_core.message_models")
     messages.Button = Button
-    messages.T = TypeVar("T", bound=Button)
+    messages.T = ButtonT
     messages.ButtonType = ButtonType
     messages.ButtonList = ButtonList
-    messages.Message = Message
+    messages.__all__ = ["Button", "ButtonList", "ButtonType", "T"]
     from msgspec import json as msgjson
 
     bot = package("gsuid_core.bot")
     package("gsuid_core.gs_logger").GsLogger = bot.GsLogger = GsLogger
     bot.Bot = Bot
     bot.BotReceiveMode = BotReceiveMode
+    bot.SessionWaiterProtocol = SessionWaiterProtocol
     bot.message_list_to_str = message_list_to_str
     bot._without_direct_at = without_direct_at
     bot.call_bot = call_bot
@@ -245,19 +246,20 @@ def install(plugin, prefix, data_root, *, source_root=None, runtime_mode=None):
         if source_root
         else (Path.cwd() / "source").resolve()
     )
-    owner = plugin
+    storage_name = plugin
     if source_root and runtime_mode == "package":
         from plugin_meta import PackageLayout
 
         entry = PackageLayout(source, plugin).resolve_plugin_path(plugin)
         if entry is not None and entry.is_file() and entry.suffix == ".py":
-            # Native SV uses the first installed path component, including .py.
-            owner = entry.name
+            # Keep the existing SQLite partition when a plugin is one file.
+            # SV registration itself uses the stem, as in caller_resolve.
+            storage_name = entry.name
     core = package("gsuid_core")
     package("gsuid_core.version").__version__ = core.__version__ = API_VERSION
     install_app_life(package)
     service_store = select_service_profile(
-        data_root, owner, runtime_mode == "package", lifetime=core.app_life
+        data_root, storage_name, runtime_mode == "package", lifetime=core.app_life
     )
     triggers, sv, index = services.install_services(package, core, service_store)
     bot, segments = _install_message_api(source, data_root)

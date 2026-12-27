@@ -9,11 +9,7 @@ import sqlite3
 import tempfile
 from threading import RLock
 
-from port_errors import Unsupported
-
-
-class RestrictedConfiguration(Unsupported, NotImplementedError):
-    """The requested operation is outside the profile's configuration authority."""
+from plugin_service_rows import RestrictedConfiguration, ServiceRows
 
 
 ROUTING_FIELDS = (
@@ -23,8 +19,23 @@ ROUTING_FIELDS = (
     "allow_empty_prefix",
     "alias",
 )
+# These are GsCore declarations. They never control the Loader's own worker.
+RUNTIME_FIELDS = (
+    "runtime_mode",
+    "worker_max_memory_mb",
+    "worker_auto_restart",
+    "worker_concurrency",
+)
+PLUGIN_OPTIONS = ROUTING_FIELDS + RUNTIME_FIELDS
 _SERVICE_FIELDS = {"enabled", "priority"}
-_PLUGIN_FIELDS = _SERVICE_FIELDS.union(ROUTING_FIELDS)
+_PLUGIN_FIELDS = _SERVICE_FIELDS.union(PLUGIN_OPTIONS)
+_DECLARED_FIELDS = {"name", "pm", "area"}
+
+
+def default_empty_prefix(prefix, force_prefix):
+    """GsCore removes one empty entry before deciding if a prefix is required."""
+    values = (*prefix, *force_prefix)
+    return not values or values == ("",)
 
 
 class _Borrowed:
@@ -244,9 +255,16 @@ class _View(_Borrowed, MutableMapping):
         path = self._path
         if not path:
             self._store._check_plugin(key)
-        elif path == (self._store.name, "sv"):
+        elif len(path) == 2 and path[1] == "sv":
             if not isinstance(key, str) or not key:
                 raise ValueError("service name must be a non-empty string")
+        elif len(path) == 1 and key in RUNTIME_FIELDS:
+            if key == "runtime_mode":
+                if value not in ("in_process", "isolated"):
+                    raise ValueError("invalid plugin runtime mode")
+            elif type(value) is not (bool if key == "worker_auto_restart" else int):
+                raise ValueError("invalid plugin worker option")
+            return value
         elif len(path) == 1 and key in ROUTING_FIELDS:
             if key in ("disable_force_prefix", "allow_empty_prefix"):
                 if type(value) is not bool and not (
@@ -271,11 +289,31 @@ class _View(_Borrowed, MutableMapping):
             )
         return _View(self._store, (*path, key), value)
 
+    def _declaration(self):
+        # Only the live profile has registered targets. Never merge these
+        # fields into _items, borrowed dictionaries or persistence snapshots.
+        if len(self._path) not in (1, 3) or self._path[0] != self._store.name:
+            return {}
+        plugin = len(self._path) == 1
+        kind = "plugin" if plugin else "service"
+        target = self._store._targets.get((kind, self._path[-1]))
+        if target is None or (
+            not plugin and target.self_plugin_name != self._store.name
+        ):
+            return {}
+        policy = target._restrictions
+        fields = {"name": self._store.name} if plugin else {}
+        return {**fields, "pm": policy["pm"], "area": policy["area"]}
+
     def __getitem__(self, key):
         self._refresh()
         if not self._path:
             self._store._check_plugin(key)
         elif len(self._path) in (1, 3):
+            if key in _DECLARED_FIELDS:
+                fields = self._declaration()
+                if key in fields:
+                    return fields[key]
             allowed = (
                 _PLUGIN_FIELDS | {"sv"} if len(self._path) == 1 else _SERVICE_FIELDS
             )
@@ -287,11 +325,11 @@ class _View(_Borrowed, MutableMapping):
 
     def __iter__(self):
         self._refresh()
-        return iter(tuple(self._items))
+        return iter((*self._items, *self._declaration()))
 
     def __len__(self):
         self._refresh()
-        return len(self._items)
+        return len(self._items) + len(self._declaration())
 
     def __setitem__(self, key, value):
         self.update({key: value})
@@ -319,6 +357,10 @@ class _View(_Borrowed, MutableMapping):
     def __delitem__(self, key):
         with self._store.lock:
             self._before_write()
+            if len(self._path) in (1, 3) and key in _DECLARED_FIELDS:
+                raise RestrictedConfiguration(
+                    "declared plugin and service fields are read-only"
+                )
             self[key]
             del self._items[key]
             if self._source is not None:
@@ -352,18 +394,22 @@ class ProfileServiceStore:
             or any(c in name for c in "/\\:\0")
         ):
             raise ValueError("invalid profile plugin name")
-        self.name = name
+        # A standalone source and a package can have the same import name.
+        # Keep the physical filename as the storage key across upgrades.
+        self.storage_name = name
+        self.name = name.removesuffix(".py")
+        if self.name in ("", ".", ".."):
+            raise ValueError("invalid profile plugin name")
         self._root = Path(root).resolve()
         self.path = self._root / "services.sqlite3"
         self._grant = grant
         self._active = True
         self.lock = RLock()
         self._targets = {}
-        self._dirty = False
-        self._baseline = None
+        self._dirty = set()
         self._legacy_raw = None
-        saved = self._read_database()
-        self._all = _View(self, (), {} if saved is None else {name: saved})
+        self._rows = ServiceRows(self.name, self.storage_name)
+        self._all = _View(self, (), self._rows.read(self._database_path()))
         self._read_legacy()
 
     def _check_active(self):
@@ -372,7 +418,7 @@ class ProfileServiceStore:
 
     def _check_plugin(self, name):
         self._check_active()
-        if name != self.name:
+        if name not in (self.name, self.storage_name):
             raise RestrictedConfiguration(
                 "only the current plugin profile is accessible"
             )
@@ -403,7 +449,7 @@ class ProfileServiceStore:
                 # Native construction reads the persisted profile, never the
                 # pending mutations or routing objects of the live singleton.
                 owner._check_active()
-                self._store = IndependentCache(owner._root, owner.name, owner._grant)
+                self._store = IndependentCache(owner._root, owner.storage_name, owner._grant)
 
         PluginConfigStore.__module__, PluginConfigStore.__qualname__ = module.__name__, "PluginConfigStore"
         module.PluginConfigStore = PluginConfigStore
@@ -427,62 +473,25 @@ class ProfileServiceStore:
             )
         return path
 
-    def _read_database(self):
-        if not self._database_path().exists():
-            return None
-        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
-            tables = {
-                r[0]
-                for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            }
-            if "profile_service_config" in tables:
-                rows = db.execute(
-                    "SELECT name, payload FROM profile_service_config"
-                ).fetchall()
-                if rows:
-                    if len(rows) != 1 or rows[0][0] != self.name:
-                        raise RestrictedConfiguration(
-                            "service database belongs to another plugin"
-                        )
-                    self._baseline = rows[0][1]
-                    return json.loads(self._baseline)
-            result = {}
-            if "settings" in tables:
-                for kind, name, enabled, priority in db.execute(
-                    "SELECT kind,name,enabled,priority FROM settings"
-                ):
-                    if kind == "plugin":
-                        self._check_plugin(name)
-                        row = result
-                    elif kind == "service":
-                        row = result.setdefault("sv", {}).setdefault(name, {})
-                    else:
-                        raise RestrictedConfiguration("unknown legacy service record")
-                    if enabled is not None:
-                        if enabled not in (0, 1):
-                            raise ValueError("invalid stored activation")
-                        row["enabled"] = bool(enabled)
-                    if priority is not None:
-                        row["priority"] = priority
-        return result or None
-
     def _read_legacy(self):
         core = self._private(self._root / "config.json")
-        entry = self._private(self._root / "plugins_configs" / (self.name + ".json"))
-        data = None
+        entries = self._root / "plugins_configs"
+        pending = {}
         if core.exists():
             raw = core.read_bytes()
             config = json.loads(raw)
             if "plugins" in config:
-                scoped = _View(self, (), config["plugins"])
-                if self.name in scoped:
-                    data = scoped[self.name]
+                pending.update(_View(self, (), config["plugins"])._items)
                 self._legacy_raw = raw
-        if entry.exists() and self._baseline is None:
-            data = _View(self, (self.name,), json.loads(entry.read_bytes()))
-        if self.name not in self._all and data is not None:
-            self._all._items[self.name] = data
-            self._dirty = True
+        for key in dict.fromkeys((self.name, self.storage_name)):
+            if key in self._all:
+                continue
+            entry = self._private(entries / (key + ".json"))
+            if entry.exists():
+                pending[key] = _View(self, (key,), json.loads(entry.read_bytes()))
+            if key in pending:
+                self._all._items[key] = pending[key]
+                self._dirty.add(key)
 
     def _replace_file(self, path, content):
         pending = None
@@ -513,10 +522,9 @@ class ProfileServiceStore:
                         "legacy profile configuration changed during import"
                     )
                 if config["plugins"]:
-                    if self._baseline is None:
-                        raise RuntimeError(
-                            "legacy plugin configuration has not been persisted"
-                        )
+                    # A single-key save must not remove another pending key.
+                    if not self._rows.persisted.keys() >= config["plugins"].keys():
+                        return
                     backup = self._private(self._root / "config_backup.json")
                     if not backup.exists():
                         self._replace_file(backup, raw)
@@ -539,57 +547,36 @@ class ProfileServiceStore:
         with self.lock:
             self._authorize()
             self._all[plugin_name] = data
-            self._dirty = True
+            self._dirty.add(plugin_name)
 
     def mark_dirty(self, plugin_name):
         with self.lock:
             self._authorize()
             self._check_plugin(plugin_name)
-            self._dirty = True
+            self._dirty.add(plugin_name)
+
+    def _save_keys(self, names):
+        settings = {name: self._all[name]._snapshot() for name in names if name in self._all}
+        self._rows.write(self._database_path(), settings)
+        self._dirty.difference_update(settings)
+        self._complete_legacy()
 
     def save(self, plugin_name):
         with self.lock:
             self._authorize()
             self._check_plugin(plugin_name)
-            if plugin_name in self._all:
-                payload = json.dumps(
-                    self._all[plugin_name]._snapshot(),
-                    ensure_ascii=False,
-                )
-                self._database_path().parent.mkdir(exist_ok=True, parents=True)
-                with closing(sqlite3.connect(self.path)) as db, db:
-                    db.execute("BEGIN IMMEDIATE")
-                    db.execute(
-                        "CREATE TABLE IF NOT EXISTS profile_service_config(name TEXT PRIMARY KEY,payload TEXT NOT NULL)"
-                    )
-                    rows = db.execute(
-                        "SELECT name,payload FROM profile_service_config"
-                    ).fetchall()
-                    if rows and (len(rows) != 1 or rows[0][0] != self.name):
-                        raise RestrictedConfiguration(
-                            "service database belongs to another plugin"
-                        )
-                    current = rows[0][1] if rows else None
-                    if current not in (self._baseline, payload):
-                        raise RuntimeError(
-                            "profile configuration changed in another generation"
-                        )
-                    db.execute(
-                        "INSERT OR REPLACE INTO profile_service_config VALUES(?,?)",
-                        (self.name, payload),
-                    )
-                self._baseline = payload
-                self._dirty = False
-            self._complete_legacy()
+            self._save_keys((plugin_name,))
 
     def save_dirty(self):
         with self.lock:
             self._authorize()
             if self._dirty or self._legacy_raw is not None:
-                self.save(self.name)
+                self._save_keys(self._dirty)
 
     def save_all(self):
-        self.save(self.name)
+        with self.lock:
+            self._authorize()
+            self._save_keys(self._all)
 
     def _after_load(self):
         grant = self._grant.get()
@@ -602,22 +589,26 @@ class ProfileServiceStore:
         if isinstance(raw_prefix, str):
             node._put({"prefix": [raw_prefix] if raw_prefix else []})
         if "allow_empty_prefix" in node and node["allow_empty_prefix"] is None:
-            empty = not any((*node.get("prefix", ()), *node.get("force_prefix", ())))
+            empty = default_empty_prefix(node.get("prefix", ()), node.get("force_prefix", ()))
             node._put({"allow_empty_prefix": empty})
         target._routing = {
             key: node.get(key, default)
             for key, default in target._routing_defaults.items()
         }
 
+    def check_replacement(self):
+        """Initial imports may declare without a command scope. Readers cannot replace an owner."""
+        if self._grant.get() is not None:
+            self._authorize()
+
     def restore(self, kind, target, *, declared=True):
         with self.lock:
             self._check_active()
             if kind == "plugin":
-                self._check_plugin(target.name)
-                if (kind, target.name) in self._targets and self._grant.get() is not None:
-                    # A forced declaration must not replace the active owner
-                    # from a read-only callback or an expired management task.
-                    self._authorize()
+                if target.name != self.name:
+                    raise RestrictedConfiguration("services must use the registered plugin name")
+                if (kind, target.name) in self._targets:
+                    self.check_replacement()
             self._targets[kind, target.name] = target
             top = self._all._items.setdefault(self.name, _View(self, (self.name,), {}))
             node = top
@@ -648,7 +639,7 @@ class ProfileServiceStore:
             for key in ("enabled", "priority"):
                 if key not in node:
                     node._put({key: getattr(target, key)})
-            self._dirty = True
+            self._dirty.add(self.name)
             target.enabled = node["enabled"]
             target.priority = node["priority"]
 
@@ -686,10 +677,10 @@ class ProfileServiceStore:
             # Direct dictionary edits only affect the cache. Plugins.set and
             # SV.set project exactly the fields supplied to that one target.
             for key in changes:
-                if key in ROUTING_FIELDS:
+                if key in PLUGIN_OPTIONS:
                     target._routing[key] = node[key]
                 else:
                     setattr(target, key, node[key])
-            self._dirty = True
+            self._dirty.add(self.name)
             if not is_lazy:
                 self.save(self.name)

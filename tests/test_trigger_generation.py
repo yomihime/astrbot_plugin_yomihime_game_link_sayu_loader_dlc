@@ -95,3 +95,23 @@ class TriggerGenerationTests(unittest.IsolatedAsyncioTestCase):
 
         for label in ("original", "new"):
             self.assertEqual(await host.dispatch("go"), [{"text": "observe"}, {"text": label}])
+
+    async def test_block_selects_callbacks_before_priority_queue_delivery(self):
+        from gsuid_core.sv import SV
+
+        service = SV("overlap")
+
+        async def send(bot, event):
+            await bot.send(event.command)
+
+        service.on_message("observe")(send)
+        service.on_fullmatch("go now")(send)
+        service.on_command("go")(send)
+        service.on_prefix("g", block=True)(send)
+        service.on_keyword("now")(send)
+
+        # Equal user priorities in _Bot produce a different dequeue order.
+        self.assertEqual(
+            await host.dispatch("go now"),
+            [{"text": label} for label in ("observe", "go", "go now", "g")],
+        )

@@ -3,6 +3,7 @@
 import json
 
 from plugin_public_api import HEADER, public_get
+from port_errors import MissingPort
 from .api import AKASHA_ABYSS_URL, AKASHA_CHAR_URL, AKASHA_RANK_URL
 from .models import AkashaAbyssData, AKaShaCharData, AKaShaRank
 
@@ -14,7 +15,7 @@ async def _akasha_request(url, method="GET", header=HEADER, params=None, data=No
         or header != HEADER
         or data
     ):
-        raise NotImplementedError("unsupported Akasha request")
+        raise MissingPort("unsupported Akasha request")
     return (await public_get(url, params=params)).text
 
 

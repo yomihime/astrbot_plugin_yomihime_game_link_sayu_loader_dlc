@@ -32,6 +32,11 @@ class _MediaStore(dict):
         self.owners[key] = self.partition()
         super().__setitem__(key, item)
 
+    def check_write(self, key):
+        owner = self.partition()
+        if self.owners.get(key, owner) != owner:
+            raise Unsupported("resource belongs to a different delivery")
+
     def pop(self, key, default=None):
         self.owners.pop(key, None)
         return super().pop(key, default)
@@ -68,6 +73,13 @@ def install_media(package, source, data, lifetime, history, *, upload_service=No
         check()
         return history.partition(allow_unbound=True)
 
+    async def run_io(operation, *args):
+        owner = partition()
+        result = await asyncio.to_thread(operation, *args)
+        if partition() != owner:
+            raise Unsupported("media delivery changed during I/O")
+        return result
+
     def size(data):
         check()
         length = data.nbytes if isinstance(data, memoryview) else len(data)
@@ -100,16 +112,22 @@ def install_media(package, source, data, lifetime, history, *, upload_service=No
         if gid is not None and key[4] != gid:
             raise Unsupported("group media belongs to a different group")
         segment = sha256(repr(key).encode()).hexdigest()
-        return checked_path(resources / "ai_core" / "group_media" / segment)
+        return resources / "ai_core" / "group_media" / segment
 
     def group_path(gid, rid):
         return checked_path(group_directory(gid) / f"{rid}.webp")
 
+    async def has_group_image(gid, rid):
+        path = group_directory(gid) / f"{rid}.webp"
+        return await run_io(lambda: checked_path(path).is_file())
+
     scope.check = check
+    scope.run_io = run_io
     scope.store = lambda: _MediaStore(partition)
     scope.size = size
     scope.group_path = group_path
-    scope.count_groups = lambda: int(group_directory().is_dir())
+    scope.has_group_image = has_group_image
+    scope.count_groups = lambda: int(checked_path(group_directory()).is_dir())
     scope.check_image = check_image
     scope.track = managers.add
     for name in ("_image_codec", "_drawing", "resource_manager", "cooldown", "image.qrcode", "message"):

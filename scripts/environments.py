@@ -3,12 +3,33 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import venv
 from pathlib import Path
+
+
+SDK_VERSION = "0.1.2"
+STRUCTLOG_VERSION = "26.1.0"
+
+
+def require_plugin_sdk(inputs):
+    """Old bindings cannot supply the wire types of a newer worker."""
+    pins = {}
+    for line in inputs.decode().splitlines():
+        name, sep, version = line.partition("==")
+        if sep:
+            key = re.sub(r"[-_.]+", "-", name.strip().lower())
+            pins.setdefault(key, []).append(version.strip())
+    if "gsuid-core" in pins:
+        raise ValueError("gsuid_core cannot be installed in a plugin worker")
+    if pins.get("gscore-sdk") != [SDK_VERSION]:
+        raise ValueError(f"prepare the plugin with gscore-sdk=={SDK_VERSION} in its private lock")
+    if pins.get("structlog") != [STRUCTLOG_VERSION]:
+        raise ValueError(f"prepare the plugin with structlog=={STRUCTLOG_VERSION} in its private lock")
 
 
 _LOCK_CHECK = """
@@ -67,6 +88,10 @@ def verify_environment(exe, inputs, *, worker=False):
         ),
         "fastapi": "from fastapi import APIRouter, Depends, FastAPI, Request",
         "fastapi-amis-admin": "from fastapi_amis_admin.amis.components import PageSchema",
+        "gscore-sdk": (
+            "from gscore_sdk import Context, Event, Message, Plugin, TypedConfig\n"
+            "from gscore_sdk.runtime.in_process import InProcessBackend"
+        ),
         "pydantic-ai-slim": "from pydantic_ai import RunContext",
         "httpx2": "from httpx2 import AsyncClient",
         "pytakumi": (
@@ -75,6 +100,7 @@ def verify_environment(exe, inputs, *, worker=False):
             "from markdown_it import MarkdownIt"
         ),
         "sqlmodel": "from sqlmodel import Field, col, select",
+        "structlog": "from structlog.stdlib import BoundLogger",
     }
     packages = {
         row.partition("==")[0].lower().replace("_", "-")

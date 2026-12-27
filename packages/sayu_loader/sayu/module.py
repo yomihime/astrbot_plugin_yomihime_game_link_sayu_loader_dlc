@@ -14,6 +14,7 @@ from .events import profile_salt, project_event
 from .commands import Command, ERRORS, UnsupportedProjection, text_blocks
 from .notifications import NotificationCommand
 from .plugins import PluginRegistry
+from .service_reads import ServiceProvider
 from .process import (
     MAX_REPLY, cleanup_generation, close_worker, finish_cleanup, read_frame, spawn, stage,
 )
@@ -46,6 +47,13 @@ class Factory:
 class Module:
     def __init__(self, key, services):
         self.key = key
+        self.service_reads = {}
+        self.service_exports = set()
+        for operation, (caller, provider, plugin, service) in getattr(runtime, "SERVICE_READS", {}).items():
+            if caller == key:
+                self.service_reads[plugin, service] = provider, operation
+            if provider == key:
+                self.service_exports.add(operation)
         self.player_policies = getattr(runtime, "PLAYER_POLICIES", {}).get(key, ())
         self.services = services
         self.generation = None
@@ -66,6 +74,9 @@ class Module:
     def handlers(self):
         handlers = {}
         for operation, privacy in _plugins.capabilities(self.key).items():
+            if operation in self.service_exports:
+                handlers[operation] = ServiceProvider(self, operation)
+                continue
             handler = NotificationCommand if operation in ("notify", "notify_group") else Command
             handlers[operation] = handler(self, operation, privacy == "owner")
         return ygl.ModuleHandlers(handlers, {}, {})
@@ -319,10 +330,21 @@ class Module:
                     raise ygl.ServiceUnavailable()
                 deadline = (
                     getattr(context, "deadline", None)
-                    if bridge.reads or bridge.player or bridge.dialogue else None
+                    if bridge.reads or bridge.player or bridge.dialogue or bridge.service or bridge.subjects
+                    or request.get("op") == "service_read" else None
                 )
                 if deadline is not None and deadline <= asyncio.get_running_loop().time():
                     raise TimeoutError
+
+                async def receive():
+                    return await read_frame(process)
+
+                async def respond(answer):
+                    if revision != self.revision or process is not self.process:
+                        raise ygl.ServiceUnavailable()
+                    process.stdin.write(json.dumps(answer).encode("ascii") + b"\n")
+                    await process.stdin.drain()
+
                 alarm = None
                 try:
                     async with asyncio.timeout_at(deadline):
@@ -330,16 +352,14 @@ class Module:
                         alarm = self._arm_replacement(revision, process, getattr(context, "deadline", None))
                         await process.stdin.drain()
                         while True:
-                            reply = await read_frame(process)
+                            reply = await receive()
                             port = bridge.callback(reply)
                             if port is None:
                                 return reply
-                            answer = await port.reply(reply)
-                            if revision != self.revision or process is not self.process:
-                                raise ygl.ServiceUnavailable()
-                            response = json.dumps(answer).encode("ascii") + b"\n"
-                            process.stdin.write(response)
-                            await process.stdin.drain()
+                            if port is bridge.service:
+                                await port.exchange(reply, receive, respond)
+                            else:
+                                await respond(await port.reply(reply))
                 except BaseException:
                     # Delivery is indeterminate from the first write. This request
                     # ends here. A fresh interpreter serves subsequent commands.

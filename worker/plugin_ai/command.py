@@ -90,10 +90,15 @@ def save_recall(data):
 
 def source_root(root):
     from gsuid_core.ai_core import skill_files
+    from gsuid_core.ai_core.command_aside.plugin_read import path_excluded
 
-    if Path(root).absolute() != skill_files.source:
+    path = skill_files._path(root, root=skill_files.source)
+    # A command may declare a nested package as its source. Apply exclusions
+    # from the original plugin root before treating this directory as a root.
+    relative = path.relative_to(skill_files.source)
+    if path_excluded(tuple(part.casefold() for part in relative.parts)) or (path.exists() and not path.is_dir()):
         raise Unsupported("only the active plugin source is readable")
-    return skill_files._path(root, root=skill_files.source)
+    return path
 
 
 def source_file(root, relative):

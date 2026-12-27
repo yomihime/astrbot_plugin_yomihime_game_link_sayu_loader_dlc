@@ -6,10 +6,10 @@ from textwrap import indent
 from current_reference import COMMIT, REFERENCE
 from sayu_build.sign import verified_source
 
-LICENSE = "# Genshin-bots/gsuid_core 167b37c9, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
+LICENSE = "# Genshin-bots/gsuid_core 88a124ae, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
 DIGESTS = {
     "global_val": "7b23605d7d320a671b16c303d88579c61239265c83b2b160ec76a392c2d8030f",
-    "bot": "4b40ca5c4ea27bfde0a775ca9acff18aada6827596203fc0a17f41a353c95f84",
+    "bot": "cb22e0ea17723a3fa424e77acff971c221f07c2d8ff7824700ed1c9df7736d0c",
     "message_history/__init__": "6666befdf8769ceddff618d193e645cdf29958a0362cf8fde66ee857dc182e59",
     "message_history/link": "e4771f82a3ebcd7429f2770f0e7c0abe82849f8c68357399fb82cc3f18a29804",
     "message_history/segments": "d2a1164feee153419d1e4f069447042f6846376fa3bc88a91f0af3129fad29d9",

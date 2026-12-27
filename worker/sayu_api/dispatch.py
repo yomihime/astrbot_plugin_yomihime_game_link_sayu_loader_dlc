@@ -1,24 +1,32 @@
 """Authorize and dispatch inbound events to the current service generation."""
 
 import asyncio
+from collections.abc import Callable
 import sys
+import time
 import uuid
 from contextlib import nullcontext
 from copy import deepcopy
+from heapq import heappush
+from typing import NamedTuple
 
 import plugin_trigger
-from .bot import Bot, count_adapter_error
+from .adapter_tasks import callback_traffic
+from .bot import Bot, ReplyUsage, count_adapter_error
+from .callbacks import run_callbacks
 from .connection import callback_channel
+from .subjects import listed, prepare_subjects
 from plugin_interaction import current_conversation, current_prompts
-from plugin_messages import Message, MessageReceive
+from plugin_messages import Event, Message, MessageReceive
 from .services import (
     _account_routes,
     _active_services,
     _dispatched_callback,
     active_account_routes,
     current_plugin_settings,
+    profile_enabled,
 )
-from port_errors import IssuerUnavailable, Unsupported
+from port_errors import IssuerUnavailable, MissingPort, Unsupported
 from target_transport import UnsupportedMessage, current_reply
 
 HANDLED_NO_OUTPUT = object()
@@ -28,29 +36,38 @@ class NoMatch(LookupError):
     """No available service accepts this command and conversation."""
 
 
+class _QueuedCallback(NamedTuple):
+    route: plugin_trigger.Trigger
+    callback: Callable
+    event: Event
+    command: bool
+    created: float
+
+    def __lt__(self, other):
+        # _Bot uses a PriorityQueue of TaskContext objects. Equal priorities
+        # have no FIFO tie-breaker, even within a single inbound frame.
+        return self.event.user_pm < other.event.user_pm
+
+
 def _allowed(restrictions, event, mapped):
-    actor, room = event.user_id, event.group_id
     denied = restrictions["black_list"]
     allowed = restrictions["white_list"]
     bots = restrictions.get("bot_white_list", ())
     excluded = restrictions.get("bot_black_list", ())
     if not mapped:
-        # Raw user and group deny lists cannot safely be evaluated against
-        # opaque host identities. A receiver is instead sealed by the host.
+        # The receiver must be bound to this bot, independently of any
+        # user or group membership decision returned by the host.
         route = current_reply()
-        if denied:
-            return False
         if (any(bots) or any(excluded) or any(allowed)) and (
             route is None or route.connection is None or not route.matches(event)
         ):
             return False
-    if actor in denied or room in denied:
+    if listed(denied, event, mapped=mapped, denied=True):
         return False
     if (
         allowed
         and tuple(allowed) != ("",)
-        and actor not in allowed
-        and room not in allowed
+        and not listed(allowed, event, mapped=mapped, denied=False)
     ):
         return False
     if event.bot_self_id and event.bot_self_id in excluded:
@@ -70,6 +87,10 @@ def _sv_authorized(service, event, user_pm, *, mapped):
     _active_services(service._generation)
     owner = current_plugin_settings()
     registered = getattr(service, "plugins", None)
+    if registered is not getattr(service, "_declared_plugins", registered):
+        return False
+    if owner is None and registered is not None and not profile_enabled():
+        return False
     # Plugins(force=True) replaces the active owner. Existing decorators still
     # point to their original declaration, which may impose stricter limits.
     if registered is not None and registered is not owner:
@@ -105,7 +126,8 @@ def install_handler_checks(handler, generation):
 
     def authorized(_sv, event, user_pm):
         _active_services(generation)
-        return _sv_authorized(_sv, event, user_pm, mapped=True)
+        route = current_reply()
+        return _sv_authorized(_sv, event, user_pm, mapped=not (route and route.matches(event)))
 
     def extract_meta_segment(msg):
         _active_services(generation)
@@ -250,7 +272,11 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
         delay = handler.sp_config.get_config("SameUserEventCD").data
         if delay and handler.cooldown_tracker.is_on_cooldown(incoming.user_id, delay):
             raise NoMatch
-    if missing_prefix or incoming.group_id in blocked or incoming.user_id in blocked:
+    if missing_prefix:
+        raise NoMatch
+    if not mapped:
+        await prepare_subjects(incoming, blocked, current_plugin_settings(), handler.SL.lst.values())
+    if listed(blocked, incoming, mapped=mapped, denied=True):
         raise NoMatch
     index = None
     if private:
@@ -282,8 +308,11 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
             continue
         # A trigger's public sv attribute is mutable. Reassigning it must
         # never transfer a cached callback to a less restricted service.
-        if index is not None and index.owner_of(route) is not route.sv:
-            continue
+        if index is not None:
+            if index.owner_of(route) is not route.sv:
+                continue
+            if not route.sv._registry.accepts(route.sv, route.type, route.head, route):
+                continue
         if route.sv not in authorized:
             # Text candidates may still contain entries from an older cache.
             # Only attached package services belong to this public registry.
@@ -331,7 +360,7 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
             break
     # GsCore constructs the queue before callbacks run. Freeze each selected
     # callback and its parsed arguments so a listener's registration changes
-    # take effect on the next frame. Delivery stays on the authorized task.
+    # take effect on the next frame.
     queued = []
     for route in (*listeners, *commands):
         event = deepcopy(incoming)
@@ -343,14 +372,14 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
         command = route.type not in ("message", "meta")
         if http and command:
             event.task_event = asyncio.Event()
-        queued.append((route, route.func, event, command))
+        heappush(queued, _QueuedCallback(route, route.func, event, command, time.perf_counter()))
     keys = {}
     if history is not None and not is_meta:
         keys = history.prepare_commands(record, commands)
         for route in commands:
             await handler.count_data(incoming, route)
     parts = []
-    bytes_used = text_used = part_count = 0
+    usage = ReplyUsage()
     first_error = None
     delivery_attempted = False
     if (
@@ -361,7 +390,10 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
         conversation.admitted.set_result(True)
         await asyncio.sleep(0)
         conversation.check()
-    for route, callback, event, command in queued:
+
+    async def invoke(item):
+        nonlocal delivery_attempted, first_error
+        route, callback, event, command, created = item
         # Meta callbacks use the ordinary Bot channel, without command reply
         # mentions or quotes, even when the event has a group and message ID.
         reply_route = current_reply()
@@ -376,29 +408,33 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
         bot._dispatched = history is not None
         bot._reply_route = reply_route
         bot.messages = parts
-        bot.part_count = part_count
-        bot.text_size, bot.image_size = text_used, bytes_used
+        bot._usage = usage
         dispatch_token = _dispatched_callback.set(callback)
         try:
             # The AI-disabled path still binds a key for command replies.
             # Listeners and meta handlers run without a command key.
-            with callback_channel(bot), (
+            with callback_channel(bot), (history.delivery(original) if history else nullcontext()), (
                 history.command(record, bot, incoming)
                 if history and not is_meta
                 else nullcontext()
             ):
+                # Resolve the current partition while its delivery is still
+                # live. Cancellation must decrement this same request counter.
+                traffic = history.statistics().bot_traffic if history else None
+                coro = callback(bot, event)
                 if route in keys:
                     from gsuid_core.ai_core.command_aside.capture import run_with_command_key
 
-                    await run_with_command_key(callback(bot, event), keys[route])
-                else:
-                    await callback(bot, event)
+                    coro = run_with_command_key(coro, keys[route])
+                name = getattr(coro, "__qualname__", type(coro).__qualname__)
+                with callback_traffic(traffic, created, name) if traffic is not None else nullcontext():
+                    await coro
             delivery_attempted |= bot.delivery_attempted
         except (
             UnsupportedMessage,
             Unsupported,
             IssuerUnavailable,
-            NotImplementedError,
+            MissingPort,
         ):
             raise
         except Exception as exc:
@@ -410,8 +446,8 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
             bot._reply_route = None
             bot._dispatched = False
             _dispatched_callback.reset(dispatch_token)
-        text_used, bytes_used = bot.text_size, bot.image_size
-        part_count = bot.part_count
+
+    await run_callbacks(queued, invoke, sys.modules["gsuid_core.bot"].command_semaphore)
     if not parts:
         if first_error is not None:
             raise first_error

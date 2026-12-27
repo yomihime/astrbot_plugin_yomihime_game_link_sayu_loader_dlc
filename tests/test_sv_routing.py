@@ -1,6 +1,7 @@
 """Authorized routing settings affect future registrations in the active profile."""
 
 from contextvars import copy_context
+from copy import copy
 import json
 from pathlib import Path
 import sys
@@ -125,3 +126,85 @@ class RoutingTests(unittest.TestCase):
         inferred = loader.SV("implicit").plugins
         self.assertEqual(inferred.force_prefix, ["kept"])
         self.assertEqual(inferred.alias, ["retained"])
+
+
+class TriggerTableTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.install()
+
+    def install(self):
+        loader.install("sample", "", self.root, runtime_mode="package")
+        self.service = loader.SV("public")
+        self.service.on_fullmatch("run", prefix=False, block=True)(self.reply)
+        self.table = self.service.TL["fullmatch"]
+
+    async def reply(self, bot, event):
+        await bot.send("exact")
+
+    async def fallback(self, bot, event):
+        await bot.send("other")
+
+    async def test_copy_preserves_block_and_rollback_then_redecoration_replaces_it(self):
+        from gsuid_core.trigger_index import get_trigger_index, reset_trigger_index
+
+        self.service.on_keyword("run", prefix=False)(self.fallback)
+        original = self.table["run"]
+        index = get_trigger_index()
+        replacement = self.table["run"] = copy(original)
+        self.assertIsNone(index.owner_of(replacement))
+        reset_trigger_index()
+        self.assertIs(get_trigger_index().owner_of(replacement), self.service)
+        self.assertIsNone(get_trigger_index().owner_of(original))
+        self.assertEqual(await loader.dispatch("run"), [{"text": "exact"}])
+        with self.assertRaises(ValueError), loader.registration_scope():
+            self.service.on_fullmatch("run", prefix=False)(self.fallback)
+            raise ValueError("failed import")
+        self.assertIs(self.table["run"], replacement)
+        self.service.on_fullmatch("run", prefix=False, block=True)(self.fallback)
+        self.assertEqual(await loader.dispatch("run"), [{"text": "other"}])
+        self.assertEqual(loader.registration_counts()["triggers"], 2)
+        self.table["run"] = replacement
+        reset_trigger_index()
+        self.assertIsNone(get_trigger_index().owner_of(replacement))
+
+    async def test_clear_then_redecorate_does_not_leave_a_duplicate(self):
+        from gsuid_core.trigger_index import reset_trigger_index
+
+        self.service.TL.clear()
+        reset_trigger_index()
+        self.assertEqual(loader.registered_triggers(), [])
+        with self.assertRaises(loader.NoMatch):
+            await loader.dispatch("run")
+        with self.assertRaises(ValueError), loader.registration_scope():
+            self.service.on_fullmatch("run", prefix=False)(self.fallback)
+            raise ValueError("failed import")
+        self.assertFalse(self.service.TL)
+        self.service.on_fullmatch("run", prefix=False)(self.fallback)
+        self.assertEqual(await loader.dispatch("run"), [{"text": "other"}])
+        self.assertEqual(loader.registration_counts()["triggers"], 1)
+
+    async def test_only_current_same_service_declaration_can_supply_copies(self):
+        expired = self.table["run"]
+        self.install()
+        from gsuid_core.trigger_index import get_trigger_index, reset_trigger_index
+
+        restricted = loader.SV("restricted", pm=1)
+        restricted.on_fullmatch("run", prefix=False)(self.reply)
+        with loader.private_service_registration("reserved"):
+            private = loader.SV("private")
+            private.on_fullmatch("run", prefix=False)(self.reply)
+        public = self.table["run"]
+        for foreign in (expired, restricted.TL["fullmatch"]["run"], private.TL["fullmatch"]["run"]):
+            transferred = copy(foreign)
+            transferred.sv = self.service
+            swapped = copy(public)
+            swapped.func = foreign.func
+            for candidate in (transferred, swapped):
+                self.table["run"] = candidate
+                reset_trigger_index()
+                self.assertIsNone(get_trigger_index().owner_of(candidate))
+        self.service.on_fullmatch("run", prefix=False)(self.reply)
+        self.assertIs(get_trigger_index().owner_of(self.table["run"]), self.service)

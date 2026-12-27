@@ -16,6 +16,7 @@ DIGESTS = {
     "persona/self_repetition.py": "7b68c7ee907b7a63fa65491f522e4a141cd2da0232a097c68ac1b276d611eb99",
     "persona/homeostasis.py": "c5e9867536779fb4bdc64762bb6ea36b31567759f30482bd09f702308656c26d",
     "persona/presence.py": "ef242e86f9fba8a856782087be08122c373bf524df20e2e4accd0076518bb7d5",
+    "autonomy/delivery.py": "0567d6572d5b1b1ffdd5d5d03d5ac4e22bae8258d334c5c38821661344a35c0f",
     "autonomy/select.py": "02f8496080c2ef8794182246c25db82a7955c7b2f04c60eab80767176c823b82",
     "autonomy/models.py": "314b4d0d53675801dcb4af62194c72739a6f94444c3546aa413e64a0ac6c7f3a",
     "autonomy/micro_arc.py": "142514c8590423477f336894c4f751c56d599fd7e8d9e446021efc88ae499c67",
@@ -103,18 +104,31 @@ if generator_log_files and any(Path(p).name != p for p in generator_log_files):
 def _assembly(data, declarations):
     data = declarations(data, """from __future__ import annotations
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+from gsuid_core.bot import Bot
+from gsuid_core.ai_core.kits.base import join_named_blocks
+from gsuid_core.ai_core.relationship import RelationshipView
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from plugin_ai.proactive import context_blocks as _blocks, check_session_target as _target
+from plugin_ai.proactive import check_dynamic_target as _dynamic
 """, """_load_stable_journal_block build_stable_context fire_stable_context_hooks turn_allows_full_context
 history_line_is_assistant _ALWAYS_SUFFIX_BLOCKS _ADDRESSED_FULL_BLOCKS _SUFFIX_EXEMPT_BLOCKS suffix_allowed_blocks
-build_session_system_prompt_with_meta build_session_system_prompt""")
+assemble_dynamic_context _populate_tail_blocks _ensure_kernel_blocks _SUFFIX_PRODUCT_CAP
+_CAP_EXEMPT_BLOCKS _SUFFIX_KEEP_ORDER _cap_group_suffix_blocks _apply_suffix_block_policy
+master_title_turn_hint _inject_master_title_hint build_session_system_prompt_with_meta build_session_system_prompt""")
     tree = ast.parse(data)
     for fn in tree.body:
+        if isinstance(fn, ast.FunctionDef) and fn.name == "master_title_turn_hint":
+            _prepend(fn, "if ctx.ev is not None: _target(ctx.ev)")
         if isinstance(fn, ast.AsyncFunctionDef):
-            _prepend(fn, "_target(event)")
+            if fn.name == "assemble_dynamic_context":
+                _prepend(fn, "_dynamic(user_id, bot_id, group_id, event, hook_ctx, bot)")
+            elif fn.name == "_populate_tail_blocks":
+                _prepend(fn, "_dynamic(user_id, bot_id, group_id, event, ctx)")
+            else:
+                _prepend(fn, "_target(event)")
             for node in ast.walk(fn):
                 if isinstance(node, ast.Call) and ast.unparse(node.func) == "asyncio.gather":
                     node.func = ast.Name(id="_blocks")
@@ -199,6 +213,13 @@ def add_proactive_api(files, declarations, guarded):
             data = _emitter(data)
         elif name in ("heartbeat/inspector.py", "heartbeat/decision.py"):
             data = _heartbeat(data)
+        elif name == "autonomy/delivery.py":
+            tree = ast.parse(data)
+            for fn in tree.body:
+                if getattr(fn, "name", None) in ("peek_autonomy_merge", "ack_autonomy_merge"):
+                    _prepend(fn, "_target(event)")
+            tree.body.extend(ast.parse("from plugin_ai.proactive import check_session_target as _target").body)
+            data = ast.unparse(tree).encode()
         elif name == "ai_router.py":
             data = _router(data, declarations)
         elif name == "context_assembly.py":

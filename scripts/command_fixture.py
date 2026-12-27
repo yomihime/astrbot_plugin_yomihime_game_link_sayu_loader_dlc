@@ -15,8 +15,6 @@ from paired_dispatch_contract import sha
 
 def packaged_fixture(root, local, route, source, entry, *, public=False, check=None,
                      account=False, notifications=False):
-    from ygl_test_subject.extensions.hot_update_protocol import parse_release
-
     bundle = root / f"{route}.zip"
     workers = build(
         local=local, plugins=[route], offline=True, fresh_data=True, target=bundle,
@@ -30,18 +28,7 @@ def packaged_fixture(root, local, route, source, entry, *, public=False, check=N
     with ZipFile(binding[3]) as plugin:
         assert plugin.namelist() == [entry]
         assert plugin.read(entry) == source.read_bytes()
-    with ZipFile(bundle) as z:
-        inventory = parse_release(z.read("release.json"))["files"]
-        assert {item["path"] for item in inventory} == set(z.namelist()) - {"release.json"}
-        for item in inventory:
-            assert sha(z.read(item["path"])) == item["sha256"]
-        z.extractall(root / "sealed")
-        raw = z.read(MANIFEST)
-    sys.path.insert(0, str(root / "sealed/packages"))
-    from sayu_loader.sayu import module
-
-    assert Path(module.__file__).resolve().is_relative_to(root / "sealed")
-    assert module.WORKERS == workers
+    raw = verified_manifest(root, bundle, workers)
     spec, = json.loads(raw)["modules"]
     assert spec["route"] == route and spec["sources"] == []
     expected = ["direct"]
@@ -57,8 +44,26 @@ def packaged_fixture(root, local, route, source, entry, *, public=False, check=N
     return raw
 
 
+def verified_manifest(root, bundle, workers):
+    from ygl_test_subject.extensions.hot_update_protocol import parse_release
+
+    with ZipFile(bundle) as z:
+        inventory = parse_release(z.read("release.json"))["files"]
+        assert {item["path"] for item in inventory} == set(z.namelist()) - {"release.json"}
+        for item in inventory:
+            assert sha(z.read(item["path"])) == item["sha256"]
+        z.extractall(root / "sealed")
+        raw = z.read(MANIFEST)
+    sys.path.insert(0, str(root / "sealed/packages"))
+    from sayu_loader.sayu import module
+
+    assert Path(module.__file__).resolve().is_relative_to(root / "sealed")
+    assert module.WORKERS == workers
+    return raw
+
+
 @asynccontextmanager
-async def mounted(root, checkout, route, setup, *, components=None):
+async def mounted(root, checkout, route, setup, *, components=None, dependencies=()):
     sys.path.insert(0, str(checkout))
     import tests
     import yomihime_game_link_sdk as sdk
@@ -78,17 +83,20 @@ async def mounted(root, checkout, route, setup, *, components=None):
     sys.modules["sayu_loader._api_v2"] = sdk
     raw = setup()
     manifest = json.loads(b05_manifest_bytes(parse_package_manifest(raw, host_install=True)))
-    spec, = [m for m in manifest["modules"] if m["module_id"] == route]
-    manifest["modules"] = [spec]
-    manifest["module_order"] = [spec["module_id"]]
-    name, symbol = spec["factory_entry"].split(":")
-    assert name == "sayu.module" and symbol.isidentifier()
-    spec["factory_entry"] = "factory:Factory"
+    selected = [*dependencies, route]
+    modules = {m["module_id"]: m for m in manifest["modules"]}
+    spec = modules[route]
+    manifest["modules"] = [modules[key] for key in selected]
+    manifest["module_order"] = selected
+    factories = []
+    for key in selected:
+        name, symbol = modules[key]["factory_entry"].split(":")
+        assert name == "sayu.module" and symbol.isidentifier()
+        modules[key]["factory_entry"] = "factory:" + symbol
+        factories.append(f"from sayu_loader.sayu.module import {symbol}\n")
     package = root / "extensions/sayu_loader"
     package.mkdir(parents=True)
-    (package / "factory.py").write_text(
-        f"from sayu_loader.sayu.module import {symbol} as Factory\n", encoding="utf8"
-    )
+    (package / "factory.py").write_text("".join(factories), encoding="utf8")
     (package / "yomihime.manifest.json").write_text(json.dumps(manifest), encoding="utf8")
     declaration, = discover_packages(package.parent)
     assert declaration.valid, declaration.diagnostic
@@ -124,7 +132,7 @@ async def mounted(root, checkout, route, setup, *, components=None):
         host_message_current_validator=ingress.current,
         config_principal_id="fixture-config", identity_namespace="fixture",
         pump_interval=3600, command_timeout=25, cleanup_timeout=8,
-        managed_module_owners={owner},
+        managed_module_owners={f"sayu_loader/{key}" for key in selected},
     )
     start = await core.start()
     try:
@@ -134,7 +142,7 @@ async def mounted(root, checkout, route, setup, *, components=None):
             operations={AdminOperation.SET_ENABLED},
         )
 
-        async def enable(on):
+        async def enable(on, target=owner):
             request = object()
             proof = admin.issue(
                 subject="fixture", request=request, expiry=time.time() + 60,
@@ -143,14 +151,15 @@ async def mounted(root, checkout, route, setup, *, components=None):
             )
             try:
                 status = await core.admin_operations.set_enabled(
-                    None, owner, on, expected_registry_revision=core.registry.snapshot().revision,
+                    None, target, on, expected_registry_revision=core.registry.snapshot().revision,
                     authorization=proof,
                 )
                 assert status.lifecycle.value == ("active" if on else "stopped"), status.lifecycle
             finally:
                 admin.end(proof)
 
-        await enable(True)
+        for key in selected:
+            await enable(True, f"sayu_loader/{key}")
         adapter._core = core
         adapter._bridge = AstrBotCommandBridge(core.registry)
         adapter._ready = core.accepting

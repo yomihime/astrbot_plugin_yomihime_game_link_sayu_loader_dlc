@@ -6,6 +6,7 @@ import ntpath
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
+from sayu_api.callbacks import command_task
 from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
 from io import BytesIO
@@ -43,7 +44,7 @@ class ReplyRoute:
 
     def matches(self, ev):
         return (
-            self.task is asyncio.current_task() and not self.task.cancelling()
+            self.task is command_task() and not self.task.cancelling()
             and _reply.get() is self
             and (ev.user_id, ev.bot_id, ev.bot_self_id or "", ev.group_id or "", ev.user_type)
             == (self.actor, self.adapter, self.receiver, self.group, self.kind)

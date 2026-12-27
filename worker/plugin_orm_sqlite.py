@@ -167,6 +167,11 @@ def _authorizer(orm, access, rejected):
                 and (first or "").casefold() in orm.bind_tables
             ):
                 allowed = False
+            if action in _DML and access.plugin_tables is not None:
+                allowed = (
+                    allowed and database == "main" and not trigger
+                    and (first or "").casefold() in access.plugin_tables
+                )
         if not allowed:
             rejected.append(action)
         return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY

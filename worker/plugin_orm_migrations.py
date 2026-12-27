@@ -31,6 +31,7 @@ def tables(orm):
     cache = sys.modules["gsuid_core.utils.database.base_models"].Cache
     push = sys.modules["gsuid_core.utils.database.base_models"].Push
     independent = orm.database is not None and not orm.database.is_core
+    bound_base = orm.database._cached_base_models.get(base_model) if independent else None
     tables = set(orm.database.metadata.tables.values()) if independent else {model.__table__ for model in (
         models.Subscribe, models.CoreUser, accounts.GsPush, models.CoreGroup, models.CoreTag
     )}
@@ -49,7 +50,8 @@ def tables(orm):
         seen.add(cls)
         todo.extend(cls.__subclasses__())
         table = getattr(cls, "__table__", None)
-        if getattr(cls, "__db_bind__", orm.database if not independent else None) is not orm.database:
+        target = orm.databases.declared_bind(cls) or orm.databases.primary.database
+        if target is not orm.database:
             continue
         if "__table__" in vars(cls) and table is not None:
             physical_name = table.name.casefold()
@@ -74,12 +76,13 @@ def tables(orm):
                 push_models[cls] = table
             if issubclass(cls, cache):
                 orm.cache_tables.add(table.name.casefold())
-            if is_role_record(cls, table, base_model):
+            parent = bound_base if bound_base and cls.__bases__ == (bound_base,) else base_model
+            if is_role_record(cls, table, parent):
                 orm.role_models.add(cls)
             else:
-                if methods := declarations(cls, base_model):
+                if methods := declarations(cls, parent):
                     cleanups[cls] = methods
-                if methods := record_declarations(cls, base_model):
+                if methods := record_declarations(cls, parent):
                     records[cls] = methods
             if issubclass(cls, (user, cache)) or cls is accounts.GsUID or cls in orm.role_models:
                 orm.accounts[cls] = account_columns(table)
@@ -96,6 +99,18 @@ def tables(orm):
     reserved = orm.account_tables | orm.bind_tables | ambiguous | {
         models.Subscribe.__table__.name.casefold(), models.CoreUser.__table__.name.casefold()
     }
+    if independent:
+        # Raw SQL and session factories don't carry a model or operation.
+        # Limit their ordinary write grant to known, unprivileged tables.
+        restricted = reserved | orm.cache_tables | {
+            "coregroup", "coretag", "sqlite_master", "_sayu_migrations",
+            *(t.name.casefold() for t in push_models.values()),
+            *(name.casefold() for name, _ in orm.preferences.values()),
+            *(m.__table__.name.casefold() for m in cleanups.keys() | records.keys()),
+        }
+        orm.plugin_tables = frozenset(
+            t.name.casefold() for t in tables if t.schema is None and t.name.casefold() not in restricted
+        )
     orm.push_models = {
         model: account_columns(table) if (
             table.name.casefold() not in reserved and "bot_id" in table.c

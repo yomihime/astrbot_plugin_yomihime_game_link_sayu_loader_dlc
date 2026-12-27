@@ -111,8 +111,15 @@ async def catalog(plugin):
         api, "get_plugins_list", "get_plugin_detail", "_build_config_item", "_group_item_values",
         "_is_secret_gsc", "plugin_store_dependents_api", all_config_list=all_config_list,
     )
-    for name, args in (("get_plugins_list", (None,)), ("get_plugin_detail", (None, NAME.lower())),
-                       ("plugin_store_dependents_api", (NAME,))):
+    # These are direct calls, so FastAPI has not resolved the session dependency.
+    member = {"user": {"role": "member"}}
+    admin = {"user": {"role": "admin"}}
+    for name, args in (
+        ("get_plugins_list", (None, member)),
+        ("get_plugins_list", (None, admin)),
+        ("get_plugin_detail", (None, NAME.lower(), admin)),
+        ("plugin_store_dependents_api", (NAME,)),
+    ):
         actual = await getattr(api, name)(*args)
         assert actual["status"] == 0 and actual == await compare[name](*args)
     assert (await plugin_page_api.api_list_plugin_pages(None))["data"][0]["title"]["en-US"] == "Menu"
@@ -271,7 +278,7 @@ async def exercise(worker, work, *, hardlinks=False):
         await runtime.stop()
     with management_scope(writable=True):
         with denied():
-            await api.get_plugins_list(None)
+            await api.get_plugins_list(None, {"user": {"role": "admin"}})
         with denied():
             prefs.get_plugin_prefs_sync()
         with denied():

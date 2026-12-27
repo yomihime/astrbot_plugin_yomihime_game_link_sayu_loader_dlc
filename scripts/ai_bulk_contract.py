@@ -110,6 +110,40 @@ async def rollback():
     assert await AIMemEpisode.get_by_id(ep.id)
 
 
+async def command_queries(expected):
+    from types import SimpleNamespace
+
+    from gsuid_core.ai_core.cognition.nodes import AICogNode, CogKind
+    from gsuid_core.ai_core.memory.database import bulk_ops as api
+    from gsuid_core.sv import SV
+    from orm_retention_contract import raises
+    from port_errors import Unsupported
+    from sayu_api.delivery import delivery_scope
+    from sayu_compat import dispatch
+
+    @SV("bulk command").on_fullmatch("count", prefix=False, block=True)
+    async def count(bot, ev):
+        assert await api.list_scope_keys(["user_global:"]) == [SCOPE]
+        # Cognition is also partitioned by bot account. The node in the
+        # unbound fixture must not be visible on this live receiver.
+        assert await api.count_by_scope_keys([SCOPE]) == dict(expected, cog_nodes=0)
+        await AICogNode.upsert(kind=CogKind.SELF_NOTE, ref="local", scope_key=SCOPE, owner_user_id=ev.user_id)
+        with raises(Unsupported):
+            await api.count_by_scope_keys(["user_global:102"])
+        with raises(Unsupported):
+            await asyncio.create_task(api.count_by_scope_keys([SCOPE]))
+        actual = await api.count_by_scope_keys([SCOPE])
+        assert actual == expected, (expected, actual)
+        await bot.send("ready")
+
+    sender = dict(actor_id="101", adapter_id="a", bot_self_id="self",
+                  message_id="current", conversation_kind="direct")
+    request = dict(event=sender, capability_id="direct", private_image=True,
+                   owner_action=True, ordered_reply=True)
+    with delivery_scope(SimpleNamespace(OWNER_WRITES=("direct",)), request):
+        assert await dispatch("count", **sender) == [{"text": "ready"}]
+
+
 async def boundaries():
     from ai_timeline_contract import route
     from gsuid_core.ai_core.memory.database import AIMemEpisode, bulk_ops as api, fts
@@ -248,6 +282,7 @@ async def exercise(side, worker):
             report["with_node"] = await api.count_by_prefixes(["user_global:"])
             assert report["with_node"]["cog_nodes"] == 1
         if not native:
+            await command_queries(report["with_node"])
             await boundaries()
             await inconsistent_backup()
     finally:

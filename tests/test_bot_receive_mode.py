@@ -188,7 +188,7 @@ class BoundConversationTests(unittest.IsolatedAsyncioTestCase):
             bot.release_waiters()
 
         with port.open(self.scope):
-            with bot.register_wait(True):
+            with bot._register_wait(True):
                 with self.assertRaises(UnsupportedMessage):
                     await asyncio.create_task(retire())
                 self.assertTrue(bot.mutiply_tag)

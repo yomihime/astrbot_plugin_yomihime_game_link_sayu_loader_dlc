@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from zipfile import ZipFile
 
-from environments import prepare_environment, selected
+from environments import prepare_environment, require_plugin_sdk, selected
 from snapshot import file_digest, git, safe_name, write_snapshot, zip_entry
 
 
@@ -88,6 +88,7 @@ def prepare_plugin(
         re.fullmatch(r"[\w.-]+==[\w.+!-]+", line) for line in lines
     ):
         raise ValueError("expected a complete lock with one name==version per line")
+    require_plugin_sdk(inputs)
     sha = snapshot_local(source, package, local / "runtime")
     exe = prepare_environment(directory, requirements, worker=True)
     _, env = selected(directory, inputs)
@@ -121,7 +122,9 @@ def local_lock(local, route):
         record["module_id"] != route
         or type(record["public"]) is not bool
         or type(record.get("account", False)) is not bool
-        or record.keys() & {"player_policies", "player_api", "role_session_writeback", "mcp_vault", "local_ai_tools"}
+        or record.keys() & {
+            "player_policies", "player_api", "role_session_writeback", "mcp_vault", "local_ai_tools", "service_exports"
+        }
         or not re.fullmatch(r"[0-9a-f]{64}", sha)
     ):
         raise ValueError("invalid local plugin binding")
@@ -130,9 +133,9 @@ def local_lock(local, route):
 
 def local_binding(local, spec):
     directory = local / "plugins" / spec["module_id"]
-    exe, _ = selected(
-        directory, spec["requirements"].encode(), record=spec["environment"]
-    )
+    inputs = spec["requirements"].encode()
+    require_plugin_sdk(inputs)
+    exe, _ = selected(directory, inputs, record=spec["environment"])
     snapshot = local / "runtime" / f"{spec['package']}-{spec['snapshot_sha256']}.zip"
     if file_digest(snapshot) != spec["snapshot_sha256"]:
         raise ValueError("changed local plugin snapshot")

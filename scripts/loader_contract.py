@@ -11,9 +11,9 @@ import zipfile
 from pathlib import Path
 from types import ModuleType
 
-from build_local import ROOT, archive, digest, worker_archive
-
-from contract_inputs import commands_for_layout, event_for
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build_local import ROOT, archive, digest, worker_archive  # noqa: E402
+from contract_inputs import PHASES, event_for  # noqa: E402
 
 
 def single_file_snapshot(root, plugin, content):
@@ -87,7 +87,7 @@ async def run(core, interpreter, *, single_file=False):
         registered_query = module.handlers().capabilities["query"]
         offset = 0
         prior_identity = None
-        for phase_index, commands in enumerate(commands_for_layout(single_file)):
+        for phase_index, commands in enumerate(PHASES):
             await module.start()
             try:
                 from types import SimpleNamespace

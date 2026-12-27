@@ -1,4 +1,4 @@
-"""Build the local registry and manifest API from verified GsCore 0.12.6 sources."""
+"""Build the local registry and manifest API from verified GsCore 0.13.0 sources."""
 
 import ast
 from hashlib import sha256
@@ -23,11 +23,11 @@ DIGESTS = {
     "utils/plugins_update/git_async.py": "763bd4c43add51a1fd009a481e4daed305f2b5fba28e1a8e6c97159e09f1fd02",
     "utils/plugins_update/api.py": "77db815c5465d97a393b5e31ddb1658c52b8c1e63f7067344d89870fa35eee2a",
     "utils/plugins_update/install_plan.py": "73fccb389df79c8639b1ed1992411d16b198c181505bf0ace5922dabc2134f4e",
-    "utils/plugins_update/_plugins.py": "65ac57b9d963418d6e6fb6488887dca5c6e181ba497bad9ad3dc566142992b82",
+    "utils/plugins_update/_plugins.py": "52a6bda25dfc62d65f4185593bb5e3cf00ced90433889155ec2c129e1fe8867c",
     "utils/plugins_update/git_update.py": "5f2803c827a073b819b4bc34e8df8a387b7cda97e13f575bbafa83d95244743b",
-    "utils/plugins_update/reload_plugin.py": "c2f4fc08eee3b101a0287a9aa0564a610672461176cdee840016aa917089c512",
+    "utils/plugins_update/reload_plugin.py": "faa2a8e4dcd8b53e2e5c15da70b741cb80d80cf0b7d7618238b40356dbf7e271",
     "utils/plugins_update/utils.py": "bd76c343814efc42d345fd2ffd81682ee9150dc7c7b3a469a00044717520f5da",
-    "webconsole/mount_app.py": "0cee05f3483a83624806eeec5cf819da711f5492727c42d4eb1c8816c282ecde",
+    "webconsole/mount_app.py": "f11f34a22e9da0552bbec0d5e64d90a8937d47b4982735878848b9c904890aaa",
     "webconsole/app_app.py": "b1062855829a27d3c65cd113ce9c8cdb6838d6e52d2a11cfd2ef3ecc3e219919",
     "webconsole/plugin_page.py": "f105476d72e8cd3d4fd2dc07c70966435d929114fc0c129efe32a74d122625c0",
 }

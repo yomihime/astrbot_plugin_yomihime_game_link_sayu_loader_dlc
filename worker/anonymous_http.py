@@ -10,6 +10,8 @@ import re
 import sys
 
 from port_errors import Unsupported
+from reply_stream import read_reply, reply_channel, reply_lock
+from sayu_api.callbacks import command_task
 
 
 class PublicSourceError(RuntimeError):
@@ -39,7 +41,8 @@ def read_scope(nonce, write):
     cache = _media_cache.set({})
     token = _active.set(lease)
     try:
-        yield
+        with reply_channel():
+            yield
     finally:
         lease[0] = None
         _active.reset(token)
@@ -80,24 +83,19 @@ async def get_dataset(selector, source, timeout):
 
 
 async def _exchange(source, timeout, fields, max_body, error_type=CatalogSourceError):
-    lease, nonce, sequence = begin_frame(source, timeout, fields)
-    reading = asyncio.create_task(
-        asyncio.to_thread(sys.stdin.buffer.readline, max_body * 2)
-    )
-    try:
-        line = await asyncio.shield(reading)
-    except asyncio.CancelledError:
-        # Retire this grant and consume its pending frame before a subsequent
-        # callback can read stdin. Host cancellation aborts the whole generation.
-        lease[0] = None
-        await asyncio.shield(reading)
-        raise
+    async with reply_lock():
+        lease, nonce, sequence = begin_frame(source, timeout, fields)
+
+        def retire():
+            lease[0] = None
+
+        line = await read_reply(sys.stdin.buffer, max_body * 2, revoke=retire)
     return parse_frame(line, source, fields, max_body, error_type, nonce, sequence)
 
 
 def begin_frame(source, timeout, fields):
     lease = _active.get()
-    if lease is None or lease[0] is not asyncio.current_task():
+    if lease is None or lease[0] is None or lease[0] is not command_task():
         raise Unsupported("anonymous HTTP requires the live invocation")
     _, nonce, write, sequence = lease
     values = [4.0, *(v for v in timeout.values() if v is not None)]

@@ -200,8 +200,10 @@ class PluginRuntime:
             upload_service=self.upload_service,
         )
         install_inbound(sys.modules["gsuid_core.handler"], self.adapters)
+        from plugin_sdk import SdkScope
         from sayu_api.exports import bind_runtime
 
+        self.sdk = SdkScope(package, self)
         bind_runtime()
 
     def job_error(self, event):
@@ -210,6 +212,9 @@ class PluginRuntime:
     def hook(self, hooks):
         def decorate(func: Optional[Callable] = None, /, priority: int = 0):
             def register(f):
+                from service_settings import check_service_mutation
+
+                check_service_mutation()
                 if self.web.retired or self.shutdown_event.is_set() or not self.orm.live():
                     raise Unsupported("lifecycle generation has stopped")
                 hooks.add(Hook(priority, f))
@@ -328,11 +333,11 @@ class PluginRuntime:
         await self.aps.start_scheduler()
         if sys.modules["gsuid_core.ai_core"].local_tools:
             from gsuid_core.ai_core.gate import is_ai_enabled
-            from gsuid_core.ai_core.register import run_ai_register_hooks
+            from gsuid_core.ai_core.startup import _init_plugin_ai_registers
 
             if is_ai_enabled():
                 importlib.import_module("gsuid_core.ai_core.buildin_tools")
-            await run_ai_register_hooks()
+                await _init_plugin_ai_registers()
         await self.run_hooks("start", self.start_hooks)
         try:
             yield
@@ -437,7 +442,7 @@ class PluginRuntime:
         async with AsyncExitStack() as close:
             close.callback(unregister_plugin_locales, self.plugin)
             close.callback(self.meta.retire)
-            close.callback(setattr, self.registry_scope, "retired", True)
+            close.callback(self.registry_scope.retire)
             close.callback(self.orm.history.retire)
             close.callback(self.orm.databases.retire)
             close.callback(setattr, self.orm, "retired", True)
@@ -456,3 +461,4 @@ class PluginRuntime:
             close.push_async_callback(self.adapters.retire)
             close.push_async_callback(self.buttons._close)
             close.callback(self.enumeration.retire)
+            close.push_async_callback(self.sdk.retire)

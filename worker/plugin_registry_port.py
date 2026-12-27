@@ -10,7 +10,7 @@ from port_errors import Unsupported
 
 
 def install_registry(package, source, owner):
-    from gsuid_core import data_store
+    from gsuid_core import app_life, data_store, server, sv
     from service_settings import _active_profile as profile
 
     scope = package("gsuid_core._registry_scope")
@@ -23,6 +23,20 @@ def install_registry(package, source, owner):
     scope.PLUGINS_PATH = root
     scope.plugin_key = owner.lower()
     scope.retired = False
+
+    def retire():
+        if scope.retired:
+            return
+        if not app_life.retired:
+            raise Unsupported("plugin retirement requires a stopped generation")
+        scope.retired = True
+        # The server and its hook sets belong to this generation. Even a
+        # late close must never look them up through the next sys.modules.
+        for phase in ("start_before", "start", "shutdown"):
+            getattr(server, "core_" + phase + "_def").clear()
+        sv._retire_services()
+
+    scope.retire = retire
 
     def check(*paths):
         if scope.retired or sys.modules.get(scope.__name__) is not scope:

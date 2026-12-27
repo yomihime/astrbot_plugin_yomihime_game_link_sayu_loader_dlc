@@ -1,6 +1,6 @@
 """Invocation-local Bot waiters for an adapter that owns both ends of a dialogue.
 
-State transitions follow gsuid_core.bot and handler at 167b37c9 (GPL-3.0).
+State transitions follow gsuid_core.bot and handler at 88a124ae (GPL-3.0).
 No command payload can install this transport or supply the next event.
 """
 
@@ -13,6 +13,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from plugin_messages import Event, Message
+from reply_stream import read_reply
+from sayu_api.callbacks import command_task
 from target_transport import BoundTarget, UnsupportedMessage, confirm_followup, current_reply
 
 
@@ -97,7 +99,7 @@ class Conversation:
             _active.reset(token)
 
     def check(self):
-        if (self.closed or self.task is None or self.task is not asyncio.current_task()
+        if (self.closed or self.task is None or self.task is not command_task()
                 or self.task.cancelling() or _active.get() is not self):
             raise UnsupportedMessage("conversation is outside its invocation")
 
@@ -166,14 +168,14 @@ def _deliver(waiters, seen, reply):
     key = f"{reply.bot_id}%%%{who}%%%{reply.user_id}"
     single = waiters.instances.get(key)
     if single and single.receive_tag:
-        single.validate_reply(reply)
+        single._validate_reply(reply)
         seen.add(reply.msg_id)
         single.resp.append(reply)
         single.set_event()
         return
     multi = waiters.mutiply_instances.get(waiters.mutiply_map.get(who))
     if multi and multi.mutiply_tag:
-        multi.validate_reply(reply)
+        multi._validate_reply(reply)
         seen.add(reply.msg_id)
         multi.mutiply_resp.append(reply)
         multi.set_mutiply_event()
@@ -197,6 +199,7 @@ class CommandDialogue:
         self.nonce, self.write, self.io_lock = nonce, write, io_lock
         self.event = event.copy()
         self.waiters = Waiters()
+        self.single_released = asyncio.Event()
         self.seen = {event["message_id"]}
         self.sequence = self.sent = 0
         self.task = None
@@ -215,7 +218,7 @@ class CommandDialogue:
             _prompts.reset(token)
 
     def check(self):
-        if (self.task is None or self.task is not asyncio.current_task()
+        if (self.task is None or self.task is not command_task()
                 or self.task.cancelling() or _prompts.get() is not self):
             raise UnsupportedMessage("expired dialogue")
 
@@ -239,17 +242,16 @@ class CommandDialogue:
         # cancellation, a partial adapter send or an invalid receipt.
         route.pending_parts.clear()
         route.frames = []
-        answer = await self._exchange({"send_reply": frames})
+        async with self.io_lock:
+            answer = await self._exchange_locked({"send_reply": frames})
         if answer.keys() != {"invocation", "seq", "status"} or answer["status"] != "accepted":
             raise UnsupportedMessage("intermediate command reply unconfirmed")
         self.sent += 1
         route.unconfirmed_reply = False
 
-    async def ask(self, bot, timeout):
-        from sayu_api.replies import ordered_frames
-
+    async def receive(self, bot, multi, timeout):
         self.check()
-        bot.validate_reply(bot.ev)
+        bot._validate_reply(bot.ev)
         if (
             bot.ev.msg_id not in self.seen
             or bot.ev.user_type != self.event["conversation_kind"]
@@ -260,6 +262,49 @@ class CommandDialogue:
             or type(timeout) not in (int, float) or not 0 <= timeout <= 300
         ):
             raise UnsupportedMessage("unexpected command prompt")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        registry = self.waiters.mutiply_instances if multi else self.waiters.instances
+        replies = bot.mutiply_resp if multi else bot.resp
+
+        def remaining():
+            return max(0, deadline - loop.time())
+
+        # Siblings can each send a prompt before the first follow-up. There is
+        # one host turn per inbound message, independent of how many handlers
+        # are listening. A replaced waiter still observes its own timeout.
+        await asyncio.sleep(0)
+        while not replies and registry.get(bot.session_id) is bot:
+            if multi and bot.session_id in self.waiters.instances:
+                await asyncio.wait_for(self.single_released.wait(), remaining())
+                continue
+            async with self.io_lock:
+                self.check()
+                # While queued on the pipe, another handler may have polled
+                # the host and routed its response to this waiter.
+                if (replies or registry.get(bot.session_id) is not bot
+                        or multi and bot.session_id in self.waiters.instances):
+                    continue
+                prompt = self._collect_prompt(bot)
+                answer = await self._exchange_locked({"ask": prompt, "timeout": remaining()})
+                received = await self._accept_answer(answer)
+            if not received:
+                if multi:
+                    raise TimeoutError
+                return None
+        if multi:
+            return await bot._wait_multiple(remaining())
+        reply = await bot.wait_for_key(remaining())
+        if reply is not None:
+            # Only the callback that actually consumed the new message can
+            # use it as the target of a following private reply.
+            confirm_followup(reply)
+        return reply
+
+    @staticmethod
+    def _collect_prompt(bot):
+        from sayu_api.replies import ordered_frames
+
         route = bot._reply_route
         prompt = ordered_frames(route, bot.messages)
         if prompt is None:
@@ -271,21 +316,14 @@ class CommandDialogue:
         bot.messages.clear()
         if route is not None:
             route.frames = []
-        answer = await self._exchange({"ask": prompt, "timeout": timeout})
-        return await self._accept_answer(bot, answer)
+        return prompt
 
-    async def _exchange(self, payload):
-        async with self.io_lock:
-            self.check()
-            self.sequence += 1
-            self.write({**payload, "invocation": self.nonce, "seq": self.sequence})
-            reading = asyncio.create_task(asyncio.to_thread(sys.stdin.buffer.readline, 6 * 1024 * 1024))
-            try:
-                raw = await asyncio.shield(reading)
-            except asyncio.CancelledError:
-                await asyncio.shield(reading)
-                raise
-            self.check()
+    async def _exchange_locked(self, payload):
+        self.check()
+        self.sequence += 1
+        self.write({**payload, "invocation": self.nonce, "seq": self.sequence})
+        raw = await read_reply(sys.stdin.buffer, 6 * 1024 * 1024)
+        self.check()
         try:
             answer = json.loads(raw)
         except ValueError:
@@ -298,7 +336,7 @@ class CommandDialogue:
             raise UnsupportedMessage("unconfirmed dialogue result")
         return answer
 
-    async def _accept_answer(self, bot, answer):
+    async def _accept_answer(self, answer):
         from sayu_compat import command_event, dispatch_event
 
         if answer.keys() == {"invocation", "seq", "timeout"} and answer["timeout"] is True:
@@ -321,8 +359,6 @@ class CommandDialogue:
             **{**original, **sender, "message_id": answer["message_id"]},
         )
         await dispatch_event(event, mapped=False, reply_to=self)
-        if bot.receive_tag:
-            confirm_followup(event)
         self.sent += 1
         return True
 
@@ -358,7 +394,7 @@ class ReplyState:
     def get_mutiply_map(cls):
         return cls.mutiply_map
 
-    def init_replies(self):
+    def _init_replies(self):
         self._local_waiters = getattr(self.bot, "_local_waiters", None)
         if isinstance(self._local_waiters, Waiters):
             # Class-level lookups in sibling tasks inherit the constructing
@@ -374,7 +410,7 @@ class ReplyState:
         self._reply_identity = self._interaction_identity(self.ev)
         self._reply_task_id = self.ev.task_id
 
-    def validate_reply(self, event):
+    def _validate_reply(self, event):
         # SDK commands have no group in direct sessions. A follow-up frame
         # may encode the same absence as either null or the empty string.
         if (isinstance(event, Event) and event.user_type == self.ev.user_type == "direct"
@@ -416,7 +452,7 @@ class ReplyState:
         active = _active.get() or _prompts.get()
         if active is None:
             return self._local_waiters
-        if active.task is None or active.task is not asyncio.current_task():
+        if active.task is None or active.task is not command_task(cleanup=True):
             raise UnsupportedMessage("waiter cleanup outside its invocation")
         return active.waiters
 
@@ -425,6 +461,9 @@ class ReplyState:
         self.receive_tag = False
         if waiters is not None and waiters.instances.get(self.session_id) is self:
             del waiters.instances[self.session_id]
+            if self._prompts is not None:
+                self._prompts.single_released.set()
+                self._prompts.single_released = asyncio.Event()
 
     def release_mutiply_waiter(self):
         waiters = self._cleanup_waiters()
@@ -441,7 +480,8 @@ class ReplyState:
 
     async def wait_for_key(self, timeout):
         try:
-            await asyncio.wait_for(self.event.wait(), timeout)
+            if not self.resp:
+                await asyncio.wait_for(self.event.wait(), timeout)
         except TimeoutError:
             return None
         self.receive_tag = False
@@ -449,38 +489,39 @@ class ReplyState:
             reply = self.resp[-1]
             self.resp.clear()
             self.event = asyncio.Event()
-            self.validate_reply(reply)
+            self._validate_reply(reply)
             if self._record_followup is not None:
                 self._record_followup(reply)
             self.ev = reply
             return reply
 
-    async def wait_multiple(self, timeout):
+    async def _wait_multiple(self, timeout):
         while not self.mutiply_resp:
             await asyncio.wait_for(self.mutiply_event.wait(), timeout)
             self.mutiply_event.clear()
         self.mutiply_event = asyncio.Event()
         reply = self.mutiply_resp.pop(0)
-        self.validate_reply(reply)
+        self._validate_reply(reply)
         if self._record_followup is not None:
             self._record_followup(reply)
         return reply
 
     @contextmanager
-    def register_wait(self, multi):
+    def _register_wait(self, multi):
         if self._waiting:
             raise UnsupportedMessage("another interactive wait is active")
         registry = self.mutiply_instances if multi else self.instances
-        if (self.session_id in registry and registry[self.session_id] is not self
-                and (multi or self._local_waiters is None)):
-            raise UnsupportedMessage("conversation waiter already registered")
+        # Native single waits replace the previous registration. A multi
+        # wait keeps the first owner until the handler releases the session.
         if multi:
             self.mutiply_tag = True
-            self.mutiply_map.setdefault(self.temp_gid, self.session_id)
+            if self.session_id not in registry:
+                registry[self.session_id] = self
+                self.mutiply_map.setdefault(self.temp_gid, self.session_id)
         else:
             self.receive_tag = True
             self.event = asyncio.Event()
-        registry[self.session_id] = self
+            registry[self.session_id] = self
         self._waiting = True
         try:
             with self._interaction.waiting() if isinstance(self._interaction, Conversation) else nullcontext():

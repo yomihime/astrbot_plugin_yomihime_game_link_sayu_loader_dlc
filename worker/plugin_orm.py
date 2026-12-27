@@ -126,6 +126,7 @@ class Access:
     nested_read: object | None = None
     immediate: bool = False
     partition: str | None = None
+    plugin_tables: frozenset[str] | None = None
 
     def live(self):
         if self.revoked or not self.root.live():
@@ -269,9 +270,9 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
             raise Unsupported("database generation has stopped")
         runtime = _runtime.databases.resolve(self, bind)
         with independent_transaction(runtime):
-            return await invoke(runtime, self, *args, **kwargs)
+            return await invoke(runtime, read_only, self, *args, **kwargs)
 
-    async def invoke(runtime, self, *args, **kwargs):
+    async def invoke(runtime, read_only, /, self, *args, **kwargs):
         from plugin_status_inventory import active_snapshot
 
         snapshot = active_snapshot()
@@ -469,6 +470,7 @@ class PluginORM:
         self.subscription_model = None
         self.subscription_write = None
         self.push_models = {}
+        self.plugin_tables = frozenset()
         self.bindings = {}
         self.bind_tables = set()
         self.accounts = {}
@@ -774,7 +776,10 @@ class PluginORM:
             binding = self.bindings[model]
             if not owner.uid_read or binding is None:
                 raise Unsupported(BIND_ERROR)
-        write = not read_only and (
+        # A private direct command may update the caller's own partition of
+        # a separately registered plugin database. Never promote this to the
+        # general owner write flag, which also controls Core and account data.
+        granted = (
             owner.writable
             or preference is not None
             or account is not None
@@ -782,6 +787,11 @@ class PluginORM:
             or record is not None
             or (binding is not None and owner.uid_write)
         )
+        plugin_tables = None
+        if (not read_only and not granted and not borrowed and binding is None
+                and owner.plugin_data and self.plugin_tables and self.live()):
+            plugin_tables = self.plugin_tables
+        write = not read_only and (granted or plugin_tables is not None)
         if not path.exists():
             if derived is not None:
                 raise Unsupported(ACCOUNT_ERROR)
@@ -795,6 +805,7 @@ class PluginORM:
             role=role, cleanup=cleanup, record=record, touch=touch, derived=derived, issuance=issuance,
             profile_write=profile_write, subscription=subscription, push_settings=push_settings,
             cache_operation=cache_operation, cache_user=cache_user, cache_sources=cache_sources,
+            plugin_tables=plugin_tables,
             nested_read=self.index_reads.get(function) if borrowed and model is self.index_model else None,
         )
 

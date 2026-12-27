@@ -12,6 +12,29 @@ class LocalContext:
     deps: object
 
 
+def supplied_history(agent):
+    from gsuid_core.webconsole.chat_with_history_api import (
+        ChatHistoryTurn, ChatWithHistoryRequest, _load_request_history, _visible_eval_text, http_dynamic_tools,
+    )
+
+    request = ChatWithHistoryRequest(history=[
+        ChatHistoryTurn(role="system", content="ignored"),
+        ChatHistoryTurn(role="user", content="inventory", timestamp=10),
+        ChatHistoryTurn(role="assistant", content="three"),
+    ], enable_tools=True)
+    assert http_dynamic_tools(as_judge=False, enable_tools=request.enable_tools)
+    assert not http_dynamic_tools(as_judge=True, enable_tools=True)
+    assert _visible_eval_text("<reply #2>\nthree") == "three"
+    replies = []
+    for guard in (False, True):
+        _load_request_history(agent, request.history, guard_on=guard)
+        messages = [[(p.part_kind, p.content) for p in m.parts] for m in agent.history]
+        assert len(messages) == 2 and messages[0][0] == ("system-prompt", agent.system_prompt)
+        assert "inventory" in messages[0][1][1] and messages[1] == [("text", "three")]
+        replies.append(messages)
+    return replies
+
+
 async def agents(loader, sdk_tools):
     from fixture.agents import LocalModel, disabled, local_agent
     from gsuid_core.ai_core import agent_node, gate
@@ -45,6 +68,7 @@ async def agents(loader, sdk_tools):
     node = agent_node.AgentNode("fixture.runner", "报表", "汇总", allow_task_backfill=False)
     agent_node.register_agent_node(node)
     history = []
+    supplied = []
     try:
         for call in (lambda: agent.run(user_message="原始资料", ev=ev, output_type=str),
                      lambda: understand_image("", prompt="标题"), lambda: run_capability_agent(node.node_id, "test", ev)):
@@ -71,6 +95,7 @@ async def agents(loader, sdk_tools):
             agent.extract_history()
             history = [[(part.part_kind, part.content) for part in m.parts] for m in agent.history]
             assert len(history) == 2 and history[-1] == [("text", "汇总")]
+            supplied = supplied_history(agent)
     finally:
         agent.close_session_logger()
         agent_node.unregister_agent_node(node.node_id)
@@ -87,7 +112,7 @@ async def agents(loader, sdk_tools):
         assert current_turn() is None
         status = (await run_passive_interactive_chat(None, ev)).status
         assert status == "disabled"
-    return dict(failures=failures, missing=missing, history=history, status=status,
+    return dict(failures=failures, missing=missing, history=history, supplied=supplied, status=status,
                 attrs=[agent.max_history, agent.max_iterations, agent.max_tokens, agent.session_id, agent.task_level,
                        agent.dynamic_tools, auto.max_history, auto.max_tokens, auto.session_id[:-8]])
 
@@ -205,7 +230,7 @@ async def self_tools(sdk_tools):
     else:
         ctx = LocalContext(deps)
     info = await get_self_info(ctx)
-    assert "GsCore v0.12.6" in info and "所在场景: 私聊" in info and ev.session_id in info
+    assert "GsCore v0.13.0" in info and "所在场景: 私聊" in info and ev.session_id in info
     name = "报表角色"
     card = await get_self_persona_info(ctx, "card", name)
     assert card == "帮忙整理每月报表。"

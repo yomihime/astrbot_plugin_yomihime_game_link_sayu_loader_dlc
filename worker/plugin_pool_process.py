@@ -22,22 +22,36 @@ _EXECUTE = "import sys;sys.path.insert(0,sys.argv[1]);from plugin_pool_child imp
 _UNAVAILABLE = "private computation helper unavailable"
 
 
-def _snapshot(source, owner):
+def _snapshot(source, owner, candidates=None):
     from plugin_meta import PackageLayout
 
     path = PackageLayout(source, owner).resolve_plugin_path(owner)
+    if not path or candidates == ():
+        return {}
     files = {}
     needed = False
-    pending = [path] if path else []
+    pending = [path]
+    deferred = []
+    names = None if candidates is None else frozenset(candidates)
     while pending:
         file = pending.pop()
         if file.resolve() != file:
             continue
         if file.is_dir():
             with os.scandir(file) as entries:
-                pending.extend(Path(entry.path) for entry in entries
-                               if not entry.name.startswith(".") and entry.name != "__pycache__"
-                               and (entry.name.endswith(".py") or entry.is_dir(follow_symlinks=False)))
+                for entry in entries:
+                    if entry.name.startswith(".") or entry.name == "__pycache__":
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif entry.name.endswith(".py"):
+                        # The build index can only defer work. A real import
+                        # still requires a full checked snapshot, including
+                        # modules that declare functions without decorators.
+                        if needed or names is None or entry.name in names:
+                            pending.append(Path(entry.path))
+                        else:
+                            deferred.append(Path(entry.path))
             continue
         if file.suffix != ".py" or not file.is_file():
             continue
@@ -55,6 +69,9 @@ def _snapshot(source, owner):
                     or isinstance(node, ast.alias) and node.name == "to_process"
                     for node in nodes
                 )
+                if needed:
+                    pending.extend(deferred)
+                    deferred.clear()
             except (UnicodeError, SyntaxError, RecursionError):
                 continue
     return files if needed else {}
@@ -177,7 +194,7 @@ def active_helper():
 
 
 @contextmanager
-def activate_process_pool(archive, source, package):
+def activate_process_pool(archive, source, package, *, candidates=None):
     """Enter only before the worker's general subprocess denial is installed."""
     global _active
     if _active is not None:
@@ -185,7 +202,7 @@ def activate_process_pool(archive, source, package):
     helper = None
     try:
         if Path(__file__).parent == archive and archive.is_file():
-            files = _snapshot(source, package)
+            files = _snapshot(source, package, candidates)
             if files:
                 helper = _Helper(archive, files)
     except (OSError, Unsupported):

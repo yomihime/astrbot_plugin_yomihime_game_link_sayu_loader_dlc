@@ -60,7 +60,7 @@ def retire_ai(core):
         ("trigger_bridge", "_MCP_TRIGGER_REGISTRY"),
         ("kits.registry", "_KITS _OCCUPANTS"),
         ("register", "_TOOL_REGISTRY _AI_REGISTER_HOOKS _EXECUTED_AI_REGISTER_HOOKS "
-                     "_ENTITIES _IMAGE_ENTITIES _MANUAL_ENTITIES _ALIASES"),
+                     "_ENTITIES _IMAGE_ENTITIES _MANUAL_ENTITIES _ALIASES _PLUGIN_ALIAS_OWNERSHIP service_changed_at"),
         ("rag.embedding_registry", "_EXTERNAL_PROVIDERS"),
         ("agent_node.semantic_routing", "_NODE_VECTORS _NODE_TEXT_FINGERPRINTS"),
         ("mcp.server", "_mcp_token_verifiers _mcp_event_enrichers _mcp_export_filters"),
@@ -163,14 +163,18 @@ def install_ai(package, plugin, *, source):
             raise Unsupported("cannot rebind an interactive tool bot")
         return Bot(bot.bot, event)
 
-    def authorize_trigger(service, deps, replay=None):
+    def check_local_tools():
+        check()
         from gsuid_core.ai_core.configs.ai_config import ai_config
+
+        if not local_tools or not ai_config.get_config("enable").data:
+            raise Unsupported("local AI tool execution is disabled")
+
+    def authorize_trigger(service, deps, replay=None):
         from sayu_api.dispatch import _sv_authorized
         from target_transport import current_reply, require_reply
 
-        check()
-        if not local_tools or not ai_config.get_config("enable").data:
-            raise Unsupported("local AI tool execution is disabled")
+        check_local_tools()
         event = deps.ev
         route = current_reply()
         if route is None:
@@ -262,6 +266,7 @@ def install_ai(package, plugin, *, source):
             return super().set_config(key, value)
 
     core.check_active = check
+    core.check_local_tools = check_local_tools
     core.local_tools = local_tools
     core.authorize_trigger = authorize_trigger
     core.skill_files = SkillFiles(source, plugin, check)

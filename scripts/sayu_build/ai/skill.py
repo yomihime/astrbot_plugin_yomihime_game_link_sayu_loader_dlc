@@ -8,10 +8,10 @@ from sayu_build.sign import verified_source
 
 DIGESTS = {
     "skills/loader.py": "048e5762a683cce1933ebe27546c1c631a573bbbb200ba046736ba856b2ff14a",
-    "skills/operations.py": "9deeb02bfcc0f7160a275a6b0629ce5559e6e7e5d37d137e911d277f862b05e8",
+    "skills/operations.py": "a4fdccc0344aa8727c9244a89c4abbe24947f86a7ed997758f1a52d272321489",
     "skills/resource.py": "b3c25042f7c8e54c8661c664e9cd176389102f5f64d45378e6d49b5a52d8f81f",
     "skills/__init__.py": "a174c40f790b595fc31ebe76eae3f2df25828353b0e931bc9e1c9c088d12eed2",
-    "buildin_tools/skill_tools.py": "a17ec5363a1ea814375839da936025a6a59d0d70bbc179f3528f09e571c2b439",
+    "buildin_tools/skill_tools.py": "e35ced7283df47ef00c3a3d4e9f619fbb2463dfe09e86abfdc3bed143058dfe6",
     "buildin_tools/skill_installer.py": "85acf029931a20c31f21fda2747d32a8eafd80402e40724ecf78bbe00dfc13ec",
 }
 
@@ -33,6 +33,7 @@ from .resource import (
 _BUILTIN_CORE_SKILL_NAMES _rebuild_source_map _rebuild_skills SkillToggleResult
 is_plugin_skill get_skill_source readonly_skill_message is_skill_enabled get_enabled_skills
 save_disabled_skills set_skill_enabled register_builtin_core_skills register_plugin_skill_directory
+unregister_plugin_skill_directories
 delete_skill SkillInstallResult _safe_name install_skill update_skill_markdown get_skill_markdown_path
 """))
     by_name = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
@@ -50,6 +51,9 @@ delete_skill SkillInstallResult _safe_name install_skill update_skill_markdown g
     save.body[1:] = [payload, ast.parse("_files.save(state_path, payload)").body[0]]
     install = by_name["install_skill"]
     install.body[2:] = ast.parse("raise _Unsupported('network skill installation requires host authorization')").body
+    # Workers contain no standalone core documentation tree. Never search
+    # the archive's parent directories for a host's .agents/skills.
+    by_name["register_builtin_core_skills"].body[1:] = ast.parse("return 0").body
     by_name["get_skill_markdown_path"].body.insert(3, ast.parse("_files.document(skill)").body[0])
     return tree
 
@@ -65,6 +69,7 @@ def _guard_files(tree):
         "load_disabled_skills": "_files.state(state_path)",
         "set_skill_enabled": "_files.write()\n_files.state(state_path)",
         "register_plugin_skill_directory": "_files.plugin_directory(path, plugin)",
+        "unregister_plugin_skill_directories": "_files.authorize_plugin(plugin)",
         "register_builtin_core_skills": (
             "if skills_root is not None: raise _Unsupported('cannot mount a second core skill source')"
         ),

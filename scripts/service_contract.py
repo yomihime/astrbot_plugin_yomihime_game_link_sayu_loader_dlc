@@ -109,6 +109,18 @@ async def probe(mode, phase, work):
         return observed
 
     async def snapshot():
+        from gsuid_core.sv import config_plugins
+
+        config = config_plugins[NAME]
+        moderated = config["sv"][plugin.moderated.name]
+        declaration = [
+            config["name"],
+            config.get("pm"),
+            config["area"],
+            moderated.get("pm"),
+            moderated["area"],
+        ]
+        assert declaration == [NAME, 6, "SV", 2, "GROUP"]
         allowed = []
         registered = []
         for sv, text in [
@@ -177,6 +189,7 @@ async def probe(mode, phase, work):
                     accepted = reply == [{"text": "granted"}]
             identity_matrix.append(accepted)
         return {
+            "declaration": declaration,
             "live_acl": await handler_checks(),
             "identity_matrix": identity_matrix,
             "registered": registered,

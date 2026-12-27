@@ -16,6 +16,15 @@ def enable_tool_schemas(files):
         if not names:
             continue
         tree = ast.parse(data)
+        # References in registration and visibility docstrings must not pull
+        # PydanticAI in before a plugin can declare an SDK tool with AI off.
+        if not any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and any(getattr(dec.func if isinstance(dec, ast.Call) else dec, "id", None) == "ai_tools"
+                    for dec in node.decorator_list)
+            for node in tree.body
+        ):
+            continue
         before = next(
             node.lineno for node in tree.body
             if not (isinstance(node, ast.ImportFrom) and node.module == "__future__")

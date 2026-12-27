@@ -25,6 +25,7 @@ from plugin_profiles import (  # noqa: E402
     snapshot_local,
 )
 from worker_policy import upload_policy  # noqa: E402
+from service_reads import declare_service_reads  # noqa: E402
 
 
 class PluginProfiles(unittest.TestCase):
@@ -35,6 +36,21 @@ class PluginProfiles(unittest.TestCase):
         self.manifest = json.loads(
             (ROOT / "packages/sayu_loader/yomihime.manifest.json").read_bytes()
         )
+
+    def test_process_index_requires_runtime_confirmation_and_covers_duplicate_names(self):
+        from build_local import process_candidates
+
+        self.assertIsNone(process_candidates(None))
+        source = self.root / "plugin.zip"
+        with ZipFile(source, "w") as out:
+            out.writestr("tools/a.py", "def square(x): return x*x")
+            out.writestr("tools/readme.txt", "to_process")
+        self.assertEqual(process_candidates(source), ())
+        with ZipFile(source, "a") as out:
+            out.writestr("tools/sub/a.py", "# to_process")
+            out.writestr("tools/b.py", "from gsuid_core.pool import to_process as submit")
+            out.writestr("tools/sub/b.py", "pool.to_process(work)")
+        self.assertEqual(process_candidates(source), ("a.py", "b.py"))
 
     def register(self, route, public=False, *, account=None):
         folder = self.root / "plugins" / route
@@ -50,6 +66,43 @@ class PluginProfiles(unittest.TestCase):
                 }
             )
         )
+
+    def test_read_service_is_private_declared_and_dependency_only(self):
+        self.register("one", public=True, account=True)
+        self.register("two")
+        locks, manifest = select_profiles(self.root, self.manifest, plugins=("one", "two"))
+        bindings = declare_service_reads(locks, manifest, ["one=two:Docs:lookup"])
+        operation, = bindings
+        self.assertEqual(bindings[operation], ("one", "two", "Docs", "lookup"))
+        caller, provider = manifest["modules"]
+        direct, account, query = caller["capabilities"]
+        self.assertEqual(direct["required_capabilities"], [
+            {"module_id": "sayu_loader/two", "capability_id": operation},
+        ])
+        self.assertNotIn("required_capabilities", query)
+        self.assertNotIn("required_capabilities", account)
+        self.assertEqual(locks["two"]["service_exports"], {operation: ("Docs", "lookup")})
+        self.assertNotIn("service_exports", locks["one"])
+        self.assertEqual([x["capability_id"] for x in provider["commands"]], ["direct"])
+        grant = provider["capabilities"][-1]
+        self.assertEqual((grant["capability_id"], grant["effect"], grant["privacy_floor"]),
+                         (operation, "read_only", "owner"))
+
+    def test_invalid_service_bindings_dont_mutate_the_manifest(self):
+        self.register("one")
+        self.register("two")
+        self.register("three")
+        locks, manifest = select_profiles(self.root, self.manifest, plugins=("one", "two", "three"))
+        valid = "one=two:Docs:lookup"
+        for declarations in (
+            [valid, "bad"], ["one=unknown:Docs:lookup"], [valid, valid],
+            [valid, "two=one:Other:other"], ["one=one:Docs:lookup"],
+            [valid, "one=three:Docs:lookup"], [valid, "two=three:Docs:other", "three=one:Third:third"],
+        ):
+            with self.subTest(declarations=declarations), self.assertRaises(ValueError):
+                declare_service_reads(locks, manifest, declarations)
+            self.assertNotIn("service_exports", str(locks))
+            self.assertNotIn("required_capabilities", str(manifest["modules"]))
 
     def test_local_tools_are_scoped_to_selected_offline_plugins(self):
         self.register("one")

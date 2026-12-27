@@ -72,6 +72,8 @@ def require_mutation(current):
 
 
 def credential_session(check, *, write):
+    read_only = not write
+
     def decorate(fn):
         spec = signature(fn)
 
@@ -81,17 +83,17 @@ def credential_session(check, *, write):
             if getattr(getattr(cls, fn.__name__, None), "__func__", None) is not invoke:
                 raise Unsupported("unregistered MCP credential method")
             fields = spec.bind(cls, None, *args, **kwargs).arguments
-            current = owner(write=write)
+            current = owner(write=not read_only)
             if "bot_id" in fields:
-                require_identity(fields["bot_id"], fields["user_id"], write=write)
-            token = _writer.set(current if write else None)
+                require_identity(fields["bot_id"], fields["user_id"], write=not read_only)
+            token = _writer.set(None if read_only else current)
             try:
-                async with state_session(cls, partition="ai-mcp", write=write) as db:
+                async with state_session(cls, partition="ai-mcp", write=not read_only) as db:
                     lease = _active_session.set(db)
                     try:
                         result = await fn(cls, db, *args, **kwargs)
                         check()
-                        if write:
+                        if not read_only:
                             await db.commit()
                         check()
                         return result

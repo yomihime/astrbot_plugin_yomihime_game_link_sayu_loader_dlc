@@ -16,6 +16,8 @@ from player_sources import (
     role_arguments, role_body,
 )
 from port_errors import Unsupported
+from reply_stream import read_reply, reply_channel
+from sayu_api.callbacks import command_task
 
 
 class MissingPlayerAuthority(Unsupported):
@@ -55,7 +57,7 @@ def has_player_lease():
     if lease is None or lease.task is None:
         return False
     try:
-        return lease.task is asyncio.current_task()
+        return lease.task is command_task()
     except (
         RuntimeError
     ):  # A thread may inherit context variables but has no event loop.
@@ -78,7 +80,9 @@ def player_scope(module, nonce, write, actor, adapter, *, policies=()):
     lease = Lease(module, nonce, write, actor, adapter, policies=policies)
     token = _current.set(lease)
     try:
-        yield lease.io_lock
+        with reply_channel() as io_lock:
+            lease.io_lock = io_lock
+            yield io_lock
     finally:
         lease.task = None
         _current.reset(token)
@@ -248,13 +252,13 @@ def session_owner(lease):
         or owner is None
         or not owner.active
         or not owner.account_records
-        or lease.task is not owner.task
+        or owner.task is None or lease.task is not command_task(owner.task)
         or (lease.actor, lease.adapter) != (owner.actor, owner.adapter)
         or task is None
         or task.cancelling()
     ):
         raise MissingPlayerAuthority()
-    if task is not lease.task:
+    if task is not owner.task:
         import plugin_orm
 
         if record_owner(plugin_orm._runtime, owner, task) is None:
@@ -343,16 +347,13 @@ async def _locked_exchange(lease, source, frame):
     except OSError:
         lease.task = None
         raise unconfirmed() from None
-    # On host cancellation the exchange closes this process. If only the local
-    # callback is cancelled, consume its pending frame before stdin is reused.
-    limit = ((MAX_BODY + 2) // 3) * 4 + 512
-    receiving = asyncio.create_task(asyncio.to_thread(sys.stdin.buffer.readline, limit))
-    try:
-        raw = await asyncio.shield(receiving)
-    except asyncio.CancelledError:
+
+    def retire():
         lease.task = None
-        await asyncio.shield(receiving)
-        raise
+
+    limit = ((MAX_BODY + 2) // 3) * 4 + 512
+    try:
+        raw = await read_reply(sys.stdin.buffer, limit, revoke=retire)
     except OSError:
         raise unconfirmed() from None
     try:

@@ -67,7 +67,7 @@ class TraceScope(DayPaths):
         if self.profile:
             # HTTP archive rows have no owner field. Keep their entire tree
             # distinct even when a data root gets reused with another plugin.
-            owner = sha256(self.profile.name.encode()).hexdigest()
+            owner = sha256(self.profile.storage_name.encode()).hexdigest()
             self.resources = self.profile._root / "managed_traces" / owner
         self.thread = threading.get_ident()
 

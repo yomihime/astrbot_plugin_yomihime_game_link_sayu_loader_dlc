@@ -237,10 +237,16 @@ async def source_files(root, ctx, sdk):
     assert {name for name, _ in snippets} == {"sample.py", "manual.md"}
     snippets = source.find_receipt_excerpts(root, receipt, "data/hidden.py")
     assert [name for name, _ in snippets] == ["sample.py"]
+    nested = root / "feature"
+    nested.mkdir()
+    (nested / "handler.py").write_text("VALUE = 42", encoding="utf8")
+    assert reader.resolve_plugin_file(nested, "handler.py") == nested / "handler.py"
     if sdk:
         tool = reader.make_plugin_source_tool(root)
         assert await tool.function(ctx, "manual.md") == "手册"
         assert "hidden" not in await tool.function(ctx, "")
+        subpackage = reader.make_plugin_source_tool(nested)
+        assert await subpackage.function(ctx, "handler.py") == "VALUE = 42"
     return dict(found=found, snippets=snippets, needles=source.receipt_needles(receipt),
                 stems=source.command_stems("请发送[fx库存明细12]"))
 
@@ -350,6 +356,10 @@ async def boundaries(root, runtime, ctx, sdk):
     assert plugin_read.resolve_plugin_file(root, "DATA/hidden.py") is None
     with refused():
         plugin_read.iter_plugin_text_files(root.parent)
+    with refused():
+        plugin_read.iter_plugin_text_files(root / "data")
+    with refused():
+        plugin_read.iter_plugin_text_files(root / "feature" / "..")
     with refused():
         plugin_read.iter_plugin_text_files(root, suffixes=frozenset({".bin"}))
     with refused():

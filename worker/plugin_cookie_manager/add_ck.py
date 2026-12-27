@@ -4,6 +4,9 @@ Field names and precedence follow gsuid_core 66095097, GPL-3.0.
 See licenses/gsuid_core-COPYING.txt.
 """
 
+import re
+
+
 id_list = [
     "login_uid",
     "login_uid_v2",
@@ -154,9 +157,9 @@ async def deal_ck(bot_id, mes, user_id, mode="PIC", refresh_stoken=True):
             if message.startswith("添加Stoken成功!\n")
             else "添加Cookies成功！"
         )
+    elif re.fullmatch(r"你的米游社账号[0-9]{1,32}尚未绑定游戏账号,请前往米游社操作！", message):
+        message = "你的米游社账号尚未绑定游戏账号,请前往米游社操作！"
     elif message.startswith("返回值错误(retcode=") and message.endswith(")..."):
-        import re
-
         if not re.fullmatch(r"返回值错误\(retcode=-[0-9]{1,10}\)\.\.\.", message):
             raise Unsupported("invalid issuer error")
     elif message not in PUBLIC_ERRORS:

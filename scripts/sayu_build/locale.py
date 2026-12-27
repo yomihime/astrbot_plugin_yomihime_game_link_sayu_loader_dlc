@@ -10,10 +10,10 @@ from urllib.request import urlopen
 
 from current_reference import COMMIT, REFERENCE
 
-TREE = "e6fe39ade58d048a24945309295a672d39aa3c94"
+TREE = "4f0acae6e193092bb2831c1c5fa6e0e7a7d873eb"
 BASE = f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/gsuid_core/"
-LOCALE_DIGEST = "5f255b1833226177a07e366da8eb992036210f4191d2160123543dd64203e5f5"
-I18N_DIGEST = "28b6f297dba00134c7b8b2069218f9008d3a0033a99de40a0815c2d2ea4e1d3c"
+LOCALE_DIGEST = "13863f4d74ccfce240883215eb3fd17e6edbe3cd4b2e2775d415ac82f3f587b0"
+I18N_DIGEST = "2312f8bc8813b8edfbd8ab6ae4f6014863247929f337789ecf7574b9e06e420a"
 MEMBER = "plugin_locales.json"
 
 

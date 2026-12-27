@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from unittest import TestCase
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -89,6 +90,35 @@ class Wire:
         )
 
 
+async def check_read_only(runtime, wire, payload):
+    import game_profile
+    from gscore_sdk import meta_service
+    from gsuid_core import segment
+    from gsuid_core.utils.upload import _scope
+    from plugin_service_reads import serve_read
+    from port_errors import Unsupported
+    from service_settings import management_scope
+
+    service = _scope.require()
+
+    @meta_service("Fixture", "read")
+    async def handler():
+        with management_scope():
+            denied = TestCase().assertRaises
+            with denied(Unsupported):
+                await segment._image_to_remote_url(payload)
+            with denied(Unsupported):
+                await service.http("custom", CUSTOM_URL, segment.pclient.header, BytesIO(payload))
+        return True
+
+    with patch.object(game_profile, "SERVICE_EXPORTS", {"lookup": ("Fixture", "read")}):
+        assert await serve_read(runtime.sdk.supervisor, {
+            "op": "service_read", "capability_id": "lookup", "actor_id": "example",
+            "adapter_id": "local", "payload": {},
+        }) == {"service_result": True}
+    assert not wire.calls
+
+
 async def exercise(worker):
     sys.addaudithook(offline)
     root = Path.cwd()
@@ -147,6 +177,8 @@ async def exercise(worker):
                 raise AssertionError("accepted invalid custom header")
             payload = BytesIO()
             Image.new("RGB", (7, 9)).save(payload, format="PNG")
+            if worker:
+                await check_read_only(runtime, wire, payload.getvalue())
             for case, reply in (("remote", [{"image_info_array": {"url": LINK}}]), ("fallback", [])):
                 wire.reply = reply
                 uri = segment.MessageSegment.image(payload.getvalue()).data

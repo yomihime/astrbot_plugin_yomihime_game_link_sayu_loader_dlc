@@ -40,12 +40,8 @@ def _relationship_table(tree):
     code = tree.body
     cls = next(n for n in tree.body if getattr(n, "name", "") == "UserFavorability")
     tree.body = tree.body[:tree.body.index(cls) + 1]
-    # Keep operations that run entirely on the caller's private database.
-    cls.body = [n for n in cls.body if not isinstance(n, ast.AsyncFunctionDef)
-                or any(getattr(d, "id", "") == "with_read_session" for d in n.decorator_list)
-                or n.name in {"create_user_favorability", "get_or_create_user_favorability",
-                              "update_dyadic_contract", "apply_settlement", "record_proactive_dm_sent",
-                              "reassign_legacy_persona"}]
+    # All methods of this pinned class use the caller's private database.
+    # Keep @with_session on bulk operations so restored rows are checked at flush.
     _models(tree, "ai-relationship", "BaseModel")
     outbound.activity(tree, code)
     # SQLite may omit the database name in its authorization callback for

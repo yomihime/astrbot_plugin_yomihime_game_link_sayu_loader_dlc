@@ -73,21 +73,7 @@ def register():
 def worker(archive, source, data):
     from player_delivery_contract import offline_worker
 
-    def ready(frame, event, arg):
-        if (
-            event == "call"
-            and frame.f_globals.get("__name__") == "__main__"
-            and frame.f_code.co_name == "send"
-            and frame.f_locals["message"].get("ready") is True
-        ):
-            sys.setprofile(None)
-            register()
-
-    sys.setprofile(ready)
-    try:
-        offline_worker(archive, source, data)
-    finally:
-        sys.setprofile(None)
+    offline_worker(archive, source, data, on_ready=register)
 
 
 def stored(root):

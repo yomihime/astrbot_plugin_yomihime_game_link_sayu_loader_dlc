@@ -61,6 +61,20 @@ def registration_audit(compat):
     }
 
 
+def active_registrations(compat, runtime):
+    """Copy live declarations before closing a generation removes its routes."""
+    return {
+        "registered": compat.registration_counts(),
+        **registration_audit(compat),
+        "lifecycle_registrations": {
+            "before": len(runtime.before_hooks),
+            "start": len(runtime.start_hooks),
+            "shutdown": len(runtime.shutdown_hooks),
+            "jobs": len(runtime.scheduler.get_jobs()),
+        },
+    }
+
+
 def guard_files(source, roots, *, networking_guarded=False):
     """Reject mutating operations outside allowed temporary directories and network/process actions."""
 
@@ -211,10 +225,14 @@ async def inspect_package(package, prefix, writable_source, lifecycle=False):
         with management_scope(writable=True):
             if lifecycle:
                 await runtime.start(source, package)
-                phase = "shutdown"
-                await runtime.stop()
+                try:
+                    snapshot = active_registrations(sayu_compat, runtime)
+                finally:
+                    phase = "shutdown"
+                    await runtime.stop()
             else:
                 runtime.import_package(source, package)
+                snapshot = active_registrations(sayu_compat, runtime)
     except Exception as exc:
         frames = [
             {
@@ -230,17 +248,20 @@ async def inspect_package(package, prefix, writable_source, lifecycle=False):
             "detail": str(exc),
             "frames": frames,
             "partial_registrations": sayu_compat.registration_counts(),
+            **registration_audit(sayu_compat),
         }
     else:
         row = {
             "status": "started_and_stopped" if lifecycle else "imported",
-            "registered": sayu_compat.registration_counts(),
+            **snapshot,
         }
         if lifecycle:
             row["migration_result"] = runtime.orm.report
+            row["remaining_registrations"] = sayu_compat.registration_counts()
+            if any(row["remaining_registrations"].values()):
+                raise RuntimeError("stopped plugin still has registered routes")
     if import_errors and row["status"] in ("imported", "started_and_stopped"):
         row["status"] += "_with_module_errors"
-    row.update(registration_audit(sayu_compat))
     row["machine"] = machine
     row["modules"] = runtime.modules
     row["import_errors"] = import_errors
@@ -260,12 +281,6 @@ async def inspect_package(package, prefix, writable_source, lifecycle=False):
         {"event": event, "path": path, "count": count}
         for (event, path), count in sorted(operations.items())
     ]
-    row["lifecycle_registrations"] = {
-        "before": len(runtime.before_hooks),
-        "start": len(runtime.start_hooks),
-        "shutdown": len(runtime.shutdown_hooks),
-        "jobs": len(runtime.scheduler.get_jobs()),
-    }
     return row
 
 

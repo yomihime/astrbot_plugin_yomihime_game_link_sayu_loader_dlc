@@ -11,6 +11,7 @@ from sayu_build.image import verified_assets
 from sayu_build.imports import add_imports
 from sayu_build.media import verified_media
 from sayu_build.registry import verified_registry
+from sayu_build.runtime_views import verified_runtime_views
 from sayu_build.help import verified_help
 from sayu_build.html import verified_html
 from sayu_build.history import verified_history
@@ -76,6 +77,9 @@ def worker_files(reference):
     files["catalog_sources.py"] = (
         ROOT / "packages/sayu_loader/sayu/catalog_sources.py"
     ).read_bytes()
+    files["subject_rules.py"] = (
+        ROOT / "packages/sayu_loader/sayu/subject_rules.py"
+    ).read_bytes()
     license_path = "licenses/gsuid_core-COPYING.txt"
     files.update(verified_public_apis())
     files.update(verified_plugin_local())
@@ -87,6 +91,7 @@ def worker_files(reference):
     )
     files.update(verified_assets(reference))
     files.update(verified_registry())
+    files.update(verified_runtime_views())
     # Keep the original account hints, error code handling and drawing code.
     # Only the path of the immutable image tree changes inside the worker zip.
     error_reply = verified_source(
@@ -96,7 +101,7 @@ def worker_files(reference):
         commit=COMMIT,
     )
     files["plugin_utils/error_reply.py"] = (
-        b"# Genshin-bots/gsuid_core 167b37c9, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
+        b"# Genshin-bots/gsuid_core 88a124ae, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
         + error_reply.replace(
             b'TEXT_PATH = Path(__file__).parent / "image" / "texture2d"',
             b"from gsuid_core.utils.image import TEXT_PATH",

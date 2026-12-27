@@ -37,6 +37,59 @@ class TargetTransportTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(UnsupportedMessage):
                 require_private_reply(current_reply(), reply, "direct", "owner")
 
+    async def test_followup_may_only_quote_the_original_group_command(self):
+        from copy import copy
+        from sayu_api.replies import FrameEncoder
+        from target_transport import command_reply, confirm_followup
+
+        identity = dict(actor_id="owner", adapter_id="adapter", bot_self_id="bot",
+                        conversation_kind="group", group_id="room", message_id="initial")
+        event = Event(user_type="group", group_id="room", user_id="owner", bot_id="adapter",
+                      bot_self_id="bot", msg_id="next")
+        quote = Message("reply", "initial")
+        with command_reply(identity, ordered=True) as route:
+            encoder = FrameEncoder(True, route, event)
+            with self.assertRaises(UnsupportedMessage):
+                encoder.encode(quote)
+            confirm_followup(event)
+            self.assertEqual(encoder.encode(quote), [{"quote_command": True}])
+            for target in ("next", "unrelated"):
+                with self.assertRaises(UnsupportedMessage):
+                    encoder.encode(Message("reply", target))
+            with self.assertRaises(UnsupportedMessage):
+                FrameEncoder(True, route, copy(event)).encode(quote)
+
+            async def detached():
+                encoder.encode(quote)
+
+            with self.assertRaises(UnsupportedMessage):
+                await asyncio.create_task(detached())
+        with self.assertRaises(UnsupportedMessage):
+            encoder.encode(quote)
+
+    async def test_file_prefix_does_not_bypass_command_attachment_checks(self):
+        import base64
+        from sayu_api.replies import FrameEncoder
+        from target_transport import command_reply
+
+        identity = dict(actor_id="owner", adapter_id="adapter", bot_self_id="bot",
+                        conversation_kind="direct", message_id="initial")
+        event = Event(user_type="direct", user_id="owner", bot_id="adapter",
+                      bot_self_id="bot", msg_id="initial")
+        with command_reply(identity, ordered=True) as route:
+            def encode(value):
+                return FrameEncoder(True, route, event).encode(Message("file", value))
+
+            self.assertEqual(encode("a.txt|base64://YQ=="), [{"file": "a.txt|YQ=="}])
+            ref = base64.b64encode(b"ygls1_" + b"a" * 64).decode()
+            for bad in (
+                "../a.txt|base64://YQ==", "a.txt|link://https://example.invalid",
+                "a.txt|base64://YX==", "a.txt|file://a", "a.txt|base64://base64://YQ==",
+                "a.txt|base64://" + ref, "a.txt|base64://" + "A" * 1400000,
+            ):
+                with self.assertRaises(UnsupportedMessage):
+                    encode(bad)
+
     async def test_inline_images_require_explicit_support_and_validate_the_entire_frame(self):
         from PIL import Image
 

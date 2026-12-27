@@ -20,6 +20,48 @@ from native_contract import offline  # noqa: E402
 from plugin_documents import documented_imports  # noqa: E402
 
 
+def public_declarations(reference):
+    """Check author APIs even when no example happens to import them."""
+    from contract_inventory import files, import_guards, symbols
+    from sayu_contracts.syntax import parse
+
+    core = set("""
+        app_life aps bot config data_store global_val gss handler i18n load_template
+        logger meta_plugins models plugin_package_finder pool security_manager
+        segment server subscribe sv trigger trigger_index utils
+    """.split())
+    for path in files(reference, current=True):
+        relative = path.relative_to(reference)
+        if relative.parts[0] == "packages":
+            relative = relative.relative_to("packages/gscore-sdk")
+        module = ".".join(relative.with_suffix("").parts).removesuffix(".__init__")
+        parts = module.split(".")
+        if len(parts) < 2 or any(part.startswith("_") for part in parts):
+            continue
+        if parts[0] == "gsuid_core" and parts[1] not in core:
+            continue
+        if path.stem.endswith("_test"):
+            continue
+        tree = parse(path)
+        guarded = import_guards(tree)
+        for name, node, kind in symbols(tree.body):
+            if (kind in ("FunctionDef", "AsyncFunctionDef", "ClassDef")
+                    and not name.startswith("_") and "." not in name and node not in guarded):
+                yield f"{module}.{name}"
+
+def default_shape(value):
+    """Retain literal distinctions without serializing runtime objects or text."""
+    if value is inspect.Parameter.empty:
+        return "required"
+    if value is None:
+        return "none"
+    if type(value) in (bool, int, float, str):
+        return [type(value).__name__, hashlib.sha256(repr(value).encode()).hexdigest()]
+    if type(value) in (dict, tuple, list, set, frozenset):
+        return [type(value).__name__, len(value)]
+    return "object"
+
+
 def declaration(item):
     try:
         signature = inspect.signature(item)
@@ -43,7 +85,7 @@ def declaration(item):
     return {
         "async": inspect.iscoroutinefunction(item),
         "args": [[p.name if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD) else None, p.kind.name,
-                  p.default is inspect.Parameter.empty] for p in params],
+                  default_shape(p.default)] for p in params],
     }
 
 
@@ -146,6 +188,10 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--child", choices=("native", "loader"), help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--public-api", action="store_true",
+        help="also check top-level SDK, plugin runtime and utility declarations",
+    )
     args = parser.parse_args()
     worker = args.worker.resolve()
     if hashlib.sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
@@ -156,7 +202,10 @@ def main():
         args.output.write_text(json.dumps(result), encoding="utf8")
         return
 
-    names = sorted(set(documented_imports(REFERENCE)) | set(consumers()))
+    names = set(documented_imports(REFERENCE)) | set(consumers())
+    if args.public_api:
+        names.update(public_declarations(REFERENCE))
+    names = sorted(names)
     payload = {"reference": COMMIT, "worker_sha256": args.worker_sha256}
     with TemporaryDirectory() as tmp:
         root = Path(tmp)

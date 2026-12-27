@@ -24,7 +24,7 @@ from plugin_mys_records import _RandomSelection, _StoredRecordMethods, _StoredSe
 from plugin_mys_schema import api as endpoint_schema
 from plugin_mys_schema.api import ApiEndpoint
 from plugin_mys_transport import _ConnectionNotEstablished, _read_response, _response_error_detail
-from port_errors import Unsupported
+from port_errors import MissingPort, Unsupported
 
 
 RECORD_BASE = "https://api-takumi-record.mihoyo.com"
@@ -376,8 +376,10 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
             )
         return await GsUser.get_user_attr_by_uid(canonical, "device_id", game_name)
 
+    # The public API distinguishes an omitted mapping from an explicit None.
+    # Never mutate either default or pass its contents back to a writer.
     async def simple_mys_req(
-        self, endpoint, uid, params=None, header=None, cookie=None, game_name=None
+        self, endpoint, uid, params={}, header={}, cookie=None, game_name=None
     ):
         server = self.get_server_id(uid, game_name)
         params = params or {
@@ -440,7 +442,7 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                     or not (has_role_read_lease() if cookie_type == "cookie" else has_player_lease())
                     or self.check_os(canonical, game) != self.check_os(uid, game)
                 ):
-                    raise NotImplementedError("mapped role requires a verified same-territory read")
+                    raise MissingPort("mapped role requires a verified same-territory read")
                 main_uid = canonical
             if method != "GET" or data is not None or cookie_type != "cookie" or ds_mode != "auto":
                 _require_root_operation()
@@ -484,10 +486,10 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
         url = endpoint.get(self.check_os(uid, game))
         if stored and cookie_type == "stoken" and ds_mode == "web":
             if method != "GET" or data is not None or self.check_os(uid, game):
-                raise NotImplementedError("unsupported session request")
+                raise MissingPort("unsupported session request")
             application = {**self._HEADER, "Cookie": credential, **(header or {})}
             if "DS" in application or application["Cookie"] != credential:
-                raise NotImplementedError("unverified session material")
+                raise MissingPort("unverified session material")
             application["DS"] = _web_proof_intent(True)
             return await self._read_stored_session(
                 url, application, game, application["DS"], params, selection=(stored, account)
@@ -522,8 +524,12 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
         return is_os == self.check_os(uid, game_name or "gs")
 
     async def simple_mys_req_by_region(
-        self, endpoint, is_os, params=None, header=None, cookie=None, game_name=None
+        self, endpoint, is_os, params={}, header={}, cookie=None, game_name=None
     ):
+        # Domestic requests enumerate query pairs and both regions merge
+        # headers before looking up the endpoint. Preserve those input errors.
+        query = params if is_os else dict(params.items())
+        headers = dict(header)
         url = endpoint.get(is_os)
         if url == endpoint_schema.MIHOYO_BBS_PLAYER_INFO.get(is_os):
             from player_http import MissingPlayerAuthority
@@ -534,16 +540,15 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                 raise MissingPlayerAuthority()
             if set(header or ()) - {"Cookie"}:
                 raise MissingPlayerAuthority()
-            credential = cookie if cookie is not None else (header or {}).get("Cookie")
+            credential = cookie if cookie is not None else headers.get("Cookie")
             raw = await _role_card_response(url, params, credential)
             return -51 if raw is None else _decode_response(raw, complete_json=True)
-        uid = (params or {}).get("role_id") or (params or {}).get("uid")
+        uid = (query or {}).get("role_id") or (query or {}).get("uid")
         if not self._matches_role_region(uid, is_os, game_name):
             return -51
-        credential = cookie if cookie is not None else (header or {}).get("Cookie")
+        credential = cookie if cookie is not None else headers.get("Cookie")
         if not credential:
             return -51
-        headers = dict(header or {})
         if cookie is not None:
             # An explicit cookie takes precedence over the header. The
             # endpoint still compares it with the current owner's session.
@@ -551,7 +556,7 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
         return await self.endpoint_request(
             endpoint,
             uid,
-            params=params,
+            params=query,
             header=headers,
             cookie=credential,
             game_name=game_name,
@@ -627,7 +632,7 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                 or not role.isascii() or not role.isdigit()
                 or method != "GET" or data is not None or use_proxy or time_out != 300
             ):
-                raise NotImplementedError("expected an ordered cookie GET")
+                raise MissingPort("expected an ordered cookie GET")
             return await self.endpoint_request(
                 ApiEndpoint(target, target), role, params=params, header=header,
                 game_name=game, ds_mode="none",
@@ -640,7 +645,7 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                 or type(header) is not dict or not header.get("Cookie")
                 or header != {**self._HEADER, "Cookie": header["Cookie"]}
             ):
-                raise NotImplementedError("invalid fixed GET application or target")
+                raise MissingPort("invalid fixed GET application or target")
             return await self.endpoint_request(
                 ApiEndpoint(target, target), role, data=data, header=header,
                 cookie=header["Cookie"], game_name=game, ds_mode="none",
@@ -652,7 +657,7 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                 method != "GET" or data is not None or type(params) is not dict
                 or not header or not header.get("Cookie") or time_out != 300
             ):
-                raise NotImplementedError("invalid authorized role request")
+                raise MissingPort("invalid authorized role request")
             uid_key, region_key = role_parameters(resource)
             if profile and not profile.forward_role:
                 scope = _comparison_role.get()
@@ -660,7 +665,7 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                     scope is None or scope[1] != game or scope[2] is not asyncio.current_task()
                     or uid_key in params or region_key in params
                 ):
-                    raise NotImplementedError("fixed read requires a role for comparison")
+                    raise MissingPort("fixed read requires a role for comparison")
                 role = scope[0]
                 # These two values are routed only to Core's role verifier.
                 params = {**params, uid_key: role, region_key: self.get_server_id(role, game)}
@@ -670,14 +675,14 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                 type(role) is not str or not role.isascii() or not role.isdigit()
                 or use_proxy is not (profile is None and self.check_os(role, game))
             ):
-                raise NotImplementedError("invalid role or transport")
+                raise MissingPort("invalid role or transport")
             return await self.endpoint_request(
                 ApiEndpoint(target, target), role, params=params, header=header,
                 cookie=header["Cookie"], game_name=game,
             )
         if type(proof) is _WebProofIntent or type(proof) is _IssuerProofIntent and proof.query == "":
             if method != "GET" or data is not None or use_proxy:
-                raise NotImplementedError("session proof requires an approved GET")
+                raise MissingPort("session proof requires an approved GET")
             return await self._read_stored_session(
                 (base_url or "") + url, header, game_name or "gs", proof, params
             )
@@ -698,7 +703,7 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                 or (not application_get and not domestic_get and READ_ROUTES.get(target) != (game, overseas))
                 or (not application_get and proof.query != "&".join(f"{key}={value}" for key, value in params.items()))
             ):
-                raise NotImplementedError("player proof requires a matching authorized GET")
+                raise MissingPort("player proof requires a matching authorized GET")
             return await self.endpoint_request(
                 ApiEndpoint(target, target), uid, params=params, header=header,
                 cookie=header["Cookie"], game_name=game,
@@ -779,7 +784,7 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                     ordered is not None and not ordered.signed
                 )
                 if not permitted or stored.field != "cookie" or ds_mode != ("none" if unsigned else "auto"):
-                    raise NotImplementedError("verified role read required")
+                    raise MissingPort("verified role read required")
                 if json_read:
                     if (
                         method != ("GET" if fixed else "POST") or params or type(data) is not dict
@@ -791,20 +796,20 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                         or ds_q not in (None, "")
                         or (ds_body is not None and json.dumps(ds_body, sort_keys=True) != json.dumps(data, sort_keys=True))
                     ):
-                        raise NotImplementedError("unsupported role JSON request")
+                        raise MissingPort("unsupported role JSON request")
                 elif (
                     method != "GET" or data is not None or type(params) is not dict
                     or (application_read and not header) or ds_q is not None or ds_body is not None
                 ):
-                    raise NotImplementedError("unsupported application record request")
+                    raise MissingPort("unsupported application record request")
                 return await self._read_stored_role(
                     account, game, url, data if json_read else params, header, stored, authorized,
                     unsigned=unsigned,
                 )
         if method != "GET" or data or url not in READ_ROUTES:
-            raise NotImplementedError("unsupported account record endpoint")
+            raise MissingPort("unsupported account record endpoint")
         if url in SIGNED_RECORD_URLS and ds_mode == "none":
-            raise NotImplementedError("this game record requires an authorized signed read")
+            raise MissingPort("this game record requires an authorized signed read")
         if READ_ROUTES[url] != (game, self.check_os(account.uid, game)):
             return -51
         params = dict(params or {})
@@ -833,7 +838,7 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                         return await self._read_stored_role(
                             account, game, url, params, header, stored, authorized
                         )
-                raise NotImplementedError("account request authorization unavailable")
+                raise MissingPort("account request authorization unavailable")
             supplied = account.authorize(
                 method, url, params.copy(), data, ds_mode, ds_q, ds_body
             )
@@ -1073,7 +1078,7 @@ class BBSMysApi(TopupMysApi):
 
     async def _public_bbs(self, name, params):
         if not self._authorize_public_bbs:
-            raise NotImplementedError("public BBS web signature issuer unavailable")
+            raise MissingPort("public BBS web signature issuer unavailable")
         url = PUBLIC_BBS_READ_ROUTES[name]
         signature = self._authorize_public_bbs("GET", url, dict(params))
         if not isinstance(signature, str) or not signature:
@@ -1265,7 +1270,7 @@ def install_mys(package):
 
 
 def _unbound_signature(*args, **kwargs):
-    raise NotImplementedError("standalone account signatures require a trusted issuer")
+    raise MissingPort("standalone account signatures require a trusted issuer")
 
 
 class _IssuerProofIntent:

@@ -58,7 +58,7 @@ def verified_bot_hooks():
     """Keep only the base Bot stream policy and public state enums, never the WS client."""
     source = verified_source(
         REFERENCE, "gsuid_core/bot.py",
-        "4b40ca5c4ea27bfde0a775ca9acff18aada6827596203fc0a17f41a353c95f84", commit=COMMIT,
+        "cb22e0ea17723a3fa424e77acff971c221f07c2d8ff7824700ed1c9df7736d0c", commit=COMMIT,
     )
     classes = {node.name: node for node in ast.parse(source).body if isinstance(node, ast.ClassDef)}
     names = {"reset_text_stream", "enqueue_text_delta", "flush_text_delta",
@@ -116,7 +116,7 @@ def verified_lifecycle():
     )
     server = verified_source(
         REFERENCE, "gsuid_core/server.py",
-        "1466c2f4faa39d761b6505b4eb36c0bbd0dfbad33da21981a7f1d50a8b496c1b", commit=COMMIT,
+        "3c7a83bb2cfd81fc720d00525c594350a441faac4b0c1b6bde5da0c7398a5539", commit=COMMIT,
     )
     policy = _supervisor_policy(supervisor)
     dependency_plan = _planning_api(

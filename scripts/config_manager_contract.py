@@ -160,7 +160,9 @@ def config_cases():
     right = StringConfig("from_right", root / "right.json", template("Old right"))
     left.set_config("field", "左")
     right.set_config("field", "右")
+    cached = retained.get_config("field")
     retained.migrate_from([left, right])
+    assert cached is retained["field"] and cached.data == "右"
     rows["migrate_from"] = [
         data(final),
         retained["field"].title,

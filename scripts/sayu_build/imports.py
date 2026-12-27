@@ -65,7 +65,7 @@ MODULE_ALIASES = frozenset("""
     asyncio contextlib contextvars io re json uuid datetime time copy random
     base64 zlib hashlib functools csv math ipaddress textwrap mimetypes msgspec
 """.split())
-SOURCE_SHA256 = "93b0eb72aef3b188c51cd207d672e6f71c162e2ec30818b79a49b06e5472847c"
+SOURCE_SHA256 = "35ebd23fbcc4b40c1ba6553d47391e1d31899ee55993b2b31d701beb6548c595"
 
 
 def _imports(target, source):

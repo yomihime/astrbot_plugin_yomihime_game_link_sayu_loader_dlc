@@ -6,6 +6,7 @@ import re
 import tempfile
 
 from PIL import Image
+from port_errors import MissingPort
 from plugin_public_api import HEADER, MAX_BODY, cache_data, public_get
 from . import api
 
@@ -29,7 +30,7 @@ async def _ambr_request(url, method="GET", header=HEADER, params=None, data=None
         or header != HEADER
         or data
     ):
-        raise NotImplementedError("unsupported Ambr request")
+        raise MissingPort("unsupported Ambr request")
     result = (await public_get(url, params=params)).json()
     if result and "code" in result:
         result["response"] = result["code"]

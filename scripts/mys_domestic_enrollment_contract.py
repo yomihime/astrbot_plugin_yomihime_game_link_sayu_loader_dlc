@@ -110,6 +110,8 @@ def session_response():
 
 
 def role_response(game, values, target=PRIMARY_ROLE):
+    if values.get("mode") == "empty":
+        return {"retcode": 0, "data": {"list": []}}
     roles = [target]
     if "main_role" in values:
         # Native intake stores the last card role as main. Its zero-based
@@ -180,6 +182,7 @@ async def native_handler(libraries, game, kind, values):
     observations = []
     snapshots = []
     methods = []
+    unbound = []
     device_results = []
     devices = []
     messages = commands(game, kind, values)
@@ -366,6 +369,9 @@ async def native_handler(libraries, game, kind, values):
                     if name not in methods:
                         methods.append(name)
                 if event == "return" and name == "_deal_ck" and type(value) is str:
+                    if values.get("mode") == "empty":
+                        assert value == f"你的米游社账号{ACCOUNT}尚未绑定游戏账号,请前往米游社操作！"
+                        unbound.append(value.replace(ACCOUNT, ""))
                     methods.append(
                         "intake_success_text"
                         if "添加Cookies成功" in value
@@ -513,6 +519,20 @@ async def native_handler(libraries, game, kind, values):
     )
     assert snapshots[0] == EMPTY and "_deal_ck" in methods
     assert ["role-card", "accepted"] in observations
+    if values.get("mode") == "empty":
+        from gsuid_core.utils.cookie_manager.add_ck import _deal_ck_to_pic
+
+        assert snapshots == [EMPTY, EMPTY] and not (devices or device_results)
+        assert "ck_in_new_device" not in methods and "intake_success_text" not in methods
+        part, = intake["parts"]
+        assert part["image_bytes"] > 0
+        # Only the display differs. Project out the private identifier and
+        # render with the original converter at the same negotiated quality.
+        text, = unbound
+        expected, status = await _deal_ck_to_pic(text)
+        assert not status
+        return dict(tables=snapshots, methods=methods, http=observations, image=pixel_signature(expected),
+                    native_size=part["pixels"]["size"], status=status)
     outcome = "accepted" if accepted else "denied"
     assert ["device-registration", outcome] in observations
     images = [p["image_bytes"] for p in intake["parts"] if "image_bytes" in p]
@@ -1092,7 +1112,7 @@ class Domestic:
         ]
         assert wire == [["material", CARD], ["resource", CARD]]
         expected = ["session", "cookie"] if self.args.kind == "ticket" else ["cookie"]
-        if self.args.mode != "disabled":
+        if self.args.mode not in ("disabled", "empty"):
             expected.extend(["device_register", "device_login"])
         if self.args.mode == "accepted":
             expected.append("device_save")
@@ -1127,6 +1147,23 @@ class Domestic:
         else:
             (block,) = result.document.ordered_blocks
             image = self.images[block.asset_id]
+        if self.args.mode == "empty":
+            native_home = self.profile.parent / "native"
+            native_home.mkdir()
+            original = await asyncio.to_thread(
+                run_native, self.args, native_home, binding, dict(self.values), inherit_path=False,
+            )
+            assert snapshots == original["tables"] == [EMPTY, EMPTY]
+            assert image == original["image"] and image["size"] == original["native_size"]
+            assert not original["status"]
+            assert [name for name, _ in original["http"] if name in ("cookie", "role-card")] == [
+                "cookie", "role-card"
+            ]
+            await enable(False)
+            await enable(True)
+            assert counts((self.profile / "orm").glob("*.sqlite3")) == EMPTY
+            return dict(package=digest, worker=binding[2], mode="empty", exchange=self.calls, steps=steps,
+                        tables=snapshots, native=original, image=image, redacted=True, unchanged_on_reopen=True)
         self.verify_owner()
         await enable(False)
         await enable(True)
@@ -1426,7 +1463,7 @@ def main():
     parser.add_argument("--kind", choices=("ticket", "session"), required=True)
     parser.add_argument(
         "--mode",
-        choices=("accepted", "denied", "disabled", "unknown"),
+        choices=("accepted", "denied", "disabled", "unknown", "empty"),
         default="denied",
     )
     parser.add_argument("--refresh", action="store_true")
@@ -1445,6 +1482,8 @@ def main():
     parser.add_argument("--change-during-initialize", action="store_true",
                         help="Loader only. Replace the profile before the initialization reply.")
     args = parser.parse_args()
+    if args.mode == "empty" and args.mapped_role:
+        parser.error("the empty role list has no secondary binding")
     if args.per_input and (not args.v2 or args.stored_profile or args.mode == "disabled"):
         parser.error("mixed device consent requires preapproved v2 inputs and no stored profile")
     if args.clear_before_read and (args.profile != "genshin" or args.stored_profile != "missing"):

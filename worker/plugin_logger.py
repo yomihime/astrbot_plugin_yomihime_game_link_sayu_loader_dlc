@@ -2,7 +2,6 @@
 
 from collections import Counter, deque
 from functools import wraps
-from hashlib import sha256
 from pathlib import Path
 import re
 import sys
@@ -11,19 +10,10 @@ import traceback
 from typing import Any, Optional, Protocol
 from zlib import crc32
 
+from plugin_bound_logger import LEVELS as LEVELS, ProfileLogger, TraceCapableBoundLogger
 from port_errors import Unsupported
 from target_transport import UnsupportedMessage
 
-
-LEVELS = {
-    "TRACE": 5,
-    "DEBUG": 10,
-    "INFO": 20,
-    "SUCCESS": 25,
-    "WARNING": 30,
-    "ERROR": 40,
-    "CRITICAL": 50,
-}
 
 _MARK = re.compile(r"⟦([^⟧]+)⟧")
 _CORE = "SayuCore"
@@ -184,54 +174,6 @@ class ProfileDiagnostics:
                 self.history(level)
         if self.trace is not None:
             self.trace.severity(level)
-
-
-class ProfileLogger:
-    def __init__(self, diagnostics, keys=()):
-        self._diagnostics = diagnostics
-        self._keys = frozenset(keys)
-
-    @staticmethod
-    def _key(key):
-        return sha256(key.encode("utf-8")).digest()
-
-    def bind(self, **fields):
-        return TraceCapableBoundLogger(
-            self._diagnostics, self._keys.union(map(self._key, fields))
-        )
-
-    def new(self, **fields):
-        self._keys = frozenset()
-        return self.bind(**fields)
-
-    def unbind(self, *keys):
-        remaining = set(self._keys)
-        for key in keys:
-            digest = self._key(key)
-            if digest not in remaining:
-                raise KeyError(key)
-            remaining.remove(digest)
-        return TraceCapableBoundLogger(self._diagnostics, remaining)
-
-
-class TraceCapableBoundLogger(ProfileLogger):
-    """A bound profile view, without a global structlog or logging handler."""
-
-
-def _log_method(level):
-    def log(self, event=None, *args, **kwargs):
-        if event is None and self._key("event") not in self._keys:
-            raise KeyError("event")
-        self._diagnostics.record(level, sys._getframe(1))
-
-    return log
-
-
-for _severity in LEVELS:
-    setattr(ProfileLogger, _severity.lower(), _log_method(_severity))
-
-ProfileLogger.exception = _log_method("ERROR")
-ProfileLogger.warn = ProfileLogger.warning
 
 
 logger = ProfileLogger(ProfileDiagnostics(None, "INFO"))

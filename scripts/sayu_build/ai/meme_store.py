@@ -13,17 +13,16 @@ def _sessions(cls):
         if not isinstance(fn, ast.AsyncFunctionDef):
             continue
         offset = int(ast.get_docstring(fn) is not None)
-        fn.body[offset:offset] = ast.parse("_check_active()").body
         if len(fn.decorator_list) == 1:
             # The two system-pack entrypoints take the upstream lock and
             # delegate to a transactional classmethod.
+            fn.body[offset:offset] = ast.parse("_check_active()").body
             continue
         method, session = fn.decorator_list
         if method.id != "classmethod" or session.id not in {"with_session", "with_read_session"}:
             raise ValueError(f"unexpected meme session decorator on {fn.name}")
-        write = session.id == "with_session"
-        fn.decorator_list = [method]
-        if fn.args.args.pop(1).arg != "session":
+        read_only = session.id == "with_read_session"
+        if fn.args.args[1].arg != "session":
             raise ValueError(f"unexpected meme method signature on {fn.name}")
         guard = ""
         if fn.name == "insert_record":
@@ -36,9 +35,10 @@ def _sessions(cls):
             hit = next(i for i, node in enumerate(fn.body) if isinstance(node, ast.If))
             fn.body[hit + 1:hit + 1] = ast.parse("_store.check_knowledge(row.bot_id, row.scope_key)").body
         anchor = "AiMemePack" if cls.name == "PackStore" else cls.name
-        block = ast.parse(f"async with _store.transaction({anchor}, write={write}) as session: pass").body[0]
-        block.body = ast.parse(guard).body + fn.body[offset + 1:]
-        fn.body[offset + 1:] = [block]
+        fn.decorator_list[1] = ast.parse(
+            f"_store.private_session(_check_active, lambda: {anchor}, read_only={read_only})", mode="eval"
+        ).body
+        fn.body[offset:offset] = ast.parse(guard).body
 
 
 def storage(pack_source, record_source):

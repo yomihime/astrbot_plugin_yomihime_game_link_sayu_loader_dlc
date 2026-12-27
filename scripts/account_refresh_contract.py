@@ -130,9 +130,11 @@ async def probe(mode, phase, worker, sdk, consent):
         from gsuid_core.utils.database import base_models
 
         await base_models.init_database()
+        from gsuid_core.utils._mihoyo_compat import ensure_legacy_mihoyo_tables
         from gsuid_core.utils.database.startup import ensure_core_database_tables
 
         await ensure_core_database_tables()
+        await ensure_legacy_mihoyo_tables()
 
         def scope(actor=ACTOR):
             return nullcontext()

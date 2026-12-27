@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import AsyncExitStack, closing
+from contextlib import AsyncExitStack, closing, contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -133,7 +133,37 @@ async def check_enrollment_errors(
     }
 
 
-def offline_worker(archive, source, data):
+@contextmanager
+def observe_worker_ready(callback):
+    """Watch the real protocol boundary without profiling every import and SQL call."""
+    if callback is None:
+        yield
+        return
+    monitor = sys.monitoring
+    tool = monitor.PROFILER_ID
+
+    def started(code, offset):
+        if code.co_name != "send":
+            return monitor.DISABLE
+        frame = sys._getframe(1)
+        if frame.f_globals.get("__name__") != "__main__":
+            return monitor.DISABLE
+        if frame.f_locals["message"].get("ready") is True:
+            monitor.set_events(tool, 0)
+            callback()
+
+    monitor.use_tool_id(tool, "offline worker ready")
+    try:
+        monitor.register_callback(tool, monitor.events.PY_START, started)
+        monitor.set_events(tool, monitor.events.PY_START)
+        yield
+    finally:
+        monitor.set_events(tool, 0)
+        monitor.register_callback(tool, monitor.events.PY_START, None)
+        monitor.free_tool_id(tool)
+
+
+def offline_worker(archive, source, data, *, on_ready=None):
     """The business worker and its resource process cannot connect to a network."""
     sys.path.insert(0, archive)
     from worker_storage import install_offline_guard
@@ -152,7 +182,7 @@ def offline_worker(archive, source, data):
 
     install_offline_guard()
     sys.argv = [archive, source, data]
-    with patch.object(subprocess, "Popen", Broker):
+    with patch.object(subprocess, "Popen", Broker), observe_worker_ready(on_ready):
         runpy.run_path(archive, run_name="__main__")
 
 

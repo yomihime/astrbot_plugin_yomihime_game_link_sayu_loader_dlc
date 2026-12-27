@@ -5,7 +5,7 @@ commit 167b37c9b27d79baca419bbf812cb92726524317, GPL-3.0. The worker ships
 licenses/gsuid_core-COPYING.txt. Only plugin-owned configuration is registered.
 """
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import date
 import errno
 from importlib import import_module
@@ -194,6 +194,13 @@ def _configuration_path(root, value, *, directory=False):
     return resolved
 
 
+def _private_config_file(root, value):
+    path = _configuration_path(root, value)
+    if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+        raise ValueError("configuration path must be a private file")
+    return path
+
+
 def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
     root = Path(root).resolve()
     instances = {} if registry is None else registry
@@ -205,12 +212,7 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
 
     def checked(path):
         check_active()
-        resolved = _configuration_path(root, path)
-        if resolved.exists() and (
-            not resolved.is_file() or resolved.stat().st_nlink != 1
-        ):
-            raise ValueError("configuration path must be a private file")
-        return resolved
+        return _private_config_file(root, path)
 
     def persist(path, values):
         _check_write()
@@ -256,12 +258,17 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
             pending.unlink(missing_ok=True)
 
     class StringConfig:
+        _check_active = staticmethod(check_active)
+
         def __new__(cls, config_name, CONFIG_PATH, config_list):
             if config_name is None:
                 raise ValueError("Config.name is None!")
             with lock:
                 if _writable() and config_name in instances:
-                    return instances[config_name]
+                    existing = instances[config_name]
+                    if getattr(existing, "_sdk_owner", None) is not None:
+                        raise ValueError("configuration name already attached to an SDK plugin")
+                    return existing
                 return super().__new__(cls)
 
         def __init__(self, config_name, CONFIG_PATH, config_list):
@@ -291,14 +298,14 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
 
         @property
         def config_list(self):
-            check_active()
+            self._check_active()
             return self._defaults if _writable() else deepcopy(self._defaults)
 
         config_default = config_list
 
         @property
         def config(self):
-            check_active()
+            self._check_active()
             return self._values if _writable() else deepcopy(self._values)
 
         def _read(self):
@@ -329,13 +336,14 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
                 raw = msgspec.json.decode(checked(self.CONFIG_PATH).read_bytes())
                 persist(self.CONFIG_PATH, _repair(raw, self._defaults))
 
+        def _ordered_values(self, *, exclude=()):
+            selected = {k: v for k, v in self._values.items() if k not in exclude}
+            return {k: selected[k] for k in self._defaults if k in selected} | selected
+
         def sort_config(self):
             _check_write()
             with lock:
-                values = {
-                    k: self._values[k] for k in self._defaults if k in self._values
-                }
-                values.update(self._values)
+                values = self._ordered_values()
                 persist(self.CONFIG_PATH, values)
                 self._values = values
 
@@ -344,20 +352,20 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
                 persist(self.CONFIG_PATH, self._values)
 
         def __iter__(self):
-            check_active()
+            self._check_active()
             return iter(self._values)
 
         def __len__(self):
-            check_active()
+            self._check_active()
             return len(self._values)
 
         def __getitem__(self, key):
-            check_active()
+            self._check_active()
             item = self._values[key]
             return item if _writable() else deepcopy(item)
 
         def get_raw_config(self):
-            check_active()
+            self._check_active()
             return msgspec.to_builtins(self._values)
 
         def get_config(self, key, default_value=None):
@@ -432,13 +440,19 @@ def configuration_type(root, plugin=None, *, registry=None, lifetime=None):
                     moved = self._defaults.keys() & old._values.keys()
                     if not moved:
                         continue
-                    new_values = deepcopy(self._values)
+                    # Plugins can retain an entry returned by get_config at import.
+                    # Stage the write without mutating those objects until publication.
+                    values = self._ordered_values()
+                    pending = values.copy()
                     for key in moved:
-                        new_values[key].data = deepcopy(old._values[key].data)
-                    # Publish the destination first, so an interrupted source cleanup can be retried.
-                    persist(self.CONFIG_PATH, new_values)
-                    self._values = new_values
-                    remaining = {k: v for k, v in old._values.items() if k not in moved}
+                        pending[key] = copy(values[key])
+                        pending[key].data = old._values[key].data
+                    persist(self.CONFIG_PATH, pending)
+                    for key in moved:
+                        values[key].data = pending[key].data
+                    self._values = values
+                    # A failed source cleanup can now be retried.
+                    remaining = old._ordered_values(exclude=moved)
                     persist(old.CONFIG_PATH, remaining)
                     old._values = remaining
 
@@ -634,6 +648,24 @@ def install_settings(package, data_root, plugin):
         check_generation()
         _check_write()
 
+    def replace_sdk_config(name, previous, current):
+        check_actions()
+        if registry.get(name) is not previous:
+            raise Unsupported("configuration registration changed")
+        if current is None:
+            registry.pop(name, None)
+            return
+        registry[name] = current
+
+        # Teardown no longer has management authority. This closure can
+        # revoke only the entry created here, never a replacement.
+        def release():
+            if registry.get(name) is current:
+                del registry[name]
+
+        return release
+
+    module._replace_sdk_config = replace_sdk_config
     module._check_actions = check_actions
     module.StringConfig = configuration_type(data_root, plugin, registry=registry, lifetime=check_generation)
     module.ConfigSetManager = configuration_manager_type(data_root, module.StringConfig, lifetime=check_generation)

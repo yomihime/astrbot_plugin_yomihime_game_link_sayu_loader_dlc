@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from port_errors import Unsupported
 from target_transport import UnsupportedMessage, current_reply
+from sayu_api.callbacks import command_task
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +79,7 @@ def current_delivery():
     if route is None:
         return job_delivery()
     if (not route.ordered or route.connection is None
-            or route.task is not asyncio.current_task() or route.task.cancelling()):
+            or route.task is not command_task() or route.task.cancelling()):
         return None
     return getattr(route.connection.bot, "notifications", None)
 

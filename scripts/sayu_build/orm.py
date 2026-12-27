@@ -11,7 +11,7 @@ from sayu_build.image import BASE
 from current_reference import REFERENCE, COMMIT
 
 PATH = "gsuid_core/utils/database/base_models.py"
-DIGEST = "dc3ba64fb588fe9f01dcdf63771e8252d71748ed7472ba3e161afbee740e17d8"
+DIGEST = "91bf12e21616c91395ec7394e01c3f095dbc845e09b7972476d2f33c0ca018f8"
 ACCOUNT_PATH = "gsuid_core/utils/database/models.py"
 ACCOUNT_DIGEST = "4cbcd3da0c1f5d97e2647f3a47aa364d83b9e6711ad33c48fe79158e91a5bf11"
 CURRENT_BASE = f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/"
@@ -19,7 +19,7 @@ GATE_PATH = "gsuid_core/utils/database/write_gate.py"
 GATE_DIGEST = "32c0b8fe5fbcc6517224f3c1152d7d83d1f8035fed8c6d782a7375f1c9f06833"
 SWITCH_PATH = "gsuid_core/utils/database/config_switch.py"
 SWITCH_DIGEST = "1d9be8888b018e51d4e1199292a30a5d0e75d80a553b70c5c8eca9916459b1c8"
-ADMIN_DIGEST = "3403823f535c9eeac18c79d44dadc958592fc3ee99b0dd98d407049f69e0564b"
+ADMIN_DIGEST = "df002bf56dc5b1912e12511a6625923c3cc303c58354063302190e9c35f31b2a"
 CSV_DIGEST = "ae636c733d3625441b1476eb0326a2d138c294192c860e5cc643b7063d8d0518"
 CONSOLE_DIGEST = "4c88bc37ddcce265bc34a96fea6e7f592d22fb772af678b01c376ec6c3c61833"
 STARTUP_DIGEST = "89448ac71a02888ab73f6128383c3bfbc85d174a6d6ca00d7b390b48564fb2a4"

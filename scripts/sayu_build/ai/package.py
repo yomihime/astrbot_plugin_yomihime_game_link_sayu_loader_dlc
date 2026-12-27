@@ -11,6 +11,7 @@ from sayu_build.ai import persona
 from sayu_build.ai import self as self_api
 from sayu_build.ai.approval import add_approval_api
 from sayu_build.ai.autonomy import autonomy, observer
+from sayu_build.ai.bridge import add_bridge_api
 from sayu_build.ai.catalog import add_service_api, catalog_layer, finalize_tools
 from sayu_build.ai.cognition import add_cognition_api
 from sayu_build.ai.command import add_command_api
@@ -129,9 +130,10 @@ DIGESTS = {
     "agent_run/support.py": "27bffe940ca28882cd883000f65ee5b2608452a9ace92aada04a74760586ce25",
     "resource.py": "65f1544efb09b2c1cf6eb16b665a0cd563d966947c29654164cf6aba407bdee4",
     "models.py": "732b69feacd049367ddd8a0e11c728f3694429b39e5f084eeb120dafee024306",
-    "register.py": "269565e79bed0a071e50a5069bbb5053d958eb4403146ac9fcc529057d5850b1",
+    "register.py": "fed4640acf4401ec4bfc10b434c19317e0210f72aba444c187b5433ed46a3559",
+    "startup.py": "73fd7b77fd1f6d0d269d4760a27aaab5ec8d4f4c8bd0a9f134dc0bca1d4bc583",
     "tool_health.py": "8dc6201f4313b751c34e1e7066267b19da28ea933aa1c61a799f0da3a174c2ac",
-    "entity_index.py": "651998f0ca8b9563f57b1e0863766d1f3765fa63c92daac73b1e53e928c7a3c7",
+    "entity_index.py": "7bfc77deba27bbd8e81322b2e752d4d931b2fc756c1d48b89fbcff2233fa851b",
     "control/lines.py": "133d453d5adc5e6ec69975b171f132aa86ea7471589c250ac6dc16c2b0f87d7b",
     "schema_brief.py": "dcf9d0473b0b4cff0379c29aa4f60ef07ffe6bb05b02b419895163865c6d30a3",
     "hooks/__init__.py": "650dbb1f812b064d65006a24e74d41b7eed9356f0ed289372e5a3fe58db64a75",
@@ -387,9 +389,12 @@ def _guarded(data, name):
         "from gsuid_core.ai_core import check_active as _check_active, resume as _resume\n"
         "from port_errors import Unsupported as _Unsupported"
     ).body
+    if name == "register.py":
+        tree.body.insert(start, ast.parse("from gsuid_core.ai_core import check_local_tools as _check_tools").body[0])
     for node in ast.walk(tree):
         if isinstance(node, ast.Await) and (name.startswith("web_search/") or name in (
-            "register.py", "trigger_bridge.py", "delivery.py", "tool_risk.py", "tool_safety.py", "buildin_tools/call_tool.py",
+            "register.py", "startup.py", "trigger_bridge.py", "delivery.py",
+            "tool_risk.py", "tool_safety.py", "buildin_tools/call_tool.py",
             "background_tools.py", "async_delivery.py",
             "command_aside/capture.py", "hooks/dispatch.py", "kits/compose.py", "kits/__init__.py",
             "agent_node/semantic_routing.py", "configs/provider_router.py", "meme/filter.py", "meme/selector.py",
@@ -424,7 +429,23 @@ def _guarded(data, name):
             ))
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        if name == "gate.py" and node.name == "require_ai_enabled":
+        if name == "startup.py" and node.name == "_init_plugin_ai_registers":
+            # Only the legacy hooks and the in-process SDK catalog belong to
+            # this generation. GsCore's own child processes have no YGL grant.
+            remote = node.body[-1]
+            if not isinstance(remote, ast.If) or "gsuid_core.runtime_bridge.supervisor" not in ast.unparse(remote.test):
+                raise ValueError("native AI worker registration phase changed")
+            node.body.pop()
+            node.body[:0] = ast.parse("_check_active()\nif not is_ai_enabled(): return").body
+        elif name == "register.py" and node.name in ("wrapped_tool", "_call_with_ctx", "_prepare"):
+            # A tool can be disabled while its asynchronous permission check runs.
+            node.body[:0] = ast.parse("_check_tools()").body
+            if node.name == "_prepare":
+                # Native predicate failures default to visible. A retired callback
+                # or a denied capability cannot grant visibility.
+                attempt = next(n for n in node.body if isinstance(n, ast.Try))
+                attempt.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+        elif name == "gate.py" and node.name == "require_ai_enabled":
             node.body.insert(int(ast.get_docstring(node) is not None), ast.parse("_check_active()").body[0])
             node.body.extend(ast.parse(
                 "raise _Unsupported('external AI capabilities require a host backend')"
@@ -439,6 +460,9 @@ if user_id != owner().actor:
     raise _Unsupported("foreign schedule query")
 """).body
         elif ((node in tree.body and not node.name.startswith("_"))
+              or (name == "runtime_bridge/ai_bridge.py" and node.name in (
+                  "save_catalog", "remove_plugin", "pop_all", "list_plugins"
+              ))
               or node.name in ("_get_current_date", "_invoke")
               or (name in ("configs/provider_router.py", "quota_guard.py") and not node.name.startswith("_"))
               or (name == "tool_safety.py" and isinstance(node, ast.AsyncFunctionDef))
@@ -498,6 +522,13 @@ def verified_ai():
         data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest, commit=COMMIT)
         if name in agent.DIGESTS:
             data = _guarded(agent.build(name, data, _declarations), name)
+        elif name == "startup.py":
+            # Only the registration phase runs locally. Do not install the
+            # upstream startup hooks for model clients, migrations or RAG.
+            data = _guarded(_declarations(
+                data, "from gsuid_core.ai_core.gate import is_ai_enabled, is_module_loaded",
+                "_init_plugin_ai_registers",
+            ), name)
         elif name == "tool_risk.py" or name.startswith("buildin_tools/"):
             data = _tool_module(data, name)
         elif name == "autonomy/tools.py":
@@ -697,5 +728,6 @@ tool_output_is_error tool_return_is_hard_error
     add_kit_api(files, _declarations, _guarded)
     add_web_api(files, _declarations, _guarded)
     add_wire_api(files, _declarations, _guarded)
+    add_bridge_api(files, _declarations, _guarded)
     finalize_tools(files)
     return files

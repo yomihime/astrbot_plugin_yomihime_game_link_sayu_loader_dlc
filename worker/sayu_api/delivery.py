@@ -1,11 +1,11 @@
 """Open and retire the current command's reply, resource and data scopes."""
 
-import asyncio
 from contextlib import ExitStack, contextmanager
 
 from player_sources import FORM_CAPABILITY, REMOTE_FORM_PORTS
 from plugin_bindings import binding_scope
 from port_errors import Unsupported
+from reply_stream import reply_channel
 from resource_httpx import stream_scope
 from service_settings import management_scope
 from target_transport import command_reply
@@ -55,6 +55,7 @@ def delivery_scope(
         raise Unsupported("interactive replies require a bound command")
 
     with ExitStack() as stack:
+        io_lock = stack.enter_context(reply_channel())
         if conversation is not None:
             stack.enter_context(conversation.open(event))
         elif (owner or public) and event.get("message_id"):
@@ -73,6 +74,7 @@ def delivery_scope(
                 event.get("adapter_id"),
                 request["private_image"],
                 preferences=owner,
+                plugin_data=owner and capability == "direct",
                 uid_read=owner,
                 uid_write=owner,
                 account_records=account or remote,
@@ -87,11 +89,22 @@ def delivery_scope(
             )
         )
         nonce = request.get("player_invocation")
-        io_lock = None
+        if "subject_invocation" in request:
+            from .subjects import subject_scope
+
+            if not ordered:
+                raise Unsupported("membership comparison requires a bound command")
+            stack.enter_context(subject_scope(request["subject_invocation"], player_write))
+        if "service_invocation" in request:
+            from plugin_service_reads import service_channel
+
+            if not owner or capability != "direct":
+                raise Unsupported("service reads require the private direct command")
+            stack.enter_context(service_channel(request, player_write))
         if (account or remote) and nonce is not None and player_write is not None:
             from player_http import player_scope
 
-            io_lock = stack.enter_context(
+            stack.enter_context(
                 player_scope(
                     profile.MODULE_ROUTE,
                     nonce,
@@ -106,7 +119,7 @@ def delivery_scope(
 
             stack.enter_context(
                 CommandDialogue(
-                    dialogue, player_write, event, io_lock or asyncio.Lock()
+                    dialogue, player_write, event, io_lock
                 ).open()
             )
         yield

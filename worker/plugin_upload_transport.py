@@ -214,6 +214,9 @@ class _UploadService:
     def _check(self, provider, endpoint, credentials, bucket=None, operation="upload"):
         from gsuid_core.utils.plugins_config.gs_config import pic_upload_config
         from port_errors import Unsupported
+        from service_settings import check_service_mutation
+
+        check_service_mutation()
 
         def config(name):
             return pic_upload_config.get_config(name).data

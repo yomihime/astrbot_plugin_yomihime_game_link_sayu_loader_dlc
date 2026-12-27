@@ -15,7 +15,7 @@ from plugin_data_store import storage_lifetime
 from port_errors import Unsupported
 from service_settings import _grant
 
-# Non-secret defaults in gsuid_core/config.py at 167b37c9. The worker
+# Non-secret defaults in gsuid_core/config.py at 88a124ae. The worker
 # never discovers a gateway, copies host secrets, or provisions operator IDs.
 DEFAULTS = {
     "HOST": "localhost",
@@ -269,7 +269,9 @@ def install_core_config(module, data_root, plugin_store=None):
     module.CORE_CONFIG["log"].update(level=options["log_level"], output=options["log_output"])
     module.plugins_sample = dict(name="", pm=6, priority=5, enabled=True, area="SV", black_list=[],
                                  white_list=[], bot_white_list=[], bot_black_list=[], prefix=[],
-                                 force_prefix=[], disable_force_prefix=False, allow_empty_prefix=False, sv={})
+                                 force_prefix=[], disable_force_prefix=False, allow_empty_prefix=False,
+                                 runtime_mode="in_process", worker_max_memory_mb=0, worker_auto_restart=True,
+                                 worker_concurrency=16, sv={})
 
     class CoreConfig(ProfileConfig):
         def __init__(self):

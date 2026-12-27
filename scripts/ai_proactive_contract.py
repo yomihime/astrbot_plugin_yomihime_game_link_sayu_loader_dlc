@@ -16,6 +16,10 @@ from paired_worker import compare  # noqa: E402
 
 def probes(script="scripts/ai_proactive_contract.py"):
     return (
+        ("ai_core.autonomy.delivery", script, (
+            "output_is_failed output_is_skipped extract_facts parse_footer fact_summary take_is_grounded "
+            "route_delivery stage_text peek_autonomy_merge ack_autonomy_merge"
+        )),
         ("ai_core.proactive.dispatcher", script, "get_dispatcher make_target_key"),
         ("ai_core.proactive.dispatcher.UnifiedProactiveDispatcher", script, (
             "register_send get_recent_heartbeat_count should_suppress_heartbeat should_suppress_by_rate "
@@ -35,7 +39,9 @@ def probes(script="scripts/ai_proactive_contract.py"):
         ("ai_core.database.models.UserFavorability", script, "record_proactive_dm_sent get_dm_unanswered_streaks"),
         ("ai_core.session_logger", script, "AISessionLogger"),
         ("ai_core.session_logger.AISessionLogger", script, "log_run_start log_run_end log_proactive_emission close"),
-        ("ai_core.context_assembly", script, "build_session_system_prompt_with_meta"),
+        ("ai_core.context_assembly", script, (
+            "build_session_system_prompt_with_meta assemble_dynamic_context suffix_allowed_blocks master_title_turn_hint"
+        )),
         ("ai_core.ai_router", script, "get_ai_session"),
         ("ai_core.heartbeat.decision", script, "run_heartbeat hook_cites_human_span"),
         ("ai_core.heartbeat.inspector", script, (
@@ -112,6 +118,36 @@ def exercise_policy(p, dispatcher, ev):
     return verdicts
 
 
+def exercise_autonomy(ev, dispatcher):
+    from gsuid_core.ai_core.autonomy import delivery as d
+    from gsuid_core.ai_core.autonomy.models import AutonomyStepTrace, DeliveryPin, DeliveryPlan
+    from gsuid_core.ai_core.proactive.dispatcher import make_target_key
+
+    steps = [
+        AutonomyStepTrace(1, "list_plugin_commands", "", "available"),
+        AutonomyStepTrace(2, "water", "", "unconfirmed", is_error=True),
+        AutonomyStepTrace(3, "inspect", "", "sprouting res_leaf"),
+        AutonomyStepTrace(4, "send", "", "已跳过发送"),
+    ]
+    facts = d.extract_facts(steps)
+    assert facts.factual_observations == ["sprouting res_leaf"] and facts.generated_resources == ["res_leaf"]
+    parsed = d.parse_footer(f"DRIVE: care_user\nTARGET: {ev.user_id}\nOUTCOME: found\nFACT: sprouting")
+    assert d.take_is_grounded(parsed, steps) and not d.take_is_grounded(parsed, steps[:2])
+    key = make_target_key(ev.group_id, ev.user_id)
+    pin = DeliveryPin(ev.user_id, None, False, "close", ev.bot_id, ev.bot_self_id, "", key, 100)
+    plan = DeliveryPlan(parsed.drive, parsed.target, parsed.summary, True, True, False, 600,
+                        [pin], [], frozenset(), frozenset(), frozenset())
+    decision = d.route_delivery(plan)
+    assert decision.mode == "staged_merge" and decision.pin == pin
+    dispatcher.stage_merge_context(key, d.stage_text("", facts), source="autonomy", persona_name="Garden")
+    note = d.peek_autonomy_merge(ev, "Garden")
+    assert "sprouting" in note and d.peek_autonomy_merge(ev, "Garden") == note
+    d.ack_autonomy_merge(ev, "Garden")
+    assert not d.peek_autonomy_merge(ev, "Garden")
+    plan.served_user_ids = frozenset({ev.user_id})
+    return [asdict(parsed), asdict(facts), note, asdict(decision), asdict(d.route_delivery(plan))]
+
+
 async def exercise_speak(p, ev):
     persona = "智能助手"
     prompt = p.build_proactive_speak_system_prompt(persona, "A local garden", include_meme_protocol=False)
@@ -169,6 +205,49 @@ async def exercise_heartbeat(ev):
     raise AssertionError("heartbeat did not enforce the disabled model gate")
 
 
+async def exercise_dynamic(ev, runtime):
+    from gsuid_core.ai_core.context_assembly import assemble_dynamic_context
+    from gsuid_core.ai_core.entity_index import register_entity_surface
+    from gsuid_core.ai_core.hooks import AgentHookContext, AgentHookPoint
+    from gsuid_core.ai_core.interaction_scaffold import TurnGraph
+
+    args = dict(query="今天呢", user_id=ev.user_id, bot_id=ev.bot_id, persona_name="Garden",
+                mood_key=ev.user_id, memory_context_text="keep mint in the shade")
+    register_entity_surface("迷迭香", "香草", "Garden")
+    history = f"种花(用户ID:{ev.user_id}): 迷迭香怎么样"
+    direct, actionable = await assemble_dynamic_context(**args, event=ev, history_context=history)
+    assert 0 <= direct.index(history) < direct.index("keep mint") and "迷迭香→香草→Garden" in direct
+    other, _ = await assemble_dynamic_context(**args, history_context="路人(用户ID:other): 迷迭香怎么样")
+    assert "迷迭香→香草→Garden" not in other
+    turns = []
+    for addressed in (False, True):
+        graph = TurnGraph("group", args["query"], "Garden", addressed, ev.user_id, call_to_self=addressed)
+        ctx = AgentHookContext(point=AgentHookPoint.COMPOSE_CONTEXT, turn_graph=graph)
+        ctx.blocks.update(voice_anchor="conversational", task="A" * 249, relationship="B" * 100,
+                          presence="attending", inbox_pending="next request")
+        text, active = await assemble_dynamic_context(**args, hook_ctx=ctx, history_context="earlier")
+        assert all(word in text for word in ("conversational", "next request", "earlier"))
+        assert ("keep mint" in text) == addressed and ("A" * 249 in text) == addressed
+        assert "attending" not in text
+        if addressed:
+            assert ctx.blocks["relationship"] == "B" * 50 + "…"
+        turns.append((text, active))
+    if runtime:
+        from port_errors import Unsupported
+
+        foreign = event()
+        foreign.user_id = "other"
+        ctx = AgentHookContext(point=AgentHookPoint.COMPOSE_CONTEXT, ev=foreign)
+        for override in (dict(user_id="other"), dict(bot_id=""), dict(group_id="outside"),
+                         dict(event=foreign), dict(hook_ctx=ctx)):
+            try:
+                await assemble_dynamic_context(**(args | override))
+            except Unsupported:
+                continue
+            raise AssertionError("dynamic context escaped its authorization")
+    return [direct, actionable, other, turns]
+
+
 async def observe(runtime):
     from gsuid_core.ai_core import proactive as p
     from gsuid_core.ai_core.proactive.dispatcher import get_dispatcher
@@ -189,10 +268,12 @@ async def observe(runtime):
         dispatcher = get_dispatcher()
         report["policy"] = exercise_policy(p, dispatcher, ev)
         report["leases"] = exercise_dm(p, ev)
+        report["autonomy"] = exercise_autonomy(ev, dispatcher)
         report["speak"] = await exercise_speak(p, ev)
         report["heartbeat"] = await exercise_heartbeat(ev)
         log, report["logger"] = exercise_logs(ev)
         report["chat"] = await exercise_router(ev)
+        report["dynamic"] = await exercise_dynamic(ev, runtime)
         await UserFavorability.create_user_favorability(uid, "test", "智能助手")
         assert not await p.is_dm_reciprocity_blocked(uid, "智能助手")
         with command(ev, runtime) as (bot, frames):
@@ -211,9 +292,12 @@ async def observe(runtime):
     if runtime:
         from port_errors import Unsupported
 
+        from gsuid_core.ai_core.autonomy.delivery import ack_autonomy_merge, peek_autonomy_merge
+
         with caller("other"):
             assert p.get_active_dm_lease("other", "test") is None
             for attempt in (
+                lambda: peek_autonomy_merge(ev), lambda: ack_autonomy_merge(ev),
                 lambda: p.get_active_dm_lease(uid), lambda: p.grant_dm_lease(uid, "Garden", "test"),
                 lambda: p.revoke_dm_lease("other", "foreign"), lambda: log.log_run_start(),
                 lambda: dispatcher.register_send("other", "heartbeat"), lambda: AISessionLogger("..\\outside"),
@@ -238,13 +322,14 @@ async def exercise(side, worker):
         sys.path.insert(0, str(root))
         from gsuid_core.utils.database import base_models as base
         from gsuid_core.ai_core.database import models, outbound
+        from gsuid_core.ai_core.memory.database.preference import AIMemPreference
         from gsuid_core.ai_core.state_store.models import AIPersistentState
 
         assert base._db_type == "sqlite" and Path(base.db_url).resolve().is_relative_to(root)
         await base.init_database()
         try:
             async with base.engine.begin() as db:
-                for model in (models.UserFavorability, outbound.OutboundAudit, AIPersistentState):
+                for model in (models.UserFavorability, outbound.OutboundAudit, AIPersistentState, AIMemPreference):
                     await db.run_sync(model.__table__.create, checkfirst=True)
             return await observe(None)
         finally:

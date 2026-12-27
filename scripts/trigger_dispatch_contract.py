@@ -5,8 +5,10 @@ import ast
 import asyncio
 from contextlib import chdir
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import wraps
 from hashlib import sha256
+from heapq import heappush
 from pathlib import Path
 import sys
 import tempfile
@@ -22,10 +24,11 @@ from native_contract import offline  # noqa: E402
 NAME = "DispatchProbe"
 FIXTURE = Path(__file__).resolve().parents[1] / "tests/trigger_fixture" / NAME / "__init__.py"
 DIGESTS = {
-    "trigger": "3daeefcb94df01db6106048d966948ace15269eba06713ebd8615801052dd192",
+    "trigger": "8ddfbd81a7ea6e99f4a9e266cb8831478cdae749f309a4b2a57cde45442eac4d",
     "trigger_index": "f92aaddc14e7cd591d5314c7eeaefb64aabb2e496b91a4baa2d56def33277a69",
-    "sv": "fe6470af72aa02119b1ddefe1b9e9bc77bd54a55af8b7e5536a2db211ef07ae1",
+    "sv": "078f8bf80ea5aa8abed43745255573c9295552d70fa5386dad4a1f9023a12c89",
     "handler": "462c096168d9e51b79b10380f21f0349f6e7adae0045ea155e31b63c76a0827f",
+    "models": "a1e8d97fddb795fca5b94039eb24dfe81141e87a64c28ed629b7588387075346",
 }
 
 
@@ -41,8 +44,13 @@ def ignore(*args, **kwargs):
     pass
 
 
+def queued_input(event, is_command):
+    return is_command, event.command, event.text, event.regex_group, event.regex_dict, event.user_pm
+
+
 class Capture:
     def __init__(self, ws, event, is_command=False):
+        ws.enqueued.append(queued_input(event, is_command))
         self.ev = event
         self.ws = ws
         self.session_id = event.session_id
@@ -67,13 +75,14 @@ def oracle(path):
     """
     from gsuid_core.config import plugins_sample
 
-    api = ModuleType("fixture_services")
+    # Caller discovery must step over the SV frame to reach the plugin file.
+    api = ModuleType("gsuid_core.sv")
     ns = vars(api)
     ns.update(
         plugins_sample=deepcopy(plugins_sample),
         core_config=SimpleNamespace(get_config=lambda key: {}),
         plugin_config_store=SimpleNamespace(get_all=dict, mark_dirty=ignore),
-        Bot=Capture, TaskContext=SimpleNamespace, TraceContext=SimpleNamespace, uuid4=uuid4, time=time,
+        Bot=Capture, dataclass=dataclass, TraceContext=SimpleNamespace, uuid4=uuid4, time=time,
         t=ignore, logger=SimpleNamespace(trace=ignore, info=ignore, warning=ignore, exception=ignore, error=ignore),
         count_data=count_data, get_history_manager=lambda: SimpleNamespace(mark_command_hit=ignore),
         enable_ai=False,
@@ -81,6 +90,10 @@ def oracle(path):
     for name in ("trigger", "sv", "trigger_index"):
         declarations = [node for node in pinned(name) if not getattr(node, "module", "").startswith("gsuid_core")]
         exec(compile(ast.Module(declarations, []), name + ".py", "exec"), ns)
+    tasks = ast.parse("from __future__ import annotations")
+    tasks.body.append(next(node for node in pinned("models") if getattr(node, "name", "") == "TaskContext"))
+    with patch.dict(sys.modules, {api.__name__: api}):
+        exec(compile(tasks, "models.py", "exec"), ns)
     native_modify = api.modify_func
 
     def observe_registration(func):
@@ -97,6 +110,7 @@ def oracle(path):
     plugin = ModuleType("fixture")
     with patch.dict(sys.modules, {"gsuid_core.sv": api}):
         exec(compile(path.read_bytes(), str(path), "exec"), vars(plugin))
+    assert all(service.self_plugin_name == NAME for service in api.SL.lst.values())
 
     handler = {node.name: node for node in pinned("handler") if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
     normal = handler["handle_event"].body
@@ -123,16 +137,16 @@ async def enqueue(ws, event, _command_start, black_list, shield_list):
     exec(compile(template, "handler.py", "exec"), ns)
 
     async def observe(event, starts, blocked, shield):
-        tasks = []
-        ws = SimpleNamespace(queue=SimpleNamespace(put_nowait=tasks.append), messages=[], released=[], registered=[])
+        ws = SimpleNamespace(queue=asyncio.PriorityQueue(), enqueued=[], messages=[], released=[], registered=[])
         plugin.observed.clear()
         await api.enqueue(ws, deepcopy(event), starts, blocked, shield)
-        for task in tasks:
-            await task.coro
+        while not ws.queue.empty():
+            await ws.queue.get_nowait().coro
+            ws.queue.task_done()
         # Plugins can replace Trigger.func directly after registration. Only
         # decorator-wrapped callbacks run the native modify_func finally.
         assert ws.released == ws.registered
-        return plugin.observed.copy(), ws.messages
+        return ws.enqueued, plugin.observed.copy(), ws.messages
 
     return observe
 
@@ -188,11 +202,18 @@ async def run(worker, work):
             handler._command_start = starts
             expected = await compare(event, starts, blocked, shield)
             plugin.observed.clear()
-            try:
-                parts = await sayu_compat.dispatch_event(event, mapped=True)
-            except sayu_compat.NoMatch:
-                parts = []
-            actual = plugin.observed.copy(), [part["text"] for part in parts if "text" in part]
+            enqueued = []
+
+            def observe_push(queue, item):
+                enqueued.append(queued_input(item.event, item.command))
+                heappush(queue, item)
+
+            with patch("sayu_api.dispatch.heappush", observe_push):
+                try:
+                    parts = await sayu_compat.dispatch_event(event, mapped=True)
+                except sayu_compat.NoMatch:
+                    parts = []
+            actual = enqueued, plugin.observed.copy(), [part["text"] for part in parts if "text" in part]
             assert actual == expected, (count, event.raw_text, expected, actual)
             count += 1
         print(f"Matched {count} fixture frames and callback sequences")

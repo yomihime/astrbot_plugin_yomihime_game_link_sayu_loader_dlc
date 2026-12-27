@@ -16,6 +16,7 @@ from command_fixture import mounted, packaged_fixture  # noqa: E402
 from current_reference import REFERENCE, copy_reference  # noqa: E402
 from native_contract import offline as deny_network  # noqa: E402
 from paired_dispatch_contract import loopback, sha  # noqa: E402
+from paired_worker import isolated_env  # noqa: E402
 from runtime_fixture import sample_plugins  # noqa: E402
 
 
@@ -53,18 +54,24 @@ async def native():
             elif messages[-1] == "again":
                 await deliver("green")
                 await deliver("blue")
+            elif messages[-1] == "next color":
+                await deliver("violet")
+            elif messages[-1] == "single":
+                await deliver("one")
+            elif messages[-1] == "single=one":
+                await deliver("two")
+            elif messages[-1] == "later":
+                await deliver("chosen")
 
     transport = _Bot("test-platform-1", Socket())
     transport.start_send_worker()
     process = asyncio.create_task(transport._process())
     try:
         async with asyncio.timeout(16):
-            await deliver("dialogue")
-            await transport.queue.join()
-            await transport._send_queue.join()
-            await deliver("expired")
-            await transport.queue.join()
-            await transport._send_queue.join()
+            for command in ("dialogue", "expired", "survey", "overlap", "duplicate", "cancel", "traffic", "plugin-error", "replaced"):
+                await deliver(command)
+                await transport.queue.join()
+                await transport._send_queue.join()
         return messages
     finally:
         process.cancel()
@@ -83,7 +90,7 @@ def reference(python, *, single=False):
         target.write_bytes((ROOT / "tests/dialogue_fixture.py").read_bytes())
         subprocess.run(
             [python, "-IB", "-X", "utf8", Path(__file__).resolve(), "--native-child"],
-            cwd=root, check=True, timeout=90,
+            cwd=root, env=isolated_env(root), check=True, timeout=90,
         )
         return json.loads((root / "results.json").read_bytes())
 
@@ -214,6 +221,48 @@ async def exercise(root, checkout, python, local):
                     assert code and await adapter.handle_event(event(f"{code[0]} late"))
             assert len(ctx.calls) == start
             assert not core.command_dialogues.pending
+            work = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} {operation} survey")))
+            try:
+                start, message, lines = await turn(start, work, 3)
+                output.extend(lines)
+                code = re.search(r"/ygl ![0-9a-f]{16}", message)
+                assert code and await adapter.handle_event(event(f"{code[0]} violet")) is None
+                assert await asyncio.wait_for(work, 10) is None
+                start, message, lines = await turn(start, work, 2)
+                output.extend(lines)
+                late = re.search(r"/ygl ![0-9a-f]{16}", message)
+                assert late and await adapter.handle_event(event(f"{late[0]} late"))
+                output.extend(transcript(await received(start, work)))
+                assert len(ctx.calls) == start + 1
+                assert not core.command_dialogues.pending
+            finally:
+                if not work.done():
+                    work.cancel()
+                    await asyncio.gather(work, return_exceptions=True)
+            for name, turns in (
+                ("overlap", [(3, "one"), (2, "two")]),
+                ("duplicate", [(3, "chosen")]),
+                ("cancel", []),
+                ("traffic", []),
+                ("plugin-error", []),
+                ("replaced", []),
+            ):
+                start = len(ctx.calls)
+                work = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} {operation} {name}")))
+                try:
+                    for count, answer in turns:
+                        start, message, lines = await turn(start, work, count)
+                        output.extend(lines)
+                        code = re.search(r"/ygl ![0-9a-f]{16}", message)
+                        assert code and await adapter.handle_event(event(f"{code[0]} {answer}")) is None
+                    assert await asyncio.wait_for(work, 10) is None
+                    output.extend(transcript(await received(start, work)))
+                    assert len(ctx.calls) == start + 1
+                    assert not core.command_dialogues.pending
+                finally:
+                    if not work.done():
+                        work.cancel()
+                        await asyncio.gather(work, return_exceptions=True)
         # Retiring a live command must invalidate its reply before a new
         # generation accepts input from the same sender.
         sent = len(ctx.calls)
@@ -256,6 +305,10 @@ if __name__ == "__main__":
     assert original == [
         "before", "choose", "again", "result=red/green/blue",
         "single wait", "multiple wait", "result=expired",
+        "options", "next color", "last color", "survey=violet",
+        "multiple", "single", "single=one", "multi=two",
+        "earlier", "later", "latest=chosen", "still active", "active=1 completed=9",
+        "peer delivered", "copied trigger",
     ], original
     expected = {"direct": original}
     if not args.local:

@@ -51,8 +51,10 @@ class PortsTests(unittest.TestCase):
 
         self.assertEqual(self.dispatch("exabc"), [{"text": "one"}])
         parts = self.dispatch("ex abc d", actor_id="A", group_id="G", message_id="M")
+        # The native PriorityQueue pops the third of four equal-priority
+        # callbacks second, after enqueuing the longer prefix first.
         self.assertEqual(
-            parts, [{"text": "abc"}, {"text": "c d"}, {"text": "bc d"}, {"text": "c"}]
+            parts, [{"text": "abc"}, {"text": "bc d"}, {"text": "c d"}, {"text": "c"}]
         )
         self.assertEqual(calls[-1].regex_group, ("c",))
         self.assertEqual(

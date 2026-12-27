@@ -199,19 +199,12 @@ def draws(path):
 def watched_worker(archive, source, data):
     observer = rendering_observer(Path(data) / "card-trace.jsonl")
 
-    def ready(frame, event, arg):
-        if (
-            event == "call"
-            and frame.f_code.co_name == "send"
-            and frame.f_globals.get("__name__") == "__main__"
-            and frame.f_locals["message"].get("ready")
-        ):
-            sys.setprofile(observer)
-            threading.setprofile(observer)
+    def ready():
+        sys.setprofile(observer)
+        threading.setprofile(observer)
 
-    sys.setprofile(ready)
     try:
-        offline_worker(archive, source, data)
+        offline_worker(archive, source, data, on_ready=ready)
     finally:
         sys.setprofile(None)
         threading.setprofile(None)

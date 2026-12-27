@@ -561,6 +561,10 @@ class _CookieIssuer(AccountExchangeMethods, DeviceExchangeMethods):
         if not has_player_lease():
             raise IssuerUnavailable()
         roles = _confirmed_role_list(await mys_api._read_role_card(mys_id, cookie, is_os))
+        if roles == []:
+            # The pinned validator returns its unbound-account error before
+            # cache, device or account writes, even with an existing binding.
+            return roles
         # The native intake continues after some integer API errors. Enrollment
         # needs an authenticated role response before it may write any rows.
         supported = {1, 2, 3, 4, 6, 8, 10}

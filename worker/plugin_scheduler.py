@@ -15,6 +15,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.util import iscoroutinefunction_partial
 from port_errors import Unsupported
 from resource_httpx import _streams, stream_scope
+from service_settings import check_service_mutation
 
 
 _DEFAULTS = {"misfire_grace_time": 90, "coalesce": True}
@@ -141,8 +142,30 @@ class _StreamExecutor(AsyncIOExecutor):
         super().shutdown(wait)
 
 
+def _mutation(method):
+    @wraps(method)
+    def invoke(self, *args, **kwargs):
+        check_service_mutation()
+        return method(self, *args, **kwargs)
+
+    return invoke
+
+
 class GenerationScheduler(AsyncIOScheduler):
     _owner = None
+
+    # Job.modify/remove/etc. delegate to the owning scheduler. Guard these
+    # entry points too, including descriptors captured before the read.
+    shutdown = _mutation(AsyncIOScheduler.shutdown)
+    pause = _mutation(AsyncIOScheduler.pause)
+    modify_job = _mutation(AsyncIOScheduler.modify_job)
+    reschedule_job = _mutation(AsyncIOScheduler.reschedule_job)
+    pause_job = _mutation(AsyncIOScheduler.pause_job)
+    resume_job = _mutation(AsyncIOScheduler.resume_job)
+    remove_job = _mutation(AsyncIOScheduler.remove_job)
+    remove_all_jobs = _mutation(AsyncIOScheduler.remove_all_jobs)
+    add_listener = _mutation(AsyncIOScheduler.add_listener)
+    remove_listener = _mutation(AsyncIOScheduler.remove_listener)
 
     def __init__(self, gconfig=None, **options):
         self._sealed = False
@@ -188,15 +211,18 @@ class GenerationScheduler(AsyncIOScheduler):
         if not self._active():
             raise Unsupported("scheduler belongs to a stopped plugin generation")
 
+    @_mutation
     def start(self, paused=False):
         # Manual shutdown and restart are valid inside one live generation.
         self._check_active()
         return super().start(paused)
 
+    @_mutation
     def resume(self):
         self._check_active()
         return super().resume()
 
+    @_mutation
     @wraps(AsyncIOScheduler.add_job)
     def add_job(self, *args, **kwargs):
         self._check_active()
@@ -206,6 +232,7 @@ class GenerationScheduler(AsyncIOScheduler):
         if self._sealed:
             raise Unsupported("the worker owns its in-memory scheduler configuration")
 
+    @_mutation
     def configure(self, *args, **kwargs):
         if self._owner is None:
             self._private_only()

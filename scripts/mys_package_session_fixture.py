@@ -271,7 +271,7 @@ def verify(profile, native, loader, stored, spec, reference):
                 {"text": "synthetic record inserted"}
             ]
         failure = right["status"]
-        assert failure["error"] == "NotImplementedError"
+        assert failure["error"] == "MissingPort"
         stage, reason = (
             ("_send_owner", "account request authorization unavailable")
             if profile == "genshin"

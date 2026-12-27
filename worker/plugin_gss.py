@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from types import MappingProxyType
+from types import MappingProxyType, ModuleType
 from typing import Callable, Literal, Mapping
 
 from starlette.websockets import WebSocket
@@ -317,6 +317,27 @@ class AdapterRegistry:
                 self._report_failure("Adapter close failed")
 
 
+def _discard_imports(root, previous):
+    # Imported helpers can belong to an already successful sibling, or use
+    # absolute names. Check their source, not just the failed entry's prefix.
+    for name in sorted(set(sys.modules) - previous, reverse=True):
+        module = sys.modules.get(name)
+        if not isinstance(module, ModuleType):
+            continue
+        location = vars(module).get("__file__")
+        if not isinstance(location, str):
+            continue
+        source = Path(location)
+        if not source.is_relative_to(root) or ".." in source.parts:
+            continue
+        parent, _, child = name.rpartition(".")
+        package = sys.modules.get(parent)
+        if isinstance(package, ModuleType) and vars(package).get(child) is module:
+            del vars(package)[child]
+        if sys.modules.get(name) is module:
+            del sys.modules[name]
+
+
 def load_entry(name, path):
     if name in sys.modules:
         return sys.modules[name]
@@ -335,7 +356,7 @@ def load_entry(name, path):
 
 def install_gss(package, server_module, *, layout=None, import_profile=None):
     from plugin_bot_hooks import BotConnectionState
-    from service_settings import _active_profile as profile, _grant
+    from service_settings import _active_profile as profile, _grant, check_service_mutation
 
     declarations = {}
     modules = {}
@@ -369,6 +390,7 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
 
         @classmethod
         def on_bot_connect(cls, func: Callable):
+            check_service_mutation()
             if registry.retired:
                 raise Unsupported("adapter generation has stopped")
             cls.bot_connect_def.difference_update([
@@ -438,12 +460,15 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
                 modules[module_name] = sys.modules[module_name]
                 return modules[module_name]
             import psutil
+            from plugin_sdk import service_registration
 
             process = psutil.Process()
             before = process.memory_info().rss
             importing.add(module_name)
             try:
-                module = load_entry(module_name, path)
+                with service_registration(modules, import_memory) as undo:
+                    undo.callback(_discard_imports, layout.root, set(sys.modules))
+                    module = load_entry(module_name, path)
                 parts = module_name.split(".")
                 owner = parts[1] if len(parts) > 1 and parts[0] in ("plugins", "buildin_plugins") else (
                     path.stem if _type == "single" else path.parent.stem

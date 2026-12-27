@@ -2,6 +2,10 @@ class Unsupported(ValueError):
     """A requested plugin operation exceeds the available host capabilities."""
 
 
+class MissingPort(NotImplementedError):
+    """A Loader boundary the host did not grant, distinct from a plugin exception."""
+
+
 class OfflineNetwork(PermissionError):
     """An isolated offline profile attempted a network operation."""
 

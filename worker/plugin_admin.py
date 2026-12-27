@@ -17,7 +17,9 @@ def install_admin(package, source, plugin, lifetime):
 
     plugin_root = (Path(source) / plugin).resolve()
     owner_name = profile.name if profile is not None else plugin
-    single_file = (Path(source) / owner_name).absolute() if owner_name == plugin + ".py" else None
+    single_file = None
+    if profile is not None and profile.storage_name == plugin + ".py":
+        single_file = (Path(source) / profile.storage_name).absolute()
     prefs = Path(data_store.PLUGIN_PREFS_PATH).absolute()
     resources = Path(data_store.RES).absolute()
     dist = (Path(data_store.DIST_PATH).absolute(), Path(data_store.DIST_EX_PATH).absolute())
@@ -68,6 +70,16 @@ def install_admin(package, source, plugin, lifetime):
         if single_file is not None:
             raise Unsupported("a single-file plugin has no private static directory")
         return private_path(value, (plugin_root,))
+
+    def catalog_directory(owner, value):
+        page_owner(owner)
+        manage_pages()
+        path = Path(value).absolute()
+        if (single_file is not None or path == plugin_root or not path.is_relative_to(plugin_root)
+                or ".." in path.parts or any(":" in part for part in path.parts[1:])):
+            return None
+        path = page_path(path)
+        return path if path.is_dir() else None
 
     # PluginPageSpec is a mutable dataclass. Preserve the checked directory
     # and index instead of treating a later assignment as a new registration.
@@ -152,6 +164,7 @@ def install_admin(package, source, plugin, lifetime):
     lifetime._close_web_images = webconsole._images.close
     webconsole._page_owner = page_owner
     webconsole._page_path = page_path
+    webconsole._catalog_directory = catalog_directory
     webconsole._registered = registered
     webconsole._current_page = current_page
     webconsole._release_pages = release_pages

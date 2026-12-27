@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import asdict
 from datetime import date
+from io import StringIO
 import json
 import logging
 import os
@@ -36,14 +37,42 @@ async def handler_cases():
             captured.append([item.levelname, item.getMessage()])
             return ""
 
-    collect = log.CollectLogHandler()
+    collect = log.CollectLogHandler(level=logging.INFO)
+    assert collect.level == 20
     collect.setFormatter(Observe())
     daily = log.DailyNamedFileHandler(log.LOG_PATH, backupCount=2)
     try:
         collect.emit(record())
         assert captured == [["INFO", "[redacted]"]]
+        forwarded = []
+
+        class Severity(logging.Formatter):
+            def format(self, item):
+                forwarded.append(item.levelno)
+                return ""
+
+        collect.setFormatter(Severity())
+        bound = log.logger.bind(scope="probe")
+        bound.addHandler(collect)
+        try:
+            bound.debug("below handler level")
+            bound.info("forwarded")
+        finally:
+            bound.removeHandler(collect)
+        assert forwarded == [logging.INFO]
         expected = log.LOG_PATH / f"{date.today()}.log"
         assert Path(daily.baseFilename) == expected and daily.backupCount == 2
+        assert daily.when == "MIDNIGHT" and daily.interval == 86400
+        assert daily.computeRollover(1720000000) > 1720000000
+        assert not daily.shouldRollover(record()) and not daily.getFilesToDelete()
+        assert daily.rotation_filename(str(expected)) == str(expected)
+        stream = StringIO()
+        daily.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        original = daily.setStream(stream)
+        assert daily.setStream(stream) is None
+        assert daily.handle(record()) and stream.getvalue() == "INFO [redacted]\n"
+        assert daily.setStream(original) is stream
+        stream.close()
         daily.setFormatter(logging.Formatter('{"event":"%(message)s","level":"info"}'))
         assert daily.handle(record())
         daily.flush()
@@ -52,6 +81,15 @@ async def handler_cases():
         assert previous.closed and not daily.stream.closed
         row = json.loads(expected.read_bytes().splitlines()[-1])
         assert row["event"] == "[redacted]" and row["level"] == "info"
+        sink = logging.FileHandler(log.LOG_PATH / "local.log", encoding="utf8")
+        try:
+            with patch.object(logging.root, "handlers", [daily, sink, collect]):
+                assert log.disable_file_handlers_for_worker() is None
+                assert logging.root.handlers == [collect]
+                assert daily.stream is None and sink.stream is None
+                assert log.disable_file_handlers_for_worker() is None
+        finally:
+            sink.close()
     finally:
         collect.close()
         daily.close()
@@ -81,11 +119,13 @@ async def handler_cases():
 
 def handler_boundaries(denied, links):
     import plugin_logger_handlers as handlers
+    from plugin_logger import ProfileDiagnostics, ProfileLogger
     from gsuid_core import logger as log
     from service_settings import management_scope
 
     process = sys.excepthook, tuple(logging.root.handlers), logging.root.level, asyncio.sleep
     denied(log.setup_logging)
+    denied(log.disable_file_handlers_for_worker)
     denied(log.CollectLogHandler)
     denied(log.DailyNamedFileHandler, log.LOG_PATH)
     denied(log.save_error_report_processor, None, "error", {})
@@ -96,12 +136,28 @@ def handler_boundaries(denied, links):
             raise AssertionError("formatter read private input")
 
     with management_scope(writable=True):
+        foreign = logging.FileHandler(log.LOG_PATH.parent / "outside.log", delay=True)
+        try:
+            with patch.object(logging.root, "handlers", [foreign]):
+                log.disable_file_handlers_for_worker()
+                assert logging.root.handlers == [foreign] and not foreign._closed
+        finally:
+            foreign.close()
         denied(log.DailyNamedFileHandler, log.LOG_PATH.parent)
         denied(log.DailyNamedFileHandler, log.LOG_PATH, 0, "utf-16")
         denied(log.save_error_report_processor, None, "error", {"plugin": "Foreign"})
         daily = log.DailyNamedFileHandler(log.LOG_PATH)
         collect = log.CollectLogHandler()
         path = Path(daily.baseFilename)
+        denied(daily.setStream, sys.stdout)
+        denied(daily.rotate, path, path.parent.parent / "outside")
+        denied(daily.rotate, path.parent / "other", path)
+        foreign_logger = ProfileLogger(ProfileDiagnostics(None, "INFO"))
+        foreign_logger.addHandler(collect)
+        try:
+            denied(foreign_logger.info, "foreign")
+        finally:
+            foreign_logger.removeHandler(collect)
         marker = "sensitive"
         item = record()
         item.msg, item.args, item.secret = Secret(), (Secret(),), marker
@@ -139,10 +195,20 @@ def handler_boundaries(denied, links):
             finally:
                 alias.unlink()
 
+        backup = Path(daily.rotation_filename(str(path) + ".2000-01-02"))
+        daily.rotate(path, backup)
+        assert not path.exists() and backup.read_bytes() == original
+        daily.doRollover()
+        denied(daily.rotate, path, backup)
+        assert path.is_file() and backup.read_bytes() == original
+
     with management_scope(writable=True):
         denied(collect.emit, item)
         denied(daily.emit, item)
         denied(daily.doRollover)
+        denied(daily.shouldRollover, item)
+        denied(daily.getFilesToDelete)
+        denied(daily.setStream, StringIO())
     collect.close()
     daily.close()
     assert process == (sys.excepthook, tuple(logging.root.handlers), logging.root.level, asyncio.sleep)

@@ -2,10 +2,18 @@
 
 import ast
 
+from sayu_build.ai.curation import curation
+from sayu_build.ai.task_models import TASK_MODEL_DIGESTS, task_graph, task_slot
+from sayu_build.private_settings import SETTINGS, settings_helpers, settings_method
+from sayu_build.scheduler_api import scheduler_api
 
 MANAGEMENT_DIGESTS = {
+    **TASK_MODEL_DIGESTS,
+    "webconsole/ai_memory_curation.py": "31f11a2d9a2669453faed06bf04413002888296e5660ffbac857431095875031",
     "webconsole/backup_api.py": "755bc1c2d1b4e295f86e178c77b30fb712a36abc1b284709f484634d6a173d04",
+    "webconsole/chat_with_history_api.py": "5261246b249b2d0eabcc787f5d4e415d02fbaf7a1db0014e6b2b5c65ea9b0f44",
     "webconsole/message_api.py": "6ac7c22df94bd9d0cbb928c38834d468efac1ad0ea51a492426f2041d4bcc31c",
+    "webconsole/scheduler_api.py": "6457fe9718fbaa6ffc5796f252291c90b4d02b7cf980ff3e82356f20612c8843",
     "webconsole/_api_tags.py": "b54270f8867c9df1ebb4644a00bf03ba401333cb43bfaf8fcbd3aa97413693fd",
     "webconsole/session_store.py": "5e1c53db851203f99f1267f649c11982a6b2b14bc4eb9d13118b8538dd5f2b38",
     "webconsole/web_api.py": "5cefc2bb77e394b7095d609245568489f878581c7f5577ca2493aa08a494730c",
@@ -13,7 +21,7 @@ MANAGEMENT_DIGESTS = {
     "webconsole/plugin_page_api.py": "aa75104b4f9fdf324facbcd72d8014dd821587e1f90244cdcc75d5f6b727cf4d",
     "webconsole/plugin_prefs.py": "b57753316f21f7ec4424a8155f6b6902007dc41f91af386ec263005d57373a67",
     "webconsole/plugin_usage.py": "675e2bc18c3b2202ced7e73d9549c62f055fb9e497764a67f318f92a97108fde",
-    "webconsole/plugins_api.py": "b86230ce5fa338f7dfd2e27252d5ab75b9ad5a9f9bbb9758af91d96ef41fd8b3",
+    "webconsole/plugins_api.py": "fce1140c7bddb6b38d8b0490e138c03edeea04b6dd6dfbd9abd2d9eb891e5655",
     "webconsole/plugin_icon_api.py": "05a567cb5ace6b50732b079e01e27c9fc94b38a2f550952a30576306aacd9607",
     "webconsole/database_api.py": "3b3a9003854f2810ecf74a55f9e837b60a2d8d124b74f33ac8f434163d310e62",
 }
@@ -22,6 +30,27 @@ MANAGEMENT_DIGESTS = {
 def _guard(node, code):
     offset = int(ast.get_docstring(node) is not None)
     node.body[offset:offset] = ast.parse(code).body
+
+
+def _chat_history(tree):
+    """Keep only local request conversion. No HTTP routes, ingestion or model calls."""
+    selected = ast.parse("""
+from typing import List, Optional, Union
+from pydantic import BaseModel, ConfigDict
+from . import _check
+""").body
+    names = {"ChatHistoryTurn", "ChatWithHistoryRequest", "http_dynamic_tools", "_visible_eval_text",
+             "_load_request_history"}
+    for node in tree.body:
+        if getattr(node, "name", None) not in names:
+            continue
+        names.remove(node.name)
+        if isinstance(node, ast.FunctionDef):
+            _guard(node, "_check()")
+        selected.append(node)
+    if names:
+        raise ValueError(f"missing history conversion helpers: {sorted(names)}")
+    tree.body = selected
 
 
 def _session_types(tree):
@@ -284,13 +313,12 @@ def reset_plugin_usage_cache():
 
 def _plugins(tree):
     public = {
+        *SETTINGS,
         "_read_plugin_icon", "_is_secret_gsc", "_write_config_item", "_group_item_values", "_build_config_item",
         "get_plugins_list", "_PluginDependenciesResp", "get_installed_plugin_dependencies_api",
         "_LocalPluginsDiskResp", "_RefreshPluginsData", "_RefreshPluginsResp", "get_local_plugins_disk_api",
         "refresh_plugins_registry_api", "get_plugin_usage_rank", "RecentPluginBody", "PluginPrefsApiResponse",
-        "get_recent_plugins_api", "record_recent_plugin_api", "get_plugin_detail", "update_plugin_config",
-        "update_plugin_config_item", "update_plugin_service_config", "update_plugin_service_field",
-        "update_sv_config", "update_sv_field", "_PluginDependentsResp", "plugin_store_dependents_api",
+        "get_recent_plugins_api", "record_recent_plugin_api", "_PluginDependentsResp", "plugin_store_dependents_api",
         "_plugin_store_order_key", "_plugin_store_listed_order_key", "_parse_listed_at",
         "_build_local_only_store_entry", "get_plugin_store_list",
     }
@@ -324,7 +352,9 @@ from ._api_tags import PLUGINS
         if getattr(node, "name", "") not in public:
             continue
         public.remove(node.name)
-        if node.name == "_read_plugin_icon":
+        if node.name in SETTINGS:
+            settings_method(node)
+        elif node.name == "_read_plugin_icon":
             node.body = ast.parse("""
 icon = _plugin_icon(plugin_name)
 if icon is not None and icon.is_file():
@@ -339,11 +369,7 @@ return None
             _installed_store(node)
         elif isinstance(node, ast.AsyncFunctionDef):
             guard = "_manage_pages()"
-            if node.name in {"get_plugin_detail", "update_plugin_config", "update_plugin_config_item"}:
-                guard += "\nall_config_list = _configs(plugin_name)"
-            elif node.name.startswith("update_"):
-                guard += "\n_page_owner(plugin_name)"
-            elif node.name == "get_local_plugins_disk_api":
+            if node.name == "get_local_plugins_disk_api":
                 guard += "\nif isinstance(fresh, _Query): fresh = fresh.default"
             if node.name == "get_installed_plugin_dependencies_api":
                 call, = (n for n in ast.walk(node) if isinstance(n, ast.Call)
@@ -355,7 +381,7 @@ return None
         kept.append(node)
     if public:
         raise ValueError(f"missing native plugin management definitions: {sorted(public)}")
-    tree.body = kept
+    tree.body = kept + settings_helpers()
 
 
 def _installed_store(node):
@@ -531,6 +557,10 @@ target = _check_stats(base / rel_path)
 
 def management_module(name, source):
     transform = {
+        "webconsole/ai_memory_curation.py": curation,
+        "webconsole/ai_task_models_api.py": task_graph,
+        "webconsole/provider_config_api.py": task_slot,
+        "webconsole/chat_with_history_api.py": _chat_history,
         "webconsole/session_store.py": _session_types,
         "webconsole/web_api.py": _auth,
         "webconsole/static_serve.py": _static,
@@ -541,6 +571,7 @@ def management_module(name, source):
         "webconsole/plugin_icon_api.py": _icons,
         "webconsole/database_api.py": _database,
         "webconsole/message_api.py": _messages,
+        "webconsole/scheduler_api.py": scheduler_api,
         "webconsole/backup_api.py": _backup,
     }.get(name)
     tree = ast.parse(source)

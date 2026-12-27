@@ -19,6 +19,52 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(folder.name)
         host.install("Example", "ex", self.root, runtime_mode="package")
 
+    def test_declaration_defaults_and_prefix_inference(self):
+        from gsuid_core.sv import Plugins, SV
+
+        for prefix, forced, empty in (
+            ([], [], True), ([""], [], True), ([], [""], True),
+            (["", ""], [], False), ([""], [""], False), (["", "x"], [], False),
+        ):
+            name = f"owner {prefix} {forced}"
+            plugin = Plugins(name, prefix=prefix, force_prefix=forced)
+            self.assertIs(plugin.allow_empty_prefix, empty)
+        first = Plugins("first")
+        first.white_list.append("user")
+        first.prefix.append("changed")
+        second = Plugins("second")
+        self.assertEqual(second.white_list, [])
+        self.assertEqual(second.prefix, [])
+        a = SV("first-service")
+        a.black_list.append("user")
+        self.assertEqual(SV("second-service").black_list, [])
+
+    async def test_pre_registered_service_binds_only_its_own_slot(self):
+        from gsuid_core.sv import Plugins, SL, SV
+
+        plugin = Plugins("Example", prefix=["ex"])
+
+        def uninitialized():
+            item = SV.__new__(SV, "manual")
+            item.plugins = plugin
+            item.pm, item.priority, item.area = 6, 5, "ALL"
+            item.enabled = True
+            item.black_list, item.white_list = [], []
+            return item
+
+        current, conflict = uninitialized(), uninitialized()
+        SL.lst[current.name] = current
+
+        @current.on_fullmatch("bound")
+        async def read(bot, ev):
+            await bot.send("ready")
+
+        self.assertIs(SV("manual"), current)
+        self.assertEqual(SL.detail_lst[plugin], [current])
+        with self.assertRaises(Unsupported):
+            conflict.on_fullmatch("stale")(read)
+        self.assertEqual(await host.dispatch("exbound"), [{"text": "ready"}])
+
     async def test_manually_populated_service_keeps_its_scope_and_first_policy(self):
         from gsuid_core.handler import _sv_authorized
         from gsuid_core.models import Event
@@ -26,7 +72,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         from gsuid_core.trigger_index import get_trigger_index
 
         manual = SV.__new__(SV, "manual")
-        self.assertIs(SL.lst["manual"], manual)
+        self.assertNotIn("manual", SL.lst)
         manual.pm = 2
         manual.priority = 3
         manual.area = "GROUP"
@@ -39,6 +85,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         async def callback(bot, ev):
             await bot.send(ev.command)
 
+        self.assertIs(SL.lst["manual"], manual)
         self.assertIs(SV("manual"), manual)
         manual.pm = 6
         event = Event("test", "self", "id", "group", "room", "actor", {}, 2)

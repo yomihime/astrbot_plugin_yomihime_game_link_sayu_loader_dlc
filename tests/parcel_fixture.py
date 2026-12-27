@@ -6,6 +6,8 @@ from io import BytesIO
 import wave
 
 from PIL import Image
+from gscore_sdk import Context, Event, Plugin
+from gscore_sdk import MessageSegment as SdkSegment
 
 from gsuid_core.models import Message
 from gsuid_core.segment import MessageSegment as Segment
@@ -14,6 +16,7 @@ from gsuid_core.sv import SV
 from gsuid_core.utils.image.image_tools import change_ev_image_to_bytes
 
 
+sdk = Plugin("ParcelFixture")
 service = SV("parcel", area="ALL")
 moderators = SV("parcel-moderators", area="GROUP", pm=3)
 service.plugins.bot_black_list.append("blocked-bot")
@@ -27,6 +30,20 @@ with wave.open(sound, "wb") as writer:
     writer.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
     writer.writeframes(b"\x01\x00\xff\xff" * 400)
 audio = sound.getvalue()
+
+
+listed_user = SV("parcel-user", white_list=["alice"], black_list=["excluded"])
+listed_group = SV("parcel-room", area="GROUP", white_list=["room"], black_list=["bob"])
+
+
+@listed_user.on_fullmatch("user-list", prefix=False)
+@listed_group.on_fullmatch("group-list", prefix=False)
+async def members(bot, ev):
+    from gsuid_core.handler import _sv_authorized
+
+    rule = listed_group if ev.command == "group-list" else listed_user
+    assert _sv_authorized(rule, ev, ev.user_pm)
+    await bot.send("matched " + ev.command)
 
 
 @gss.on_bot_connect
@@ -107,6 +124,39 @@ async def question(bot, ev):
     assert reply.bot_self_id == ev.bot_self_id
     await bot.target_send(reply.text or "media only", ev.user_type, ev.group_id or ev.user_id)
     await bot.send(await describe(reply))
+
+
+@sdk.on_fullmatch("inline", block=True)
+async def inline_files(ctx: Context, ev: Event):
+    for number, data in enumerate((b"a", "YQ==", "base64://YQ==")):
+        await ctx.send(SdkSegment.file(data, f"sample-{number}.txt"))
+
+
+@service.on_fullmatch("attribution", prefix=False, block=True)
+async def attribution(bot, ev):
+    from gsuid_core.message_history import get_history_manager
+
+    target = ev.group_id or ev.user_id
+    manager = get_history_manager()
+    for label, sender in (("explicit", ev.user_id), ("unnamed", ""), ("mention", ev.user_id)):
+        await bot.target_send(label, ev.user_type, target, at_sender=label == "mention", sender_id=sender)
+        metadata = manager.get_history(ev)[-1].metadata
+        assert metadata.get("reply_to_user_id") == (sender if sender and ev.group_id else None)
+    await bot.send("ordinary")
+    assert manager.get_history(ev)[-1].metadata.get("reply_to_user_id") == (ev.user_id if ev.group_id else None)
+
+
+@service.on_fullmatch("forged", prefix=False, block=True)
+async def forged(bot, ev):
+    await bot.target_send("escaped", ev.user_type, ev.group_id or ev.user_id, sender_id="other")
+
+
+@sdk.on_fullmatch("followup", block=True)
+async def quote_after_answer(ctx: Context, ev: Event):
+    answer = await ctx.receive_resp("which?", timeout=8)
+    assert ctx.ev is ev and ev.group_id == answer.group_id
+    assert ev.msg_id != answer.msg_id
+    await ctx.reply(answer.text)
 
 
 @service.on_fullmatch("wrong", prefix=False, block=True)

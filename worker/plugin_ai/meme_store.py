@@ -1,6 +1,8 @@
 """Authorize meme metadata only. A stored path or URL conveys no file or transport grant."""
 
 from contextlib import asynccontextmanager
+from functools import wraps
+from inspect import signature
 
 from plugin_ai.cognition import check_scope
 from plugin_ai.store import owner, state_session
@@ -26,6 +28,22 @@ async def transaction(model, *, write):
             check_active()
             if write:
                 _check_write()
+
+
+def private_session(check, model, *, read_only):
+    """Resolve the registered table after class creation, including PackStore's anchor."""
+    def decorate(fn):
+        spec = signature(fn)
+
+        @wraps(fn)
+        async def invoke(cls, *args, **kwargs):
+            spec.bind(cls, None, *args, **kwargs)
+            check()
+            async with transaction(model(), write=not read_only) as session:
+                return await fn(cls, session, *args, **kwargs)
+
+        return invoke
+    return decorate
 
 
 def check_knowledge(bot_id, scope_key):

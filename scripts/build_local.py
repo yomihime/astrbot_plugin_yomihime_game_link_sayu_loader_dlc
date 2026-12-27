@@ -24,6 +24,7 @@ from plugin_profiles import (
 )
 from snapshot import file_digest, pinned_snapshot, zip_entry
 from sayu_build.worker import worker_files
+from service_reads import declare_service_reads
 from worker_policy import upload_policy
 
 
@@ -43,6 +44,19 @@ def archive(files):
             info = zip_entry(name)
             out.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
     return stream.getvalue()
+
+
+def process_candidates(snapshot):
+    """Index possible process-pool imports without executing or parsing plugin code."""
+    if snapshot is None:
+        # A standalone test worker has no bound source until it starts.
+        return None
+    with zipfile.ZipFile(snapshot) as bundle:
+        return tuple(sorted({
+            member.filename.rsplit("/", 1)[-1] for member in bundle.infolist()
+            if member.filename.endswith(".py") and member.file_size <= 256 * 1024
+            and b"to_process" in bundle.read(member)
+        }))
 
 
 def worker_archive(
@@ -129,6 +143,8 @@ def worker_archive(
         f"NOTIFICATIONS = {'notify' in owner_writes!r}\n"
         f"MCP_VAULT = {vault!r}\n"
         f"LOCAL_AI_TOOLS = {local_ai_tools!r}\n"
+        f"PROCESS_CANDIDATES = {process_candidates(snapshot)!r}\n"
+        f"SERVICE_EXPORTS = {lock.get('service_exports', {})!r}\n"
         f"UPLOAD_GRANTS = {tuple(upload_grants)!r}\n"
         f"PUBLIC_RESOURCES_ONLY = {public_resources_only!r}\n"
         f"STATIC_RESOURCE_URLS = {tuple(static_urls)!r}\n"
@@ -216,6 +232,7 @@ def build(
     account_apis=(),
     mcp_vaults=(),
     local_ai_tools=(),
+    read_services=(),
 ):
     local = local or LOCAL
     source_manifest = json.loads((ROOT / MANIFEST).read_bytes())
@@ -228,6 +245,7 @@ def build(
     enable_mcp_vaults(locks, manifest, mcp_vaults)
     enable_local_ai_tools(locks, local_ai_tools, offline=offline)
     enable_notifications(manifest, notifications)
+    reads = declare_service_reads(locks, manifest, read_services)
     definitions = registry(locks, manifest)
     uploads = upload_policy(
         upload_policy_path, manifest["module_order"],
@@ -249,14 +267,14 @@ def build(
         )
         for (key, spec), module in zip(locks.items(), manifest["modules"], strict=True)
     }
-    payload = assemble_payload(workers, definitions, manifest, locks, offline)
+    payload = assemble_payload(workers, definitions, manifest, locks, offline, service_reads=reads)
     target = target or ROOT / "dist" / (ROOT_NAME + ".zip")
     publish_archive(target, archive(payload))
     print(target)
     return workers
 
 
-def assemble_payload(workers, definitions, manifest, locks, offline):
+def assemble_payload(workers, definitions, manifest, locks, offline, *, service_reads=None):
     files = {
         name: (ROOT / name).read_bytes()
         for name in (
@@ -280,6 +298,7 @@ def assemble_payload(workers, definitions, manifest, locks, offline):
         "WORKERS = " + pprint.pformat(workers, width=100) + "\n"
         "PLUGINS = " + pprint.pformat(definitions, width=100) + "\n"
         "PLAYER_POLICIES = " + pprint.pformat(player_policies, width=100) + "\n"
+        "SERVICE_READS = " + pprint.pformat(service_reads or {}, width=100) + "\n"
     ).encode()
     samples = {
         key: binding
@@ -341,6 +360,10 @@ if __name__ == "__main__":
         "--plugin", action="append", default=[], help="prepared local route, repeatable"
     )
     parser.add_argument(
+        "--read-service", action="append", default=[], metavar="CALLER=PROVIDER:PLUGIN:SERVICE",
+        help="allow one private direct command to read a named SDK service on another local route",
+    )
+    parser.add_argument(
         "--account-api", action="append", default=[], metavar="MODULE_ID=FAMILY",
         help="declare private hk4e or hkrpg issuer APIs for a local --account plugin (repeatable)",
     )
@@ -386,5 +409,6 @@ if __name__ == "__main__":
         notifications=options.notifications,
         mcp_vaults=options.mcp_vault,
         local_ai_tools=options.local_ai_tools,
+        read_services=options.read_service,
         account_apis=options.account_api,
     )

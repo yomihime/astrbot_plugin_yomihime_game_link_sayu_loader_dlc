@@ -16,8 +16,8 @@ def _adapter_and_storage_probes():
     requests = "scripts/mys_request_types_contract.py"
     user_methods = "insert_user get_user_lang set_user_lang get_names_by_ids get_group_ids_for_user"
     return (
-        ("models.Event", identity, "WS_BOT_ID real_bot_id __eq__ __hash__"),
-        ("models.MessageReceive", identity, "bot_self_id group_id"),
+        ("gscore_sdk.wire.messages.Event", identity, "WS_BOT_ID real_bot_id __eq__ __hash__"),
+        ("gscore_sdk.wire.messages.MessageReceive", identity, "bot_self_id group_id"),
         ("bot.Bot", adapter_log, "logger"),
         ("gs_logger.GsLogger", adapter_log, "__init__ error get_msg_send info success warning"),
         ("sv", routing, "get_plugin_available_prefix get_plugin_prefixs"),
@@ -150,12 +150,72 @@ def _transport_probes():
     )
 
 
+def _sdk_probes():
+    plugin = "scripts/sdk_plugin_contract.py"
+    dialogue = "scripts/command_dialogue_contract.py"
+    service = "scripts/service_read_contract.py"
+    config = "scripts/sdk_config_contract.py"
+    ai = "scripts/sdk_ai_contract.py"
+    state = "scripts/runtime_views_contract.py"
+    retired = "scripts/registry_retirement_contract.py"
+    models = "scripts/task_models_contract.py"
+    return (
+        ("gscore_sdk", plugin, "Context Event MessageSegment Plugin TypedConfig meta_service"),
+        ("gscore_sdk.plugin", plugin, (
+            "Plugin meta_service get_registered_sdk_plugins get_local_meta_service unregister_sdk_plugin"
+        )),
+        ("gscore_sdk.plugin.Plugin", plugin, (
+            "__init__ on_start_before on_start on_shutdown cron on_command on_fullmatch "
+            "meta_service dispatch_service database attach_config build_catalog"
+        )),
+        ("gscore_sdk.context.Context", plugin, (
+            "mode bot_id bot_self_id session_id rm send reply call_service"
+        )),
+        ("gscore_sdk.wire.messages.MessageSegment", plugin, "image text reply"),
+        ("gscore_sdk.runtime.in_process.InProcessBackend", plugin, "send call_service"),
+        ("gscore_sdk.context.Context", dialogue, "send_option receive_resp"),
+        ("gscore_sdk.runtime.in_process.InProcessBackend", dialogue, "send_option receive_resp"),
+        ("runtime_bridge.caller_resolve", plugin, "resolve_caller_plugin_name"),
+        ("runtime_bridge.supervisor.PluginSupervisor", plugin, "call_plugin_service"),
+        ("gscore_sdk.context.Context", service, "call_service"),
+        ("gscore_sdk.plugin.Plugin", service, "meta_service dispatch_service"),
+        ("gscore_sdk.runtime.in_process.InProcessBackend", service, "call_service"),
+        ("runtime_bridge.supervisor.PluginSupervisor", service, "call_plugin_service"),
+        ("gscore_sdk.plugin", retired, "get_registered_sdk_plugins get_local_meta_service"),
+        ("gscore_sdk.plugin.Plugin", retired, "on_start_before on_start meta_service"),
+        ("gscore_sdk.config", config, "ConfigField TypedConfig"),
+        ("gscore_sdk.config.TypedConfig", config, "get set apply_patch reload save to_catalog_spec"),
+        ("gscore_sdk.plugin.Plugin", config, "attach_config build_catalog"),
+        ("gscore_sdk.plugin.Plugin", ai, "ai_tool replay_host_ai_tools dispatch_tool"),
+        ("gscore_sdk.plugin", ai, "replay_in_process_sdk_ai_tools"),
+        ("ai_core.startup", ai, "_init_plugin_ai_registers"),
+        ("ai_core.register", ai, "unregister_aliases_of_plugin unregister_entities_of_plugin"),
+        ("ai_core.entity_index", ai, "unregister_entities_for_plugin"),
+        ("ai_core.skills.operations", ai, "unregister_plugin_skill_directories"),
+        ("runtime_bridge.state", state, (
+            "normalize_plugin_key coerce_bool_value parse_time_pair read_plugin_runtime_config "
+            "write_plugin_runtime_config build_runtime_info_from_report"
+        )),
+        ("runtime_bridge.isolation_check", state, "check_all_plugins_isolation"),
+        ("runtime_bridge.supervisor", state, "get_plugin_supervisor"),
+        ("runtime_bridge.supervisor.PluginSupervisor", state, (
+            "__init__ force_in_process set_force_in_process is_plugin_isolated should_boot_isolated"
+        )),
+        ("webconsole.ai_task_models_api", models, (
+            "get_ai_task_models save_ai_task_model_graph set_ai_task_model clear_ai_task_model clear_all_ai_task_models"
+        )),
+        ("webconsole.provider_config_api", models, "set_task_config"),
+    )
+
+
 def current_probes(*, request_imports=None):
     """Do not transfer behavior evidence across native revisions."""
     from ai_command_contract import probes as command_probes
     from ai_content_contract import probes as content_probes
     from ai_conversation_contract import probes as conversation_probes
+    from ai_curation_contract import probes as curation_probes
     from ai_discovery_contract import probes as discovery_probes
+    from ai_favorability_contract import probes as favorability_probes
     from ai_ingestion_contract import probes as ingestion_probes
     from ai_local_checks import probes as ai_local_probes
     from ai_output_contract import probes as output_probes
@@ -164,6 +224,7 @@ def current_probes(*, request_imports=None):
     from ai_meme_store_contract import probes as meme_store_probes
     from ai_library_contract import probes as library_probes
     from ai_bulk_contract import probes as bulk_probes
+    from ai_bridge_contract import probes as bridge_probes
     from ai_memory_writes_contract import probes as memory_writes_probes
     from ai_nodes_contract import probes as nodes_probes
     from ai_federation_contract import probes as federation_probes
@@ -176,6 +237,11 @@ def current_probes(*, request_imports=None):
     from ai_wire_contract import probes as wire_probes
     from backup_archive_cases import PROBES as archive_probes
     from trace_metadata_contract import PROBES as trace_probes
+    from resource_manager_contract import probes as manager_probes
+    from private_settings_contract import probes as settings_probes
+    from scheduler_api_contract import probes as scheduler_probes
+    from sdk_proxy_contract import probes as proxy_probes
+    from sdk_triggers_contract import probes as sdk_trigger_probes
 
     registry = "scripts/package_discovery_contract.py"
     card = "scripts/upstream_account_contract.py"
@@ -201,13 +267,23 @@ def current_probes(*, request_imports=None):
     sign = "scripts/sign_contract.py"
     help_api = "scripts/help_contract.py"
     groups = (
+        *_sdk_probes(),
+        *sdk_trigger_probes(),
+        *proxy_probes(),
+        *settings_probes(),
+        *scheduler_probes(),
+        ("utils.cookie_manager.add_ck", "scripts/mys_empty_roles_contract.py", "deal_ck refresh_ck_by_uid_list"),
+        *bridge_probes(),
+        *manager_probes(),
         *_transport_probes(),
         *archive_probes,
         *ai_local_probes(ai),
         *command_probes(),
         *content_probes(),
         *conversation_probes(),
+        *curation_probes(),
         *discovery_probes(),
+        *favorability_probes(),
         *ingestion_probes(),
         *planning_probes(),
         *output_probes(),
@@ -326,6 +402,7 @@ def current_probes(*, request_imports=None):
             "reduce_event_dict format_event_for_console colorize_brackets_processor highlight_plugin_processor "
             "add_plugin_origin_processor ensure_event_emoji_processor "
             "logger TraceCapableLogger TraceCapableBoundLogger handle_exceptions hl_plugin "
+            "TraceCapableBoundLogger.trace TraceCapableBoundLogger.success "
             "strip_plugin_marks resolve_plugin_from_pathname format_origin_badge format_plugin_name_badge emoji_for_origin"
         )),
         ("i18n", "scripts/core_config_log_contract.py", "LOG_MODULE_EMOJI"),
@@ -793,8 +870,9 @@ def current_probes(*, request_imports=None):
                 key = f"gsuid_core.utils.api.mys.{module}.{alias}"
                 probes[key] = ["scripts/mys_request_types_contract.py"]
     for module, path, names in groups:
+        package = module if module.partition(".")[0] == "gscore_sdk" else f"gsuid_core.{module}"
         for name in names.split():
-            paths = probes.setdefault(f"gsuid_core.{module}.{name}", [])
+            paths = probes.setdefault(f"{package}.{name}", [])
             if path not in paths:
                 paths.append(path)
     return probes

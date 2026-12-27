@@ -242,6 +242,14 @@ async def exercise(api, endpoint, capture):
             ),
         ),
         (
+            "invalid_query",
+            lambda: api.simple_mys_req_by_region(endpoint, False, params=None),
+        ),
+        (
+            "invalid_header",
+            lambda: api.simple_mys_req_by_region(endpoint, True, header=None),
+        ),
+        (
             "by_uid",
             lambda: api._mys_req_get(endpoint, False, {"uid": UID}),
         ),
@@ -396,6 +404,8 @@ async def main_async(work, worker):
             "KeyError",
             {"retcode": 0, "data": {"example": "by_endpoint"}},
             {"retcode": 0, "data": {"example": "by_region"}},
+            "AttributeError",
+            "TypeError",
             {"retcode": 0, "data": {"example": "by_uid"}},
             {"retcode": 0, "data": {"current_stamina": 160}},
         ]

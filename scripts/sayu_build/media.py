@@ -114,7 +114,7 @@ _pixels((border * 2, border * 2))
 
 
 def _manager():
-    tree = ast.parse(_read("resource_manager.py", "aac087af1746d8dc65c3f78c4aa34ed550075ef5265d5026753fb038c4260900"))
+    tree = ast.parse(_read("resource_manager.py", "ed453d08116e29112dd05a60f9bf1594250bb6a25bcf3212bc707f974e56d083"))
     tree.body[:0] = ast.parse("from gsuid_core import _media_scope as scope").body
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ResourceManager")
     for method in cls.body:
@@ -125,6 +125,9 @@ def _manager():
             method.body.append(ast.parse("scope.track(self)").body[0])
         elif method.name == "resource_count":
             method.body = ast.parse("return self._store.visible_count()").body
+        elif method.name == "_put":
+            # Native replacement pops the old value before inserting the new one.
+            method.body[1:1] = ast.parse("self._store.check_write(resource_id)").body
         elif method.name == "unregister":
             # The eviction path can pop across partitions to enforce the byte
             # budget. A plugin may only remove an entry visible to its delivery.
@@ -135,6 +138,19 @@ def _manager():
             method.body = ast.parse("return scope.count_groups()").body
         elif method.name == "pin_group_image":
             method.body.insert(1, ast.parse("scope.check_image(data)").body[0])
+        elif method.name == "ahas":
+            # A delivery lease belongs to the calling task. Only the filesystem
+            # probe may leave it, never the cache lookup or group authorization.
+            method.body[-1:] = ast.parse("""
+gid, rid = group_id.strip(), resource_id.strip()
+if not _SAFE_GID_RE.match(gid) or not _IMG_ID_RE.match(rid):
+    return False
+return await scope.has_group_image(gid, rid)
+""").body
+        if method.name in {"aregister", "get", "pin_group_image"}:
+            for node in ast.walk(method):
+                if isinstance(node, ast.Call) and ast.unparse(node.func) == "asyncio.to_thread":
+                    node.func = ast.parse("scope.run_io", mode="eval").body
         if not method.name.startswith("_"):
             method.body.insert(int(ast.get_docstring(method) is not None), ast.parse("scope.check()").body[0])
     return ast.unparse(tree).encode()

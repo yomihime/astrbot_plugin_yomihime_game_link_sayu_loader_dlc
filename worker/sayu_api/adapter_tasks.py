@@ -5,12 +5,35 @@ the submitting command's account, dialogue or delivery permissions.
 """
 
 import asyncio
+from contextlib import contextmanager
 from contextvars import Context
 import inspect
 import time
 
 from plugin_messages import TaskContext
 from port_errors import Unsupported
+
+
+@contextmanager
+def callback_traffic(traffic, created, name):
+    """Track a queued callback, including its wait, through failure or cancellation."""
+    started = time.perf_counter()
+    traffic["req"] += 1
+    try:
+        traffic["max_qps"] = max(traffic["max_qps"], traffic["req"])
+        yield
+    finally:
+        ended = time.perf_counter()
+        traffic["req"] -= 1
+        traffic["total_count"] += 1
+        traffic["total_time"] += ended - created
+        for key, duration in (
+            ("max_runtime", ended - started),
+            ("max_wait_time", started - created),
+            ("max_time", ended - created),
+        ):
+            traffic[key] = max(traffic[key], duration)
+        traffic["max_runtime_func"] = name
 
 
 def _dispose(awaitable):
@@ -149,32 +172,18 @@ class AdapterTasks:
         if self.stopping:
             _dispose(ctx.coro)
             return
-        started = time.perf_counter()
-        traffic = bot.bot_traffic
         trace = ctx.trace_context
-        traffic["req"] += 1
-        try:
-            traffic["max_qps"] = max(traffic["max_qps"], traffic["req"])
-            if trace is not None:
-                bot.trace_collector.start_trace(trace)
-                bot.bind_trace_context(trace)
-            await ctx.coro
-        finally:
-            _dispose(ctx.coro)
-            ended = time.perf_counter()
-            traffic["total_count"] += 1
-            traffic["total_time"] += ended - ctx.create_time
-            for key, duration in (
-                ("max_runtime", ended - started),
-                ("max_wait_time", started - ctx.create_time),
-                ("max_time", ended - ctx.create_time),
-            ):
-                traffic[key] = max(traffic[key], duration)
-            traffic["max_runtime_func"] = ctx.name
-            traffic["req"] -= 1
-            if trace is not None:
-                bot.clear_trace_context()
-                bot.trace_collector.finalize_trace(trace.trace_id)
+        with callback_traffic(bot.bot_traffic, ctx.create_time, ctx.name):
+            try:
+                if trace is not None:
+                    bot.trace_collector.start_trace(trace)
+                    bot.bind_trace_context(trace)
+                await ctx.coro
+            finally:
+                _dispose(ctx.coro)
+                if trace is not None:
+                    bot.clear_trace_context()
+                    bot.trace_collector.finalize_trace(trace.trace_id)
 
     def start_send_worker(self):
         if self.stopping:

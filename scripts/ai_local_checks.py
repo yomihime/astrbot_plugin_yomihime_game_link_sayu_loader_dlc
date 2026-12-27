@@ -11,6 +11,9 @@ from unittest.mock import patch
 def probes(script):
     return (
         ("ai_core.gate", script, "AIDisabledError is_ai_enabled is_module_loaded require_ai_enabled"),
+        ("webconsole.chat_with_history_api", script, (
+            "ChatHistoryTurn ChatWithHistoryRequest http_dynamic_tools _visible_eval_text _load_request_history"
+        )),
         ("ai_core.gs_agent", script, (
             "create_agent GsCoreAIAgent GsCoreAIAgent.__init__ GsCoreAIAgent.run GsCoreAIAgent.is_running "
             "GsCoreAIAgent.last_run_sent_visible_reply GsCoreAIAgent.last_run_sent_image "

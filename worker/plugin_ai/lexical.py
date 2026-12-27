@@ -79,6 +79,12 @@ class _Index:
         elif operation == "remove":
             marks = ",".join("?" for _ in params)
             sql = f"DELETE FROM aimemepisode_fts WHERE episode_id IN ({marks})"
+        elif operation == "remove_scope":
+            from plugin_ai.bulk import exact
+
+            scope, = exact(params, write=True)
+            params = (scope,)
+            sql = "DELETE FROM aimemepisode_fts WHERE scope_key = ?"
         elif operation == "add":
             require_scopes({scope for _, scope, _ in params})
             sql = "INSERT INTO aimemepisode_fts(episode_id,scope_key,content) VALUES (?,?,?)"

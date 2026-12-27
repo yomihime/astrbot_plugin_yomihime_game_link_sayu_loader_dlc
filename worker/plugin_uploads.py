@@ -10,6 +10,7 @@ import uuid
 
 from plugin_data_store import storage_lifetime
 from port_errors import Unsupported
+from service_settings import check_service_mutation
 
 
 class Uploads:
@@ -20,6 +21,7 @@ class Uploads:
         self.tasks = set()
 
     def require(self):
+        check_service_mutation()
         self.active()
         if self.service is None:
             raise Unsupported("image publication requires a host upload grant")

@@ -1,6 +1,5 @@
 """Read publisher-indexed images inside the active anonymous callback, including sync HTTPX."""
 
-import asyncio
 from functools import wraps
 from contextlib import contextmanager
 from urllib.parse import urlsplit
@@ -18,6 +17,8 @@ from anonymous_http import (
     PublicSourceError,
 )
 from port_errors import Unsupported
+from reply_stream import reply_lock
+from sayu_api.callbacks import command_task
 
 
 def current():
@@ -25,7 +26,7 @@ def current():
     if lease is None:
         return None
     try:
-        task = asyncio.current_task()
+        task = command_task()
     except RuntimeError:
         return None
     return lease if task is not None and lease[0] is task else None
@@ -259,6 +260,9 @@ def sync_reader(original):
         spec, fields = bound
         source = spec.media_source
         limit = 2 * 1024 * 1024
+        # A synchronous HTTPX caller cannot wait on its own event loop.
+        if reply_lock().locked():
+            raise Unsupported("worker reply channel already in use")
         _, nonce, seq = begin_frame(source, {"total": 4}, fields)
         line = sys.stdin.buffer.readline(limit * 2)
         try:

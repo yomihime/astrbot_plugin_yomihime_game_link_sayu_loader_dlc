@@ -90,7 +90,7 @@ class CommandChannel:
             )
         require_reply(route, bot.ev, target_type, target_id)
         return await bot._send(
-            message, bool(at_sender and sender_id), extra_metadata, wait_recall, targeted=True
+            message, bool(at_sender and sender_id), extra_metadata, wait_recall, target_sender=sender_id or ""
         )
 
 

@@ -15,16 +15,8 @@ PHASES = [
         "cpdirect",
         "cpadmin",
     ],
-    ["cpstate"],
+    ["cpstate", "state"],
 ]
-
-
-def commands_for_layout(single_file):
-    if not single_file:
-        return PHASES
-    phases = [[text.removeprefix("cp") for text in row] for row in PHASES]
-    phases[1].append("cpstate")
-    return phases
 
 
 def event_for(phase, number):

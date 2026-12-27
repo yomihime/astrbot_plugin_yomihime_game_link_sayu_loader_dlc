@@ -11,7 +11,7 @@ _SOURCES = {
     "trace_archive": "e52137df1247dc38edd3257e047e4a50c4156e1084eccb977360120553c33c05",
     "http_trace_archive": "bbbda90715dd948b67a88b78e2b46fe318099c4f3a93a3c7e13b04e39f0b3d0c",
     "http_trace_middleware": "c98b6fa6d4a923d41b2537f3f4a59b28b6237865661caf7c0455433395b039d2",
-    "logger": "fb98b117af9a0693402218fcc9971c95cc428fa6feddf6560eeffa619faf1e82",
+    "logger": "5bbc3987e59ddeb297af5b7dd2c4ade82b449b6bc977a99d0f67bb39e667447c",
 }
 
 

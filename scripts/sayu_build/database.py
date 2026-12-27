@@ -68,7 +68,7 @@ def _bind(source):
 
 def database_ports(read):
     bind = read("gsuid_core/utils/database/bind.py",
-                "93e732cfa59292eb141a3f3e73e3c94a264fd19cdfcc8737a32ab251ba02d94f")
+                "10ee31f56ce6e070d66b798468e956cf81b08add37c53b89cb1b305be177dc59")
     api = read("gsuid_core/utils/database/__init__.py",
                "4ddbffe6224fab2c259e91c763fe27e3d827b59e67fa29de3dcd03e86e5991ac")
     paths = read("gsuid_core/utils/path_safety.py",

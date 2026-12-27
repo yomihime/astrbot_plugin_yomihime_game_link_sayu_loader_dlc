@@ -23,7 +23,10 @@ def files(root, *, current=False):
 
     reference, expected = (COMMIT, CURRENT_INDEX) if current else (REFERENCE, SOURCE_INDEX)
     entries = []
-    for path in sorted((root / "gsuid_core").rglob("*.py")):
+    sources = list((root / "gsuid_core").rglob("*.py"))
+    if current:
+        sources.extend((root / "packages/gscore-sdk/gscore_sdk").rglob("*.py"))
+    for path in sources:
         if "plugins" in path.relative_to(root).parts[:2]:
             continue  # Native test runners may stage a plugin here.
         data = path.read_bytes().replace(b"\r\n", b"\n")
@@ -59,12 +62,12 @@ def consumers():
                     for node in ast.walk(tree):
                         if isinstance(node, ast.ImportFrom) and (
                             node.module or ""
-                        ).startswith("gsuid_core"):
+                        ).startswith(("gsuid_core", "gscore_sdk")):
                             for item in node.names:
                                 result[f"{node.module}.{item.name}"].add(key)
                         if isinstance(node, ast.Import):
                             for item in node.names:
-                                if item.name.startswith("gsuid_core"):
+                                if item.name.startswith(("gsuid_core", "gscore_sdk")):
                                     result[item.name].add(key)
     return result
 
@@ -107,6 +110,25 @@ def symbols(body, prefix="", referenced=frozenset()):
                 for handler in node.handlers:
                     yield from symbols(handler.body, prefix, referenced)
                 yield from symbols(node.finalbody, prefix, referenced)
+
+
+def import_guards(tree):
+    """Identify declarations that normal imports of the reference will not execute."""
+    guards = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        test = ast.unparse(node.test)
+        if test in {"TYPE_CHECKING", "typing.TYPE_CHECKING", "typing_extensions.TYPE_CHECKING"}:
+            condition = "type_checking"
+        elif test in {"__name__ == '__main__'", "'__main__' == __name__"}:
+            condition = "script_entry"
+        else:
+            continue
+        for statement in node.body:
+            for child in ast.walk(statement):
+                guards.setdefault(child, condition)
+    return guards
 
 
 def explicit_exports(tree):
@@ -194,7 +216,7 @@ def check_probe_targets(probes, declarations):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
-    parser.add_argument("--current", action="store_true", help="Use the 0.12.6 pin and only its own probes")
+    parser.add_argument("--current", action="store_true", help="Use the 0.13.0 pin and only its own probes")
     parser.add_argument(
         "--contracts", action="store_true",
         help="Emit a JSON line for each native declaration with its behavior and limits",
@@ -233,9 +255,11 @@ def main():
     records = []
     for path in sources:
         rel = path.relative_to(args.reference)
-        module = ".".join(rel.with_suffix("").parts).removesuffix(".__init__")
+        location = rel.relative_to("packages/gscore-sdk") if rel.parts[0] == "packages" else rel
+        module = ".".join(location.with_suffix("").parts).removesuffix(".__init__")
         tree = parse(path)
         exports = explicit_exports(tree)
+        guards = import_guards(tree) if args.contracts else {}
         prefix = module + "."
         local_names = {name[len(prefix):] for name in referenced if name.startswith(prefix)}
         local_names.update(exports or ())
@@ -247,6 +271,8 @@ def main():
                 linked.add(symbol)
             if args.contracts:
                 record = contract_record(symbol, kind, node, proofs.get(symbol))
+                if node in guards:
+                    record["native_import_guard"] = guards[node]
                 if args.current:
                     annotate_current(record)
                 record.update(reference_commit=COMMIT if args.current else REFERENCE,
@@ -302,7 +328,9 @@ def main():
                 row["symbol"] for _, _, row in records
                 if row["fixed_plugin_imports"] or row.get("documented_imports") or row["listed_in_module_all"]
                 or row["symbol"] in reexports or (
-                    row["kind"] == "import" and row["native_declaration"].startswith(("from .", "from gsuid_core."))
+                    row["kind"] == "import" and row["native_declaration"].startswith(
+                        ("from .", "from gsuid_core.", "from gscore_sdk.")
+                    )
                 ) or (
                     row["kind"] not in ("module", "import")
                     and not any(part.startswith("_") for part in row["symbol"].split("."))

@@ -18,6 +18,11 @@ def _append_segment(route, event, kind, value, output):
     if route is not None:
         _origin(route, event)
     if kind == "file":
+        # The SDK accepts both raw Base64 and base64:// for inline files.
+        # Normalize only this framing prefix before the usual validation.
+        if isinstance(value, str):
+            name, sep, payload = value.partition("|")
+            value = name + sep + payload.removeprefix("base64://")
         decode_attachment(value)
         output.append({"file": value})
     elif kind in ("record", "video") and isinstance(value, str) and value.startswith("base64://"):
@@ -34,10 +39,9 @@ def _append_segment(route, event, kind, value, output):
         output.append({"audio" if kind == "record" else kind: encoded})
     elif kind == "at" and route and route.group and value == route.actor:
         output.append({"mention_sender": True})
-    elif (
-        kind in ("reply", "reply_id") and route and route.group
-        and value == event.msg_id == route.message
-    ):
+    elif kind in ("reply", "reply_id") and route and route.group and value == route.message:
+        # _origin already checked the event (including a confirmed answer).
+        # Context.reply still addresses the initiating command after a prompt.
         output.append({"quote_command": True})
     else:
         raise UnsupportedMessage("unbound command segment")

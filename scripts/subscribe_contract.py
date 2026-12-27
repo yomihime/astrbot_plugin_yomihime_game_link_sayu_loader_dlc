@@ -145,6 +145,55 @@ async def cases(manager, phase):
     }
 
 
+async def command_changes(manager, *, native):
+    """Use a real command callback, including the ORM's budgeted write task."""
+    name = "receiver"
+    observations = []
+
+    async def change(ev):
+        await manager.add_subscribe("single", name, ev, "added", uid="x")
+        await manager.update_subscribe_message("single", name, ev, "updated", uid="x")
+        if not native:
+            from copy import deepcopy
+            from orm_retention_contract import raises
+            from port_errors import Unsupported
+
+            foreign = deepcopy(ev)
+            foreign.user_id = "other"
+            with raises(Unsupported):
+                await manager.delete_subscribe("single", name, foreign, uid="x")
+            with raises(Unsupported):
+                await asyncio.create_task(manager.delete_subscribe("single", name, ev, uid="x"))
+        await manager.update_subscribe_data("single", name, ev, "data", uid="x")
+        row, = await manager.get_subscribe(name)
+        observations.append([row.uid, row.extra_message, row.extra_data, row.msg_id])
+        await manager.delete_subscribe("single", name, ev, uid="x")
+        assert not await manager.get_subscribe(name)
+
+    if native:
+        ev = event("direct", None)
+        ev.WS_BOT_ID = ""
+        await change(ev)
+    else:
+        from gsuid_core.sv import SV
+        from sayu_api.delivery import delivery_scope
+        from sayu_compat import dispatch
+
+        @SV("command subscriptions").on_fullmatch("receiver", prefix=False, block=True)
+        async def update(bot, ev):
+            await change(ev)
+            await bot.send("done")
+
+        sender = dict(actor_id="actor", adapter_id="adapter", bot_self_id="self",
+                      message_id="m", conversation_kind="direct")
+        request = dict(event=sender, capability_id="account", private_image=True,
+                       owner_action=True, ordered_reply=True)
+        with delivery_scope(SimpleNamespace(OWNER_WRITES=("account",)), request):
+            assert await dispatch("receiver", **sender) == [{"text": "done"}]
+    assert observations == [["x", "updated", "data", "m"]]
+    return observations
+
+
 async def preferences(manager, phase, *, native):
     from gsuid_core.utils.database.models import Subscribe
 
@@ -454,6 +503,7 @@ async def child(args):
         try:
             results = await cases(gs_subscribe, args.phase)
             results["preferences"] = await preferences(gs_subscribe, args.phase, native=True)
+            results["command"] = await command_changes(gs_subscribe, native=True)
             results["deliveries"] = await deliveries(gs_subscribe, native=True)
             results["broadcast"] = await broadcast_cases(True)
             results["history"] = await history_cases(gs_subscribe, args.phase, native=True)
@@ -550,6 +600,7 @@ async def child(args):
         results["deliveries"] = await deliveries(manager, native=False)
         results["broadcast"] = await broadcast_cases(False, denied)
     results["preferences"] = await preferences(manager, args.phase, native=False)
+    results["command"] = await command_changes(manager, native=False)
     with binding_scope("history-user", "adapter", True, writable=args.phase == "write"):
         results["history"] = await history_cases(manager, args.phase, native=False)
     direct = event("direct", "")

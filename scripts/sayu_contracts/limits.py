@@ -4,6 +4,72 @@ from interface_samples import LIMITS as INTERFACE_LIMITS
 
 # These are the observed limits of each probe, not blanket claims about a module.
 PROBE_LIMITS = {
+    "sdk_proxy": (
+        "Private catalog fields, local patch callbacks and writeback. Includes removal, replacement and "
+        "shutdown. No cross-process delivery, shared settings, file transfer or HTTP routes."
+    ),
+    "mys_empty_roles": (
+        "Synthetic publisher success with an empty role list, no writes on intake or refresh. "
+        "Native HTTP and worker reply streams are controlled separately. Loader removes account IDs."
+    ),
+    "ai_bridge": (
+        "In-process schema, argument, extra and context conversion and a generation-local catalog. "
+        "No remote installation or RPC dispatch."
+    ),
+    "sdk_triggers": (
+        "An in-process SDK plugin sees text, file, mention and meta events on the native bot "
+        "queue and the Loader dispatcher. Includes ties and permission checks, not live adapter traffic."
+    ),
+    "private_settings": (
+        "Plugin-local render groups, own plugin settings and service switches, including "
+        "permission checks, persistence and partial updates. No host settings or HTTP access."
+    ),
+    "scheduler_api": (
+        "Local declared jobs, summaries, filters, missing remote targets and authorized actions. "
+        "No HTTP endpoints, remote workers or host scheduler control."
+    ),
+    "service_read": (
+        "The same SDK plugins call a JSON service locally on the reference and across two YGL modules. "
+        "Private read grants only. Tests cancellation and reuse, undeclared services, denied writes and "
+        "provider retirement. Native child-process RPC and arbitrary exception transport are untested."
+    ),
+    "ai_favorability": (
+        "Owner-scoped updates, restore and deduplication with current and legacy schemas. "
+        "No global maintenance or background access to other identities."
+    ),
+    "ai_curation": (
+        "Private entity and participant views, SQL mutations and lexical index reconciliation. "
+        "Merge checks cover invalid arguments only. No shared WebConsole or remote vector store."
+    ),
+    "sdk_plugin": (
+        "One in-process SDK package, registration, private SQLite writes, local meta services, "
+        "unreachable service error, media, group reply and shutdown. Loader also checks restart, "
+        "user separation and expiration. No cross-worker channel or live delivery."
+    ),
+    "sdk_config": (
+        "Typed fields, invalid values, catalog and attached proxy patching with an isolated configuration. "
+        "No changes to a shared server or push to another process."
+    ),
+    "sdk_ai": (
+        "Offline SDK and legacy tool registration, aliases, hot enable, visibility, local calls and removal. "
+        "Invocation requires the authorized tool profile and model SDK. No live provider or approvals."
+    ),
+    "runtime_views": (
+        "Static plugin scans, meta dependencies and configuration round trips in a private directory. "
+        "Loader binds the plugin in-process and refuses additional GsCore workers."
+    ),
+    "registry_retirement": (
+        "Same-name registration across two generations, local service and hook cleanup. "
+        "Loader checks stale references. No remote installation or control of a different package."
+    ),
+    "resource_manager": (
+        "Asynchronous resource registration, presence and lookup in an isolated cache. "
+        "Loader restricts file sources and lifetime to the current package."
+    ),
+    "task_models": (
+        "Authenticated private configuration operations with synthetic model names and in-memory task nodes. "
+        "Graph synthesis and overrides only. No public web endpoints or model inference."
+    ),
     "database_group": (
         "Private SQLite group counts across adapters, batch limits, partial commit, rollback, retry and unchanged rows."
     ),
@@ -127,6 +193,10 @@ PROBE_LIMITS = {
         "authority for the plugin's resources. Includes private chunked ZIP uploads and expiry, "
         "excluding host storage and live database replacement. File tree and hints are plugin-scoped."
     ),
+    "command_dialogue": (
+        "Legacy and SDK handlers with an in-process bot, private command replies and timeouts. "
+        "Wrong sender, expired code, reuse and stopping while waiting are YGL checks."
+    ),
     "command_reply": (
         "Native and typed command adapters with a known absence of recall IDs. "
         "Group and direct replies, original sender and quote, media and targeted "
@@ -148,7 +218,7 @@ PROBE_LIMITS = {
         "local fonts, CSS and Markdown. No Git writes, network rendering, model service or platform delivery."
     ),
     "worker_restart": (
-        "0.12.6 supervised startup and scheduler requests only, without notification. "
+        "0.13.0 supervised startup and scheduler requests only, without notification. "
         "Three isolated interpreters per side, matching shutdown order, rate guard and legacy model resolution. "
         "Trigger index, direct callbacks, default Bot stream hooks and adapter arguments. "
         "No restart of AstrBot, custom shell command or platform delivery."
@@ -158,7 +228,7 @@ PROBE_LIMITS = {
         "Loader reads declared static resources only and confines JSON caching to the plugin directory."
     ),
     "database_bind": (
-        "GsCore 0.12.6 private SQLite binds. Registration, independent same-name tables, startup, "
+        "GsCore 0.13.0 private SQLite binds. Registration, independent same-name tables, startup, "
         "hook order, per-statement migration recovery, late binds, backup selection, savepoints, "
         "queue priority, cancellation, SQL interruption, timeout rollback, explicit sessions, "
         "role and credential reads, schema reflection, qualified table CRUD and CSV across reopen. "
@@ -344,17 +414,17 @@ CURRENT_LIMITS = {
         "the configured image path. Cache access requires a declared static resource. No uploads."
     ),
     "scripts/app_life_contract.py": (
-        "0.12.6 in-process ASGI alias, router and static requests, empty CORS list, QR bytes, "
+        "0.13.0 in-process ASGI alias, router and static requests, empty CORS list, QR bytes, "
         "status replacement and controlled image responses. No listener or live authentication."
     ),
     "scripts/subscribe_contract.py": (
-        "0.12.6 private subscription operations, receiver selection, stale connection writeback and reopen. "
+        "0.13.0 private subscription operations, receiver selection, stale connection writeback and reopen. "
         "In-memory records, paging and events in a single owner partition. Broadcast requires "
         "pre-bound routes to one destination and surfaces delivery errors. Controlled adapter only. "
         "No global history, persistent history cache, AI inbox or live platform delivery."
     ),
     "scripts/mys_domestic_enrollment_contract.py": (
-        "Private 0.12.6 handlers with synthetic ticket and v2 session inputs. "
+        "Private 0.13.0 handlers with synthetic ticket and v2 session inputs. "
         "Role list, Cookie storage, enrollment image, reopen, owner refresh and refusal. "
         "No real device, issuer or game credentials."
     ),

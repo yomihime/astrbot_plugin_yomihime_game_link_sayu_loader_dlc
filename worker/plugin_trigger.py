@@ -131,16 +131,20 @@ def install_index(module, routes, active):
             cached = PublicIndex()
         return cached
 
-    def reset_trigger_index():
+    def discard():
         nonlocal cached
-        require_active()
         cached = None
+
+    def reset_trigger_index():
+        require_active()
+        discard()
 
     PublicIndex.__name__ = PublicIndex.__qualname__ = "TriggerIndex"
     PublicIndex.__module__ = module.__name__
     module.TriggerIndex = PublicIndex
     module.get_trigger_index = get_trigger_index
     module.reset_trigger_index = reset_trigger_index
+    return discard
 
 
 def literal(keyword):
@@ -182,6 +186,7 @@ class Trigger:
         sv=None,
     ):
         self.type, self.keyword, self.func = type, keyword, func
+        self.worker_to_ai_meta = None
         self._head = prefix + keyword
         self.prefix, self.block, self.to_me, self._aside, self.sv = (
             prefix,

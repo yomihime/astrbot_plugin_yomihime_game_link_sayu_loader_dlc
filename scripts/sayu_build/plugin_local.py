@@ -37,7 +37,7 @@ def _address_defaults(reference):
     source = verified_source(
         reference,
         "gsuid_core/config.py",
-        "cfb4c192ef848d3b8b70bbc48ea7062fc1511fc89f9884fab73e69e7d1a12dc0",
+        "8ee7716ef9b16f359f3556c0411fbce667bd4a128ae46474f9ad75e3a23c0762",
         commit=COMMIT,
     )
     (config,) = (

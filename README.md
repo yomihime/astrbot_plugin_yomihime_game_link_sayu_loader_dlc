@@ -9,8 +9,8 @@
 ```powershell
 git clone --no-checkout https://github.com/Genshin-bots/gsuid_core.git .sayu-local/reference
 git -C .sayu-local/reference -c core.autocrlf=false checkout --detach 96cd7353be3100ff982bccc33e554961837c778e
-git clone --no-checkout .sayu-local/reference .sayu-local/gs-167b37c9/reference
-git -C .sayu-local/gs-167b37c9/reference -c core.autocrlf=false checkout --detach 167b37c9b27d79baca419bbf812cb92726524317
+git clone --no-checkout .sayu-local/reference .sayu-local/gs-88a124ae/reference
+git -C .sayu-local/gs-88a124ae/reference -c core.autocrlf=false checkout --detach 88a124ae57ea728d5d836d22106edc453c500680
 
 py -3.12 scripts/prepare.py --plugin .sayu-local/Notes --route notes
 py -3.12 scripts/build_local.py --plugin notes --offline
@@ -19,7 +19,9 @@ py -3.12 scripts/build_local.py --plugin notes --offline
 通过 AstrBot 插件安装入口上传 `dist/` 中的 ZIP。启用后在私聊发送 `/ygl notes direct <原插件指令>`，保留原指令的前缀和参数。宿主负责授权、排队和超时。Loader 负责进程启停与恢复，已发送而结果未知的请求不会自动重放。
 
 - `--plugin` 在准备时接收本地 Git 仓库根目录或独立的 `.py` 文件。目录取当前 HEAD 的文件，忽略工作树修改和未跟踪文件。单文件按原始字节保存。导入名默认取目录名或文件名，可用 `--package` 指定。
-- 通用依赖见 [worker-requirements.txt](profiles/worker-requirements.txt)。需要额外依赖时用 `--requirements` 指定包含全部依赖的锁文件，每行一项 `名称==版本`。准备阶段会在私有环境检查版本和启动所需的导入。改动源码或依赖后重新准备并构建。
+- 通用依赖见 [worker-requirements.txt](profiles/worker-requirements.txt)。需要额外依赖时用 `--requirements` 指定完整锁文件，每行一项 `名称==版本`，保留 `gscore-sdk==0.1.2` 和 `structlog==26.1.0`。新旧插件共享独立 SDK 的消息类型。旧环境缺少依赖时重新准备并构建，无需安装 GsCore。
+- SDK 插件在各自的 Loader 进程内运行，可通过 `Plugin.database()` 声明独立数据库。私聊 `direct` 可以读写按适配器和用户隔离的普通业务表。账号、绑定和订阅仍受各自的授权约束。包内服务可直接调用，跨包查询要在构建时单独声明。
+- 单文件 `Notes.py` 的服务和配置以 `Notes` 注册，原有数据库仍按文件名隔离。命令入口由宿主核对插件声明的用户和群名单，插件进程只收到每份名单的匹配结果。涉及群身份时，适配器必须能确认当前群和成员角色。身份无法核实时，受名单限制的指令默认拒绝。
 - 本地路由默认只声明私聊 `direct`。只有确认指令允许公开调用和展示时才在准备阶段添加 `--public`，开放 `query`。不会自动继承样本的账号、网络来源或资源授权。
 - 构建时用 `--plugin` 选已准备的路由，用 `--profile` 选样本。二者都可重复，只有列出的插件会装入同一个包。`--fresh-data` 分配新的空数据目录。`--offline` 禁用外网，省略时上游代码可能直接联网。`--public-resources-only` 仅用于带有固定资源策略的样本，与 `--offline` 互斥。
 - ZIP 引用本机解释器、worker 和源码快照的绝对路径，不能跨机器分发。回退需要保留旧 ZIP、基础 Python、原私有环境和归档。重装旧包不会撤销数据写入。
@@ -30,11 +32,14 @@ py -3.12 scripts/build_local.py --plugin notes --offline
 
 | 构建选项 | 用途 |
 | --- | --- |
+| `--read-service reader=notebook:Notebook:lookup` | 允许 `reader` 的私聊 `direct` 通过 `ctx.call_service("Notebook", "lookup", payload)` 查询 `notebook` 声明的服务。构建时同时选择两个本地路由，每项服务单独授权，不允许循环依赖。 |
 | `--account-api notes=hk4e` | 为已声明 `account` 的路由加入固定来源策略。也可选 `hkrpg`，需要两项时重复传入。不会导入样本的账号或授权。 |
 | `--mcp-vault notes` | 允许账号入口使用系统保管库加密 MCP 凭据。私有依赖须包含 `cryptography` 和支持系统后端的 `keyring`。 |
 | `--local-ai-tools notes` | 仅配合 `--offline`，允许插件使用 PydanticAI 在本地注册和调用工具，包括 `to_ai` 与 `on_ai_register`。新配置默认开启，已保存的 AI 开关优先。不会连接模型或开启外部服务。 |
 | `--notifications notes` | 开放私聊 `notify`。带公开 `query` 的路由另开放群管理命令 `notify_group`。需要含 `MessageAccess.request_notifications` 的 YGL Core 和支持主动发送的适配器。 |
 | `--upload-policy 路径` | 读取本地 JSON 上传许可。仅用于联网构建，不能与 `--offline` 或 `--public-resources-only` 并用。 |
+
+跨包查询只传递有大小限制的 JSON 参数和结果。提供方读取自己模块中当前调用者的数据，不能通过 Loader 写库、上传图片、使用账号凭据或代发消息。这些限制只覆盖托管接口。请只为可信插件的只读服务授权，插件自己的文件操作和网络请求仍需独立评估。
 
 本地 AI 工具可以读取当前授权范围内的会话、记忆和资料。写入需要对应的数据权限。插件的隔离环境装有相应 SDK 时，可离线构造 OpenAI、Anthropic、Gemini 和 Vertex 模型对象，检查任务路由和请求设置。Vertex 凭据文件限插件自己的 `vertex_config` 目录，禁止读取宿主默认凭据。模型推理、远程向量库、外部 MCP 服务和全局后台任务仍需独立的宿主能力。
 
@@ -50,8 +55,8 @@ py -3.12 scripts/build_local.py --plugin notes --offline
 
 ```powershell
 py -3.12 scripts/prepare.py starrail
-py -3.13 scripts/prepare.py genshin
-py -3.13 scripts/prepare.py waves
+py -3.12 scripts/prepare.py genshin
+py -3.12 scripts/prepare.py waves
 py -3.12 scripts/build_local.py --profile starrail --profile genshin --profile waves --offline
 ```
 

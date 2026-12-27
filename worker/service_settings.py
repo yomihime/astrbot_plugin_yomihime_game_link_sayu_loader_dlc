@@ -4,13 +4,16 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from plugin_service_store import ProfileServiceStore
+from port_errors import MissingPort
 
 
 @dataclass
 class _ManagementGrant:
     writable: bool
     profile: object
+    service_read: bool
     references: list = field(default_factory=list)
+    on_release: set = field(default_factory=set)
 
 
 _grant = ContextVar("sayu_service_management", default=None)
@@ -18,12 +21,12 @@ _active_profile = None
 
 
 @contextmanager
-def management_scope(*, writable=False):
+def management_scope(*, writable=False, service_read=False):
     previous = _grant.get()
-    if writable and previous is not None and not previous.writable:
-        raise NotImplementedError("read-only service management scope")
+    if writable and (service_read or previous is not None and not previous.writable):
+        raise MissingPort("read-only service management scope")
     profile = previous.profile if previous is not None else _active_profile
-    grant = _ManagementGrant(writable, profile)
+    grant = _ManagementGrant(writable, profile, service_read or bool(previous and previous.service_read))
     token = _grant.set(grant)
     try:
         yield
@@ -38,6 +41,22 @@ def management_scope(*, writable=False):
             for reference in grant.references:
                 reference._detach()
             grant.references.clear()
+            for release in grant.on_release:
+                release()
+            grant.on_release.clear()
+
+
+def service_read_active():
+    grant = _grant.get()
+    return grant is not None and grant.service_read
+
+
+def check_service_mutation():
+    """A dependency call has a read grant, including in tasks it spawns."""
+    if service_read_active():
+        from port_errors import Unsupported
+
+        raise Unsupported("dependency reads cannot modify shared worker state")
 
 
 class ServiceSettings(ProfileServiceStore):

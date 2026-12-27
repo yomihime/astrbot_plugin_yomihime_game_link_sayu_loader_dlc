@@ -57,6 +57,8 @@ def declare():
 
     register_tables(first, second, Entry)
     assert Roles.__db_bind__ is first and OtherRoles.__db_bind__ is second
+    # Role discovery and session dispatch must see the same inherited bind.
+    Roles.__db_bind__ = None
     assert "roles" not in db.core_db.metadata.tables
     assert Roles.__table__ is not OtherRoles.__table__
     try:
@@ -77,7 +79,10 @@ def declare():
 
 
 def register_tables(first, second, entry):
-    from gsuid_core.utils.database.base_models import BaseIDModel
+    from typing import ClassVar
+
+    from sqlmodel import Field, SQLModel
+    from gsuid_core.utils.database.base_models import BaseIDModel, _resolve_bind, core_db
     from gsuid_core.webconsole.mount_app import GsAdminModel, PageSchema, site
 
     def item(base):
@@ -90,9 +95,28 @@ def register_tables(first, second, entry):
         __tablename__ = "item_note"
         value: str
 
-    class Right(second.make_base_model(), table=True):
+    class PrivateModel(SQLModel):
+        metadata = second.metadata
+        __db_bind__: ClassVar = second
+
+    class Right(PrivateModel, table=True):
         __tablename__ = "item_note"
+        __db_bind__ = None
+        id: int | None = Field(default=None, primary_key=True)
         value: str
+
+    class Declared:
+        __db_bind__ = first
+
+    class Shadow:
+        def __get__(self, instance, owner):
+            raise AssertionError("bind lookup invoked a descriptor")
+
+    class Derived(Declared):
+        __db_bind__ = Shadow()
+
+    assert _resolve_bind(self_or_cls=Derived) is first and _resolve_bind(Derived()) is core_db
+    assert _resolve_bind(Right) is _resolve_bind(Right(value="sample")) is second
 
     class LeftPage(GsAdminModel):
         model = Left
@@ -114,7 +138,13 @@ def register_tables(first, second, entry):
 
 
 async def managed_tables(reopen):
+    from sqlalchemy import text
     from gsuid_core.utils.database import admin_api as api, csv_import as csv
+    from gsuid_core.utils.database.base_models import with_read_session
+
+    @with_read_session
+    async def read_note(model, session):
+        return await session.scalar(text("SELECT value FROM item_note WHERE id=1"))
 
     plugin = api.get_plugin_databases("DatabaseFixture")
     tables = [(t.table_name, t.table_title) for t in plugin.tables]
@@ -130,22 +160,19 @@ async def managed_tables(reopen):
             assert (await api.create_record(key, {"value": "new"}))["id"] == 1
             assert (await api.update_record(key, 1, {"value": "saved"}))["value"] == "saved"
             raw = f"id,value\n1,{key}\n2,tmp\n".encode()
+            result = await csv.import_table_csv(key, raw, "merge", key)
+            assert (result.inserted, result.updated) == (1, 1)
             if key.endswith(":item_note"):
-                # Native merge uses the lower-cased class name for metadata lookup.
-                try:
-                    await csv.import_table_csv(key, raw, "merge", key)
-                except csv.CsvImportError as exc:
-                    assert exc.key.endswith(".table_not_found")
-                else:
-                    raise AssertionError("merge accepted an unmapped class name")
+                filtered = await api.get_table_data(key, search="tmp", search_columns="value")
+                assert filtered.items == [{"id": 2, "value": "tmp"}]
                 result = await csv.import_table_csv(key, raw, "replace", key)
-                assert (result.inserted, result.deleted) == (2, 1)
-            else:
-                result = await csv.import_table_csv(key, raw, "merge", key)
-                assert (result.inserted, result.updated) == (1, 1)
+                assert (result.inserted, result.deleted) == (2, 2)
             assert await api.delete_record(key, 2)
         rows[key] = (await api.get_table_data(key)).items
         assert rows[key] == [{"id": 1, "value": key}]
+        if key.endswith(":item_note"):
+            model = api.get_table_info(key).model_class
+            assert await read_note(model(value="sample")) == key
         data = b"".join([part async for part in api.iter_table_csv(key)])
         assert data == api.CSV_BOM + f"id,value\n1,{key}\n".encode()
     return dict(tables=tables, rows=rows)
@@ -442,7 +469,7 @@ async def public_sample(name):
 
 @on_core_start()
 async def probe_start():
-    assert __version__ == "0.12.6" and _HEADER == {"User-Agent": "gsuid-utils/0.12.6"}
+    assert __version__ == "0.13.0" and _HEADER == {"User-Agent": "gsuid-utils/0.13.0"}
     assert PHASES == ["registered", "initialized", "tables", "migrated"]
     ids = await reload_registry()
     marker = data_cache_path / "public_sample" / "sample.json"

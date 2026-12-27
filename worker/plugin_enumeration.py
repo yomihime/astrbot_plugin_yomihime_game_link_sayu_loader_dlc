@@ -8,10 +8,10 @@ import json
 import sqlite3
 
 import plugin_bindings
-from plugin_mys import _owns_task
+from port_errors import MissingPort
 
 
-class EnumerationUnavailable(NotImplementedError):
+class EnumerationUnavailable(MissingPort):
     """The current delivery cannot enumerate this profile's raw account records."""
 
 
@@ -25,6 +25,36 @@ class _Lease:
     owner: plugin_bindings.Owner
     active: bool = True
     snapshot: dict | None = None
+    source: "_Lease | None" = None
+
+    def live(self):
+        return (
+            self.active and self.owner.active and self.owner.task is not None
+            and not self.owner.task.cancelling()
+            and (self.source is None or self.source.live())
+        )
+
+
+@contextmanager
+def callback_inventory(parent, child):
+    """Give each dispatched callback its own snapshot under the issuing grant."""
+    source = _current.get()
+    if source is None:
+        yield
+        return
+    # A refresh may already have narrowed a grant to a checked set of rows.
+    # Nested dispatch must never reopen that grant with a broader view.
+    delegated = None
+    if (source.owner is parent and child is not None and source.snapshot is None
+            and source.authority.valid(source)):
+        delegated = _Lease(source.authority, child, source=source)
+    token = _current.set(delegated)
+    try:
+        yield
+    finally:
+        if delegated is not None:
+            delegated.active = False
+        _current.reset(token)
 
 
 @contextmanager
@@ -63,6 +93,8 @@ class ProfileInventory:
             _installed = None
 
     def _owner(self):
+        from plugin_mys import _owns_task
+
         owner = plugin_bindings._current.get()
         if (
             self._generation is not _installed
@@ -91,8 +123,8 @@ class ProfileInventory:
 
     def valid(self, lease):
         return (
-            lease is not None and _current.get() is lease and lease.active
-            and lease.authority is self and lease.owner.active and self._generation is _installed
+            lease is not None and _current.get() is lease and lease.live()
+            and lease.authority is self and self._generation is _installed
         )
 
     def require_delivery(self):

@@ -10,6 +10,8 @@ import sqlite3
 from typing import ClassVar
 from weakref import WeakKeyDictionary
 
+from port_errors import MissingPort
+
 
 @dataclass
 class Owner:
@@ -17,8 +19,10 @@ class Owner:
     adapter: str
     writable: bool
     active: bool = True
+    private: bool = False
     task: asyncio.Task | None = None
     preferences: bool = False
+    plugin_data: bool = False
     uid_read: bool = True
     uid_write: bool = False
     account_records: bool = False
@@ -43,6 +47,7 @@ def binding_scope(
     *,
     writable=False,
     preferences=False,
+    plugin_data=False,
     uid_read=True,
     uid_write=False,
     account_records=False,
@@ -55,7 +60,9 @@ def binding_scope(
         adapter,
         writable,
         bool(private and actor and adapter),
+        private=bool(private),
         preferences=preferences,
+        plugin_data=plugin_data,
         uid_read=uid_read,
         uid_write=uid_write,
         account_records=account_records,
@@ -115,11 +122,11 @@ def _transaction(model, user_id, bot_id, *, write=False, uid_write=False, accoun
         or user_id != owner.actor
         or bot_id != owner.adapter
     ):
-        raise NotImplementedError("bindings require the current owner delivery")
+        raise MissingPort("bindings require the current owner delivery")
     if account and not owner.account_records:
-        raise NotImplementedError("account fields require the current private account delivery")
+        raise MissingPort("account fields require the current private account delivery")
     if write and not (owner.writable or (uid_write and owner.uid_write) or account):
-        raise NotImplementedError(
+        raise MissingPort(
             "binding mutation requires a write-capable invocation"
         )
     with closing(sqlite3.connect(_binding_path(model))) as db, db:
@@ -175,7 +182,7 @@ def _enable_extra_rows(db):
 
 def _checked_fields(data):
     if data.keys() - set(_FIELDS):
-        raise NotImplementedError("unsupported binding fields")
+        raise MissingPort("unsupported binding fields")
     if any(v is not None and type(v) is not str for v in data.values()):
         raise ValueError("binding fields require strings or null")
     return {field: data[field] for field in _FIELDS if field in data}
@@ -186,7 +193,7 @@ def _where(owner_key, filters=None, *, mys_id="mys_id", pp_uid="pp_uid"):
     params = list(owner_key)
     for field, value in (filters or {}).items():
         if field not in (*_FIELDS, "id"):
-            raise NotImplementedError("unsupported binding query fields")
+            raise MissingPort("unsupported binding query fields")
         column = {"id": "rowid", "mys_id": mys_id, "pp_uid": pp_uid}.get(field, field)
         conditions.append(f"{column} IS ?")
         params.append(value)
@@ -233,12 +240,12 @@ def _binding_write_owner(model):
     import plugin_orm
 
     if model not in _stores:
-        raise NotImplementedError("binding writes require the registered binding model")
+        raise MissingPort("binding writes require the registered binding model")
     _binding_path(model)
     if plugin_orm._bound.get() is not None or (
         plugin_orm._runtime is not None and plugin_orm._runtime.writer_task is asyncio.current_task()
     ):
-        raise NotImplementedError("binding writes cannot join another database transaction")
+        raise MissingPort("binding writes cannot join another database transaction")
     return _current.get()
 
 
@@ -263,31 +270,31 @@ def _add_binding_chunk(model, rows):
                     if type(row) is not model:
                         if inspect(row, raiseerr=False) is None:
                             raise UnmappedInstanceError(row)
-                        raise NotImplementedError("batch requires the registered binding model")
+                        raise MissingPort("batch requires the registered binding model")
                     if row in unit:
                         continue
                     state = inspect(row)
                     if not (state.transient or state.detached) or state.expired_attributes:
-                        raise NotImplementedError("batch requires complete unbound binding instances")
+                        raise MissingPort("batch requires complete unbound binding instances")
                     if (row.user_id, row.bot_id) != key:
-                        raise NotImplementedError("batch requires the current owner and adapter")
+                        raise MissingPort("batch requires the current owner and adapter")
                     if state.transient:
                         if row.id is not None:
-                            raise NotImplementedError("batch cannot allocate a caller-selected global binding ID")
+                            raise MissingPort("batch cannot allocate a caller-selected global binding ID")
                         fields = _checked_fields({k: getattr(row, k) for k in _FIELDS})
                         if fields["group_id"] and not owner.writable:
-                            raise NotImplementedError("account fields do not grant group association writes")
+                            raise MissingPort("account fields do not grant group association writes")
                         pending.append((row, fields))
                     else:
                         if (state.identity != (row.id,) or type(row.id) is not int or
                             any(state.attrs[k].history.has_changes() for k in ("id", "user_id", "bot_id"))):
-                            raise NotImplementedError("batch cannot change a binding identity")
+                            raise MissingPort("batch cannot change a binding identity")
                         dirty = {k for k in _FIELDS if state.attrs[k].history.has_changes()}
                         if not dirty <= vars(row).keys():
-                            raise NotImplementedError("batch cannot flush deleted binding attributes")
+                            raise MissingPort("batch cannot flush deleted binding attributes")
                         fields = _checked_fields({k: getattr(row, k) for k in dirty})
                         if "group_id" in fields and not owner.writable:
-                            raise NotImplementedError("account fields do not grant group association writes")
+                            raise MissingPort("account fields do not grant group association writes")
                         updates.append((row, fields))
                     unit.add(row)
                 flushing = True
@@ -322,7 +329,7 @@ def _binding_conflict_sql(model, update_key, index_elements):
 
     names = ("id", "user_id", "bot_id", *_FIELDS)
     if any(type(k) is not str for k in update_key):
-        raise NotImplementedError("binding upserts require named update columns")
+        raise MissingPort("binding upserts require named update columns")
     target = None
     if index_elements is not None:
         target = []
@@ -333,7 +340,7 @@ def _binding_conflict_sql(model, update_key, index_elements):
                 name = next((n for n in names if element is model.__table__.c[n]
                              or element is getattr(model, n)), None)
                 if name is None:
-                    raise NotImplementedError("binding upserts require a binding column")
+                    raise MissingPort("binding upserts require a binding column")
                 target.append(name)
     stage = table("binding_upsert", *(column(n) for n in names), schema="temp")
     stmt = sqlite.insert(stage).values({n: bindparam(n) for n in names})
@@ -360,10 +367,10 @@ def _upsert_binding_chunk(model, rows, update_key, index_elements):
                    + ",".join(f"{n} TEXT" for n in _FIELDS) + ")")
         for row in rows:
             if type(row) is not model:
-                raise NotImplementedError("upsert requires the registered binding model")
+                raise MissingPort("upsert requires the registered binding model")
             values = row.model_dump()
             if (values.get("user_id"), values.get("bot_id")) != key:
-                raise NotImplementedError("upsert requires the current owner and adapter")
+                raise MissingPort("upsert requires the current owner and adapter")
             _checked_fields({n: values[n] for n in _FIELDS if n in values})
             db.execute("DELETE FROM temp.binding_upsert")
             existing = None
@@ -383,14 +390,14 @@ def _upsert_binding_chunk(model, rows, update_key, index_elements):
                 changes = {n: result[n] for n in _FIELDS if n in update_key}
                 if "group_id" in changes and not owner.writable:
                     if changes.pop("group_id") != existing["group_id"]:
-                        raise NotImplementedError("account fields do not grant group association writes")
+                        raise MissingPort("account fields do not grant group association writes")
                 if changes:
                     _update_rows(db, key, changes, {"id": result["id"]})
             else:
                 if values.get("id") is not None:
-                    raise NotImplementedError("upsert requires an existing owner binding for an explicit ID")
+                    raise MissingPort("upsert requires an existing owner binding for an explicit ID")
                 if result["group_id"] and not owner.writable:
-                    raise NotImplementedError("account fields do not grant group association writes")
+                    raise MissingPort("account fields do not grant group association writes")
                 primary = db.execute("SELECT 1 FROM bindings WHERE user_id=? AND bot_id=?", key).fetchone()
                 _insert_row(db, key, {n: result[n] for n in _FIELDS}, extra=bool(primary))
 
@@ -410,7 +417,7 @@ def _insert_binding(model, user_id, bot_id, data, *, unconditional):
         if "group_id" in fields and not _current.get().writable:
             group = fields["group_id"]
             if group or (update and any(r["group_id"] not in (None, "") for r in rows)):
-                raise NotImplementedError("account fields do not grant group association writes")
+                raise MissingPort("account fields do not grant group association writes")
         if update:
             _update_rows(db, owner_key, fields)
         else:
@@ -443,7 +450,7 @@ def _uid_list(model, user_id, bot_id, game_name, *, new_group=None):
                 if not _current.get().writable and not (
                     new_group is None or (type(new_group) is str and new_group == "")
                 ):
-                    raise NotImplementedError(
+                    raise MissingPort(
                         "UID authority does not include a group association"
                     )
                 db.execute(
@@ -541,11 +548,11 @@ class GsBind:
     def _role_update_target(cls, uid, game_name, data):
         owner = _binding_write_owner(cls)
         if owner is None or type(uid) is not str or not uid:
-            raise NotImplementedError(
+            raise MissingPort(
                 "binding updates require a private owner and a role identifier"
             )
         if "group_id" in data:
-            raise NotImplementedError(
+            raise MissingPort(
                 "a role identifier does not authorize changing a group association"
             )
         column = cls.get_gameid_name(game_name)
@@ -566,9 +573,9 @@ class GsBind:
     async def update_data_by_uid(cls, uid, bot_id=None, game_name=None, **data):
         owner, column = cls._role_update_target(uid, game_name, data)
         if bot_id is not None and bot_id != owner.adapter:
-            raise NotImplementedError("binding update requires the current adapter")
+            raise MissingPort("binding update requires the current adapter")
         if "user_id" in data and data["user_id"] != owner.actor:
-            raise NotImplementedError("binding update requires the current user")
+            raise MissingPort("binding update requires the current user")
         explicit_user = "user_id" in data
         data.pop("user_id", None)
         key = (owner.actor, owner.adapter)
@@ -587,7 +594,7 @@ class GsBind:
                 _update_rows(db, key, fields, {column: uid})
             else:
                 if not explicit_user or bot_id is None:
-                    raise NotImplementedError(
+                    raise MissingPort(
                         "new binding requires the current user and adapter"
                     )
                 if data.get("id") is None:
@@ -611,7 +618,7 @@ class GsBind:
                 _where(owner_key, filters)
                 return -1
             if "group_id" in fields and not _current.get().writable:
-                raise NotImplementedError("account fields do not grant group association writes")
+                raise MissingPort("account fields do not grant group association writes")
             _update_rows(db, owner_key, fields, filters)
             return 0
 
@@ -627,7 +634,7 @@ class GsBind:
                         f"SELECT 1 FROM {table} WHERE {predicate} AND group_id <> '' LIMIT 1",
                         params,
                     ).fetchone():
-                        raise NotImplementedError("account fields do not grant group association writes")
+                        raise MissingPort("account fields do not grant group association writes")
             primary = db.execute(
                 f"SELECT rowid FROM bindings WHERE {predicate}", params
             ).fetchone()
@@ -694,7 +701,7 @@ class GsBind:
             fields = _checked_fields(data)
             with _transaction(cls, user_id, bot_id, write=True, account=True) as db:
                 if "group_id" in data and not _current.get().writable:
-                    raise NotImplementedError("account fields do not grant group association writes")
+                    raise MissingPort("account fields do not grant group association writes")
                 _update_rows(db, (user_id, bot_id), fields)
                 # Native BaseModel.update_data does not inspect rowcount.
                 return 0
@@ -827,7 +834,7 @@ def install(package, data_root):
     # databases do not contain the legacy binding table. Only the adapters
     # above (and the separately installed inventory port) may access its rows.
     async def unavailable(cls, *args, **kwargs):
-        raise NotImplementedError("binding operation needs a scoped storage adapter")
+        raise MissingPort("binding operation needs a scoped storage adapter")
 
     bases = (Bind, BaseModel, BaseBotIDModel, BaseIDModel)
     for base in bases:

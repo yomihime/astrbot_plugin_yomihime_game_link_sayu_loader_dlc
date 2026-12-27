@@ -12,6 +12,53 @@ from .events import project_input
 from .player_http import PlayerReads
 from .player_sources import FORM_CAPABILITY, PLAYER_BINDINGS
 from .replies import UnsupportedProjection, command_reply, supports_ordered_replies
+from .service_reads import ServiceReads, admit_read
+from .subject_rules import MAX_ENTRIES, MAX_LISTS, member_tag
+
+
+class CommandSubjects:
+    """A one-shot comparison. Only list membership results leave the host."""
+
+    @classmethod
+    def bind(cls, view, inputs):
+        adapter = view.adapter_id
+        actor = view.actor_id
+        if (
+            view.origin != "command" or getattr(view, "parent_id", ...) is not None
+            or getattr(view, "grant_id", ...) is not None
+            or type(adapter) is not str or not adapter or ":" in adapter
+            or type(actor) is not str or not actor.startswith(adapter + ":")
+        ):
+            return None
+        sender = actor[len(adapter) + 1:]
+        if not sender:
+            return None
+        if view.conversation_kind == "direct" and inputs.group_role is None:
+            return cls((sender,))
+        # An AstrBot session can be per-user even in a group. Core seals
+        # a role only for a group whose ID matches this exact conversation.
+        if (view.conversation_kind == "group" and inputs.group_role in ("owner", "admin", "member")
+                and type(view.conversation_id) is str and view.conversation_id):
+            return cls((sender, view.conversation_id))
+        return None
+
+    def __init__(self, names):
+        self.nonce = os.urandom(16).hex()
+        self._subjects = frozenset(member_tag(self.nonce, name) for name in names)
+
+    async def reply(self, frame):
+        subjects, self._subjects = self._subjects, None
+        if (subjects is None or frame.keys() != {"invocation", "subject_lists"}
+                or frame["invocation"] != self.nonce):
+            raise ValueError("invalid command subject comparison")
+        rules = frame["subject_lists"]
+        if (type(rules) is not list or not 0 < len(rules) <= MAX_LISTS
+                or not all(type(rule) is list and rule for rule in rules)
+                or sum(map(len, rules)) > MAX_ENTRIES
+                or not all(type(tag) is str and re.fullmatch("[a-f0-9]{64}", tag)
+                           for rule in rules for tag in rule)):
+            raise ValueError("invalid command membership lists")
+        return {"invocation": self.nonce, "matches": [not subjects.isdisjoint(rule) for rule in rules]}
 
 
 class OwnerDialogue:
@@ -93,8 +140,18 @@ class InvocationBridge(NamedTuple):
     dialogue: OwnerDialogue | None
     player: PlayerReads | None
     reads: AnonymousReads | None
+    service: ServiceReads | None = None
+    subjects: CommandSubjects | None = None
 
     def callback(self, frame):
+        if "subject_lists" in frame:
+            if self.subjects is None:
+                raise ValueError("membership check outside a verified command")
+            return self.subjects
+        if "meta_read" in frame:
+            if self.service is None:
+                raise ValueError("service read outside a declared dependency")
+            return self.service
         if "ask" in frame or "send_reply" in frame:
             if self.dialogue is None:
                 raise ValueError("prompt outside owner invocation")
@@ -122,11 +179,14 @@ async def bind_invocation(module, request, owner_context, context):
         k: v for k, v in request.items()
         if k not in (
             "owner_action", "public_command", "ordered_reply", "attachments",
-            "anonymous_invocation", "player_invocation", "dialogue_invocation",
+            "anonymous_invocation", "player_invocation", "dialogue_invocation", "service_invocation",
+            "subject_invocation",
         )
     }
+    if request.get("op") == "service_read":
+        return InvocationBridge(await admit_read(module, request, context), None, None, None)
     scope = None
-    dialogue = None
+    dialogue = subjects = None
     if owner_context is not None:
         # Recheck Core's live owner proof after waiting for the worker.
         scope = await module.services.scopes.bind(owner_context)
@@ -179,6 +239,10 @@ async def bind_invocation(module, request, owner_context, context):
                 request["event"] = event = {**event, **facts}
                 if parts:
                     request["attachments"] = parts
+                if request.get("ordered_reply"):
+                    subjects = CommandSubjects.bind(scope.invocation, inputs)
+                    if subjects is not None:
+                        request["subject_invocation"] = subjects.nonce
             if event.get("bot_self_id"):
                 dialogue = OwnerDialogue(scope, module.salt)
                 request["dialogue_invocation"] = dialogue.nonce
@@ -215,4 +279,10 @@ async def bind_invocation(module, request, owner_context, context):
         nonce = os.urandom(16).hex()
         reads = AnonymousReads(route, nonce, scope.http, context)
         request["anonymous_invocation"] = nonce
-    return InvocationBridge(request, dialogue, player, reads)
+    service = None
+    if (owner_context is not None and capability == "direct"
+            and request["event"].get("conversation_kind") == "direct"
+            and getattr(module, "service_reads", None)):
+        service = ServiceReads(module, scope)
+        request["service_invocation"] = service.nonce
+    return InvocationBridge(request, dialogue, player, reads, service, subjects)

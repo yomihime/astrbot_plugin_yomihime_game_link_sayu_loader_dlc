@@ -19,7 +19,7 @@ _METHODS = "start_trace get_active_traces collect get_short_id get_trace_meta ge
 PROBES = (
     ("logger", PROBE, "DailyNamedFileHandler DailyNamedFileHandler.__init__ DailyNamedFileHandler.stream "
      "DailyNamedFileHandler.doRollover CollectLogHandler CollectLogHandler.emit save_error_report_processor "
-     "handle_exception clean_log TraceCollector.__init__ HttpTraceCollector.__init__ "
+     "handle_exception clean_log disable_file_handlers_for_worker TraceCollector.__init__ HttpTraceCollector.__init__ "
      "TraceLogEntry.level TraceLogEntry.timestamp TraceLogEntry.event HttpTraceLogEntry.timestamp "
      "HttpTraceLogEntry.level HttpTraceLogEntry.event HttpTraceLogEntry.plugin "
      "Event Message TraceContext HttpTraceContext HttpTraceDetail HttpTraceLogLine HttpTraceListItem core_config"),
@@ -321,6 +321,7 @@ async def restrictions(runtime, data, source, links):
         next(suspended)
         await runtime.stop()
         await stale_middleware()
+        denied(log.disable_file_handlers_for_worker)
         denied(log.DailyNamedFileHandler, log.LOG_PATH)
         denied(log.save_error_report_processor, None, "error", {})
         from port_errors import Unsupported

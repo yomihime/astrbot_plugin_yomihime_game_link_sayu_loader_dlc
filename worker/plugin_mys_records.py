@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 
+from port_errors import MissingPort
+
 
 @dataclass(frozen=True)
 class _RandomSelection:
@@ -136,7 +138,7 @@ class _StoredRecordMethods:
                 return None
             expected["status"] = row.status
         if row.fp is None:
-            raise NotImplementedError("account device fingerprint issuer unavailable")
+            raise MissingPort("account device fingerprint issuer unavailable")
         if row.device_id is not None:
             return row.device_id
         if not initialize:
@@ -174,7 +176,7 @@ class _StoredRecordMethods:
         territory = "os" if is_os else "cn"
         route = resolve_route(module, url, unsigned=unsigned)
         if route is None or route[1][3] != "role" or route[1][2] not in (territory, "both"):
-            raise NotImplementedError("account request authorization unavailable")
+            raise MissingPort("account request authorization unavailable")
         enrolled_record = route[0] in OVERSEAS_ENROLLED_RECORDS.get(module, {})
         region = self.get_server_id(account.uid, game)
         uid_key, region_key = role_parameters(route[0])

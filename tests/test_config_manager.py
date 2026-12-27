@@ -157,6 +157,33 @@ class ConfigManagerTests(unittest.TestCase):
             ["dest.json", "first.json"],
         )
 
+    def test_migration_keeps_cached_entries_and_publishes_only_after_write(self):
+        with management_scope(writable=True):
+            old = self.manager.get_config("first")
+            old.set_config("field", "migrated")
+            fields = {**self.fields, "keep": GsStrConfig("保留", "", "unchanged")}
+            new = self.kind("destination", self.root / "destination.json", fields)
+            cached, other = new.get_config("field"), new["keep"]
+            source = old.CONFIG_PATH.read_bytes()
+            target = new.CONFIG_PATH.read_bytes()
+            with patch("plugin_settings.os.replace", side_effect=OSError("busy")):
+                with self.assertRaises(OSError):
+                    new.migrate_from(old)
+            self.assertIs(new["field"], cached)
+            self.assertEqual(cached.data, "original")
+            self.assertEqual(old["field"].data, "migrated")
+            self.assertEqual(old.CONFIG_PATH.read_bytes(), source)
+            self.assertEqual(new.CONFIG_PATH.read_bytes(), target)
+
+            new.migrate_from(old)
+            self.assertIs(new["field"], cached)
+            self.assertIs(new["keep"], other)
+            self.assertEqual(cached.data, "migrated")
+            self.assertEqual(other.data, "unchanged")
+            self.assertNotIn("field", old.config)
+            self.assertTrue(new.set_config("field", "changed"))
+            self.assertEqual(cached.data, "changed")
+
     def test_partial_copy_and_migration_publication_failures_preserve_original(self):
         source = self.manager.get_config("first").CONFIG_PATH
         payload = source.read_bytes()

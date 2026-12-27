@@ -10,10 +10,11 @@ from pathlib import Path
 
 import sayu_compat
 import game_profile
-from port_errors import Unsupported
+from port_errors import MissingPort, Unsupported
 from game_profile import OFFLINE, PACKAGE, PREFIX, RUNTIME_MODE
 from images import display_parts, prepare_owner_parts, prepare_public_parts
 from plugin_runtime import PluginRuntime
+from plugin_service_reads import serve_read
 from player_sources import FORM_CAPABILITY
 from sayu_api.delivery import delivery_scope
 from sayu_api.replies import ordered_frames
@@ -69,6 +70,8 @@ class Worker:
             await self.plugin.start(self.source, PACKAGE)
 
     async def handle(self, request, *, player_write=None, conversation=None):
+        if request.get("op") == "service_read":
+            return await serve_read(self.plugin.sdk.supervisor, request)
         if request.get("op") == "notify_connect" and self.notifications is not None:
             from sayu_api.connection import connect_adapter
 
@@ -155,7 +158,7 @@ def error_code(exc):
         return "no_match"
     if isinstance(exc, sayu_compat.UnsupportedMessage):
         return "unsupported_message"
-    if isinstance(exc, (ImportError, NotImplementedError, Unsupported)):
+    if isinstance(exc, (ImportError, MissingPort, Unsupported)):
         return "missing_port"
     return "upstream_error"
 
@@ -327,7 +330,7 @@ def main():
             archive = Path(sys.argv[0]).resolve()
             source = Path(sys.argv[1]).resolve()
             with (
-                activate_process_pool(archive, source, PACKAGE),
+                activate_process_pool(archive, source, PACKAGE, candidates=game_profile.PROCESS_CANDIDATES),
                 activate(archive) if resource_mode else nullcontext(),
             ):
                 install_write_guard(source.parent, sys.argv[2])

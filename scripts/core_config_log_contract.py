@@ -76,6 +76,92 @@ async def check_private_errors(log, diag):
     assert sample not in repr(vars(diag)) and files() == original
 
 
+async def bound_cases(log, *, native):
+    import logging
+
+    calls = []
+
+    class Observe(logging.Handler):
+        def emit(self, record):
+            if not native:
+                assert record.msg == "[redacted]" and not record.args
+                assert not record.exc_info and not hasattr(record, "private")
+            calls.append(record.levelno)
+
+    sink = Observe()
+    root = log.logger
+    bound = root.bind(slot=1).try_unbind("absent", "slot", "slot").bind(probe=2)
+    assert isinstance(bound, log.TraceCapableBoundLogger)
+    try:
+        bound.unbind("slot")
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("try_unbind kept a removed key")
+    state = [bound.name, bound.level, bound.disabled, bound.propagate,
+             bound.hasHandlers(), bound.getChild("probe").name]
+    level = bound.level
+    assert bound.getEffectiveLevel() == bound.get_effective_level() == 5
+    bound.addHandler(sink)
+    try:
+        assert sink in root.handlers
+        bound.setLevel("WARNING")
+        assert root.level == 30 and not bound.isEnabledFor(20) and bound.is_enabled_for(30)
+        bound.info("filtered")
+        await bound.adebug("filtered")
+        bound.setLevel("TRACE")
+        assert bound.trace("test") is None and bound.success("test") is None
+        assert bound.fatal("test") is None and bound.log(30, "test") is None
+        for name in ("adebug", "ainfo", "awarning", "aerror", "acritical", "afatal"):
+            assert await getattr(bound, name)("test") is None
+        try:
+            raise ValueError("fixture")
+        except ValueError:
+            assert await bound.aexception("test") is None
+        assert await bound.alog(20, "test") is None
+        record = bound.makeRecord(bound.name, 20, "fixture.py", 3, "test", (), None, extra={"private": 7})
+        bound.handle(record)
+        bound.callHandlers(record)
+        assert calls == [5, 25, 50, 30, 10, 20, 30, 40, 50, 50, 40, 20, 20, 20]
+        for name in ("trace", "success", "ainfo", "alog"):
+            try:
+                getattr(bound, name)()
+            except TypeError:
+                pass
+            else:
+                raise AssertionError("missing event was accepted")
+        if not native:
+            class Sensitive:
+                def __str__(self):
+                    raise AssertionError("formatted a private input")
+
+            private = Sensitive()
+            await bound.bind(value=private).ainfo(private, private, extra=private)
+            assert len(calls) == 15
+            calls.pop()
+    finally:
+        bound.removeHandler(sink)
+        bound.setLevel(level)
+        sink.close()
+    assert sink not in bound.handlers
+    # Explicit construction with a plugin-owned stdlib logger and processors.
+    events = []
+    isolated = logging.Logger("probe", 5)
+    isolated.propagate = False
+    isolated.addHandler(logging.NullHandler())
+
+    def capture(logger, method, fields):
+        events.append((method, fields["event"], fields["category"]))
+        return fields["event"]
+
+    manual = log.TraceCapableBoundLogger(isolated, [capture], {"category": "manual"})
+    manual.trace("a")
+    manual.success("b")
+    manual.info("c")
+    assert events == [("trace", "a", "manual"), ("success", "b", "manual"), ("info", "c", "manual")]
+    return dict(state=state, levels=calls, processors=events)
+
+
 async def observe(mode, worker):
     sys.addaudithook(offline)
     work = Path.cwd()
@@ -296,6 +382,7 @@ async def observe(mode, worker):
         results["history"] = await history_cases(log, mode == "native")
     if mode == "loader":
         await private_history_cases(log, i18n, ctx)
+    results["logger_methods"] = await bound_cases(log, native=mode == "native")
     return results
 
 

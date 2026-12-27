@@ -11,7 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import environments  # noqa: E402
-from plugin_profiles import prepare_plugin  # noqa: E402
+from plugin_profiles import local_binding, prepare_plugin  # noqa: E402
 
 
 class PluginEnvironmentTests(unittest.TestCase):
@@ -22,6 +22,18 @@ class PluginEnvironmentTests(unittest.TestCase):
                 lines = (profiles / f"{name}-requirements.txt").read_text().splitlines()
                 pins = {row.partition("==")[0] for row in lines}
                 self.assertLessEqual({"fastapi", "starlette"}, pins)
+                environments.require_plugin_sdk((profiles / f"{name}-requirements.txt").read_bytes())
+
+    def test_stale_or_conflicting_sdk_is_rejected_before_environment_selection(self):
+        sdk_pin = f"gscore-sdk=={environments.SDK_VERSION}"
+        pin = f"{sdk_pin}\nstructlog=={environments.STRUCTLOG_VERSION}"
+        environments.require_plugin_sdk(pin.replace("-", "_").encode())
+        for lock in (
+            "", sdk_pin, "gscore-sdk==0.0.1", pin + "\ngscore_sdk==0.1",
+            pin + "\ngsuid-core==0.13.0", pin + "\nstructlog==0",
+        ):
+            with self.subTest(lock=lock), self.assertRaisesRegex(ValueError, "gscore-sdk|gsuid_core|structlog"):
+                local_binding(Path.cwd(), dict(module_id="notes", requirements=lock))
 
     def test_missing_worker_import_preserves_both_selections(self):
         with TemporaryDirectory() as temp:
@@ -39,7 +51,10 @@ class PluginEnvironmentTests(unittest.TestCase):
             source = root / "notes.py"
             source.write_text("raise AssertionError('must not execute plugin code')")
             lock = root / "requirements.txt"
-            lock.write_bytes(b"idna==3.20\n")
+            lock.write_text(
+                f"idna==3.20\ngscore-sdk=={environments.SDK_VERSION}\n"
+                f"structlog=={environments.STRUCTLOG_VERSION}\n"
+            )
 
             # Simulate a successful install and pip check. Run the actual import
             # probe with site packages disabled to model missing dependencies.

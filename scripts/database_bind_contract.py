@@ -247,6 +247,10 @@ async def phase(mode, worker, reopen):
                 assert await cached_owner("same-key", 0) == expected
         with binding_scope("owner", "fixture", True, uid_read=False):
             assert await cached_owner("same-key", 4) == 4
+        with binding_scope("other", "fixture", True, uid_read=False):
+            assert await cached_owner("same-key", 5) == 5
+        with binding_scope("owner", "fixture", False, uid_read=False):
+            assert await cached_owner("same-key", 6) == 6
 
         for actor, adapter in (("other", "fixture"), ("owner", "different")):
             with binding_scope(actor, adapter, True, writable=True):
@@ -266,6 +270,12 @@ async def phase(mode, worker, reopen):
             await denied(Session.update_data("other", "fixture", cookie="foreign"))
             await denied(asyncio.create_task(cached_owner("same-key", 0)))
 
+        with binding_scope("owner", "fixture", True, plugin_data=True):
+            await denied(admin_api.get_table_data("other:item_note"))
+            await denied(csv_import.import_table_csv(
+                "other:item_note", b"id,value\n1,other\n", "merge", "other:item_note"
+            ))
+
         with binding_scope("owner", "fixture", True, uid_write=True):
             assert await cached_owner("same-key", 5) == 5
             assert await Roles.get_uid_by_game("owner", "fixture") == "222"
@@ -281,7 +291,20 @@ async def phase(mode, worker, reopen):
             else:
                 raise AssertionError("registered without startup grant")
         factory = first.async_maker
+        from sqlalchemy import inspect
+        from gsuid_core.utils.database.models import CoreUser
+
+        shared = inspect(CoreUser)
+        with owner():
+            classes = [admin_api.get_table_info(key).model_class for key in
+                       ("inventoryitem", "entry", "other:item_note")]
+            mappers = [inspect(cls) for cls in classes]
         await runtime.stop()
+        assert inspect(CoreUser) is shared
+        for cls, mapper in zip(classes, mappers):
+            assert inspect(cls, raiseerr=False) is None and mapper not in mapper.registry.mappers
+            table = mapper.local_table
+            assert table.key not in table.metadata.tables
         await denied(run_migration_statements(factory, ["SELECT 1"]))
         with binding_scope("owner", "fixture", True, writable=True):
             await denied(Entry.select_rows())
@@ -295,6 +318,31 @@ async def phase(mode, worker, reopen):
             except Unsupported:
                 pass
         assert not first.initialized and not second.initialized
+        if not reopen:
+            sayu_compat.install("DatabaseFixture", "fixture", here / "data", source_root=source,
+                                runtime_mode="package")
+            replacement = PluginRuntime(here / "data")
+            try:
+                with management_scope(writable=True):
+                    await replacement.start(source, "DatabaseFixture")
+                    assert not replacement.hook_errors, replacement.hook_errors
+                from gsuid_core.utils.database import admin_api as current_api, base_models as current
+
+                with owner():
+                    assert inspect(CoreUser) is shared
+                    assert (await current_api.get_table_data("other:item_note")).items == [
+                        {"id": 1, "value": "other:item_note"}
+                    ]
+                    for cls in classes:
+                        try:
+                            current._resolve_bind(cls)
+                        except Unsupported:
+                            pass
+                        else:
+                            raise AssertionError("retired model followed a replacement bind")
+                    await denied(Entry.select_rows())
+            finally:
+                await replacement.stop()
     else:
         await core_shutdown_execute()
         assert not first.initialized and not second.initialized
@@ -359,5 +407,5 @@ if __name__ == "__main__":
     run_contract(__file__, FIXTURE, phase, [
         "owner", "adapter", "credential", "private cache", "uid grant", "task", "late registration",
         "path confinement", "external DSN", "sidecar", "retirement", "migration factory", "migration SQL authorization",
-        "independent table management grants", "retired table registry",
+        "independent table management grants", "retired table registry", "mapper disposal", "same-process reload",
     ])

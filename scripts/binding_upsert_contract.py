@@ -18,6 +18,7 @@ import tempfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import current_reference
 from native_contract import REFERENCE_COMMIT, copy_reference, offline
 
 
@@ -378,7 +379,7 @@ async def exercise(side, phase, worker, legacy):
                 "outer_transaction",
                 "explicit_fresh_id",
             ):
-                assert cases[label] == "NotImplementedError", label
+                assert cases[label] == "MissingPort", label
             assert await rows() == stable
     after = await rows()
     if side == "native":
@@ -395,11 +396,8 @@ async def exercise(side, phase, worker, legacy):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--reference",
-        type=Path,
-        default=Path(__file__).resolve().parents[1] / ".sayu-local/reference",
-    )
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--current", action="store_true", help="verify and use the current SDK reference")
     parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--worker-sha256", required=True)
     parser.add_argument("--loader-python", type=Path, required=True)
@@ -417,15 +415,18 @@ def main():
         )
     else:
         result = {
-            "reference": REFERENCE_COMMIT,
+            "reference": current_reference.COMMIT if args.current else REFERENCE_COMMIT,
             "worker": args.worker_sha256,
             "expect_legacy": args.expect_legacy,
         }
         with tempfile.TemporaryDirectory(prefix="binding-upsert-") as tmp:
             root = Path(tmp)
-            result["reference_verification"] = copy_reference(
-                args.reference, root / "native"
-            )
+            if args.current:
+                verify, checkout = current_reference.copy_reference, current_reference.REFERENCE
+            else:
+                verify = copy_reference
+                checkout = Path(__file__).resolve().parents[1] / ".sayu-local/reference"
+            result["reference_verification"] = verify(args.reference or checkout, root / "native")
             (root / "loader").mkdir()
             for side in ("native", "loader"):
                 phases = []

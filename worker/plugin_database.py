@@ -50,6 +50,7 @@ class DatabaseScope:
         base.BaseIDModel._sa_registry = api.core_db._orm_registry
         self.original_tables = set(SQLModel.metadata.tables.values())
         base.core_db = api.core_db
+        base._core_db_uses_rpc = False
         base.DatabaseBind = api.DatabaseBind
         base.async_maker = api.core_db.async_maker
         base.init_database = self.init_database
@@ -246,13 +247,24 @@ class DatabaseScope:
 
     @staticmethod
     def declared_bind(model):
-        base = sys.modules["gsuid_core.utils.database.base_models"].BaseIDModel
-        cls = model if isinstance(model, type) else type(model)
-        return cls.__db_bind__ if issubclass(cls, base) else None
+        if isinstance(model, type):
+            cls = model
+        elif isinstance(model, SQLModel):
+            cls = type(model)
+        else:
+            return None
+        # Read declarations without invoking descriptors. DatabaseBind is
+        # reimported per generation, so recognize retired declarations too:
+        # resolve() must reject them instead of falling through to core_db.
+        for base in cls.__mro__:
+            raw = vars(base).get("__db_bind__")
+            if isinstance(raw, ScopedDatabase):
+                return raw
+        return None
 
-    def model_bind(self, model):
+    def model_bind(self, self_or_cls):
         """Resolve declarations before init, but never adopt a retired binding."""
-        target = self.declared_bind(model) or self.primary.database
+        target = self.declared_bind(self_or_cls) or self.primary.database
         if not self.primary.live() or self.api.get_database_bind(target.name) is not target:
             raise Unsupported("inactive database model")
         return target
@@ -289,23 +301,36 @@ class DatabaseScope:
             await store.reconcile_owner_schemas()
             store.publish_empty_schema()
 
+    def _retire_models(self):
+        # The SQLModel registry can contain both shared models and plugin
+        # declarations using a private bind's metadata. Never dispose it whole.
+        prefix = (self.primary.plugin, "plugins." + self.primary.plugin)
+        binds = {bind.metadata: bind for bind in self.api.iter_database_binds()}
+        registries = {SQLModel._sa_registry, *(bind._orm_registry for bind in binds.values())}
+        stale = set()
+        for registry in registries:
+            for mapper in list(registry.mappers):
+                cls, table = mapper.class_, mapper.local_table
+                bind = binds.get(getattr(table, "metadata", None))
+                if (bind is None or table in self.original_tables
+                        or bind.metadata.tables.get(table.key) is not table
+                        or not any(cls.__module__ == p or cls.__module__.startswith(p + ".") for p in prefix)
+                        or (self.declared_bind(cls) or self.primary.database) is not bind):
+                    continue
+                # Pin the retired binding before the shared base is rebound.
+                cls.__db_bind__ = bind
+                manager = mapper.class_manager
+                registry._managers.pop(manager, None)
+                registry._dispose_manager_and_mapper(manager)
+                stale.add(table)
+        for table in stale:
+            table.metadata.remove(table)
+
     def retire(self):
         for engine in self.test_engines:
             engine._close()
         self.test_engines.clear()
-        # Plugin modules are reimported in a fresh runtime even when the
-        # interpreter survives. Remove only their own declarative tables.
-        core = self.primary.database
-        prefix = (self.primary.plugin, "plugins." + self.primary.plugin)
-        for mapper in list(core._orm_registry.mappers) + list(SQLModel._sa_registry.mappers):
-            cls, table = mapper.class_, mapper.local_table
-            if (table in self.original_tables or getattr(table, "metadata", None) is not SQLModel.metadata
-                    or SQLModel.metadata.tables.get(table.key) is not table
-                    or not any(cls.__module__ == p or cls.__module__.startswith(p + ".") for p in prefix)):
-                continue
-            if getattr(cls, "__db_bind__", core) is core:
-                cls.__db_bind__ = core
-                SQLModel.metadata.remove(table)
+        self._retire_models()
         for bind, store in list(self.stores.items()):
             store.retired = True
             bind._reset()

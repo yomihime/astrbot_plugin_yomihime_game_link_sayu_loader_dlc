@@ -58,10 +58,13 @@ class SkillFiles:
                 if item.is_dir():
                     pending.append(item)
 
-    def plugin_directory(self, path, plugin):
+    def authorize_plugin(self, plugin):
         self.write()
         if plugin != self.plugin:
-            raise Unsupported("cannot register another plugin's skill directory")
+            raise Unsupported("cannot change another plugin's skill directories")
+
+    def plugin_directory(self, path, plugin):
+        self.authorize_plugin(plugin)
         self._path(path, root=self.source)
 
     def state(self, path):

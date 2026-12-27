@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from audit_package_init import registration_audit, route_manifest
+from audit_package_init import active_registrations, registration_audit, route_manifest
 from native_package_contract import MANIFEST_BLOBS, REFERENCE_COMMIT, compare_receipts
 
 
@@ -26,7 +26,7 @@ class PackageRouteComparisonTests(unittest.TestCase):
             )
 
         routes = [route(game, "a"), route(game, "b")]
-        compat = SimpleNamespace(_routes=routes, _account_routes=[route(account, "")])
+        self.compat = SimpleNamespace(_routes=routes, _account_routes=[route(account, "")])
         common = dict(snapshot_sha256="snapshot", requirements_sha256="requirements", machine="AMD64")
         self.native = dict(
             reference=REFERENCE_COMMIT,
@@ -38,8 +38,25 @@ class PackageRouteComparisonTests(unittest.TestCase):
         self.loader = dict(
             **common, worker_sha256="worker", status="imported", modules={"game": None},
             registered=dict(services=2, handlers=1, triggers=3),
-            **registration_audit(compat),
+            **registration_audit(self.compat),
         )
+
+    def test_active_routes_are_snapshotted_before_shutdown(self):
+        self.compat.registration_counts = lambda: dict(self.loader["registered"])
+        hooks = [handler]
+        runtime = SimpleNamespace(
+            before_hooks=[], start_hooks=hooks, shutdown_hooks=[],
+            scheduler=SimpleNamespace(get_jobs=lambda: hooks),
+        )
+        observed = active_registrations(self.compat, runtime)
+        hooks.clear()
+        self.compat._routes.clear()
+        self.compat._account_routes.clear()
+        self.assertEqual(observed["package_manifest"], self.native["package_manifest"])
+        self.assertEqual(observed["package_routes"]["triggers"], 2)
+        self.assertEqual(observed["account_routes"]["triggers"], 1)
+        self.assertEqual(observed["lifecycle_registrations"]["jobs"], 1)
+        self.assertEqual(observed["lifecycle_registrations"]["start"], 1)
 
     def compare(self):
         with tempfile.TemporaryDirectory() as tmp:
