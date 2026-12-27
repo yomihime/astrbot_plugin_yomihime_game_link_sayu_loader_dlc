@@ -557,10 +557,6 @@ def add_planning_api(files, declarations, guarded):
     emit("budget/config.py", _source("budget/config.py"))
     emit("budget/__init__.py", _source("budget/__init__.py"))
     emit("capability_agents/persistence.py", _profiles(_source("capability_agents/persistence.py"), declarations))
-    files["plugin_ai_resources/capability_agents/__init__.py"] += (
-        b"from .persistence import save_user_profile, load_user_profiles, delete_user_profile\n"
-        b"from .profiles import register_builtin_profiles\n"
-    )
     emit("planning/models.py", _private_models(_source("planning/models.py"), "ai-planning", "SQLModel"))
     emit("planning/kanban.py", _kanban(_source("planning/kanban.py")))
     emit("planning/workspace.py", _workspace(_source("planning/workspace.py"), declarations))

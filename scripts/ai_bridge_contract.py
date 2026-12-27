@@ -17,7 +17,14 @@ def probes(script="scripts/ai_bridge_contract.py"):
         "map_positional_args_to_kwargs merge_extra_patch pending_ai_catalog_store serialize_tool_context "
         "RemoteRpcCaller.__call__ PendingAiCatalogStore.__init__ PendingAiCatalogStore.save_catalog "
         "PendingAiCatalogStore.remove_plugin PendingAiCatalogStore.pop_all PendingAiCatalogStore.list_plugins"
-    )),)
+    )), ("runtime_bridge.worker_proxies", script, (
+        "WorkerPlanContext WorkerRunContext WorkerToolContext WorkerScoredPoint WorkerArtifactRef "
+        "WorkerArtifactRef.__getitem__ WorkerScoredPoint.__getitem__ bind_worker_plan_ctx get_worker_plan_ctx "
+        "reset_worker_plan_ctx get_current_trace_id set_worker_invoke_ctx reset_worker_invoke_ctx "
+        "build_worker_run_context bind_ai_mock_ctx reset_ai_mock_ctx current_ai_mock_ctx"
+    )), ("runtime_bridge.worker_shim", script, (
+        "set_suppress_catalog_capture reset_suppress_catalog_capture is_catalog_capture_suppressed"
+    )))
 
 
 def validation(bridge):
@@ -150,14 +157,114 @@ def catalogs(bridge):
     return msgspec.to_builtins(merged), msgspec.to_builtins(replaced)
 
 
-def check(loader):
+def public_packages():
+    from gsuid_core.ai_core import capability_agents, image_understand
+
+    result = {}
+    for package in (capability_agents, image_understand):
+        names = list(package.__all__)
+        assert names and all(callable(getattr(package, name)) for name in names)
+        result[package.__name__] = names
+    return result
+
+
+def decoded_context(loader):
+    from gscore_sdk.wire.codec import event_to_wire
+    from gscore_sdk.wire.messages import Event
+    from gscore_sdk.wire.rpc_frames import ToolContextDTO
+    from gsuid_core.runtime_bridge import worker_proxies as worker, worker_shim as shim
+
+    event = Event(user_id="author", text="例")
+    dto = ToolContextDTO(ev=event_to_wire(event), has_bot=True, allow_user_outbound=False,
+                         parent_session_id="parent", extra_json='{"notes": [1, 3]}', create_by="test")
+    decoded = shim.build_worker_run_context(None, dto, invoke_id="read")
+    assert type(decoded) is worker.WorkerRunContext and type(decoded.deps) is shim.WorkerToolContext
+    assert decoded.deps.ev.user_id == "author" and decoded.deps.ev.text == "例"
+    assert decoded.deps.bot is None and not decoded.deps.allow_user_outbound and not decoded.messages
+    assert decoded.deps.parent_session_id == "parent" and decoded.deps.create_by == "test"
+    assert decoded.deps.extra == {"notes": [1, 3]}
+    dto.has_bot, dto.allow_user_outbound = False, True
+    detached = worker.build_worker_run_context(None, dto, invoke_id="detach")
+    assert detached.deps.bot is None and detached.deps.allow_user_outbound
+    assert detached.deps.extra is not decoded.deps.extra and detached.messages is not decoded.messages
+    dto.extra_json = "{"
+    try:
+        worker.build_worker_run_context(None, dto, invoke_id="invalid")
+    except json.JSONDecodeError:
+        pass
+    else:
+        raise AssertionError("invalid tool payload accepted")
+    if loader:
+        from port_errors import MissingPort
+
+        dto.extra_json, dto.has_bot = "{}", True
+        try:
+            worker.build_worker_run_context(None, dto, invoke_id="outbound")
+        except MissingPort:
+            pass
+        else:
+            raise AssertionError("wire context issued an outbound bot")
+
+    point = worker.WorkerScoredPoint("point", 0.75, {"value": "test"})
+    artifact = shim.WorkerArtifactRef("artifact", "note.txt", 8)
+    for obj, cls in [(point, shim.WorkerScoredPoint), (artifact, worker.WorkerArtifactRef)]:
+        assert type(obj) is cls
+        assert all(obj[k] == v for k, v in vars(obj).items())
+        try:
+            obj["missing"]
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("unknown field accepted")
+    return decoded.deps.extra, vars(point), vars(artifact)
+
+
+async def worker_bindings():
+    import asyncio
+    from gsuid_core.runtime_bridge import worker_proxies as worker, worker_shim as shim
+
+    def current():
+        plan = shim.get_worker_plan_ctx()
+        return (plan.task_id if plan else "", worker.get_current_trace_id(),
+                shim.is_catalog_capture_suppressed(), worker.current_ai_mock_ctx())
+
+    async def nested(name, suppress):
+        before = current()
+        task = shim.WorkerPlanContext(name, owner_user_id=name)
+        assert isinstance(task, worker.WorkerPlanContext) and task.allowed_write_roots == []
+        plan = worker.bind_worker_plan_ctx(task)
+        trace = shim.set_worker_invoke_ctx(name, "trace-" + name)
+        capture = shim.set_suppress_catalog_capture(suppress)
+        mock = worker.bind_ai_mock_ctx({"data": [name]})
+        try:
+            await asyncio.sleep(0)
+            reading = current()
+            assert reading == (name, "trace-" + name, suppress, {"data": [name]})
+            assert shim.get_worker_plan_ctx() is task
+        finally:
+            shim.reset_ai_mock_ctx(mock)
+            shim.reset_suppress_catalog_capture(capture)
+            worker.reset_worker_invoke_ctx(trace)
+            shim.reset_worker_plan_ctx(plan)
+        assert current() == before
+        return reading
+
+    initial = current()
+    assert initial == ("", "", False, None)
+    result = await asyncio.gather(nested("first", True), nested("second", False))
+    assert current() == initial
+    return result
+
+
+async def check(loader):
     from gsuid_core.runtime_bridge import ai_bridge as bridge
 
     if loader:
         assert set(bridge.__all__) == {name for name in probes()[0][2].split() if "." not in name}
         assert not hasattr(bridge, "mount_remote_ai_catalog")
         assert not hasattr(bridge, "handle_host_ai_service_rpc")
-    return dict(protocol=str(signature(bridge.RemoteRpcCaller.__call__)), validation=validation(bridge),
+    return dict(exports=public_packages(), decoded=decoded_context(loader), bindings=await worker_bindings(),
+                protocol=str(signature(bridge.RemoteRpcCaller.__call__)), validation=validation(bridge),
                 arguments=arguments(bridge), contexts=contexts(bridge), patches=patches(bridge),
                 catalogs=catalogs(bridge))
 
@@ -166,7 +273,7 @@ async def exercise(side, worker):
     sys.addaudithook(offline)
     if side == "native":
         sys.path.insert(0, str(Path.cwd()))
-        return check(False)
+        return await check(False)
     sys.path.insert(0, str(worker))
     from plugin_runtime import PluginRuntime
     from port_errors import Unsupported
@@ -177,11 +284,12 @@ async def exercise(side, worker):
     runtime = PluginRuntime(data)
     runtime.install(Path.cwd(), "fixture")
     try:
-        report = check(True)
-        from gsuid_core.runtime_bridge import ai_bridge as bridge
+        report = await check(True)
+        from gsuid_core.runtime_bridge import ai_bridge as bridge, worker_proxies, worker_shim
     finally:
         await runtime.stop()
-    for call in (bridge.pending_ai_catalog_store.list_plugins, lambda: bridge.serialize_tool_context(None)):
+    for call in (bridge.pending_ai_catalog_store.list_plugins, lambda: bridge.serialize_tool_context(None),
+                 worker_proxies.get_current_trace_id, worker_shim.get_worker_plan_ctx):
         try:
             call()
         except Unsupported:

@@ -92,7 +92,9 @@ DIGESTS = {
     "thinking.py": "66e6e30671bcbe9853c9414d6ba853bca79fa8a53fc1e424b078b67c4c9436dd",
     "memory/privacy.py": "576b409b791b3c9f053ee10a5c5adf099f9ae962e2cdd1188895aebccb12b0c1",
     "memory/retrieval/types.py": "5ce0c94283c0eccde58fcb352a4b1f40ff774146415e17fc16ba7694775a270c",
+    "capability_agents/__init__.py": "57d59d53bc235977d23465b633ec70cb5a7c58992570ea00947c74d41ec36115",
     "capability_agents/registry.py": "96c86e2037bbbadc10f8bf3c12c240aa14df1bb2befdfb0bfdbcdbaa04974e12",
+    "image_understand/__init__.py": "a8bd6bc87443a3e57da38e800f9ec98915bb636f15cafc61b48a906f4b2ecb08",
     "mcp/__init__.py": "7f525ecd6414eac2d2854a3b7d4a31a97b04615e20dde26a522f8bdb7364d176",
     "mcp/bind_command.py": "4be727be89c93a2aaf6072a3faac32f6bab4c97403aab774eb460808ccfa47bb",
     "mcp/transport.py": "627776e7d5c005eb094878baaa4097189900622d3df36172a14b77b81c790c6d",
@@ -242,8 +244,9 @@ from port_errors import Unsupported
     return ast.unparse(tree).encode()
 
 
-def _declarations(data, prelude, names):
+def _declarations(data, prelude, names, *, reexports=()):
     missing = set(names.split())
+    visible = missing.union(reexports)
     parts = [prelude]
     for node in ast.parse(data).body:
         if isinstance(node, ast.Assign):
@@ -255,7 +258,7 @@ def _declarations(data, prelude, names):
         if key in missing:
             missing.remove(key)
             if key == "__all__":
-                public = [item for item in ast.literal_eval(node.value) if item in names.split()]
+                public = [item for item in ast.literal_eval(node.value) if item in visible]
                 parts.append(f"__all__ = {public!r}")
             else:
                 parts.append(ast.unparse(node))
@@ -510,13 +513,6 @@ def verified_ai():
             b"from .startup import get_ingestion_worker\n"
             b"from .retrieval.dual_route import MemoryContext, dual_route_retrieve\n"
         ),
-        "plugin_ai_resources/capability_agents/__init__.py": (
-            b"from .registry import CapabilityAgentProfile, register_capability_agent\n"
-            b"from .runner import run_capability_agent\n"
-            b"from .persistence import (AgentNodeDTO, is_user_profile, get_profile_as_dto, "
-            b"get_profile_source, export_all_profiles_as_dto)\n"
-        ),
-        "plugin_ai_resources/image_understand/__init__.py": b"from .understand import understand_image\n",
     }
     for name, digest in DIGESTS.items():
         data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest, commit=COMMIT)
