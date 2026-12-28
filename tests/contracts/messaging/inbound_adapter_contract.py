@@ -1,6 +1,5 @@
 """Compare isolated adapter frames with the real GsCore handler and resource registry."""
 
-import argparse
 import asyncio
 from copy import deepcopy
 import hashlib
@@ -13,12 +12,8 @@ import tempfile
 from unittest.mock import patch
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import ROOT, offline  # noqa: E402
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import ROOT, offline
 
 
 def segment(kind, data):
@@ -342,9 +337,8 @@ async def compare():
     }
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+def run_case(parser):
+    parser.paths("output")
     parser.add_argument("--worker", type=Path, help="Use the decoder from this exact worker archive")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf8")

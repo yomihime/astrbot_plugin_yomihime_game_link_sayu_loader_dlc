@@ -1,6 +1,5 @@
 """Compare one GsCore plugin with a sealed offline worker and real YGL consent."""
 
-import argparse
 import asyncio
 from base64 import b64encode
 import json
@@ -12,16 +11,15 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import ROOT  # noqa: E402
-from contracts.messaging.command_fixture import mounted, packaged_fixture  # noqa: E402
-from contracts.messaging.command_reply_contract import component  # noqa: E402
-from contracts.support.reference import REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.integration.paired_dispatch_contract import loopback  # noqa: E402
+from build_local import ROOT
+
+from contracts.cli import current_command
+from contracts.messaging.command_fixture import mounted, packaged_fixture
+from contracts.messaging.command_reply_contract import component
+from contracts.support.reference import REFERENCE, copy_reference
+from contracts.support.native_contract import offline
+from contracts.integration.paired_dispatch_contract import loopback
 
 SOURCE = ROOT / "tests/notification_fixture.py"
 ENTRY = "NotificationFixture.py"
@@ -299,15 +297,12 @@ async def paired(root, checkout, local):
             return result
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:] == ["--native-child"]:
         result = asyncio.run(native())
         Path("output.json").write_text(json.dumps(result), encoding="utf8")
         return
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, required=True)
-    parser.add_argument("--local", type=Path, required=True)
-    parser.add_argument("--native", type=Path, required=True)
+    parser.paths("core", "local", "native")
     args = parser.parse_args()
     sys.addaudithook(loopback)
     with TemporaryDirectory() as temp:
@@ -320,12 +315,8 @@ def main():
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(SOURCE.read_bytes())
         subprocess.run(
-            [args.native.resolve(), "-IB", "-X", "utf8", Path(__file__).resolve(), "--native-child"],
+            [args.native.resolve(), *current_command(), "--native-child"],
             cwd=root, check=True, timeout=100,
         )
         assert json.loads((root / "output.json").read_bytes()) == [list(item) for item in output]
         print(f"{len(output)} matching messages and consent, isolation and reload checks passed")
-
-
-if __name__ == "__main__":
-    main()

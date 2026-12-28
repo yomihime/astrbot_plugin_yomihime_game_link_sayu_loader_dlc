@@ -17,14 +17,17 @@ from contracts.inventory.contract_inventory import (
 
 class ContractInventoryTests(unittest.TestCase):
     def test_all_paired_cases_are_reachable_without_importing_their_sdks(self):
-        from contracts.paired import CASES, FULL_DEPENDENCIES, LOCAL_TOOLS, SDK_PLUGIN
+        from contracts.paired import CASES, FULL_DEPENDENCIES, LOCAL_TOOLS, OFFLINE_SAMPLE, SDK_PLUGIN
 
         found = {}
         for path in (ROOT / "tests/contracts").glob("*/*_contract.py"):
             source = path.read_text(encoding="utf-8")
-            if "__main__" in source or "async def exercise(" not in source:
+            if "async def exercise(" not in source:
                 continue
-            for node in ast.parse(source).body:
+            nodes = ast.parse(source).body
+            if any(isinstance(n, ast.FunctionDef) and n.name == "run_case" for n in nodes):
+                continue  # These scenarios also run different phases or a separate layout.
+            for node in nodes:
                 if not isinstance(node, ast.AsyncFunctionDef) or node.name != "exercise":
                     continue
                 if node.args.args and node.args.args[0].arg == "side":
@@ -32,8 +35,9 @@ class ContractInventoryTests(unittest.TestCase):
                     self.assertNotIn(name, found)
                     found[name] = path.parent.name
         self.assertEqual(CASES, found)
-        self.assertLessEqual(FULL_DEPENDENCIES | LOCAL_TOOLS | SDK_PLUGIN, CASES.keys())
+        self.assertLessEqual(FULL_DEPENDENCIES | LOCAL_TOOLS | SDK_PLUGIN | OFFLINE_SAMPLE, CASES.keys())
         self.assertTrue(LOCAL_TOOLS.isdisjoint(SDK_PLUGIN))
+        self.assertTrue(OFFLINE_SAMPLE.isdisjoint(LOCAL_TOOLS | SDK_PLUGIN))
 
     def test_probe_schema_and_aliases_come_from_the_selected_reference(self):
         from contracts.mys.schemas import MODULES
@@ -128,7 +132,7 @@ class ContractInventoryTests(unittest.TestCase):
             self.assertTrue((ROOT / item["probe"]).is_file(), item["probe"])
 
     def test_plugin_guides_resolve_source_names_without_running_examples(self):
-        from contracts.inventory.plugin_documents import import_examples
+        from contracts.inventory.sources import import_examples
 
         text = (
             "Unfinished example\n"

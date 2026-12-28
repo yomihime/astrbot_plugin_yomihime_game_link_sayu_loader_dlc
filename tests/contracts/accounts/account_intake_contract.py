@@ -1,6 +1,5 @@
 """Exercise the sealed worker's Cookie validator and registration without credentials or network."""
 
-import argparse
 import asyncio
 import ast
 import hashlib
@@ -213,16 +212,11 @@ async def check(archive, root):
         await runtime.stop()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
+def run_case(parser):
+    parser.paths("worker")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         asyncio.run(check(args.worker.resolve(), Path(directory)))
     print(
         "Private intake cards, three native prefixes, credential exchange refusal and owner isolation passed."
     )
-
-
-if __name__ == "__main__":
-    main()

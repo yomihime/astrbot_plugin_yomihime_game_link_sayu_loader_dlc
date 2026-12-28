@@ -11,10 +11,6 @@ from pathlib import Path
 import sys
 import threading
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
 from contracts.runtime.scheduler_contract import offline, run_contract
 
 
@@ -270,5 +266,5 @@ async def observe(mode, archive):
     }
 
 
-if __name__ == "__main__":
-    run_contract(__file__, observe, __doc__)
+def run_case(parser):
+    run_contract(parser, observe)

@@ -13,11 +13,10 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from build_local import ROOT, worker_archive
+
+from contracts.cli import current_command
 from contracts.support import reference as current_reference
 from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
 
@@ -73,7 +72,7 @@ def compare(reference, python, output, *, current=False):
                 else:
                     copy_reference(reference, work)
                 shutil.copytree(source, work / "gsuid_core/plugins" / PROBE)
-                cmd = [sys.executable, "-IB", "-X", "utf8", __file__, "--native"]
+                cmd = [sys.executable, *current_command(), "--native"]
             else:
                 shutil.copytree(source, work / "plugins" / PROBE)
                 cmd = [
@@ -134,8 +133,7 @@ def compare(reference, python, output, *, current=False):
     output.write_text(json.dumps(result, indent=2), encoding="utf8")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--native", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--current", action="store_true", help="compare against the current native release")

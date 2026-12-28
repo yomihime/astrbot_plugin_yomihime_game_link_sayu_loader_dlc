@@ -3,14 +3,8 @@
 Run --mode native --profile starrail --mys-stored before the packaged comparison.
 """
 
-from pathlib import Path
-import sys
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.mys.mys_daily_card_contract import PrivateCard, main
+from contracts.mys.mys_daily_card_contract import PrivateCard, run_case as compare_card
 from contracts.accounts.starrail_roster_contract import prepare
 
 
@@ -65,5 +59,5 @@ class Profile(Record):
         return {"retcode": 0, "data": {"stats": stats, "avatar_list": [avatar()]}}
 
 
-if __name__ == "__main__":
-    main(Profile, prepare, "test-platform-1")
+def run_case(parser):
+    compare_card(parser, Profile, prepare, "test-platform-1")

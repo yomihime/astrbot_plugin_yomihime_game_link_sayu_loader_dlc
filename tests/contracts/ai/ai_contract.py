@@ -10,13 +10,11 @@ from dataclasses import asdict, fields
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from contracts.ai.ai_agent_checks import agent_checks  # noqa: E402
-from contracts.ai.ai_extension_checks import extension_checks  # noqa: E402
-from contracts.ai.ai_local_checks import (  # noqa: E402
+from build_local import worker_archive
+from contracts.ai.ai_agent_checks import agent_checks
+from contracts.ai.ai_extension_checks import extension_checks
+from contracts.ai.ai_local_checks import (
     control_directives,
     display_times,
     embedding_scores,
@@ -27,17 +25,17 @@ from contracts.ai.ai_local_checks import (  # noqa: E402
     multimodal_formats,
     protocol_content,
 )
-from contracts.ai.ai_message_checks import message_checks  # noqa: E402
-from contracts.ai.ai_registry_checks import (  # noqa: E402
+from contracts.ai.ai_message_checks import message_checks
+from contracts.ai.ai_registry_checks import (
     gate_checks,
     guide_exports,
     provider_checks,
     service_checks,
     skill_checks,
 )
-from contracts.ai.ai_tool_checks import tool_checks, verify_tool_shutdown  # noqa: E402
-from contracts.ai.archive import compare_archive  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.ai.ai_tool_checks import tool_checks, verify_tool_shutdown
+from contracts.support.worker_cases import compare_archive
+from contracts.support.native_contract import offline
 
 
 def model_settings():
@@ -597,5 +595,5 @@ def build_default():
     return worker_archive(lock["waves"])
 
 
-if __name__ == "__main__":
-    compare_archive(__file__, observe, __doc__, build=build_default)
+def run_case(parser):
+    compare_archive(parser, observe, build=build_default)

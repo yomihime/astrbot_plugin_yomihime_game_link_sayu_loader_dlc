@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 from hashlib import sha256
 import json
 import os
-import subprocess
 from pathlib import Path
 import sys
 import traceback
@@ -17,10 +16,6 @@ from collections import Counter
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from unittest.mock import patch
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.accounts import upstream_account_contract as contract
 from contracts.waves.waves_binding_cleanup_contract import databases, snapshot
@@ -216,7 +211,7 @@ def compare(native, loader):
     }
 
 
-if __name__ == "__main__":
+def run_case(parser):
     if sys.argv[1:2] == ["compare"]:
         native, loader = [json.loads(Path(name).read_bytes()) for name in sys.argv[2:]]
         print(json.dumps(compare(native, loader)))
@@ -231,12 +226,4 @@ if __name__ == "__main__":
             sys.argv.remove(flag)
             key, value = choices[flag]
             os.environ[key] = value
-        launch = subprocess.run
-        def keep_fixture_choice(args, *rest, **kwargs):
-            if isinstance(args, list) and "--child" in args:
-                args = [*args, *flags]
-            return launch(args, *rest, **kwargs)
-        contract.child = child
-        contract.__file__ = __file__
-        with patch.object(subprocess, "run", keep_fixture_choice):
-            contract.main()
+        contract.run_case(parser, operation=child, child_args=flags)

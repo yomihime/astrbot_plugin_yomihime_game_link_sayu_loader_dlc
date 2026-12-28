@@ -12,9 +12,8 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+from contracts.cli import current_command
+
 
 async def compare():
     from contracts.support.native_contract import ROOT, offline
@@ -144,10 +143,8 @@ async def compare():
     return stats
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+def run_case(parser):
+    parser.paths("reference", "output")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     from contracts.support.reference import copy_reference, COMMIT, MANIFEST_BLOBS
@@ -168,11 +165,7 @@ def main():
         subprocess.run(
             [
                 sys.executable,
-                "-I",
-                "-B",
-                "-X",
-                "utf8",
-                str(Path(__file__).resolve()),
+                *current_command(),
                 "--reference",
                 tmp,
                 "--output",
@@ -182,7 +175,3 @@ def main():
             cwd=tmp,
             check=True,
         )
-
-
-if __name__ == "__main__":
-    main()

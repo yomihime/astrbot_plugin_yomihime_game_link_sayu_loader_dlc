@@ -1,6 +1,5 @@
 """Exercise the private form port through a packaged worker and a bound SDK client."""
 
-import argparse
 import asyncio
 from hashlib import sha256
 import json
@@ -11,10 +10,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 async def exercise(worker, sdk):
@@ -110,10 +107,8 @@ async def exercise(worker, sdk):
     return {"aiohttp": aiohttp.__version__, "choices": choices, "denied": 2}
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("worker", "sdk", "output"):
-        parser.add_argument("--" + arg, type=Path, required=True)
+def run_case(parser):
+    parser.paths("worker", "sdk", "output")
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
     if sha256(args.worker.read_bytes()).hexdigest() != args.sha256:

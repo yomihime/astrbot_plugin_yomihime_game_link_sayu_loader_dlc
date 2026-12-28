@@ -1,6 +1,5 @@
 """Exercise the packaged account command in a real CoreRuntime with a loopback issuer."""
 
-import argparse
 import asyncio
 from contextlib import AsyncExitStack, closing, contextmanager
 from hashlib import sha256
@@ -18,9 +17,9 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from contracts.cli import case_command
+
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 def private_text(result):
     """Read a single private text part from the actual command result."""
@@ -35,7 +34,22 @@ def private_text(result):
     return part.text
 
 
-def check_command_frames(outcome, deliveries, actor):
+def command_port(ingress, accepting):
+    """Use Core's event-scoped port for both command inputs and ordered replies."""
+    from tests.host.test_astrbot_runtime import _Context, _MessageChain
+    from ygl_test_subject.adapters.astrbot.message_port import AstrBotMessagePort
+    from ygl_test_subject.presentation.command_card import CommandCardRenderer
+    from ygl_test_subject.yomihime_game_link_sdk.contexts import InvocationOrigin
+
+    context = _Context()
+    port = AstrBotMessagePort(
+        context, image_factory=bytes, plain_factory=str, chain_factory=_MessageChain,
+        command_current=lambda value: accepting() and ingress.validate(InvocationOrigin.COMMAND, value),
+    )
+    return context, port, CommandCardRenderer()
+
+
+def check_command_frames(outcome, deliveries, conversation, *, adapter="test-platform-1"):
     """Require the adapter event to contain the original frames in order."""
     result = outcome.result
     assert result.privacy.value == "private" and result.document is None
@@ -43,7 +57,7 @@ def check_command_frames(outcome, deliveries, actor):
     frames = result.command_reply.frames
     assert frames and len(deliveries) == len(frames)
     for frame, (target, message) in zip(frames, deliveries, strict=True):
-        assert target == f"test-platform-1:FriendMessage:{actor}"
+        assert target == f"{adapter}:FriendMessage:{conversation}"
         assert all(p.kind in ("image", "text") for p in frame)
         assert list(message.chain) == [p.data for p in frame]
 
@@ -473,10 +487,7 @@ async def check(args, root, scenario=None):
             source = scenario.test_plugin(Path(source).parent)
         return await spawn(
             exe,
-            "-IB",
-            "-X",
-            "utf8",
-            getattr(scenario, "worker_script", __file__),
+            *getattr(scenario, "worker_command", case_command("delivery", "player_delivery")),
             "--worker-child",
             str(archive),
             str(source),
@@ -507,19 +518,9 @@ async def check(args, root, scenario=None):
         port = getattr(scenario, "message_port", _MessagePort())
         typed = hasattr(sdk, "CommandReply")
         if typed or getattr(scenario, "command_images", False):
-            from tests.host.test_astrbot_runtime import _Context, _MessageChain
-            from ygl_test_subject.adapters.astrbot.message_port import AstrBotMessagePort
-            from ygl_test_subject.presentation.command_card import CommandCardRenderer
-            from ygl_test_subject.yomihime_game_link_sdk.contexts import InvocationOrigin
-
-            context = _Context()
+            context, port, cards = command_port(ingress, lambda: core.accepting)
             if scenario is not None:
                 scenario.deliveries = context.calls
-            cards = CommandCardRenderer()
-            port = AstrBotMessagePort(
-                context, image_factory=bytes, plain_factory=str, chain_factory=_MessageChain,
-                command_current=lambda value: core.accepting and ingress.validate(InvocationOrigin.COMMAND, value),
-            )
         core = CoreRuntime(
             database=root / "db.sqlite",
             extension_root=root / "extensions",
@@ -712,13 +713,11 @@ async def check(args, root, scenario=None):
         )
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:2] == ["--worker-child"]:
         offline_worker(*sys.argv[2:])
         return
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, required=True)
-    parser.add_argument("--package", type=Path, required=True)
+    parser.paths("core", "package")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
     parser.add_argument("--source", required=True)
@@ -728,7 +727,7 @@ def main():
         required=True,
         help="Original package's mys-session oracle",
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument(
         "--check-enrollment-errors",
         action="store_true",
@@ -738,7 +737,3 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sayu-core-test-", dir=Path.cwd()) as tmp:
         result = asyncio.run(check(args, Path(tmp)))
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), "utf8")
-
-
-if __name__ == "__main__":
-    main()

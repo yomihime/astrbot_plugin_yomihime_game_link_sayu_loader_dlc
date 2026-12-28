@@ -1,5 +1,6 @@
 """Compare the native and worker download_core APIs with in-memory HTTP responses."""
 
+import argparse
 import asyncio
 from collections import Counter
 from importlib import reload
@@ -11,10 +12,7 @@ from threading import Event
 from time import sleep
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import current_command
 from contracts.support.reference import REFERENCE, copy_reference
 from contracts.support.native_contract import ROOT, offline
 
@@ -127,14 +125,15 @@ async def compare():
     print(dict(zip(cases, actual)))
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--observe"]:
+def run_case(parser):
+    parser.add_argument("--observe", action="store_true", help=argparse.SUPPRESS)
+    if parser.parse_args().observe:
         asyncio.run(compare())
     else:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             print(copy_reference(REFERENCE, work))
             subprocess.run(
-                [sys.executable, "-IB", "-X", "utf8", str(Path(__file__).resolve()), "--observe"],
+                [sys.executable, *current_command(), "--observe"],
                 cwd=work, check=True, timeout=90,
             )

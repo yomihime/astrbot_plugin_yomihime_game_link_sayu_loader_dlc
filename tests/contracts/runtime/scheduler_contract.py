@@ -1,6 +1,5 @@
 """Compare native APS public helpers and real APScheduler Job objects."""
 
-import argparse
 import asyncio
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -8,19 +7,18 @@ from hashlib import sha256
 import inspect
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import ModuleType
 from unittest import TestCase
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from build_local import worker_archive
+
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 
 async def job_a():
@@ -251,14 +249,13 @@ async def observe(mode, archive):
     return results
 
 
-def run_contract(script, observe, description):
-    parser = argparse.ArgumentParser(description=description)
+def run_contract(parser, observe):
     parser.add_argument("--mode", choices=("native", "loader"))
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.loader_python()
     parser.add_argument("--worker-sha256")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if args.mode:
         result = asyncio.run(observe(args.mode, args.archive))
@@ -280,25 +277,11 @@ def run_contract(script, observe, description):
                 if mode == "native":
                     result.update(copy_reference(args.reference.resolve(), work))
                 out = work / "result.json"
-                subprocess.run(
-                    [
-                        sys.executable if mode == "native" else str(args.loader_python.resolve()),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        str(Path(script).resolve()),
-                        "--mode",
-                        mode,
-                        "--archive",
-                        str(archive),
-                        "--output",
-                        str(out),
-                    ],
-                    cwd=work,
-                    timeout=60,
-                    check=True,
+                result[mode] = observe_child(
+                    sys.executable if mode == "native" else str(args.loader_python.resolve()),
+                    "--mode", mode, "--archive", archive,
+                    output=out, cwd=work, timeout=60,
                 )
-                result[mode] = json.loads(out.read_bytes())
         if result["native"] != result["loader"]:
             raise AssertionError(result)
     args.output.write_text(
@@ -306,5 +289,5 @@ def run_contract(script, observe, description):
     )
 
 
-if __name__ == "__main__":
-    run_contract(__file__, observe, __doc__)
+def run_case(parser):
+    run_contract(parser, observe)

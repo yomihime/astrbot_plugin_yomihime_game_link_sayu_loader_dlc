@@ -7,17 +7,13 @@ import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.worker_cases import observe_sides
+from contracts.support.reference import COMMIT, REFERENCE
 from contracts.support.native_contract import ROOT, offline
 
 
@@ -275,15 +271,13 @@ async def observe(work, archive):
     return actual
 
 
-if __name__ == "__main__":
+def run_case(parser):
     sys.stdout.reconfigure(encoding="utf8")
     sys.stderr.reconfigure(encoding="utf8")
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.loader_python()
     parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
-    parser.add_argument("--output", type=Path)
-    parser.add_argument("--worker", type=Path)
+    parser.paths("output", "worker", required=False)
     parser.add_argument("--worker-sha256")
     args = parser.parse_args()
     if (args.worker is None) != (args.worker_sha256 is None):
@@ -302,19 +296,12 @@ if __name__ == "__main__":
         args.output.write_text(json.dumps(result), "utf8")
         sys.exit(0)
     digest = hashlib.sha256(blob).hexdigest()
-    runs = {}
     with tempfile.TemporaryDirectory(prefix="sayu-cache-") as tmp:
         work = Path(tmp)
-        verified = copy_reference(args.reference, work / "native")
         archive = work / "worker.pyz"
         archive.write_bytes(blob)
-        (work / "loader").mkdir()
-        for side, python in (("native", sys.executable), ("loader", args.loader_python.resolve())):
-            output = work / (side + ".json")
-            subprocess.run([python, "-IB", "-X", "utf8", __file__, "--side", side,
-                            "--worker", archive, "--worker-sha256", digest, "--output", output],
-                           cwd=work / side, check=True, timeout=120)
-            runs[side] = json.loads(output.read_bytes())
+        flags = ["--worker", archive, "--worker-sha256", digest]
+        verified, runs = observe_sides(args, work, "--side", flags)
     result = runs["loader"]
     assert result == runs["native"], [key for key, value in result.items() if runs["native"].get(key) != value]
     evidence = {

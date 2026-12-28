@@ -15,9 +15,8 @@ from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+from contracts.cli import current_command
+
 
 IMAGE_URL = "https://fixture.invalid/approved.png"
 
@@ -577,12 +576,10 @@ async def image_quality_probe(quality):
         }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+def run_case(parser):
+    parser.paths("reference", "output")
     parser.add_argument("--worker", type=Path, help="Run the Loader half from this worker archive")
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.loader_python()
     parser.add_argument("--image-quality", action="store_true", help="compare only the configured image conversion")
     parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -645,7 +642,7 @@ def main():
             result = work / "result.json"
             command = [
                 str(args.loader_python.resolve()) if side == "loader" else sys.executable,
-                "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()),
+                *current_command(),
                 "--side", side, "--reference", str(work), "--output", str(result),
             ]
             if worker and side == "loader":
@@ -656,7 +653,3 @@ def main():
             report[side] = json.loads(result.read_bytes())
     assert report["native"] == report["loader"]
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

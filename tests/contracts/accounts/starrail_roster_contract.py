@@ -10,12 +10,9 @@ from pathlib import Path
 import sys
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command
 from contracts.media.image_contract_fixture import set_image_quality
-from contracts.mys.mys_daily_card_contract import PrivateCard, main
+from contracts.mys.mys_daily_card_contract import PrivateCard, run_case as compare_card
 from contracts.mys.mys_ledger_contract import Ledger, ROOT
 from contracts.mys.mys_role_card_contract import application_constants
 
@@ -69,7 +66,7 @@ class Roster(PrivateCard):
     callback = "send_detail_info"
     handler = "starrailuid_roleinfo"
     text_stages = ("refused",)
-    worker_script = str(Path(__file__).resolve())
+    worker_command = case_command("accounts", "starrail_roster")
 
     def __init__(self, key, stored):
         assert key == "starrail"
@@ -111,13 +108,13 @@ class Roster(PrivateCard):
         return {"retcode": 0, "data": {"avatar_list": rows}}
 
 
-def run():
+def run_case(parser):
     # Observe the exact exception before either host translates it. Keep the
     # original handler, endpoint and error handling in both runtimes.
     worker = sys.argv[1:2] == ["--worker-child"]
     native = "--child" in sys.argv
     if not (worker or native):
-        return main(Roster, prepare, "test-platform-1")
+        return compare_card(parser, Roster, prepare, "test-platform-1")
     monitor = sys.monitoring
     tool = monitor.PROFILER_ID
     hits = []
@@ -140,13 +137,9 @@ def run():
             marker = Path(sys.argv[-1]) / "missing-endpoint.count"
             offline_worker(*sys.argv[2:])
         else:
-            main(Roster, prepare, "test-platform-1")
+            compare_card(parser, Roster, prepare, "test-platform-1")
             assert len(hits) == int("--mys-stored" not in sys.argv)
     finally:
         monitor.set_events(tool, 0)
         monitor.register_callback(tool, monitor.events.RAISE, None)
         monitor.free_tool_id(tool)
-
-
-if __name__ == "__main__":
-    run()

@@ -4,7 +4,6 @@ Run with --mode native --profile genshin/starrail --mys-session first. Supply --
 and the sealed Core and Loader arguments to the packaged run.
 """
 
-import argparse
 import asyncio
 import base64
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -20,17 +19,14 @@ import tempfile
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.mys.player import player_options, write_result
 from contracts.media.image_contract_fixture import pixel_signature, set_image_quality
 from contracts.support.reference import COMMIT, verified_cases
 from contracts.mys.mys_activity_contract import Activity
 from contracts.mys.mys_ledger_contract import Ledger, SEED
 from contracts.mys import mys_package_session_fixture as session
 from contracts.support.native_contract import REFERENCE_COMMIT
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check, private_text
+from contracts.delivery.player_delivery_contract import ROOT, check, private_text
 
 
 STATES = ("unsigned", "signed", "refused")
@@ -279,10 +275,9 @@ def native_main(factory, setup, adapter):
 
     contract.compact = observe
     session.scenarios = scenarios
-    contract.__file__ = sys.argv[0]
     # Match the worker's Windows font search path. A system FriBidi DLL
     # otherwise changes glyph advances even with the same bundled font.
-    contract.main(inherit_path=False, primary_adapter=adapter)
+    contract.run_upstream(inherit_path=False, primary_adapter=adapter)
 
 
 def daily(key, stored):
@@ -290,17 +285,10 @@ def daily(key, stored):
     return DailyCard(key)
 
 
-def main(factory=daily, setup=prepare, adapter="onebot"):
+def run_case(parser, factory=daily, setup=prepare, adapter="onebot"):
     if any(arg == "--mode" or arg.startswith("--mode=") for arg in sys.argv[1:]):
         return native_main(factory, setup, adapter)
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_core_archive_options(parser)
-    for name in ("core", "package", "native", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
-    parser.add_argument("--current", action="store_true", help="Require the current pinned native receipt")
+    player_options(parser, current=True)
     args = parser.parse_args()
     raw = args.native.read_bytes()
     native = json.loads(raw)
@@ -346,10 +334,4 @@ def main(factory=daily, setup=prepare, adapter="onebot"):
         case.profile = Path(folder) / "profile"
         setup(case.profile / "resources", case.key)
         report = asyncio.run(check(args, Path(folder), case))
-    report.update(native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
-                  core_archive=args.core_archive_sha256)
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()
+    write_result(args, report, raw)

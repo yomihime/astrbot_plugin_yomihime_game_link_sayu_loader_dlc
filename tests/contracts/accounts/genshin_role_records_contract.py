@@ -1,20 +1,15 @@
 """Verify protected role GETs through original Genshin and Star Rail handlers and Core TLS."""
 
-import argparse
 import asyncio
 from contextlib import contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.mys import mys_package_session_fixture as session
 from contracts.mys.mys_role_card_contract import account_test_device, application_constants
 from contracts.mys.mys_multi_exchange_contract import result_text
@@ -169,8 +164,7 @@ def native_main():
         return response
 
     session.scenarios, session.reply, session.handler_trace = native_cases, reply, trace
-    contract.__file__ = __file__
-    contract.main()
+    contract.run_upstream()
 
 
 class Scenario:
@@ -389,21 +383,19 @@ def text(result):
     return result_text(result)
 
 
-def main():
+def run_case(parser):
     session.ACCOUNT = TEST_ACCOUNT
     if "--mode" in sys.argv:
         return native_main()
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, required=True)
+    parser.paths("core")
     add_paired_options(parser)
     parser.set_defaults(current=True)
     parser.add_argument("--record", choices=COMMANDS)
     parser.add_argument("--together", action="store_true", help="Use one enrollment for all Star Rail records")
     parser.add_argument("--grant", choices=("matching", "note_only"))
-    parser.add_argument("--package", type=Path, required=True)
+    parser.paths("package")
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--native", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("native", "output")
     args = parser.parse_args()
     if args.together and args.record not in SR_COMMANDS:
         parser.error("--together requires a Star Rail --record as the primary path")
@@ -419,11 +411,10 @@ def main():
             output = Path(folder) / "case.json"
             for name in selected:
                 for grant in ("note_only", "matching"):
-                    subprocess.run([
-                        sys.executable, "-IB", "-X", "utf8", __file__, *sys.argv[1:],
-                        "--record", name, "--grant", grant, "--output", output,
-                    ], check=True, timeout=180)
-                    case = json.loads(output.read_bytes())
+                    case = observe_child(
+                        sys.executable, *sys.argv[1:], "--record", name, "--grant", grant,
+                        output=output, cwd=None, timeout=180,
+                    )
                     assert case["native_sha256"] == sha256(raw).hexdigest()
                     records.extend(case["cases"])
         args.output.write_text(json.dumps({
@@ -447,7 +438,3 @@ def main():
         ),
         encoding="utf8",
     )
-
-
-if __name__ == "__main__":
-    main()

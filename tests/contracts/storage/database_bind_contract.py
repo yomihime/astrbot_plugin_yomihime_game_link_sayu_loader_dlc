@@ -1,6 +1,5 @@
 """Compare the same independent SQLModel plugin on a pinned native tree and a sealed worker."""
 
-import argparse
 import asyncio
 from contextlib import nullcontext
 from hashlib import sha256
@@ -11,10 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import current_command
 from contracts.support.reference import COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
 
@@ -355,7 +351,7 @@ async def phase(mode, worker, reopen):
     Path("result.json").write_text(json.dumps(result), "utf8")
 
 
-def compare(args, script, fixture, loader_checks):
+def compare(args, fixture, loader_checks):
     digest = sha256(args.worker.read_bytes()).hexdigest()
     if digest != args.sha256:
         raise ValueError("worker hash mismatch")
@@ -373,7 +369,7 @@ def compare(args, script, fixture, loader_checks):
             results[mode] = []
             for reopen in (False, True):
                 python = args.loader_python if mode == "loader" else sys.executable
-                subprocess.run([str(python), "-I", "-X", "utf8", "-B", str(Path(script).resolve()),
+                subprocess.run([str(python), *current_command(),
                                 "--worker", str(args.worker.resolve()), "--sha256", digest,
                                 "--child", mode, *(["--reopen"] if reopen else [])],
                                cwd=folder, check=True, timeout=75,
@@ -388,10 +384,9 @@ def compare(args, script, fixture, loader_checks):
         indent=2), encoding="utf8")
 
 
-def run_contract(script, fixture, observe, loader_checks):
-    parser = argparse.ArgumentParser(description=observe.__doc__)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--worker", type=Path, required=True)
+def run_contract(parser, fixture, observe, loader_checks):
+    parser.loader_python()
+    parser.paths("worker")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--child", choices=["native", "loader"])
     parser.add_argument("--reopen", action="store_true")
@@ -403,11 +398,11 @@ def run_contract(script, fixture, observe, loader_checks):
         asyncio.run(observe(args.child, args.worker, args.reopen))
     else:
         args.loader_python = args.loader_python.resolve()
-        compare(args, script, fixture, loader_checks)
+        compare(args, fixture, loader_checks)
 
 
-if __name__ == "__main__":
-    run_contract(__file__, FIXTURE, phase, [
+def run_case(parser):
+    run_contract(parser, FIXTURE, phase, [
         "owner", "adapter", "credential", "private cache", "uid grant", "task", "late registration",
         "path confinement", "external DSN", "sidecar", "retirement", "migration factory", "migration SQL authorization",
         "independent table management grants", "retired table registry", "mapper disposal", "same-process reload",

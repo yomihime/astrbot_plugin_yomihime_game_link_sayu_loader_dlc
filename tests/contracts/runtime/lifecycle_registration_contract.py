@@ -2,21 +2,16 @@
 
 import argparse
 import asyncio
-from hashlib import sha256
 import inspect
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import ROOT, offline  # noqa: E402
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import ROOT, offline
 
 
 def public_api():
@@ -114,16 +109,13 @@ async def exercise(side, worker):
     return cases
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--output", type=Path, required=True)
+def run_case(parser):
+    parser.worker()
+    parser.loader_python()
+    parser.paths("output")
     parser.add_argument("--side", choices=("loader", "single", "package"), help=argparse.SUPPRESS)
     args = parser.parse_args()
-    worker = args.worker.resolve()
-    assert sha256(worker.read_bytes()).hexdigest() == args.worker_sha256
+    worker = parser.verified_worker(args)
     if args.side:
         report = asyncio.run(exercise(args.side, worker))
     else:
@@ -136,13 +128,9 @@ def main():
                     report.update(copy_reference(REFERENCE, work))
                 exe = args.loader_python.resolve() if side == "loader" else sys.executable
                 output = work / "observed.json"
-                subprocess.run([exe, "-IB", "-X", "utf8", __file__, "--worker", worker,
-                                "--worker-sha256", args.worker_sha256, "--output", output, "--side", side],
-                               cwd=work, check=True, timeout=90)
-                report["loader" if side == "loader" else "native"].update(json.loads(output.read_bytes()))
+                report["loader" if side == "loader" else "native"].update(observe_child(
+                    exe, "--worker", worker, "--worker-sha256", args.worker_sha256, "--side", side,
+                    output=output, cwd=work, timeout=90,
+                ))
         assert report["native"] == report["loader"]
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

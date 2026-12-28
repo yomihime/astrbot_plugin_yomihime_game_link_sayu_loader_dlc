@@ -7,16 +7,12 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.support.reference import COMMIT, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
 
@@ -194,13 +190,12 @@ async def observe(mode, worker):
     return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--worker", type=Path, required=True)
+    parser.paths("worker")
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--output", type=Path, required=True)
+    parser.loader_python()
+    parser.paths("output")
     parser.add_argument("--mode", choices=("native", "loader"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     worker = args.worker.resolve()
@@ -217,32 +212,10 @@ def main():
                 if mode == "native":
                     report.update(copy_reference(args.reference, work))
                 output = work / "result.json"
-                subprocess.run(
-                    [
-                        sys.executable
-                        if mode == "native"
-                        else str(args.loader_python.resolve()),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        str(Path(__file__).resolve()),
-                        "--mode",
-                        mode,
-                        "--worker",
-                        str(worker),
-                        "--sha256",
-                        args.sha256,
-                        "--output",
-                        str(output),
-                    ],
-                    cwd=work,
-                    check=True,
-                    timeout=60,
+                report[mode] = observe_child(
+                    sys.executable if mode == "native" else str(args.loader_python.resolve()),
+                    "--mode", mode, "--worker", worker, "--sha256", args.sha256,
+                    output=output, cwd=work, timeout=60,
                 )
-                report[mode] = json.loads(output.read_bytes())
         assert report["native"] == report["loader"]
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

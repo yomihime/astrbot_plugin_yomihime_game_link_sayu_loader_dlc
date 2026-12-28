@@ -1,6 +1,5 @@
 """Exercise the packaged worker protocol with an offline SDK HTTP boundary."""
 
-import argparse
 import asyncio
 from dataclasses import replace
 import importlib
@@ -11,12 +10,9 @@ import tempfile
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import MANIFEST, ROOT, archive, digest, worker_archive  # noqa: E402
-from sayu_build.plugin_profiles import enable_account_apis, local_module, registry  # noqa: E402
+from build_local import MANIFEST, ROOT, archive, digest, worker_archive
+from sayu_build.plugin_profiles import enable_account_apis, local_module, registry
 
 
 class Services:
@@ -333,9 +329,8 @@ async def run(core, interpreter):
     return results
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, required=True)
+def run_case(parser):
+    parser.paths("core")
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()

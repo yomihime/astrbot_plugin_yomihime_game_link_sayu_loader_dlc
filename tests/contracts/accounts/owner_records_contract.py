@@ -1,11 +1,9 @@
 """Packaged ORM writes and cleanup in isolated, plugin-owned SQLite tables."""
 
-import argparse
 import asyncio
 import sqlite3
 import sys
 from contextlib import closing
-from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -448,15 +446,11 @@ async def write(runtime):
 CASES = {"cleanup": ("ReadingRoom", cleanup), "write": ("Observatory", write)}
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("case", choices=CASES)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
+    parser.worker()
     args = parser.parse_args()
-    worker = args.worker.resolve()
-    if sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
-        parser.error("worker fingerprint mismatch")
+    worker = parser.verified_worker(args)
     sys.path.insert(0, str(worker))
     with TemporaryDirectory() as temp:
         asyncio.run(check(args.case, Path(temp).resolve()))

@@ -1,26 +1,17 @@
 """Compare MysApi plugin request builders, local helpers and ORM aliases offline."""
 
-import argparse
-import asyncio
 from contextlib import AsyncExitStack
 from hashlib import sha256
 import inspect
-import json
 from pathlib import Path
 import signal
 import ssl
-import subprocess
 import sys
-import tempfile
 from types import ModuleType
 from unittest.mock import patch
 import uuid
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.worker_cases import compare_worker
 from contracts.support.native_contract import offline
 
 
@@ -220,40 +211,5 @@ async def exercise(worker):
                     aliases=plugin_aliases(loader=worker is not None), **await calls())
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    worker = args.worker.resolve()
-    digest = sha256(worker.read_bytes()).hexdigest()
-    if digest != args.worker_sha256:
-        parser.error("worker hash mismatch")
-    if args.side:
-        report = asyncio.run(exercise(worker if args.side == "loader" else None))
-    else:
-        report = dict(reference=COMMIT, worker_sha256=digest)
-        with tempfile.TemporaryDirectory() as parent:
-            for side, executable in (("native", sys.executable), ("loader", args.loader_python.resolve())):
-                root = Path(parent) / side
-                root.mkdir()
-                if side == "native":
-                    report.update(copy_reference(args.reference.resolve(), root))
-                output = root / "report.json"
-                subprocess.run([
-                    executable, "-IB", "-X", "utf8", str(Path(__file__).resolve()), "--side", side,
-                    "--worker", str(worker), "--worker-sha256", digest, "--output", str(output),
-                ], cwd=root, check=True, timeout=120)
-                report[side] = json.loads(output.read_bytes())
-        for key, expected in report["native"].items():
-            assert report["loader"][key] == expected, key
-        assert report["native"] == report["loader"]
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    compare_worker(parser, exercise)

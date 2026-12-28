@@ -16,13 +16,13 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 FIXTURE = ROOT / "tests/routing_fixture"
 NAME = "routing_probe"
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+
+from contracts.cli import current_command
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 
 @asynccontextmanager
@@ -380,13 +380,12 @@ async def phase(work, worker, reload):
         return {"shared": shared, "backend_specific": special}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--reference", type=Path)
     parser.add_argument(
         "--worker", type=Path, help="optional prebuilt package-mode Worker archive"
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--child", choices=["first", "reload"], help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.child:
@@ -428,10 +427,7 @@ def main():
                     path = work / (label + ".json")
                     cmd = [
                         sys.executable,
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        str(Path(__file__).resolve()),
+                        *current_command(),
                         "--child",
                         label,
                         "--output",
@@ -455,7 +451,3 @@ def main():
     args.output.write_text(
         json.dumps(report, indent=2, ensure_ascii=False), encoding="utf8"
     )
-
-
-if __name__ == "__main__":
-    main()

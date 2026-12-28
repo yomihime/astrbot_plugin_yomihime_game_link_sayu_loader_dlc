@@ -1,6 +1,5 @@
 """Compare native account activity helpers and the worker against controlled services."""
 
-import argparse
 import asyncio
 from contextlib import asynccontextmanager, closing, nullcontext
 from hashlib import sha256
@@ -9,20 +8,18 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.accounts.account_refresh_contract import ACTOR, OTHER, BOT, VALID, consent_for_request  # noqa: E402
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.cli import observe_child
+from contracts.accounts.account_refresh_contract import ACTOR, OTHER, BOT, VALID, consent_for_request
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
+from contracts.support.native_contract import offline
 
 
 def digest(value):
@@ -384,16 +381,15 @@ async def observe(args):
     return results
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--mode", choices=("native", "loader"))
     parser.add_argument("--reopen", action="store_true")
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--sha256")
-    parser.add_argument("--sdk", type=Path, required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.paths("sdk")
+    parser.loader_python()
     parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if args.mode:
         report = asyncio.run(observe(args))
@@ -418,17 +414,13 @@ def main():
                 report[mode] = {}
                 for phase in ("first", "reopen"):
                     output = work / "result.json"
-                    subprocess.run(
-                        [
-                            sys.executable if mode == "native" else str(args.loader_python.resolve()),
-                            "-IB", "-X", "utf8", __file__, "--mode", mode, "--archive", str(archive),
-                            "--output", str(output), "--sdk", str(args.sdk.resolve()),
-                            *(["--reopen"] if phase == "reopen" else []),
-                        ],
-                        cwd=work, timeout=180, check=True,
+                    report[mode][phase] = observe_child(
+                        sys.executable if mode == "native" else str(args.loader_python.resolve()),
+                        "--mode", mode, "--archive", archive, "--sdk", args.sdk.resolve(),
+                        *(["--reopen"] if phase == "reopen" else []),
+                        output=output, cwd=work, timeout=180,
                         env={**os.environ, "HOME": str(work), "USERPROFILE": str(work)},
                     )
-                    report[mode][phase] = json.loads(output.read_bytes())
                 for case in CASES:
                     assert report[mode]["first"][case]["state"] == report[mode]["reopen"][case], case
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
@@ -437,7 +429,3 @@ def main():
         assert "签到失败!" in report["loader"]["first"][PRIMARY_ROLE + "-sr"]
         return
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

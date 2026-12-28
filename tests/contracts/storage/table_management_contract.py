@@ -1,11 +1,9 @@
 """Compare a registered SQLModel table on native GsCore and a frozen worker."""
 
-import argparse
 import asyncio
 import json
 import shutil
 import sqlite3
-import subprocess
 import sys
 import tempfile
 from builtins import anext
@@ -14,12 +12,9 @@ from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.support.worker_cases import observe_sides
 from contracts.support.native_contract import offline
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.reference import COMMIT, REFERENCE
 
 PLUGIN = Path(__file__).resolve().parents[3] / "tests/player_fixture/table_plugin.py"
 
@@ -328,50 +323,24 @@ async def child(args):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--mode", choices=("native", "loader"))
     parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--worker", type=Path, required=True)
+    parser.paths("worker")
     parser.add_argument("--loader-python", type=Path)
     parser.add_argument("--worker-sha256", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
-    assert sha256(args.worker.read_bytes()).hexdigest() == args.worker_sha256
+    args.worker = parser.verified_worker(args)
     if args.mode:
         result = asyncio.run(child(args))
     else:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            files = copy_reference(args.reference.resolve(), root / "native")
-            (root / "loader").mkdir()
-            runs = {}
-            for mode, exe in (
-                ("native", sys.executable),
-                ("loader", args.loader_python.resolve()),
-            ):
-                output = root / (mode + ".json")
-                subprocess.run(
-                    [
-                        exe,
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--mode",
-                        mode,
-                        "--worker",
-                        args.worker.resolve(),
-                        "--worker-sha256",
-                        args.worker_sha256,
-                        "--output",
-                        output,
-                    ],
-                    cwd=root / mode,
-                    check=True,
-                    timeout=120,
-                )
-                runs[mode] = json.loads(output.read_bytes())
+            if not args.loader_python:
+                parser.error("--loader-python is required for the paired comparison")
+            flags = ["--worker", args.worker, "--worker-sha256", args.worker_sha256]
+            files, runs = observe_sides(args, root, "--mode", flags)
             assert runs["native"] == runs["loader"]
             result = dict(
                 reference=COMMIT,
@@ -387,7 +356,3 @@ def main():
     args.output.write_text(
         json.dumps(result, ensure_ascii=False, default=str), encoding="utf8"
     )
-
-
-if __name__ == "__main__":
-    main()

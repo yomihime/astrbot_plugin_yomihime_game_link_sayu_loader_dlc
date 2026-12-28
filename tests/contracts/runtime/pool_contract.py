@@ -1,6 +1,5 @@
 """Check thread decorators and restricted process calls against the pinned pool."""
 
-import argparse
 import ast
 import asyncio
 from contextvars import ContextVar, copy_context
@@ -18,12 +17,12 @@ import threading
 from types import ModuleType, SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from build_local import worker_archive
+
+from contracts.cli import current_command, observe_child
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE
+from contracts.support.native_contract import offline
 
 POOL_DIGEST = "28488f42f26424e7b29039ae96bcf5bb2a652b9964125cdda3a6b51a35abaeb7"
 SOURCE = ROOT / "tests/pool_fixture/ComputeProbe.py"
@@ -422,15 +421,14 @@ async def exercise(mode, worker, reference):
         pool.shutdown_pools()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+def run_case(parser):
+    parser.loader_python()
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--child", choices=("loader", "native", "process", "abrupt"))
     parser.add_argument("--worker", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if args.child in ("process", "abrupt"):
         report = asyncio.run(process_cases(args.worker, args.reference, args.child == "abrupt"))
@@ -456,36 +454,16 @@ def main():
             ):
                 (work / mode).mkdir()
                 output = work / mode / "observed.json"
-                subprocess.run(
-                    [
-                        exe,
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--child",
-                        mode,
-                        "--worker",
-                        str(worker),
-                        "--reference",
-                        str(args.reference.resolve()),
-                        "--output",
-                        str(output),
-                    ],
-                    cwd=work / mode,
-                    check=True,
-                    timeout=60,
+                report[mode] = observe_child(
+                    exe, "--child", mode, "--worker", worker,
+                    "--reference", args.reference.resolve(),
+                    output=output, cwd=work / mode, timeout=60,
                 )
-                report[mode] = json.loads(output.read_bytes())
             if os.name == "nt":
                 (work / "abrupt").mkdir()
                 report["process"]["parent_exit"] = abrupt_exit([
-                    str(args.loader_python.resolve()), "-IB", str(Path(__file__).resolve()),
+                    str(args.loader_python.resolve()), *current_command(),
                     "--child", "abrupt", "--worker", str(worker), "--output", str(work / "unused.json"),
                 ], work / "abrupt")
         assert report["native"]["contract"] == report["loader"]["contract"]
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

@@ -11,7 +11,6 @@ Use --core CORE --native NATIVE_ACCOUNT_RECEIPT --package ZIP --sha256 SHA
 The SDK run uses a loopback issuer. Both runs use empty private databases.
 """
 
-import argparse
 import asyncio
 from contextlib import closing
 from dataclasses import replace
@@ -22,11 +21,8 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.mys.fixture_role_ids import PRIMARY_ROLE  # noqa: E402
+from contracts.cli import case_command
+from contracts.mys.fixture_role_ids import PRIMARY_ROLE
 
 
 def register():
@@ -212,26 +208,22 @@ def native_control():
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), 1)
             os.dup2(sink.fileno(), 2)
-    contract.__file__ = __file__
-    contract.child = child
-    contract.main()
+    contract.run_upstream(operation=child)
 
 
-def main():
+def run_dispatch(parser):
     from contracts.delivery.player_delivery_contract import check
     from contracts.waves.waves_role_list_contract import PUBLISHER_AGENT, Scenario as RoleList, snapshot_region
     from contracts.accounts import upstream_account_contract as native
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("core", "native", "package", "output"):
-        parser.add_argument("--" + name, required=True, type=Path)
+    parser.paths("core", "native", "package", "output")
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
     args.profile, args.source = "waves", "sayu_waves_roles"
     selected_region = snapshot_region(args.package, args.sha256)
 
     class Scenario(RoleList):
-        worker_script = __file__
+        worker_command = case_command("waves", "refresh_dispatch")
 
         def player_policy(self, owner):
             policy = super().player_policy(owner)
@@ -354,10 +346,10 @@ def main():
     )
 
 
-if __name__ == "__main__":
+def run_case(parser):
     if sys.argv[1:2] == ["--worker-child"]:
         worker(*sys.argv[2:])
     elif "--mode" in sys.argv:
         native_control()
     else:
-        main()
+        run_dispatch(parser)

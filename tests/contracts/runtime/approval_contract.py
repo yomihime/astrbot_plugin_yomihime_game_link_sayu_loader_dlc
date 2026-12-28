@@ -1,6 +1,5 @@
 """Run identical plugin approvals with a private database and no transport or model."""
 
-import argparse
 import asyncio
 import json
 import re
@@ -8,16 +7,12 @@ import subprocess
 import sys
 from contextlib import chdir, nullcontext
 from copy import copy
-from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.reference import REFERENCE, copy_reference  # noqa: E402
+from contracts.cli import current_command
+from contracts.support.native_contract import offline
+from contracts.support.reference import REFERENCE, copy_reference
 
 
 def context(event):
@@ -319,22 +314,18 @@ async def loader(worker, root):
     return result
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:] == ["--native-child"]:
         Path("contract.json").write_text(json.dumps(asyncio.run(native())), encoding="utf-8")
         return
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", required=True, type=Path)
-    parser.add_argument("--worker-sha256", required=True)
+    parser.worker()
     args = parser.parse_args()
-    archive = args.worker.resolve()
-    if sha256(archive.read_bytes()).hexdigest() != args.worker_sha256:
-        parser.error("unexpected worker archive")
+    archive = parser.verified_worker(args)
     with TemporaryDirectory() as temp:
         folder = Path(temp)
         copy_reference(REFERENCE, folder)
         subprocess.run(
-            [sys.executable, "-IB", "-X", "utf8", Path(__file__).resolve(), "--native-child"],
+            [sys.executable, *current_command(), "--native-child"],
             cwd=folder, check=True, timeout=90,
         )
         expected = json.loads((folder / "contract.json").read_bytes())
@@ -347,7 +338,3 @@ def main():
             else:
                 assert actual == reference
     print("Matched private approvals and schedules, disabled execution, expiry, isolation and reload")
-
-
-if __name__ == "__main__":
-    main()

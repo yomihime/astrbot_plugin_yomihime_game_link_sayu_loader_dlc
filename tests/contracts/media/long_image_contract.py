@@ -1,6 +1,5 @@
 """Offline long-image contract through the packaged worker, public SDK card and WebChat sender."""
 
-import argparse
 import asyncio
 import base64
 import hashlib
@@ -19,9 +18,9 @@ from io import BytesIO
 
 from PIL import Image, ImageChops, ImageDraw, ImageStat
 
+from contracts.cli import current_command
+
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -311,7 +310,7 @@ async def main(args):
         ):
             env[k] = str(work)
         subprocess.run(
-            [exe, "-IB", "-X", "utf8", __file__, "--worker", str(work)],
+            [exe, *current_command(), "--worker", str(work)],
             cwd=work,
             env=env,
             check=True,
@@ -344,10 +343,7 @@ async def main(args):
             subprocess.run(
                 [
                     str(args.astrbot_python),
-                    "-IB",
-                    "-X",
-                    "utf8",
-                    __file__,
+                    *current_command(),
                     "--webchat",
                     str(work),
                     "--astrbot",
@@ -367,21 +363,15 @@ async def main(args):
         args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
 
 
-if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--core", type=Path)
-    p.add_argument("--font", type=Path)
-    p.add_argument(
+def run_case(parser):
+    parser.paths("core", "font", required=False)
+    parser.add_argument(
         "--native-help",
         type=Path,
         help="independent seed-41 native GenshinUID help JPEG",
     )
-    p.add_argument("--astrbot", type=Path)
-    p.add_argument("--astrbot-python", type=Path)
-    p.add_argument("--output", type=Path)
-    p.add_argument("--worker", type=Path)
-    p.add_argument("--webchat", type=Path)
-    a = p.parse_args()
+    parser.paths("astrbot", "astrbot-python", "output", "worker", "webchat", required=False)
+    a = parser.parse_args()
     if a.worker:
         asyncio.run(worker_stage(a.worker))
     elif a.webchat:

@@ -6,7 +6,6 @@ interpreter. Then run --core CORE --native NATIVE.json --package FILE --sha256 S
 the fixed-form integration fixture. No live publisher authorization is used.
 """
 
-import argparse
 import ast
 import asyncio
 from contextlib import closing
@@ -20,10 +19,7 @@ import tempfile
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command
 from contracts.accounts import upstream_account_contract as original
 from contracts.support.runtime_fixture import worker_bindings
 from contracts.mys.fixture_role_ids import OTHER_ROLE, PRIMARY_ROLE
@@ -66,14 +62,13 @@ def native():
     original.scenarios = lambda key: [
         row for row in cases(key) if row[0] == "credential_add"
     ]
-    original.__file__ = __file__
     if "--child" in sys.argv:
         # The actual upstream debug logger can include the input; the JSON
         # contract result is published separately by the existing oracle.
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), 1)
             os.dup2(sink.fileno(), 2)
-    original.main()
+    original.run_upstream()
 
 
 def observed_worker(archive, source, data):
@@ -124,7 +119,7 @@ def observed_worker(archive, source, data):
 
 class Scenario:
     capability = "account_remote"
-    worker_script = __file__
+    worker_command = case_command("waves", "role_list")
 
     def __init__(self, root, native):
         self.profile = root / "profile"
@@ -289,15 +284,13 @@ class Scenario:
         )
 
 
-def main():
+def run_case(parser):
     if "--mode" in sys.argv:
         return native()
     if sys.argv[1:2] == ["--worker-child"]:
         return observed_worker(*sys.argv[2:])
-    parser = argparse.ArgumentParser(description=__doc__)
     add_paired_options(parser)
-    for key in ("core", "native", "package", "output"):
-        parser.add_argument("--" + key, type=Path, required=True)
+    parser.paths("core", "native", "package", "output")
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
     args.profile = "waves"
@@ -309,7 +302,3 @@ def main():
     report["native_sha256"] = sha256(args.native.read_bytes()).hexdigest()
     report.update(core=args.core_commit, core_archive_sha256=args.core_archive_sha256)
     args.output.write_text(json.dumps(report, indent=2), "utf8")
-
-
-if __name__ == "__main__":
-    main()

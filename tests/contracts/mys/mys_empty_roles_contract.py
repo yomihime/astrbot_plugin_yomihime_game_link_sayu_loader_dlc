@@ -1,6 +1,5 @@
 """Compare empty publisher roles at the native and packaged cookie manager APIs offline."""
 
-import argparse
 import asyncio
 import base64
 from contextlib import closing, contextmanager, nullcontext
@@ -10,16 +9,12 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.accounts.account_refresh_contract import ACTOR, BOT, UID, VALID, consent_for_request
 from contracts.support.reference import COMMIT, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
@@ -174,10 +169,8 @@ async def probe(loader, worker, consent):
             await base_models.engine.dispose()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("worker", "loader-python", "output"):
-        parser.add_argument("--" + name, required=True, type=Path)
+def run_case(parser):
+    parser.paths("worker", "loader-python", "output")
     parser.add_argument("--worker-sha256", required=True)
     parser.add_argument("--child", choices=("native", "loader"))
     parser.add_argument("--consent")
@@ -198,20 +191,16 @@ def main():
                 result = work / "result.json"
                 env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "LANG"}}
                 env.update(TEMP=str(work), TMP=str(work), TMPDIR=str(work))
-                subprocess.run([
-                    python, "-IB", "-X", "utf8", Path(__file__).resolve(), "--child", mode,
-                    "--worker", worker, "--worker-sha256", args.worker_sha256,
-                    "--loader-python", args.loader_python.resolve(), "--output", result,
+                records[mode] = observe_child(
+                    python, "--child", mode, "--worker", worker,
+                    "--worker-sha256", args.worker_sha256,
+                    "--loader-python", args.loader_python.resolve(),
                     *(["--consent", records["native"]["consent"][0]] if mode == "loader" else []),
-                ], cwd=work, env=env, timeout=90, check=True)
-                records[mode] = json.loads(result.read_bytes())
+                    output=result, cwd=work, timeout=90, env=env,
+                )
             record = records["loader"]
             assert record == records["native"]
             del record["consent"]
             record.update(reference=COMMIT, manifest=manifest, worker_sha256=sha256(worker.read_bytes()).hexdigest(),
                           redacted_text_and_image=True, rejected_invalid_and_missing_authority=True)
     args.output.write_text(json.dumps(record, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

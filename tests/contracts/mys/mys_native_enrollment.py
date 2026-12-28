@@ -14,10 +14,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command
 from contracts.mys.mys_package_session_fixture import ACCOUNT, UID
 from contracts.accounts import upstream_account_contract as upstream
 
@@ -216,10 +213,7 @@ async def run_native(scenario, reference_python, reference_root, binding):
         with subprocess.Popen(
             [
                 str(reference_python),
-                "-IB",
-                "-X",
-                "utf8",
-                str(Path(__file__).resolve()),
+                *case_command("mys", "_enrollment"),
                 scenario.game,
                 str(libraries),
             ],
@@ -268,16 +262,19 @@ async def run_native(scenario, reference_python, reference_root, binding):
     }
 
 
-if __name__ == "__main__":
+def run_case(parser):
     import traceback
 
+    parser.add_argument("game")
+    parser.add_argument("libraries", type=Path)
+    args = parser.parse_args()
     with os.fdopen(os.dup(1), "wb") as wire, open(os.devnull, "wb") as quiet:
         os.dup2(quiet.fileno(), 1)
         os.dup2(quiet.fileno(), 2)
         try:
             result = asyncio.run(
                 child(
-                    sys.argv[1], Path(sys.argv[2]), read_frame(sys.stdin.buffer), wire
+                    args.game, args.libraries, read_frame(sys.stdin.buffer), wire
                 )
             )
         except Exception as error:

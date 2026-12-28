@@ -1,6 +1,5 @@
 """Compare native enrollment with an isolated, signed loopback device issuer."""
 
-import argparse
 import asyncio
 import base64
 from contextlib import closing, contextmanager, ExitStack
@@ -22,10 +21,7 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command, current_command
 from contracts.mys.fixture_role_ids import NOTE_PROFILE, OTHER_ROLE, PRIMARY_ROLE, SECOND_BINDING_ROLE
 from contracts.media.image_contract_fixture import pixel_signature, set_image_quality
 from contracts.mys.mys_cookie_application_fixture import account_device, account_cookie_application
@@ -587,7 +583,6 @@ def run_native(
     binding,
     values,
     *,
-    child_script=__file__,
     reopen=False,
     inherit_path=True,
 ):
@@ -630,10 +625,7 @@ def run_native(
     )
     argv = [
         str(args.native_python.resolve()),
-        "-IB",
-        "-X",
-        "utf8",
-        str(Path(child_script).resolve()),
+        *current_command(),
         "--native-child",
         str(libraries),
         args.profile,
@@ -669,7 +661,7 @@ class Domestic:
     native_reference = REFERENCE_COMMIT
     initial_login_source = "sayu_player_cn"
     overseas = False
-    worker_script = str(Path(__file__).resolve())
+    worker_command = case_command("mys", "domestic_enrollment")
 
     def __init__(self, args, root):
         self.args = args
@@ -1432,7 +1424,7 @@ class Domestic:
         }
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:2] == ["--worker-child"]:
         return delivery.offline_worker(*sys.argv[2:])
     if sys.argv[1:2] == ["--native-child"]:
@@ -1449,7 +1441,6 @@ def main():
             )
             write_frame(wire, report)
         return
-    parser = argparse.ArgumentParser(description=__doc__)
     for name in (
         "core",
         "package",
@@ -1521,7 +1512,3 @@ def main():
     args.output.write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8"
     )
-
-
-if __name__ == "__main__":
-    main()

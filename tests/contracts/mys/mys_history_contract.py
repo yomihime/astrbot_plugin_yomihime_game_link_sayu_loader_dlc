@@ -4,29 +4,21 @@ Run once per region with --mode native --profile genshin and --mys-stored
 or --mys-session. Use the resulting --native file in the paired run.
 """
 
-import argparse
-import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 import json
-from pathlib import Path
 import re
 import runpy
-import sys
-import tempfile
 import time
 from urllib.parse import urlsplit
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.mys.player import compare_player
 from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP
 from contracts.mys import mys_package_session_fixture as session
 from contracts.mys.mys_ledger_contract import Ledger, SEED
 from contracts.mys.mys_role_card_contract import application_constants
 from contracts.mys.mys_role_cookie_contract import digest
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check
+from contracts.delivery.player_delivery_contract import ROOT
 
 STORED = "fixture-history-session"
 MATERIAL = digest("test query material") + "+/="
@@ -328,61 +320,45 @@ def native_main():
         ]
 
     session.scenarios = scenarios
-    runner.__file__ = __file__
-    runner.main(inherit_path=False, primary_adapter="test-platform-1")
+    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1")
 
 
-def main():
-    if "--mode" in sys.argv:
-        return native_main()
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_core_archive_options(parser)
-    for name in ("core", "package", "native", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=("genshin",), required=True)
-    args = parser.parse_args()
-    raw = args.native.read_bytes()
+def prepare_player(args, raw, folder):
     native = json.loads(raw)
     assert native["verified_blobs"] == native["manifest_blobs"] and native["reference"].startswith("96cd7353")
     lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["genshin"]
     assert native["snapshot"] == lock["snapshot_sha256"] and native["commit"] == lock["commit"]
     rows = {r["case"]: r for r in native["cases"]}
     overseas = rows["issued"]["http_details"][0]["overseas"]
-    with tempfile.TemporaryDirectory(dir=ROOT / ".sayu-local") as folder:
-        case = History(overseas, Path(folder))
-        case.texts, case.pools = {}, {}
-        for stage in ("missing", *STAGES):
-            row = rows[stage]
-            assert row["input"] == case.text(stage) and row["adapter"] == "test-platform-1" and not row["external_http"]
-            assert row["executed_handlers"] == ["<run_path>.read_history"]
-            case.pools[stage] = list(POOLS) if stage == "refresh" else [] if stage in (
-                "missing", "issued", "rejected"
-            ) else ["400"]
-            post = {"method": "POST", "overseas": overseas}
-            calls = [item for pool in case.pools[stage] for item in (post, {"method": "GET", "pool": pool})]
-            if stage in ("rejected", "issued"):
-                calls.append(post)
-            assert row["http_details"] == calls, stage
-            case.texts[stage] = [part["text"] for part in row["parts"]]
-        assert case.texts["missing"] == ["-51"] and case.texts["rejected"] == ["-100"]
-        assert case.texts["issued"] == [encode({"authkey": digest(REFERENCE), "sign_type": 2, "authkey_ver": 1})]
-        assert case.texts["refusal"] == ["-777"] and case.texts["malformed"] == [encode({"missing": "data"})]
-        assert case.texts["page"] == case.texts["reopen"] == [encode({"list": [{"id": CURSOR}], "page": "3"})]
-        assert case.texts["refresh"] == [encode([{"page": "1", "list": []}] * len(POOLS))]
-        missing = rows["unregistered"]
-        assert not missing["executed_handlers"] and not missing["parts"] and not missing["http_details"]
-        assert any(
-            error["type"] == "ImportError" and "GET_GACHA_LOG_URL" == error["symbol"]
-            and any(name.endswith(".genshinuid_gachalog.lelaer_tools") for name in error["modules"])
-            for error in native["lifecycle"]["import_errors"]
-        )
-        args.source = case.initial_login_source
-        report = asyncio.run(check(args, Path(folder), case))
-    report.update(native_sha256=digest(raw.decode("utf8")), core=args.core_commit, core_archive=args.core_archive_sha256)
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+    case = History(overseas, folder)
+    case.texts, case.pools = {}, {}
+    for stage in ("missing", *STAGES):
+        row = rows[stage]
+        assert row["input"] == case.text(stage) and row["adapter"] == "test-platform-1" and not row["external_http"]
+        assert row["executed_handlers"] == ["<run_path>.read_history"]
+        case.pools[stage] = list(POOLS) if stage == "refresh" else [] if stage in (
+            "missing", "issued", "rejected"
+        ) else ["400"]
+        post = {"method": "POST", "overseas": overseas}
+        calls = [item for pool in case.pools[stage] for item in (post, {"method": "GET", "pool": pool})]
+        if stage in ("rejected", "issued"):
+            calls.append(post)
+        assert row["http_details"] == calls, stage
+        case.texts[stage] = [part["text"] for part in row["parts"]]
+    assert case.texts["missing"] == ["-51"] and case.texts["rejected"] == ["-100"]
+    assert case.texts["issued"] == [encode({"authkey": digest(REFERENCE), "sign_type": 2, "authkey_ver": 1})]
+    assert case.texts["refusal"] == ["-777"] and case.texts["malformed"] == [encode({"missing": "data"})]
+    assert case.texts["page"] == case.texts["reopen"] == [encode({"list": [{"id": CURSOR}], "page": "3"})]
+    assert case.texts["refresh"] == [encode([{"page": "1", "list": []}] * len(POOLS))]
+    missing = rows["unregistered"]
+    assert not missing["executed_handlers"] and not missing["parts"] and not missing["http_details"]
+    assert any(
+        error["type"] == "ImportError" and "GET_GACHA_LOG_URL" == error["symbol"]
+        and any(name.endswith(".genshinuid_gachalog.lelaer_tools") for name in error["modules"])
+        for error in native["lifecycle"]["import_errors"]
+    )
+    return case, case.initial_login_source
 
 
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    compare_player(parser, native_main, prepare_player, profiles=("genshin",))

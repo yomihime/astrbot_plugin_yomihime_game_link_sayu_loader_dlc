@@ -396,8 +396,7 @@ async def check(core, cases, list_commands=False, font_fixture=None):
         )
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--core", type=Path, required=True)
     parser.add_argument(
         "--font-fixture", type=Path, help="Core's pinned test font for offline card comparison"
@@ -410,3 +409,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     cases = json.loads((ROOT / "profiles/cases.json").read_bytes())
     asyncio.run(check(args.core.resolve(), cases, args.list_commands, args.font_fixture))
+
+
+if __name__ == "__main__":
+    run_case(argparse.ArgumentParser(description=__doc__))

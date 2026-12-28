@@ -1,6 +1,5 @@
 """Compare public data providers at the HTTP transport boundary with native GsCore."""
 
-import argparse
 import asyncio
 import importlib
 import json
@@ -10,10 +9,6 @@ from pathlib import Path
 import sys
 import tempfile
 from unittest.mock import patch
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
 from contracts.support.native_contract import ROOT, offline
@@ -201,10 +196,9 @@ async def compare(work):
     return actual
 
 
-if __name__ == "__main__":
+def run_case(parser):
     sys.stdout.reconfigure(encoding="utf8")
     sys.stderr.reconfigure(encoding="utf8")
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )

@@ -1,20 +1,15 @@
 """Exercise a non-sample package through the sealed worker's framed protocol."""
 
-import argparse
 from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from sayu_build.plugin_profiles import check_route, local_module, registry  # noqa: E402
+from build_local import worker_archive
+from sayu_build.plugin_profiles import check_route, local_module, registry
 
 
 PACKAGE = "OrbitProbe"
@@ -122,10 +117,9 @@ def verify(work, worker, exe, pending):
     return {"dependency_changes": inventory.get("dependency_changes"), "outputs": outputs}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--output", required=True, type=Path)
+def run_case(parser):
+    parser.loader_python()
+    parser.paths("output")
     args = parser.parse_args()
     check_route(ROUTE)
     spec = dict(package=PACKAGE, prefix="", module_id=ROUTE, local_plugin=True, account=True, public=True)
@@ -140,7 +134,3 @@ def main():
         for pending, key in ((True, "pending"), (False, "satisfied")):
             report[key] = verify(work / key, worker, args.loader_python.resolve(), pending)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

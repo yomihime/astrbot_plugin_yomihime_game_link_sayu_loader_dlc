@@ -4,20 +4,15 @@ Run with --worker, --worker-sha256, --loader-python, --native-python and --outpu
 All inputs are synthetic. Receipts contain only field equality and row selection.
 """
 
-import argparse
 import asyncio
 from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
 
@@ -168,21 +163,19 @@ async def observe(side, phase, worker):
     return seen
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    for name in ("worker", "output"):
-        p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--loader-python", type=Path)
-    p.add_argument("--native-python", type=Path, default=Path(sys.executable))
-    p.add_argument("--worker-sha256", required=True)
-    p.add_argument("--reference", type=Path, default=REFERENCE)
-    p.add_argument("--child", choices=("native", "loader"))
-    p.add_argument("--phase", choices=("write", "reopen"))
-    args = p.parse_args()
+def run_case(parser):
+    parser.paths("worker", "output")
+    parser.add_argument("--loader-python", type=Path)
+    parser.add_argument("--native-python", type=Path, default=Path(sys.executable))
+    parser.add_argument("--worker-sha256", required=True)
+    parser.add_argument("--reference", type=Path, default=REFERENCE)
+    parser.add_argument("--child", choices=("native", "loader"))
+    parser.add_argument("--phase", choices=("write", "reopen"))
+    args = parser.parse_args()
     if bool(args.child) != bool(args.phase):
-        p.error("--child and --phase must be specified together")
+        parser.error("--child and --phase must be specified together")
     if not args.child and not args.loader_python:
-        p.error("provide the frozen worker's --loader-python interpreter")
+        parser.error("provide the frozen worker's --loader-python interpreter")
     worker = args.worker.resolve()
     if hashlib.sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
         raise ValueError("worker hash mismatch")
@@ -203,29 +196,11 @@ def main():
                 result[side] = {}
                 for phase in ("write", "reopen"):
                     output = root / f"{side}-{phase}.json"
-                    subprocess.run(
-                        [
-                            str(exe.resolve()),
-                            "-IB",
-                            "-X",
-                            "utf8",
-                            __file__,
-                            "--worker",
-                            str(worker),
-                            "--worker-sha256",
-                            args.worker_sha256,
-                            "--output",
-                            str(output),
-                            "--child",
-                            side,
-                            "--phase",
-                            phase,
-                        ],
-                        cwd=root / side,
-                        check=True,
-                        timeout=90,
+                    result[side][phase] = observe_child(
+                        exe.resolve(), "--worker", worker, "--worker-sha256", args.worker_sha256,
+                        "--child", side, "--phase", phase,
+                        output=output, cwd=root / side, timeout=90,
                     )
-                    result[side][phase] = json.loads(output.read_bytes())
         for phase in ("write", "reopen"):
             native = result["native"][phase]
             loader = result["loader"][phase]
@@ -239,7 +214,3 @@ def main():
                     f"unexpected stored-user differences in {phase}: {differences}"
                 )
     args.output.write_text(json.dumps(result, indent=2), "utf8")
-
-
-if __name__ == "__main__":
-    main()

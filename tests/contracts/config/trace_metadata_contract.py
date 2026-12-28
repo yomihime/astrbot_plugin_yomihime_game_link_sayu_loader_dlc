@@ -1,22 +1,17 @@
 """Offline command and HTTP trace metadata contract against the pinned core."""
 
-import argparse
 import asyncio
 import json
 import os
-import subprocess
 import sys
-import tempfile
 import time
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import date
-from hashlib import sha256
 from pathlib import Path
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+from contracts.support.worker_cases import compare_worker
+
 
 PROBE = "tests/contracts/config/trace_metadata_contract.py"
 _METHODS = "start_trace get_active_traces collect get_short_id get_trace_meta get_trace_logs finalize_trace reclaim_stale"
@@ -396,44 +391,9 @@ async def observe(worker, links):
         drain_day_jsonl_writes()
 
 
-def main():
-    from contracts.support.reference import COMMIT, REFERENCE, copy_reference
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--links", action="store_true")
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--side", choices=("loader", "native"), help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    worker = args.worker.resolve()
-    if sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
-        parser.error("worker hash mismatch")
-    if args.side:
-        result = asyncio.run(observe(worker if args.side == "loader" else None, args.links))
-    else:
-        result = dict(reference=COMMIT, worker_sha256=args.worker_sha256, links=args.links)
-        with tempfile.TemporaryDirectory() as tmp:
-            for side in ("native", "loader"):
-                work = Path(tmp) / side
-                work.mkdir()
-                if side == "native":
-                    result.update(copy_reference(args.reference.resolve(), work))
-                output = work / "result.json"
-                python = sys.executable if side == "native" else str(args.loader_python.resolve())
-                subprocess.run([python, "-IB", "-X", "utf8", __file__, "--side", side,
-                                *(["--links"] if args.links else []),
-                                "--worker", str(worker), "--worker-sha256", args.worker_sha256,
-                                "--output", str(output)], cwd=work, timeout=120, check=True,
-                               env={**os.environ, "HOME": str(work), "USERPROFILE": str(work)})
-                result[side] = json.loads(output.read_bytes())
-        for field, native in result["native"].items():
-            assert result["loader"][field] == native, field
-        assert result["native"] == result["loader"]
-    args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
+def isolated_home(folder):
+    return {**os.environ, "HOME": str(folder), "USERPROFILE": str(folder)}
 
 
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    compare_worker(parser, observe, links=True, environment=isolated_home)

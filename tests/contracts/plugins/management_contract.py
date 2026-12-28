@@ -1,25 +1,20 @@
 """Exercise a sealed worker and compare selected read APIs with the pinned definitions."""
 
-import argparse
 import ast
 import asyncio
-from contextlib import chdir, contextmanager
+from contextlib import contextmanager
 from hashlib import sha256
 import gzip
 from io import BytesIO
 import json
 from pathlib import Path
 import sys
-import tempfile
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import REFERENCE  # noqa: E402
-from sayu_build.management import MANAGEMENT_DIGESTS  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.support.worker_cases import local_case
+from contracts.support.reference import REFERENCE
+from sayu_build.management import MANAGEMENT_DIGESTS
+from contracts.support.native_contract import offline
 
 NAME = "ManagementFixture"
 FIXTURE = Path(__file__).resolve().parents[3] / "tests/management_fixture/catalog.py"
@@ -288,14 +283,6 @@ async def exercise(worker, work, *, hardlinks=False):
             await pending({}, None, None)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--hardlinks", action="store_true", help="Require filesystem hardlink support")
-    args = parser.parse_args()
-    worker = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.work.resolve()) as work, chdir(work):
-        asyncio.run(exercise(worker, Path(work), hardlinks=args.hardlinks))
+def run_case(parser):
+    args = local_case(parser, exercise, hardlinks=True)
     print(f"Management fixture passed (hardlinks={args.hardlinks})")

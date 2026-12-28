@@ -4,22 +4,13 @@ Collect --mode native --mys-stored for each profile, then --native with the
 same profile and frozen Core and DLC. Only the remote service is controlled.
 """
 
-import argparse
-import asyncio
-from hashlib import sha256
 import json
-from pathlib import Path
-import sys
-import tempfile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.mys.player import compare_player
 from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE
 from contracts.mys.mys_device_contract import ACCOUNT, TOKEN, Device, message, native_main
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, verified_cases
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check, private_text
+from contracts.delivery.player_delivery_contract import private_text
 
 
 def device_command(prefix, camel=False):
@@ -183,27 +174,13 @@ class Binding(Device):
         )
 
 
-def main():
-    if "--mode" in sys.argv:
-        return native_main(script=__file__, cases=CASES, callbacks=("send_add_device_msg", "profile_settings"))
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_core_archive_options(parser)
-    for name in ("core", "package", "native", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
-    args = parser.parse_args()
-    raw = args.native.read_bytes()
-    with tempfile.TemporaryDirectory(dir=ROOT / ".sayu-local") as folder:
-        root = Path(folder)
-        case = Binding(root, args.profile, baseline(raw, args.profile))
-        args.source = case.source
-        report = asyncio.run(check(args, root, case))
-    report.update(native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
-                  core_archive=args.core_archive_sha256, reference=REFERENCE_COMMIT)
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+def prepare_player(args, raw, folder):
+    case = Binding(folder, args.profile, baseline(raw, args.profile))
+    return case, case.source
 
 
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    def collect():
+        return native_main(cases=CASES, callbacks=("send_add_device_msg", "profile_settings"))
+
+    compare_player(parser, collect, prepare_player, reference=REFERENCE_COMMIT)

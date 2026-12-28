@@ -5,7 +5,6 @@ The isolated fixture supplies synthetic events, FF14 item data and an in-memory
 chat context. The worker, commands, renderer and message port run normally.
 """
 
-import argparse
 import asyncio
 from dataclasses import replace
 import hashlib
@@ -24,9 +23,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from contracts.cli import case_command
+
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 def local_host(host):
     if host is None or host in ("localhost", ""):
@@ -199,10 +198,7 @@ async def exercise(args, root):
         )
         proc = await spawn(
             exe,
-            "-IB",
-            "-X",
-            "utf8",
-            str(ROOT / "tests/contracts/delivery/player_delivery_contract.py"),
+            *case_command("delivery", "player_delivery"),
             "--worker-child",
             str(archive),
             str(source),
@@ -607,12 +603,11 @@ async def exercise(args, root):
     return receipt
 
 
-def main():
+def run_case(parser):
     from contracts.delivery.player_delivery_contract import add_core_archive_options
 
     if not __debug__:
         raise RuntimeError("This fixture requires enabled assertions")
-    parser = argparse.ArgumentParser(description=__doc__)
     add_core_archive_options(parser)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--interrupt", action="store_true",
@@ -622,8 +617,7 @@ def main():
     modes.add_argument("--reject-cards", action="store_true",
                        help="use a separate Core archive that omits the direct conversation field, "
                             "then verify rejection. A current Core archive exercises --private-cards")
-    for name in ("package", "output", "font", "core"):
-        parser.add_argument("--" + name, required=True, type=Path)
+    parser.paths("package", "output", "font", "core")
     for name in ("core-commit", "sha256"):
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
@@ -636,7 +630,3 @@ def main():
         tempfile.tempdir = str(root)
         result = asyncio.run(exercise(args, root))
     args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

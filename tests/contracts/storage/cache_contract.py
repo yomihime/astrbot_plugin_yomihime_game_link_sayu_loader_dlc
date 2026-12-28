@@ -14,13 +14,12 @@ import subprocess
 import sys
 import tempfile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-import build_local  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+import build_local
+
+from contracts.cli import current_command
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 
 async def check_replacement_row(users, scope, uid):
@@ -757,17 +756,16 @@ async def exercise(mode, archive, selection_phase=None):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.loader_python()
     parser.add_argument("--child", choices=("native", "loader"))
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--selection-only", action="store_true", help="compare session selection, cache and reopen")
     parser.add_argument("--selection-phase", choices=("write", "reopen"), help=argparse.SUPPRESS)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     opts = parser.parse_args()
     if opts.child:
         report = asyncio.run(exercise(opts.child, opts.worker, opts.selection_phase))
@@ -796,10 +794,7 @@ def main():
                 out = temp / (mode + ".json")
                 command = [
                     str(exe),
-                    "-IB",
-                    "-X",
-                    "utf8",
-                    str(Path(__file__).resolve()),
+                    *current_command(),
                     "--child",
                     mode,
                     "--worker",
@@ -829,7 +824,3 @@ def main():
     opts.output.write_text(json.dumps(report, indent=2), encoding="utf8")
     if not opts.child and opts.selection_only:
         assert report["native"] == report["loader"], "session contract differs; see the saved comparison"
-
-
-if __name__ == "__main__":
-    main()

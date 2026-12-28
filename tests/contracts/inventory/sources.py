@@ -1,11 +1,13 @@
-"""Identify explicit GsCore imports in the pinned plugin author guides."""
+"""Read pinned Python declarations and guide imports without executing plugin code."""
 
 import ast
 from collections import defaultdict
 import hashlib
+from pathlib import Path
 import re
+import warnings
 
-
+ROOT = Path(__file__).resolve().parents[3]
 GUIDES = ("gscore-plugin-development", "gscore-ai-core-api")
 INDEX = "e9e49d2d70292a8cc9fdf2ee5d1957a3b93a0f485ba3ba886efc9a37064abe5b"
 _PUBLIC_PACKAGES = ("gsuid_core", "gscore_sdk")
@@ -14,6 +16,12 @@ _IMPORT = re.compile(
     r"|import (?:gsuid_core|gscore_sdk)(?:\.\w+)*[^\n#]*)",
     re.MULTILINE,
 )
+
+
+def parse(path):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return ast.parse(path.read_bytes(), filename=path.name)
 
 
 def import_examples(source):

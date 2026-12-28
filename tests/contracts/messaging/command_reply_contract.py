@@ -1,6 +1,5 @@
 """Compare one unmodified GsCore plugin on a native socket and sealed YGL commands."""
 
-import argparse
 import asyncio
 from base64 import b64decode, b64encode
 from hashlib import sha256
@@ -13,15 +12,14 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import ROOT  # noqa: E402
-from contracts.messaging.command_fixture import mounted, packaged_fixture  # noqa: E402
-from contracts.support.reference import REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.integration.paired_dispatch_contract import loopback  # noqa: E402
+from build_local import ROOT
+
+from contracts.cli import current_command
+from contracts.messaging.command_fixture import mounted, packaged_fixture
+from contracts.support.reference import REFERENCE, copy_reference
+from contracts.support.native_contract import offline
+from contracts.integration.paired_dispatch_contract import loopback
 
 SOURCE = ROOT / "tests/parcel_fixture.py"
 INPUT = b64encode(bytes(range(256)) * 130).decode()
@@ -137,7 +135,7 @@ def reference(exe):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(SOURCE.read_bytes())
         subprocess.run(
-            [exe, "-IB", "-X", "utf8", Path(__file__).resolve(), "--native-child"],
+            [exe, *current_command(), "--native-child"],
             cwd=root, check=True, timeout=90,
         )
         return json.loads((root / "results.json").read_bytes())
@@ -301,14 +299,11 @@ async def exercise(root, checkout, local):
     return observed
 
 
-if __name__ == "__main__":
+def run_case(parser):
     if sys.argv[1:] == ["--native-child"]:
         Path("results.json").write_text(json.dumps(asyncio.run(native())), encoding="utf8")
         raise SystemExit
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--core", required=True, type=Path)
-    parser.add_argument("--native", required=True, type=Path)
-    parser.add_argument("--local", required=True, type=Path)
+    parser.paths("core", "native", "local")
     args = parser.parse_args()
     sys.addaudithook(loopback)
     expected = reference(args.native.resolve())

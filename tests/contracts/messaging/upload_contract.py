@@ -1,6 +1,5 @@
 """Compare GsCore upload clients and remote image conversion with no network I/O."""
 
-import argparse
 import asyncio
 from contextlib import asynccontextmanager, nullcontext
 from hashlib import sha256
@@ -8,18 +7,12 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.worker_cases import compare_worker
 from contracts.support.native_contract import offline
 
 
@@ -246,45 +239,12 @@ async def exercise(worker):
     return results
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    worker = args.worker.resolve()
-    digest = sha256(worker.read_bytes()).hexdigest()
-    if digest != args.worker_sha256:
-        parser.error("worker hash mismatch")
-    if args.side:
-        report = asyncio.run(exercise(worker if args.side == "loader" else None))
-    else:
-        report = dict(reference=COMMIT, worker_sha256=digest)
-        with tempfile.TemporaryDirectory() as parent:
-            for side in ("native", "loader"):
-                root = Path(parent) / side
-                root.mkdir()
-                if side == "native":
-                    report.update(copy_reference(args.reference.resolve(), root))
-                output = root / "report.json"
-                env = dict(os.environ, AWS_EC2_METADATA_DISABLED="true",
-                           AWS_CONFIG_FILE=str(root / "empty-config"),
-                           AWS_SHARED_CREDENTIALS_FILE=str(root / "empty-credentials"),
-                           AWS_DEFAULT_REGION="us-east-1")
-                subprocess.run([
-                    sys.executable, "-IB", "-X", "utf8", str(Path(__file__).resolve()), "--side", side,
-                    "--worker", str(worker), "--worker-sha256", digest, "--output", str(output),
-                ], env=env, cwd=root, check=True, timeout=120)
-                report[side] = json.loads(output.read_bytes())
-        if report["loader"] != report["native"]:
-            for name, expected in report["native"].items():
-                if expected != report["loader"][name]:
-                    raise AssertionError((name, expected, report["loader"][name]))
-            raise AssertionError("extra Loader observation")
-    args.output.write_text(json.dumps(report, indent=2), "utf8")
+def upload_environment(folder):
+    return dict(os.environ, AWS_EC2_METADATA_DISABLED="true",
+                AWS_CONFIG_FILE=str(folder / "empty-config"),
+                AWS_SHARED_CREDENTIALS_FILE=str(folder / "empty-credentials"),
+                AWS_DEFAULT_REGION="us-east-1")
 
 
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    compare_worker(parser, exercise, environment=upload_environment, separate_python=False)

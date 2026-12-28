@@ -5,15 +5,11 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 import os
-import subprocess
 import sys
 import tempfile
 from types import ModuleType
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.support.native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
 
 
@@ -136,10 +132,9 @@ def compare():
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--reference", type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.paths("output")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.child:
@@ -155,28 +150,8 @@ def main():
         }
         env.update(TMP=directory, TEMP=directory, TMPDIR=directory)
         out = work / "observations.json"
-        subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                "-X",
-                "utf8",
-                str(Path(__file__).resolve()),
-                "--child",
-                "--output",
-                str(out),
-            ],
-            check=True,
-            cwd=work,
-            env=env,
-        )
-        result = {
-            "reference": REFERENCE_COMMIT,
-            "layouts": json.loads(out.read_bytes()),
-        }
+        result = {"reference": REFERENCE_COMMIT, "layouts": observe_child(
+            sys.executable, "--child",
+            output=out, cwd=work, timeout=None, env=env,
+        )}
         args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

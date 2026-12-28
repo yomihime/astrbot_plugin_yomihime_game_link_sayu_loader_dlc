@@ -4,12 +4,8 @@ import asyncio
 from pathlib import Path
 import sys
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
 from contracts.support.native_contract import offline
-from contracts.config.user_language_contract import main
+from contracts.config.user_language_contract import run_case as compare_language
 
 
 async def directory(phase):
@@ -134,5 +130,5 @@ async def check(mode, phase, worker):
     return {"shared": result, "denied": len(denied)}
 
 
-if __name__ == "__main__":
-    main(exercise=check, script=__file__)
+def run_case(parser):
+    compare_language(parser, exercise=check)

@@ -4,13 +4,7 @@ import json
 import re
 import runpy
 import secrets
-import sys
 from functools import partial
-from pathlib import Path
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.delivery.player_delivery_contract import (
     private_text,
@@ -131,8 +125,7 @@ def native():
         ]
 
     session.scenarios = scenarios
-    runner.__file__ = __file__
-    runner.main(inherit_path=False, primary_adapter="test-platform-1")
+    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1")
 
 
 class GameSession(GameCookie):
@@ -277,5 +270,5 @@ class GameSession(GameCookie):
                     shared_cookie_grant=True, direct_reopened_without_resubmission=True)
 
 
-if __name__ == "__main__":
-    direct.compare_game_token(GameSession, native, __doc__)
+def run_case(parser):
+    direct.compare_game_token(parser, GameSession, native)

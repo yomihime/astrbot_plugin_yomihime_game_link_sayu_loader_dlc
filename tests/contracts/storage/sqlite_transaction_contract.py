@@ -1,6 +1,5 @@
 """Run a synthetic transaction workload against pinned GsCore and a frozen worker."""
 
-import argparse
 import asyncio
 from contextlib import AsyncExitStack, nullcontext
 import hashlib
@@ -10,15 +9,11 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 import tempfile
 from shutil import copytree
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.support.reference import COMMIT, REFERENCE, copy_reference
 from sayu_build.environments import selected, verify_versions
 from contracts.support.native_contract import ROOT, offline
@@ -617,29 +612,9 @@ def run(args):
             )
             for phase in ("transaction", "reopen"):
                 receipt = tmp / f"{kind}-{phase}.json"
-                subprocess.run(
-                    [
-                        str(interpreter),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--child",
-                        kind,
-                        "--phase",
-                        phase,
-                        "--worker",
-                        str(worker),
-                        "--output",
-                        str(receipt),
-                    ],
-                    cwd=work,
-                    env=env,
-                    check=True,
-                    timeout=90,
-                )
-                report["runs"].setdefault(kind, {})[phase] = json.loads(
-                    receipt.read_bytes()
+                report["runs"].setdefault(kind, {})[phase] = observe_child(
+                    interpreter, "--child", kind, "--phase", phase, "--worker", worker,
+                    output=receipt, cwd=work, timeout=90, env=env,
                 )
     original = report["runs"]["native"]["transaction"]["results"]
     candidate = report["runs"]["loader"]["transaction"]["results"]
@@ -749,8 +724,7 @@ def verify(report):
     return checks
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--child", choices=("native", "native_explicit_begin", "loader")
     )
@@ -763,7 +737,7 @@ if __name__ == "__main__":
     parser.add_argument("--loader-python", type=Path)
     parser.add_argument("--worker-sha256")
     parser.add_argument("--worker", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if args.child:
         try:

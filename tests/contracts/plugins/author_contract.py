@@ -8,25 +8,20 @@ import importlib
 import inspect
 import json
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.inventory.contract_inventory import consumers  # noqa: E402
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from sayu_build.imports import verified_exports  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.inventory.plugin_documents import documented_imports  # noqa: E402
+from contracts.cli import observe_child
+from contracts.inventory.contract_inventory import consumers
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from sayu_build.imports import verified_exports
+from contracts.support.native_contract import offline
+from contracts.inventory.sources import documented_imports, parse
 
 
 def public_declarations(reference):
     """Check author APIs even when no example happens to import them."""
     from contracts.inventory.contract_inventory import files, import_guards, symbols
-    from contracts.inventory.syntax import parse
 
     core = set("""
         app_life aps bot config data_store global_val gss handler i18n load_template
@@ -184,21 +179,17 @@ def compare(reference, actual):
                 yield name + "." + method, "method"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+def run_case(parser):
+    parser.worker()
+    parser.paths("output")
+    parser.loader_python()
     parser.add_argument("--child", choices=("native", "loader"), help=argparse.SUPPRESS)
     parser.add_argument(
         "--public-api", action="store_true",
         help="also check top-level SDK, plugin runtime and utility declarations",
     )
     args = parser.parse_args()
-    worker = args.worker.resolve()
-    if hashlib.sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
-        parser.error("unexpected worker")
+    worker = parser.verified_worker(args)
     if args.child:
         names = json.loads(Path("imports.json").read_bytes())
         result = asyncio.run(child(args.child, worker, names))
@@ -218,11 +209,10 @@ def main():
             path = root / side
             (path / "imports.json").write_text(json.dumps(names), encoding="utf8")
             output = root / (side + ".json")
-            subprocess.run([
-                exe, "-IB", "-X", "utf8", Path(__file__).resolve(), "--child", side, "--worker", worker,
-                "--worker-sha256", args.worker_sha256, "--output", output,
-            ], cwd=path, check=True, timeout=120)
-            observed = json.loads(output.read_bytes())
+            observed = observe_child(
+                exe, "--child", side, "--worker", worker, "--worker-sha256", args.worker_sha256,
+                output=output, cwd=path, timeout=120,
+            )
             payload[side] = observed["imports"]
             payload[side + "_aliases"] = observed["aliases"]
     differences = dict(compare(payload["native"], payload["loader"]))
@@ -237,7 +227,3 @@ def main():
           len(payload["native_aliases"]), "re-exports,", len(differences), "differences")
     if differences:
         raise SystemExit("plugin author interface mismatch")
-
-
-if __name__ == "__main__":
-    main()

@@ -9,12 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.archive import compare_archive, refused  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.support.worker_cases import compare_archive, refused
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_retrieval_contract.py"):
@@ -284,5 +280,5 @@ async def observe(kind, archive, sdk):
     return result
 
 
-if __name__ == "__main__":
-    compare_archive(__file__, observe, __doc__, switch="--local-vectors")
+def run_case(parser):
+    compare_archive(parser, observe, switch="--local-vectors")

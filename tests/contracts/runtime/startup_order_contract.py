@@ -16,13 +16,12 @@ from threading import Timer
 from unittest.mock import patch
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import ROOT, offline  # noqa: E402
+from build_local import worker_archive
+
+from contracts.cli import current_command
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference
+from contracts.support.native_contract import ROOT, offline
 
 PROBE = ROOT / "tests/startup_fixture/startup_probe"
 EXPECTED = [
@@ -104,8 +103,7 @@ def loader(work, plugin, exe, env, *, cancel, worker, manual=False):
     return received
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
@@ -129,9 +127,7 @@ def main():
                 worker_archive({"package": plugin, "prefix": "probe"}, offline=True)
             )
         else:
-            worker = args.worker.resolve()
-            if hashlib.sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
-                parser.error("use the packaged worker's exact --worker-sha256")
+            worker = parser.verified_worker(args)
             with ZipFile(worker) as archive:
                 assignments = ast.parse(archive.read("game_profile.py")).body
             plugin = next(
@@ -160,7 +156,7 @@ def main():
                 if key == "manual_native":
                     (work / "gsuid_core/plugins" / PROBE.name / "manual-start").touch()
                 subprocess.run(
-                    [sys.executable, "-IB", "-X", "utf8", __file__, "--native"],
+                    [sys.executable, *current_command(), "--native"],
                     cwd=work,
                     env=env,
                     check=True,
@@ -185,7 +181,3 @@ def main():
             EXPECTED[-1],
         ]
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

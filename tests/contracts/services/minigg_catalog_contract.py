@@ -4,7 +4,6 @@ Use the reference interpreter and a catalog-enabled package built without
 --offline. All HTTP responses are synthetic.
 """
 
-import argparse
 import asyncio
 import hashlib
 import importlib
@@ -15,10 +14,6 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from zipfile import ZipFile
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.support.runtime_fixture import worker_bindings
 from contracts.support.native_contract import copy_reference, offline
@@ -228,15 +223,12 @@ async def check(work, package, core):
     }
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--package", type=Path, required=True)
-    cli.add_argument("--sha256", required=True)
-    cli.add_argument("--core", type=Path, required=True)
-    cli.add_argument("--reference", type=Path, required=True)
-    cli.add_argument("--work-root", type=Path, required=True)
-    cli.add_argument("--output", type=Path)
-    args = cli.parse_args()
+def run_case(parser):
+    parser.paths("package")
+    parser.add_argument("--sha256", required=True)
+    parser.paths("core", "reference", "work-root")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
     assert digest(args.package) == args.sha256
     with TemporaryDirectory(dir=args.work_root) as directory:
         work = Path(directory).resolve()
@@ -248,7 +240,3 @@ def main():
     if args.output:
         args.output.write_text(text + "\n", "utf8")
     print(text)
-
-
-if __name__ == "__main__":
-    main()

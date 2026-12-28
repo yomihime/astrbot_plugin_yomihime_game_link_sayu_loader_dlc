@@ -5,7 +5,6 @@ only for the fixed route, test credential and business arguments. The real SDK
 uses an independently authorized loopback issuer and destination.
 """
 
-import argparse
 import asyncio
 import base64
 from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, nullcontext
@@ -22,10 +21,7 @@ import tempfile
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command
 from contracts.support.runtime_fixture import worker_bindings
 from contracts.mys.mys_domestic_enrollment_contract import check_role_index, counts, role_response, run_native, sha
 from contracts.media.image_contract_fixture import pixel_signature, set_image_quality
@@ -582,7 +578,7 @@ def native_main():
 
 class Multiple:
     native_reference = REFERENCE_COMMIT
-    worker_script = str(Path(__file__).resolve())
+    worker_command = case_command("mys", "multi_exchange")
 
     def __init__(self, args, root, values):
         self.args, self.root, self.values = args, root, values
@@ -844,7 +840,6 @@ class Multiple:
             work,
             binding,
             self.values,
-            child_script=__file__,
             reopen=True,
             # Match the isolated worker's library search path. On Windows an
             # unrelated system FriBidi DLL changes Pillow's text layout engine.
@@ -1161,15 +1156,13 @@ def binding_for(args):
     return mapping[args.profile]
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:2] == ["--native-child"]:
         native_main()
         return
     if sys.argv[1:2] == ["--worker-child"]:
         return delivery.offline_worker(*sys.argv[2:])
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("package", "reference-source", "native-python", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
+    parser.paths("package", "reference-source", "native-python", "output")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=tuple(GAMES), required=True)
     parser.add_argument("--kind", choices=("ticket", "session"), required=True)
@@ -1253,7 +1246,6 @@ def main():
                 root,
                 binding_for(args),
                 values,
-                child_script=__file__,
                 reopen=True,
                 inherit_path=not args.check_intake_image,
             )
@@ -1283,7 +1275,3 @@ def main():
         raise SystemExit(
             "Stored preference behavior differs. See the comparison receipt."
         )
-
-
-if __name__ == "__main__":
-    main()

@@ -5,26 +5,15 @@ receipts with "compare NATIVE LOADER". No login credentials or live services.
 """
 
 from contextlib import closing
-import json
 import os
-from pathlib import Path
-import runpy
 import sqlite3
-import subprocess
 import sys
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.accounts import upstream_account_contract as contract
+from contracts.waves.owners import OWNERS, offline_backend, owner_case, read_pair
 
 UID = "100000098"
 MASK = "10****98"
-OWNERS = (("A", "onebot"), ("B", "onebot"), ("A", "other"))
-
-
 def committed(work):
     result = {}
     for path in (work / "data").rglob("*"):
@@ -47,43 +36,9 @@ def committed(work):
     return result
 
 
-def offline_startup(stack):
-    import httpx
-    import httpx2
-
-    for client in (httpx, httpx2):
-
-        def respond(self, request, library=client):
-            return library.Response(503, request=request)
-
-        async def respond_async(self, request, respond=respond):
-            return respond(self, request)
-
-        stack.enter_context(
-            patch.object(client.HTTPTransport, "handle_request", respond)
-        )
-        stack.enter_context(
-            patch.object(
-                client.AsyncHTTPTransport, "handle_async_request", respond_async
-            )
-        )
-
-
 async def child(key, mode, work, libraries, stack, lifecycle, *_):
     phase = int(os.environ["WAVES_PREF_FIXTURE_PHASE"])
-    if mode == "loader":
-        lifecycle["resource_broker"] = contract.install_loader_io(stack, work)
-    else:
-        runpy.run_path(str(contract.ROOT / "worker/worker_storage.py"))[
-            "install_write_guard"
-        ](work, work / "data")
-    sys.addaudithook(contract.offline)
-    offline_startup(stack)
-    runtime = (
-        contract.loader(work, key, lifecycle)
-        if mode == "loader"
-        else contract.native(work, contract.LOCK[key]["package"], libraries, lifecycle)
-    )
+    runtime = offline_backend(key, mode, work, libraries, stack, lifecycle)
     before = committed(work)
     cases, attempts = [], []
     async with runtime as (send, handlers):
@@ -177,29 +132,6 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
     )
 
 
-def generations(script=__file__, phase_env="WAVES_PREF_FIXTURE_PHASE", count=3):
-    path = Path(sys.argv[sys.argv.index("--output") + 1])
-    phases = []
-    for phase in range(1, count + 1):
-        intermediate = path.with_name(f"{path.stem}-{phase}.json")
-        args = sys.argv[1:].copy()
-        args[args.index("--output") + 1] = str(intermediate)
-        ret = subprocess.run(
-            [sys.executable, "-IB", "-X", "utf8", script, *args],
-            env={**os.environ, phase_env: str(phase)},
-        )
-        phases.append(
-            json.loads(intermediate.read_bytes())
-            if intermediate.exists()
-            else {"exit": ret.returncode}
-        )
-        path.write_text(
-            json.dumps({"phases": phases}, ensure_ascii=False), encoding="utf8"
-        )
-        if ret.returncode:
-            raise SystemExit(ret.returncode)
-
-
 def compare(native, loader, *, known_projection=False):
     assert (
         native["snapshot"] == loader["snapshot"]
@@ -267,15 +199,8 @@ def compare(native, loader, *, known_projection=False):
         )
 
 
-if __name__ == "__main__":
-    if sys.argv[1] in ("compare", "diagnose-frozen-30"):
-        compare(
-            *(json.loads(Path(p).read_bytes()) for p in sys.argv[2:]),
-            known_projection=sys.argv[1] == "diagnose-frozen-30",
-        )
-    elif "--child" in sys.argv and "WAVES_PREF_FIXTURE_PHASE" not in os.environ:
-        generations()
+def run_case(parser):
+    if sys.argv[1:2] == ["diagnose-frozen-30"]:
+        compare(*read_pair(parser, sys.argv[2:]), known_projection=True)
     else:
-        contract.__file__ = __file__
-        contract.child = child
-        contract.main()
+        owner_case(parser, child, compare, phase="WAVES_PREF_FIXTURE_PHASE", count=3)

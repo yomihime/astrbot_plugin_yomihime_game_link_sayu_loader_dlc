@@ -15,10 +15,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.contract_inputs import PHASES, event_for  # noqa: E402
+from contracts.cli import current_command
+from contracts.support.runtime_fixture import PHASES, event_for
 
 FIXTURE = ROOT / "tests" / "contract_fixture" / "contract_probe"
 
@@ -313,10 +312,7 @@ def run_reference(args, work):
             result = subprocess.run(
                 [
                     sys.executable,
-                    "-IB",
-                    "-X",
-                    "utf8",
-                    __file__,
+                    *current_command(),
                     "--phase",
                     str(i),
                     "--output",
@@ -346,14 +342,13 @@ def run_reference(args, work):
     }
 
 
-def main():
+def run_case(parser):
     from contracts.support.reference import REFERENCE
 
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--single-file", action="store_true", help="Install the fixture as a standalone plugin")
     parser.add_argument(
         "--without-master",
@@ -390,7 +385,3 @@ def main():
             if normalized(receipt) != normalized(loader):
                 raise ValueError("native and loader receipts differ")
             print("All ordinary-member inputs match in both generations.")
-
-
-if __name__ == "__main__":
-    main()

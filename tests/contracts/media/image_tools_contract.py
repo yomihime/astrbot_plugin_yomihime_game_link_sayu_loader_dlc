@@ -1,10 +1,8 @@
 """Compare native image_tools with the packaged port, with controlled HTTP responses."""
 
-import argparse
 import asyncio
 import hashlib
 import json
-import subprocess
 import sys
 import tempfile
 from io import BytesIO
@@ -13,12 +11,11 @@ from types import SimpleNamespace
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from sayu_build.image import verified_assets  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from sayu_build.image import verified_assets
+from contracts.support.native_contract import offline
 
 
 def fingerprint(image):
@@ -293,15 +290,14 @@ async def compare_cases(kind, work, archive, font_file):
     return {"pillow": __version__, "observations": result, "loader_bounds": gaps}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.paths("output")
+    parser.loader_python()
     parser.add_argument("--child", choices=("native", "loader"))
-    parser.add_argument("--archive", type=Path, required=True)
+    parser.paths("archive")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--font", type=Path)
     args = parser.parse_args()
@@ -330,29 +326,11 @@ def main():
                 ("loader", args.loader_python.resolve()),
             ):
                 output = root / (kind + ".json")
-                subprocess.run(
-                    [
-                        str(interpreter),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--child",
-                        kind,
-                        "--output",
-                        str(output),
-                        "--archive",
-                        str(archive),
-                        "--sha256",
-                        args.sha256,
-                        "--font",
-                        str(font),
-                    ],
-                    cwd=root / kind,
-                    check=True,
-                    timeout=90,
+                runs[kind] = observe_child(
+                    interpreter, "--child", kind, "--archive", archive, "--sha256", args.sha256,
+                    "--font", font,
+                    output=output, cwd=root / kind, timeout=90,
                 )
-                runs[kind] = json.loads(output.read_bytes())
             expected, observed = [runs[k]["observations"] for k in ("native", "loader")]
             report = {
                 "reference": COMMIT,
@@ -370,7 +348,3 @@ def main():
     )
     if report.get("differences"):
         raise SystemExit(f"native differences: {report['differences']}")
-
-
-if __name__ == "__main__":
-    main()

@@ -7,7 +7,6 @@ metadata with ordered text and image summaries; --font selects the source face.
 'webchat' checks the Core page manifest against real temporary queue attachments.
 """
 
-import argparse
 import asyncio
 import base64
 import hashlib
@@ -23,8 +22,6 @@ from types import ModuleType, SimpleNamespace
 from PIL import Image, ImageChops, ImageStat, ImageFont, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
@@ -355,8 +352,7 @@ async def webchat_case(astrbot, core, page_root):
     )
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     stages = parser.add_subparsers(dest="stage", required=True)
     worker = stages.add_parser("worker", help="project a single JPEG to worker parts")
     worker.add_argument("jpeg", type=Path)

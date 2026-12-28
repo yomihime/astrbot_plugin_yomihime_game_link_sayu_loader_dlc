@@ -5,7 +5,6 @@ Use --mode native --profile genshin, --mys-stored (CN) or --mys-session
 sharing the two clients' same-named methods or caching an earlier error.
 """
 
-import argparse
 import asyncio
 from dataclasses import replace
 from functools import partial
@@ -17,14 +16,11 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.mys.player import player_options, write_result
 from contracts.mys import mys_package_session_fixture as session
 from contracts.mys.mys_ledger_contract import Ledger, REFUSAL, SEED
 from contracts.mys.mys_role_card_contract import application_constants
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check
+from contracts.delivery.player_delivery_contract import ROOT, check
 
 
 class FixedGet(Ledger):
@@ -123,22 +119,15 @@ def native_main(variant):
         return [("bind", "A", case.bind), ("seed", "A", case.seed), (variant, "A", case.command)]
 
     session.scenarios = scenarios
-    contract.__file__ = __file__
-    contract.main(inherit_path=False, primary_adapter="test-platform-1", child_args=("--case", variant))
+    contract.run_upstream(inherit_path=False, primary_adapter="test-platform-1", child_args=("--case", variant))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, add_help=False)
+def run_case(parser):
     parser.add_argument("--case", choices=("direct", "direct-error", "signed", "signed-error"), required=True)
     if "--mode" in sys.argv:
         args, sys.argv[1:] = parser.parse_known_args()
         return native_main(args.case)
-    add_core_archive_options(parser)
-    for name in ("core", "package", "native", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=("genshin",), required=True)
+    player_options(parser, profiles=("genshin",))
     args = parser.parse_args()
     raw = args.native.read_bytes()
     observed = json.loads(raw)
@@ -164,10 +153,4 @@ def main():
     args.source = case.source
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
         report = asyncio.run(check(args, Path(folder), case))
-    report.update(native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
-                  core_archive=args.core_archive_sha256)
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()
+    write_result(args, report, raw)

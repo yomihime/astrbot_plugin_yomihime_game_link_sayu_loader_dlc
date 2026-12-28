@@ -1,6 +1,5 @@
 """Compare private record queries against a temporary native database and fake HTTP."""
 
-import argparse
 import asyncio
 from dataclasses import replace
 import hashlib
@@ -15,10 +14,6 @@ import tempfile
 import time
 import uuid
 from unittest.mock import patch
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
@@ -468,10 +463,9 @@ async def main_async(work, worker):
     return result, headers, {"native": native_shapes, "loader": shapes}, reads
 
 
-def main():
+def run_case(parser):
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
@@ -525,7 +519,3 @@ def main():
     print(
         f"Matched {len(result)} native account query cases and denied a second actor."
     )
-
-
-if __name__ == "__main__":
-    main()

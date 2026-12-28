@@ -5,18 +5,16 @@ import asyncio
 import hashlib
 from io import BytesIO
 import json
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 RECIPIENT = "fixture-room"
 FIXTURE = ROOT / "tests/delivery_fixture/DeliveryFixture/__init__.py"
@@ -422,12 +420,11 @@ async def loader(worker):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument(
         "--worker", type=Path, help="Use the exact packaged worker archive"
     )
@@ -445,22 +442,10 @@ def main():
             target.parent.mkdir(parents=True)
             target.write_bytes(FIXTURE.read_bytes())
             output = work / "native.json"
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-IB",
-                    "-X",
-                    "utf8",
-                    __file__,
-                    "--native-child",
-                    "--output",
-                    str(output),
-                ],
-                cwd=work,
-                timeout=120,
-                check=True,
+            observed = observe_child(
+                sys.executable, "--native-child",
+                output=output, cwd=work, timeout=120,
             )
-            observed = json.loads(output.read_bytes())
         projected = asyncio.run(loader(args.worker))
         differences = [
             key
@@ -488,7 +473,3 @@ def main():
         raise AssertionError(
             "native and Loader differ: " + ", ".join(receipt["differences"])
         )
-
-
-if __name__ == "__main__":
-    main()

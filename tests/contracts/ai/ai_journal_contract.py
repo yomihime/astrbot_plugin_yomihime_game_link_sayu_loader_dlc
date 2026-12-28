@@ -14,16 +14,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.archive import compare_storage  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from sayu_build.ai import package as ai_assets  # noqa: E402
-from sayu_build.ai.journal import source  # noqa: E402
-from sayu_build.ai.journal_prompts import templates  # noqa: E402
+from contracts.support.worker_cases import compare_storage
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
+from sayu_build.ai import package as ai_assets
+from sayu_build.ai.journal import source
+from sayu_build.ai.journal_prompts import templates
 
 KEY = ("101", "a", "pilot")
 PREFIX = "gsuid_core.ai_core."
@@ -407,5 +403,5 @@ async def run(worker, root, loader_only):
             await runtime.stop()
 
 
-if __name__ == "__main__":
-    compare_storage(run, __doc__, "Passed private journal, persona, prompt, classifier and relationship checks")
+def run_case(parser):
+    compare_storage(parser, run, "Passed private journal, persona, prompt, classifier and relationship checks")

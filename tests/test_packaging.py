@@ -257,15 +257,21 @@ class BundleInputsTest(unittest.TestCase):
 
     def test_contract_entry_points_can_relaunch_in_isolated_mode(self):
         other = self.enterContext(TemporaryDirectory())
-        for name in (
-            "paired.py",
-            "ai/ai_command_contract.py",
-            "integration/check_local.py",
-            "inventory/contract_inventory.py",
+        contracts = ROOT / "tests/contracts"
+        for command in (
+            (contracts / "paired.py",),
+            (contracts / "integration/check_local.py",),
+            (contracts,),
+            (contracts, "ai", "command"),
+            (contracts, "inventory", "contract_inventory"),
+            (contracts, "integration", "core_command", "receiver"),
+            (contracts, "integration", "core_command", "restart"),
+            (contracts, "media", "published_media", "ledger"),
+            (contracts, "media", "published_media", "delivery"),
         ):
-            with self.subTest(name=name):
+            with self.subTest(command=command):
                 result = subprocess.run(
-                    [sys.executable, "-IB", ROOT / "tests/contracts" / name, "--help"],
+                    [sys.executable, "-IB", *command, "--help"],
                     cwd=other,
                     capture_output=True,
                     timeout=30,

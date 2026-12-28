@@ -1,6 +1,5 @@
 """Probe CN account token projection with native HTTP and an isolated SDK issuer."""
 
-import argparse
 import asyncio
 from functools import partial
 from hashlib import sha256
@@ -13,14 +12,11 @@ import sys
 import tempfile
 from uuid import UUID
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.mys.player import player_options, write_result
 from contracts.mys import mys_package_session_fixture as session
 from contracts.support.reference import COMMIT, verified_cases
 from contracts.mys.mys_ledger_contract import Ledger
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check
+from contracts.delivery.player_delivery_contract import ROOT, check
 
 
 PROBE = ROOT / "tests/player_fixture/cn_passport.py"
@@ -125,8 +121,7 @@ def native(hyp):
     if "--current" not in sys.argv:
         raise ValueError("passport comparison requires --current")
     session.scenarios = scenarios
-    runner.__file__ = __file__
-    runner.main(inherit_path=False, primary_adapter="test-platform-1", child_args=("--hyp",) if hyp else ())
+    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1", child_args=("--hyp",) if hyp else ())
 
 
 def consent(case):
@@ -236,19 +231,13 @@ class Passport(Ledger):
                     matched=self.cases, issuer_calls=self.calls, isolated=True)
 
 
-def main():
+def run_case(parser):
     hyp = "--hyp" in sys.argv
     if hyp:
         sys.argv.remove("--hyp")
     if "--mode" in sys.argv:
         return native(hyp)
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_core_archive_options(parser)
-    for name in ("core", "package", "native", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
+    player_options(parser)
     args = parser.parse_args()
     raw = args.native.read_bytes()
     rows = verified_cases(raw, args.profile)
@@ -271,10 +260,4 @@ def main():
         scenario = Passport(Path(folder), args.profile, expected)
         args.source = scenario.source
         report = asyncio.run(check(args, Path(folder), scenario))
-    report.update(native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
-                  core_archive=args.core_archive_sha256, reference=COMMIT)
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()
+    write_result(args, report, raw, reference=COMMIT)

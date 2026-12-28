@@ -1,19 +1,13 @@
 """Exercise private SQLite registrations and dashboard cleanup on the packaged worker."""
 
-import argparse
 import asyncio
-from contextlib import chdir, contextmanager
+from contextlib import contextmanager
 from datetime import date, timedelta
-from pathlib import Path
 import sys
-import tempfile
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.support.worker_cases import local_case
+from contracts.support.native_contract import offline
 
 
 @contextmanager
@@ -157,13 +151,6 @@ async def run(worker, work):
         await runtime.stop()
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", required=True, type=Path)
-    parser.add_argument("--work", required=True, type=Path)
-    args = parser.parse_args()
-    worker = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.work.resolve()) as folder, chdir(folder):
-        asyncio.run(run(worker, Path(folder)))
+def run_case(parser):
+    local_case(parser, run)
     print("Verified dashboard persistence, scoped live paths, retention batches and isolation")

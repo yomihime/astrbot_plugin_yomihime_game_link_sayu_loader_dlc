@@ -6,15 +6,11 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
 
@@ -226,11 +222,10 @@ async def observe_side(side, worker):
     return {"adapter_wires": wires, "adapter_session_equivalence": identity_matrix(events), "sdk_text": sdk}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
+def run_case(parser):
+    parser.paths("worker")
     parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     worker = args.worker.resolve()
@@ -246,17 +241,13 @@ def main():
             if side == "native":
                 result["reference_blobs"] = copy_reference(args.reference.resolve(), folder)
             report = folder / "result.json"
-            subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(Path(__file__).resolve()),
-                            "--side", side, "--worker", str(worker), "--output", str(report)],
-                           cwd=folder, check=True)
-            result[side] = json.loads(report.read_bytes())
+            result[side] = observe_child(
+                sys.executable, "--side", side, "--worker", worker,
+                output=report, cwd=folder, timeout=None,
+            )
     for plane, cases in result["native"].items():
         for name, value in cases.items():
             actual = result["loader"][plane][name]
             assert actual == value, (plane, name, value, actual)
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8")
     print("Matched native/Loader bot identity, legacy Bot sessions, adapter mentions and SDK text delivery.")
-
-
-if __name__ == "__main__":
-    main()

@@ -17,8 +17,6 @@ if not __package__:
     _root = Path(__file__).resolve().parents[2]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-
 # Only import the selected case. Some cases inspect which optional SDKs are loaded.
 CASES = {
     "ai_binding": "ai",
@@ -76,6 +74,7 @@ CASES = {
 }
 
 SDK_PLUGIN = {"private_settings", "scheduler_api"}
+OFFLINE_SAMPLE = {"ai_favorability"}
 LOCAL_TOOLS = {
     "ai_channel",
     "ai_federation",
@@ -90,17 +89,22 @@ LOCAL_TOOLS = {
 FULL_DEPENDENCIES = {"ai_channel", "ai_provider", "ai_trigger"}
 
 
+def requirements(name):
+    worker = "sample"
+    if name in SDK_PLUGIN:
+        worker = "SdkProbe"
+    elif name in LOCAL_TOOLS:
+        worker = "LocalTools (+local AI tools)"
+    elif name in OFFLINE_SAMPLE:
+        worker = "sample (offline)"
+    return worker, "full" if name in FULL_DEPENDENCIES else "worker"
+
+
 def list_cases():
     """Describe fixture requirements without importing any case or game plugin."""
     print("case\tworker\tloader dependencies")
     for name in sorted(CASES):
-        worker = "sample"
-        if name in SDK_PLUGIN:
-            worker = "SdkProbe"
-        elif name in LOCAL_TOOLS:
-            worker = "LocalTools (+local AI tools)"
-        deps = "full" if name in FULL_DEPENDENCIES else "worker"
-        print(f"{name}\t{worker}\t{deps}")
+        print(name, *requirements(name), sep="\t")
 
 
 def isolated_env(work):
@@ -109,21 +113,33 @@ def isolated_env(work):
     return env
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("list", help="List cases and the worker fixtures they need.")
-    run = commands.add_parser("run", help="Compare one case in isolated processes.")
-    run.add_argument("case", choices=sorted(CASES))
+def add_arguments(run):
     run.add_argument("--worker", type=Path, required=True)
     run.add_argument("--worker-sha256", required=True)
     run.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--side", choices=("native", "loader_sdk", "loader"), help=argparse.SUPPRESS)
+
+
+def main():
+    if not __debug__:
+        raise RuntimeError("Contracts require enabled assertions")
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="List cases and the worker fixtures they need.")
+    run = commands.add_parser("run", help="Compare one case in isolated processes.")
+    run.add_argument("case", choices=sorted(CASES))
+    add_arguments(run)
     args = parser.parse_args()
     if args.command == "list":
         list_cases()
         return
+    run_pair(parser, args)
+
+
+def run_pair(parser, args):
+    from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+
     worker = args.worker.resolve()
     if sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
         parser.error("worker fingerprint mismatch")

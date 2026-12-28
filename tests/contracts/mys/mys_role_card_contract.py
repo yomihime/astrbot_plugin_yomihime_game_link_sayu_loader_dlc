@@ -1,6 +1,5 @@
 """Pinned role-card oracle. Only replace the final native aiohttp transport."""
 
-import argparse
 import asyncio
 from hashlib import md5, sha256
 from importlib.util import module_from_spec, spec_from_file_location
@@ -15,10 +14,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid3
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import current_command
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, copy_reference
 from contracts.support.native_contract import offline
 
@@ -182,10 +178,8 @@ async def check():
             "fixture_sha256": sha256(fixture.read_bytes()).hexdigest()}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+def run_case(parser):
+    parser.paths("reference", "output")
     parser.add_argument("--child", action="store_true")
     args = parser.parse_args()
     if args.child:
@@ -206,7 +200,7 @@ def main():
         for key in ("TMP", "TEMP", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA"):
             env[key] = folder
         # Native DEBUG logs include headers. Only export the checked, redacted report.
-        subprocess.run([sys.executable, "-IB", "-X", "utf8", str(Path(__file__).resolve()),
+        subprocess.run([sys.executable, *current_command(),
                         "--child", "--reference", str(args.reference.resolve()), "--output", str(observed)],
                        cwd=work, env=env, timeout=90, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=True)
@@ -215,7 +209,3 @@ def main():
         args.output.write_text(json.dumps(evidence, indent=2), encoding="utf8")
         if "error" in evidence:
             raise RuntimeError(evidence["stack"])
-
-
-if __name__ == "__main__":
-    main()

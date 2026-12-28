@@ -8,14 +8,13 @@ import importlib
 import json
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 
+from contracts.cli import observe_child
+
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 FIXTURE = ROOT / "tests/service_fixture/service_probe"
 NAME = FIXTURE.name
@@ -220,11 +219,9 @@ async def probe(mode, phase, work):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path)
-    parser.add_argument("--worker", type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+def run_case(parser):
+    parser.paths("reference", "worker", required=False)
+    parser.paths("output")
     parser.add_argument("--mode", choices=["native", "loader"], help=argparse.SUPPRESS)
     parser.add_argument("--phase", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -261,26 +258,10 @@ def main():
                 phases = []
                 for phase in (1, 2):
                     path = work / f"phase-{phase}.json"
-                    subprocess.run(
-                        [
-                            sys.executable,
-                            "-I",
-                            "-B",
-                            "-X",
-                            "utf8",
-                            __file__,
-                            "--output",
-                            str(path),
-                            "--mode",
-                            mode,
-                            "--phase",
-                            str(phase),
-                        ],
-                        cwd=work,
-                        check=True,
-                        timeout=60,
-                    )
-                    phases.append(json.loads(path.read_bytes()))
+                    phases.append(observe_child(
+                        sys.executable, "--mode", mode, "--phase", str(phase),
+                        output=path, cwd=work, timeout=60,
+                    ))
                 report[mode] = phases
         assert report["native"] == report["loader"], report
         stages = [row for phase in report["loader"] for row in phase]
@@ -302,7 +283,3 @@ def main():
             for row in stages
         )
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

@@ -13,7 +13,6 @@ Pass --check-receiver to the SDK run and comparison to verify the receiving
 bot stored by the original handler before and after reopening its database.
 """
 
-import argparse
 import asyncio
 import base64
 from contextlib import asynccontextmanager, closing
@@ -32,10 +31,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command
 from contracts.accounts import upstream_account_contract as native
 from contracts.delivery.player_delivery_contract import add_core_archive_options, check, offline_worker
 from contracts.waves.waves_role_list_contract import Scenario as RoleList, PUBLISHER_AGENT, snapshot_region
@@ -368,27 +364,22 @@ def run_native():
                 assert sum("image" in p for p in row["parts"]) == 1
         return facts
 
-    native.child = exercise
-    native.__file__ = __file__
     if "--child" in sys.argv:
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), 1)
             os.dup2(sink.fileno(), 2)
-    original = subprocess.run
 
-    def spawn(*a, **kw):
-        if private_path and "env" in kw and a and "--child" in a[0]:
-            kw["env"].pop("PATH", None)
+    def spawn(command, **kw):
         if "env" in kw and os.getenv("STAMINA_ASSETS"):
             kw["env"]["STAMINA_ASSETS"] = os.environ["STAMINA_ASSETS"]
         if "env" in kw and os.getenv("STAMINA_IMAGES"):
             kw["env"]["STAMINA_IMAGES"] = "1"
-        first = original(*a, **kw)
-        if first.returncode or not a or "--child" not in a[0]:
+        first = subprocess.run(command, **kw)
+        if first.returncode:
             return first
-        out = Path(a[0][a[0].index("--output") + 1])
+        out = Path(command[command.index("--output") + 1])
         saved = json.loads(out.read_bytes())
-        second = original(*a, **{**kw, "env": {**kw["env"], "STAMINA_REOPEN": "1"}})
+        second = subprocess.run(command, **{**kw, "env": {**kw["env"], "STAMINA_REOPEN": "1"}})
         if not second.returncode:
             saved["reopened"] = json.loads(out.read_bytes())["again"]
             out.write_text(json.dumps(saved), "utf8")
@@ -403,14 +394,11 @@ def run_native():
                         )
         return second
 
-    with patch.object(subprocess, "run", spawn):
-        native.main()
+    native.run_upstream(operation=exercise, inherit_path=not private_path, spawn=spawn)
 
 
-def run_sdk():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("core", "native", "package", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
+def run_sdk(parser):
+    parser.paths("core", "native", "package", "output")
     parser.add_argument("--current", action="store_true", help="Require the current reference on both sides")
     parser.add_argument("--check-receiver", action="store_true")
     parser.add_argument("--check-delivery", action="store_true")
@@ -438,7 +426,7 @@ def run_sdk():
 
     class Scenario(RoleList):
         native_reference = COMMIT if args.current else REFERENCE_COMMIT
-        worker_script = __file__
+        worker_command = case_command("waves", "stamina_expiry")
         command_images = args.check_delivery
 
         def observe_route(self, outcome):
@@ -634,7 +622,7 @@ def compare(native_path, sdk_path, *, equal_pixels=False, check_receiver=False, 
             assert left["render"] == right["render"]
 
 
-if __name__ == "__main__":
+def run_case(parser):
     if "--images" in sys.argv:
         i = sys.argv.index("--images")
         folder = Path(sys.argv[i + 1]).resolve()
@@ -657,4 +645,4 @@ if __name__ == "__main__":
     elif "--mode" in sys.argv:
         run_native()
     else:
-        run_sdk()
+        run_sdk(parser)

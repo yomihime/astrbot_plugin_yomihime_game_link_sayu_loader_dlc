@@ -1,6 +1,5 @@
 """Exercise the SDK module start/stop contract with real, empty resource-only profiles."""
 
-import argparse
 import asyncio
 import hashlib
 import importlib
@@ -11,9 +10,6 @@ import tempfile
 from time import monotonic
 from types import ModuleType
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from build_local import LOCAL, ROOT, worker_archive
 from sayu_build.environments import selected
@@ -131,15 +127,14 @@ async def exercise(core, serial, observe_seconds=0):
     }
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--core", type=Path, required=True, help="local Core SDK checkout"
     )
     parser.add_argument(
         "--serial", action="store_true", help="exercise sequential package restore"
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--observe-seconds", type=int, choices=range(0, 61), default=0)
     args = parser.parse_args()
     result = asyncio.run(

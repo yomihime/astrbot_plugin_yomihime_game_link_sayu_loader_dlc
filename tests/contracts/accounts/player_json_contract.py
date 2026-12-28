@@ -1,6 +1,5 @@
 """Run a common record caller on GsCore SQLite and the packaged, authorized Core channel."""
 
-import argparse
 import asyncio
 from datetime import date, timedelta
 from hashlib import sha256
@@ -14,10 +13,7 @@ import tempfile
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import current_command
 from contracts.mys.mys_package_session_fixture import UID
 from contracts.mys.fixture_role_ids import PRIMARY_ROLE
 from contracts.mys.mys_role_card_contract import account_test_device, application_constants
@@ -314,19 +310,16 @@ class Calculation(Scenario):
         )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--child", action="store_true")
-    parser.add_argument("--native", type=Path)
-    parser.add_argument("--oracle", type=Path)
-    parser.add_argument("--core", type=Path)
+    parser.paths("native", "oracle", "core", required=False)
     parser.add_argument("--core-commit")
     add_core_archive_options(parser)
     parser.add_argument("--package", type=Path)
     parser.add_argument("--sha256")
     parser.add_argument("--case", choices=PATHS)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if args.child:
         report = asyncio.run(native())
@@ -336,10 +329,7 @@ def main():
             subprocess.run(
                 [
                     sys.executable,
-                    "-IB",
-                    "-X",
-                    "utf8",
-                    __file__,
+                    *current_command(),
                     "--child",
                     "--output",
                     args.output.resolve(),
@@ -370,7 +360,3 @@ def main():
             plugin=oracle["plugin"],
         )
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

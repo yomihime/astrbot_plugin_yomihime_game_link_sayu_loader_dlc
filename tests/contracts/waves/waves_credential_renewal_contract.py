@@ -21,12 +21,10 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.accounts import upstream_account_contract as contract  # noqa: E402
-from contracts.mys.fixture_role_ids import PRIMARY_ROLE, OTHER_ROLE, RAIL_ROLE, SECOND_BINDING_ROLE  # noqa: E402
-from contracts.waves.waves_binding_cleanup_contract import databases  # noqa: E402
+from contracts.accounts import upstream_account_contract as contract
+from contracts.mys.fixture_role_ids import PRIMARY_ROLE, OTHER_ROLE, RAIL_ROLE, SECOND_BINDING_ROLE
+from contracts.waves.waves_binding_cleanup_contract import databases
 
 original_child = contract.child
 OLD = "synthetic-renewal-before"
@@ -314,9 +312,8 @@ async def child(key, mode, work, libraries, stack, lifecycle, *options):
     }
 
 
-def check_publisher():
+def check_publisher(parser):
     """Use the real package command, SDK approval, loopback TLS and private DB."""
-    import argparse
     from contextlib import closing
     from dataclasses import replace
     import sqlite3
@@ -325,10 +322,8 @@ def check_publisher():
     from contracts.delivery.player_delivery_contract import add_paired_options, check
     from contracts.waves.waves_role_list_contract import PUBLISHER_AGENT, Scenario as RoleList, snapshot_region
 
-    parser = argparse.ArgumentParser()
     add_paired_options(parser)
-    for name in ("native", "core", "package", "output"):
-        parser.add_argument("--" + name, required=True, type=Path)
+    parser.paths("native", "core", "package", "output")
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
     args.profile, args.source = "waves", "sayu_waves_roles"
@@ -522,9 +517,9 @@ def check_publisher():
     )
 
 
-if __name__ == "__main__" and "--core" in sys.argv:
-    check_publisher()
-elif __name__ == "__main__":
+def run_case(parser):
+    if "--core" in sys.argv:
+        return check_publisher(parser)
     if (
         "--mode" in sys.argv
         and sys.argv[sys.argv.index("--mode") + 1] == "loader"
@@ -543,6 +538,4 @@ elif __name__ == "__main__":
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), 1)
             os.dup2(sink.fileno(), 2)
-    contract.child = child
-    contract.__file__ = __file__
-    contract.main()
+    contract.run_upstream(operation=child)

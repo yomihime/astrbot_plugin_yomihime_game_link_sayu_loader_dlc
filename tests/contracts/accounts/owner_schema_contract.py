@@ -11,17 +11,13 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 import tempfile
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
-from contracts.storage.orm_contract import PLUGIN, ROOT, load_models  # noqa: E402
+from contracts.cli import observe_child
+from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
+from contracts.storage.orm_contract import PLUGIN, ROOT, load_models
 
 OLD_COLUMNS = ["id", "user_id"]
 NEW_COLUMNS = [*OLD_COLUMNS, "lang"]
@@ -190,29 +186,11 @@ def run(args, work):
         ("loader", args.loader_python.resolve()),
     ):
         receipt = work / f"{side}.json"
-        subprocess.run(
-            [
-                exe,
-                "-IB",
-                "-X",
-                "utf8",
-                __file__,
-                "--side",
-                side,
-                "--source",
-                source,
-                "--worker",
-                worker,
-                "--worker-sha256",
-                args.worker_sha256,
-                "--output",
-                receipt,
-            ],
-            check=True,
-            cwd=work / side,
-            timeout=120,
+        results[side] = observe_child(
+            exe, "--side", side, "--source", source, "--worker", worker,
+            "--worker-sha256", args.worker_sha256,
+            output=receipt, cwd=work / side, timeout=120,
         )
-        results[side] = json.loads(receipt.read_bytes())
     verify(results["native"], results["loader"])
     return {
         "reference": REFERENCE_COMMIT,
@@ -224,15 +202,13 @@ def run(args, work):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
+def run_case(parser):
+    parser.worker()
     parser.add_argument(
         "--reference", type=Path, default=ROOT / ".sayu-local/reference"
     )
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--output", type=Path, required=True)
+    parser.loader_python()
+    parser.paths("output")
     parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
     parser.add_argument("--source", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -251,7 +227,3 @@ def main():
     args.output.write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8"
     )
-
-
-if __name__ == "__main__":
-    main()

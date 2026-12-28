@@ -4,7 +4,6 @@ The broker is fenced and the issuer response is synthetic. The GET must go
 through the SDK source and stop working when the invocation is revoked.
 """
 
-import argparse
 import asyncio
 from hashlib import sha256
 from importlib import import_module
@@ -18,9 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+from contracts.cli import current_command
 
 
 def worker_main(archive, source, data):
@@ -133,9 +130,7 @@ async def check(package, digest, core):
             ).name == "worker.pyz"
             return await spawn(
                 exe,
-                isolated,
-                no_pyc,
-                str(Path(__file__).resolve()),
+                *current_command(),
                 "--child",
                 archive,
                 source,
@@ -178,21 +173,15 @@ async def check(package, digest, core):
         }
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:2] == ["--child"]:
         worker_main(*(Path(arg).resolve() for arg in sys.argv[2:]))
         return
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package", required=True, type=Path)
+    parser.paths("package")
     parser.add_argument("--package-sha256", required=True)
-    parser.add_argument("--core", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.paths("core", "output")
     args = parser.parse_args()
     result = asyncio.run(
         check(args.package.resolve(), args.package_sha256, args.core.resolve())
     )
     args.output.write_text(json.dumps(result, indent=2), encoding="utf-8")
-
-
-if __name__ == "__main__":
-    main()

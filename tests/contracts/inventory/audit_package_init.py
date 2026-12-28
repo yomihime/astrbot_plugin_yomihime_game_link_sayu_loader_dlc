@@ -18,9 +18,9 @@ import zipfile
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from contracts.cli import current_command
+
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 LOCAL = ROOT / ".sayu-local"
 
@@ -324,11 +324,7 @@ def audit(writable_source, profile=None, lifecycle=False, *, worker=None, expect
                 child = subprocess.run(
                     [
                         exe,
-                        "-I",
-                        "-B",
-                        "-X",
-                        "utf8",
-                        __file__,
+                        *current_command(),
                         "--package",
                         plugin,
                         "--prefix",
@@ -362,8 +358,7 @@ def audit(writable_source, profile=None, lifecycle=False, *, worker=None, expect
     return report
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--local", type=Path, default=LOCAL, help="Prepared environments and source archives")
     parser.add_argument(

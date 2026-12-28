@@ -1,6 +1,5 @@
 """Exercise supervised restarts of a single plugin. No shell commands, listeners or host restart."""
 
-import argparse
 import asyncio
 from hashlib import sha256
 import json
@@ -12,11 +11,10 @@ import tempfile
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.reference import COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.cli import current_command
+from contracts.support.reference import COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 FIXTURE = ROOT / "tests/lifecycle_fixture/LifecycleFixture/__init__.py"
 
@@ -113,7 +111,7 @@ def compare(worker, digest):
         codes = []
         for index, expected in enumerate([51, 51, 0]):
             child = subprocess.run(
-                [sys.executable, "-IB", "-X", "utf8", str(Path(__file__).resolve()),
+                [sys.executable, *current_command(),
                  "--native", *(["--last"] if not expected else [])],
                 cwd=reference, timeout=60, env={**os.environ, "GSUID_CORE_SUPERVISED": "1"},
             )
@@ -147,8 +145,7 @@ def compare(worker, digest):
         return result
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--sha256")
     parser.add_argument("--output", type=Path)

@@ -4,7 +4,6 @@ import ast
 import asyncio
 import json
 import sys
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from weakref import ref
@@ -13,14 +12,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import registry
 from sqlmodel import SQLModel
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.archive import compare_storage  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from sayu_build.ai.store import source  # noqa: E402
+from contracts.support.worker_cases import compare_storage
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
+from sayu_build.ai.store import source
 
 
 def context(actor="101"):
@@ -278,5 +273,5 @@ async def run(worker, root, loader_only):
         assert anonymous() is None and not runtime.ai._private_models
 
 
-if __name__ == "__main__":
-    compare_storage(run, __doc__, "Passed AI state, records, scheduled rows, statistics and isolation")
+def run_case(parser):
+    compare_storage(parser, run, "Passed AI state, records, scheduled rows, statistics and isolation")

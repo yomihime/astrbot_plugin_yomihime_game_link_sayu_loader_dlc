@@ -12,13 +12,13 @@ from unittest.mock import patch
 from zipimport import zipimporter
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from build_local import digest, worker_archive  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.paired import isolated_env  # noqa: E402
-from sayu_build.plugin_profiles import enable_mcp_vaults, local_module  # noqa: E402
+from build_local import digest, worker_archive
+
+from contracts.cli import current_command
+from contracts.support.native_contract import offline
+from contracts.paired import isolated_env
+from sayu_build.plugin_profiles import enable_mcp_vaults, local_module
 
 
 def archive():
@@ -101,9 +101,8 @@ async def exercise(root, path):
     return outputs
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+def run_case(parser):
+    parser.paths("output")
     parser.add_argument("--worker-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker_sha256:
@@ -119,11 +118,7 @@ def main():
         path = root / "worker.pyz"
         path.write_bytes(payload)
         subprocess.run(
-            [sys.executable, "-IB", "-X", "utf8", str(Path(__file__).resolve()),
+            [sys.executable, *current_command(),
              "--output", args.output.resolve(), "--worker-sha256", digest(payload)],
             cwd=root, env=isolated_env(root), check=True, timeout=120,
         )
-
-
-if __name__ == "__main__":
-    main()

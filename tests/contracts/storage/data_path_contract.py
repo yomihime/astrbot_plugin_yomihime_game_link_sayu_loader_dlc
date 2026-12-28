@@ -1,6 +1,6 @@
 """Compare get_res_path from a pinned native module and an exact worker archive.
 
-    python tests/contracts/storage/data_path_contract.py --worker WORKER.pyz --worker-sha256 SHA \
+    python -IB tests/contracts storage data_path --worker WORKER.pyz --worker-sha256 SHA \
         --python PRIVATE_PYTHON --output RECEIPT.json
 
 The receipt is written before reporting any mismatch, including a baseline failure.
@@ -18,11 +18,8 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import REFERENCE_COMMIT, ROOT, offline  # noqa: E402
+from contracts.cli import current_command
+from contracts.support.native_contract import REFERENCE_COMMIT, ROOT, offline
 
 
 NATIVE_BLOB = "ec7c4d60ca667c346b6a59c58873aedd6b1097c2"
@@ -162,8 +159,7 @@ def run_child(args):
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--reference", type=Path, default=ROOT / ".sayu-local/reference"
     )
@@ -200,7 +196,7 @@ def main():
             generation.mkdir(parents=True)
             (sandbox / "sibling").mkdir()
             (sandbox / "sibling/private.bin").write_bytes(b"sibling")
-            command = [sys.executable, "-IB", str(Path(__file__).resolve())]
+            command = [sys.executable, *current_command()]
             if mode == "native":
                 code_dir = sandbox / "gsuid_core"
                 code_dir.mkdir()
@@ -234,7 +230,3 @@ def main():
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
     if differences:
         raise SystemExit(f"path differences: {differences}")
-
-
-if __name__ == "__main__":
-    main()

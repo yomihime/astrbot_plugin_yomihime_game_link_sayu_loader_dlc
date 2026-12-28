@@ -5,21 +5,18 @@ Run using the reference interpreter with --worker FILE --worker-sha256 SHA
 AI service is used. Negative budget cases are checked only on the worker.
 """
 
-import argparse
 import base64
 from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from contracts.cli import observe_child
+from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
 
 
 def observe(api):
@@ -190,19 +187,16 @@ def guard_checks(api):
     return names
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--reference", type=Path, default=ROOT / ".sayu-local/reference"
     )
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
+    parser.worker()
     parser.add_argument("--worker-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--child", choices=("native", "worker"))
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
-    archive = args.worker.resolve()
-    assert sha256(archive.read_bytes()).hexdigest() == args.worker_sha256
+    archive = parser.verified_worker(args)
     if args.child:
         sys.addaudithook(offline)
         if args.child == "native":
@@ -233,27 +227,11 @@ def main():
                         args.reference.resolve(), wd
                     )
                 out = root / (side + ".json")
-                subprocess.run(
-                    [
-                        exe,
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--child",
-                        side,
-                        "--worker",
-                        archive,
-                        "--worker-sha256",
-                        args.worker_sha256,
-                        "--output",
-                        out,
-                    ],
-                    cwd=wd,
-                    timeout=90,
-                    check=True,
+                result[side] = observe_child(
+                    exe, "--child", side, "--worker", archive,
+                    "--worker-sha256", args.worker_sha256,
+                    output=out, cwd=wd, timeout=90,
                 )
-                result[side] = json.loads(out.read_bytes())
         expected = result["native"]["observations"]
         observed = result["worker"]["observations"]
         result["differences"] = [
@@ -264,7 +242,3 @@ def main():
     args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False), "utf8")
     if result.get("differences"):
         raise SystemExit("image reference differences: " + str(result["differences"]))
-
-
-if __name__ == "__main__":
-    main()

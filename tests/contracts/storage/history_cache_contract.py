@@ -6,10 +6,6 @@ import json
 from pathlib import Path
 import sys
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
 from contracts.storage.database_bind_contract import run_contract
 from contracts.support.native_contract import offline
 
@@ -165,8 +161,8 @@ async def phase(mode, worker, reopen):
     Path("result.json").write_text(json.dumps(result), "utf8")
 
 
-if __name__ == "__main__":
-    run_contract(__file__, FIXTURE, phase, [
+def run_case(parser):
+    run_contract(parser, FIXTURE, phase, [
         "actor", "receiver", "adapter", "permissions", "task", "account exclusion",
         "dispatch capture", "simultaneous owners", "idle expiry", "retirement", "reload",
     ])

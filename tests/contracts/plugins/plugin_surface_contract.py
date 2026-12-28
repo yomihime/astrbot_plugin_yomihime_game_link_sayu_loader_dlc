@@ -1,6 +1,5 @@
 """Load a single offline plugin twice and compare public operations and image pixels."""
 
-import argparse
 import asyncio
 from hashlib import sha256
 import json
@@ -12,11 +11,10 @@ import traceback
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.reference import COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.cli import current_command
+from contracts.support.reference import COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 FIXTURE = ROOT / "tests/surface_fixture/SurfaceFixture/__init__.py"
 
@@ -1010,7 +1008,7 @@ def compare(worker, digest):
             target.parent.mkdir(parents=True)
             target.write_bytes(FIXTURE.read_bytes())
             output = work / "result.json"
-            child = subprocess.run([sys.executable, "-IB", "-X", "utf8", str(Path(__file__).resolve()),
+            child = subprocess.run([sys.executable, *current_command(),
                             "--worker", str(worker), "--sha256", digest, "--child", mode,
                             "--output", str(output)], cwd=work, timeout=160)
             if child.returncode:
@@ -1023,12 +1021,11 @@ def compare(worker, digest):
     return receipt
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
+def run_case(parser):
+    parser.paths("worker")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--child", choices=["native", "loader"])
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if sha256(args.worker.read_bytes()).hexdigest() != args.sha256:
         parser.error("worker digest mismatch")

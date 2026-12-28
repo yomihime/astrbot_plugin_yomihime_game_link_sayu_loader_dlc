@@ -1,6 +1,5 @@
 """Compare SDK service calls in one native process and across two YGL modules."""
 
-import argparse
 import asyncio
 import json
 from pathlib import Path
@@ -9,17 +8,16 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import ROOT, build  # noqa: E402
-from contracts.messaging.command_fixture import mounted, verified_manifest  # noqa: E402
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.integration.paired_dispatch_contract import loopback, sha  # noqa: E402
-from contracts.paired import isolated_env  # noqa: E402
-from contracts.plugins.sdk_plugin_contract import native_messages  # noqa: E402
+from build_local import ROOT, build
+
+from contracts.cli import current_command
+from contracts.messaging.command_fixture import mounted, verified_manifest
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
+from contracts.integration.paired_dispatch_contract import loopback, sha
+from contracts.paired import isolated_env
+from contracts.plugins.sdk_plugin_contract import native_messages
 
 PLUGINS = {"notebook": "Notebook", "reader": "Reader"}
 TURNS = [
@@ -66,7 +64,7 @@ def reference(exe):
             target = root / "gsuid_core/plugins" / (name + ".py")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(source(route))
-        subprocess.run([exe, "-IB", "-X", "utf8", Path(__file__).resolve(), "--native-child"],
+        subprocess.run([exe, *current_command(), "--native-child"],
                        cwd=root, env=isolated_env(root), check=True, timeout=90)
         return dict(proof, native=json.loads((root / "answers.json").read_bytes()))
 
@@ -155,13 +153,11 @@ async def exercise(root, checkout, local):
         return dict(loader=values, bundle=sha(bundle.read_bytes()))
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:] == ["--native-child"]:
         Path("answers.json").write_text(json.dumps(asyncio.run(native())), encoding="utf8")
         return
-    parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("core", "local", "native", "output"):
-        parser.add_argument("--" + arg, type=Path, required=True)
+    parser.paths("core", "local", "native", "output")
     args = parser.parse_args()
     sys.addaudithook(loopback)
     report = dict(reference(args.native.resolve()), reference=COMMIT)
@@ -169,7 +165,3 @@ def main():
         report.update(asyncio.run(exercise(Path(temp), args.core.resolve(), args.local.resolve())))
     assert report["native"] == report["loader"]
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

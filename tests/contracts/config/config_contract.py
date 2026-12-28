@@ -12,9 +12,9 @@ import sys
 import tempfile
 from typing import get_args
 
+from contracts.cli import current_command
+
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 def schema_cases():
     import msgspec
@@ -255,11 +255,10 @@ async def button_probe():
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--worker", type=Path, help="Compare the exact packaged Loader worker")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--archive", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
@@ -327,11 +326,7 @@ def main():
         root = Path(temp)
         command = [
             sys.executable,
-            "-I",
-            "-B",
-            "-X",
-            "utf8",
-            str(Path(__file__).resolve()),
+            *current_command(),
             "--child",
             temp,
             "--output",
@@ -355,7 +350,3 @@ def main():
         args.output.read_bytes()
     ):
         raise SystemExit("native and Loader settings differ")
-
-
-if __name__ == "__main__":
-    main()

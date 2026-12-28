@@ -1,21 +1,16 @@
 """Compare a frozen worker's public API against the native role-card oracle over TLS."""
 
-import argparse
 import asyncio
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.mys.mys_role_card_contract import (
     DEFAULT_GAME, ENROLLED_GAME, account_test_device, application_constants,
     device_boundary_case, enrolled_device, header_observation, role_cases,
@@ -167,14 +162,12 @@ class Scenario:
                     only_native_header_names=sorted(native-received), only_tls_header_names=sorted(received-native))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, required=True)
-    parser.add_argument("--package", type=Path, required=True)
+def run_case(parser):
+    parser.paths("core", "package")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--native", type=Path, required=True, help="native package session receipt")
     parser.add_argument("--oracle", type=Path, required=True, help="native role-card receipt")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--case", type=int)
     parser.add_argument("--policy", choices=("baseline", "account-application"), default="account-application")
     add_paired_options(parser)
@@ -206,12 +199,9 @@ def main():
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
         for index in range(len(cases)):
             out = Path(folder) / f"{index}.json"
-            subprocess.run([sys.executable, "-IB", "-X", "utf8", __file__, *sys.argv[1:],
-                            "--case", str(index), "--output", str(out)], check=True, timeout=180)
-            results.append(json.loads(out.read_bytes()))
+            results.append(observe_child(
+                sys.executable, *sys.argv[1:], "--case", str(index),
+                output=out, cwd=None, timeout=180,
+            ))
     args.output.write_text(json.dumps({"calls": results[:-1], "device_boundary": results[-1]}, indent=2),
                            encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

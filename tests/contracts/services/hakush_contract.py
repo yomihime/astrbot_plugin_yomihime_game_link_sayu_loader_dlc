@@ -1,22 +1,17 @@
 """Compare the pinned public reader with its frozen SDK/worker request path."""
 
-import argparse
 import asyncio
 from contextlib import nullcontext
 import importlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.support.runtime_fixture import worker_bindings
 from contracts.services.minigg_catalog_contract import ResponsePipe, digest
 from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
@@ -128,13 +123,10 @@ async def exercise(profile, root, package, core):
     return {"calls": calls, "results": results, "fields": fields, "http_error_body": withheld}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package", type=Path, required=True)
+def run_case(parser):
+    parser.paths("package")
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--core", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("reference", "core", "output")
     parser.add_argument("--child", choices=("native", *ROUTES))
     args = parser.parse_args()
     if digest(args.package) != args.sha256:
@@ -152,18 +144,15 @@ def main():
                 cwd.mkdir(exist_ok=True)
                 report = cwd / "report.json"
                 exe = sys.executable if profile == "native" else bindings[profile][0]
-                subprocess.run([exe, "-IB", "-X", "utf8", str(Path(__file__).resolve()),
-                                "--package", str(args.package.resolve()), "--sha256", args.sha256,
-                                "--reference", str(args.reference.resolve()), "--core", str(args.core.resolve()),
-                                "--child", profile, "--output", str(report)], cwd=cwd, check=True, timeout=120)
-                result["profiles"][profile] = json.loads(report.read_bytes())
+                result["profiles"][profile] = observe_child(
+                    exe, "--package", args.package.resolve(), "--sha256", args.sha256,
+                    "--reference", args.reference.resolve(), "--core", args.core.resolve(),
+                    "--child", profile,
+                    output=report, cwd=cwd, timeout=120,
+                )
         result["http_error_body"] = {
             profile: report.pop("http_error_body") for profile, report in result["profiles"].items()
         }
     args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
     if not args.child:
         assert all(report == result["profiles"]["native"] for report in result["profiles"].values())
-
-
-if __name__ == "__main__":
-    main()

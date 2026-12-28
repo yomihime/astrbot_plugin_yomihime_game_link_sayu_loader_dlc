@@ -1,13 +1,11 @@
 """Run unmodified Waves database models against native GsCore and the packaged SQLite port."""
 
-import argparse
 import asyncio
 from contextlib import nullcontext
 import hashlib
 import importlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import ModuleType
@@ -15,12 +13,12 @@ from uuid import UUID
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from build_local import worker_archive
+
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 PLUGIN = "XutheringWavesUID"
 
@@ -1139,18 +1137,16 @@ async def child(kind, source, worker):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--child", choices=("loader", "native", "reload", "independent")
     )
-    parser.add_argument("--source", type=Path)
-    parser.add_argument("--worker", type=Path)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.paths("source", "worker", required=False)
+    parser.loader_python()
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if args.child:
         report = asyncio.run(child(args.child, args.source, args.worker))
@@ -1183,27 +1179,10 @@ def main():
                 ("native", sys.executable),
             ):
                 output = work / (kind + ".json")
-                subprocess.run(
-                    [
-                        str(interpreter),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--child",
-                        kind,
-                        "--source",
-                        str(source),
-                        "--worker",
-                        str(archive),
-                        "--output",
-                        str(output),
-                    ],
-                    cwd=loader if kind == "reload" else work / kind,
-                    check=True,
-                    timeout=120,
+                runs[kind] = observe_child(
+                    interpreter, "--child", kind, "--source", str(source), "--worker", archive,
+                    output=output, cwd=loader if kind == "reload" else work / kind, timeout=120,
                 )
-                runs[kind] = json.loads(output.read_bytes())
             report = {
                 "reference": REFERENCE_COMMIT,
                 "reference_files": sources,
@@ -1227,7 +1206,3 @@ def main():
             != report["loader"]["account_selection"]["same"]
         ):
             raise SystemExit("native/loader owner account selection differs")
-
-
-if __name__ == "__main__":
-    main()

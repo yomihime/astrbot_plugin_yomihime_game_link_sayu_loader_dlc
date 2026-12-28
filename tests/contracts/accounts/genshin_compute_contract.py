@@ -1,6 +1,5 @@
 """Compare the original inventory handler with a controlled calculator refusal."""
 
-import argparse
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
@@ -11,10 +10,6 @@ import secrets
 import sys
 import tempfile
 from urllib.parse import urlsplit
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.mys import mys_package_session_fixture as session
 from contracts.accounts.genshin_role_records_contract import CARD, TEST_ACCOUNT, text
@@ -61,8 +56,7 @@ def native_main():
     session.reply = reply
     session.handler_trace = partial(session.handler_trace, extra=("my_bag",))
     session.scenarios = scenarios
-    contract.__file__ = __file__
-    contract.main()
+    contract.run_upstream()
 
 
 class Inventory:
@@ -141,18 +135,16 @@ class Inventory:
         }
 
 
-def main():
+def run_case(parser):
     session.ACCOUNT = TEST_ACCOUNT
     if "--mode" in sys.argv:
         return native_main()
-    parser = argparse.ArgumentParser(description=__doc__)
     add_core_archive_options(parser)
-    parser.add_argument("--core", type=Path, required=True)
+    parser.paths("core")
     parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--package", type=Path, required=True)
+    parser.paths("package")
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--native", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("native", "output")
     args = parser.parse_args()
     args.profile, args.source = "genshin", "sayu_player_os"
     raw = args.native.read_bytes()
@@ -161,7 +153,3 @@ def main():
     report.update(core=args.core_commit, core_archive=args.core_archive_sha256,
                   native_sha256=sha256(raw).hexdigest())
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

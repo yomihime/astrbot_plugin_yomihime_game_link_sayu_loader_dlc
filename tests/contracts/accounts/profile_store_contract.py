@@ -13,9 +13,8 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+from contracts.cli import current_command
+
 
 def builtin(value):
     from collections.abc import Mapping
@@ -247,12 +246,10 @@ def observe(work, archive, existing):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path)
-    parser.add_argument("--worker", type=Path)
+def run_case(parser):
+    parser.paths("reference", "worker", required=False)
     parser.add_argument("--sha256")
-    parser.add_argument("--output", required=True, type=Path)
+    parser.paths("output")
     parser.add_argument("--compare", type=Path)
     parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--archive", type=Path, help=argparse.SUPPRESS)
@@ -267,7 +264,6 @@ def main():
             encoding="utf8",
         )
         return
-    script = Path(__file__).resolve()
     from contracts.support.reference import COMMIT, copy_reference
     from build_local import ROOT, worker_archive
 
@@ -278,11 +274,7 @@ def main():
             output = work / "observed.json"
             args_child = [
                 sys.executable,
-                "-I",
-                "-B",
-                "-X",
-                "utf8",
-                str(script),
+                *current_command(),
                 "--child",
                 tmp,
                 "--output",
@@ -326,7 +318,3 @@ def main():
                 oracle[label],
             )
         print("matched both migration paths and every configuration observation")
-
-
-if __name__ == "__main__":
-    main()

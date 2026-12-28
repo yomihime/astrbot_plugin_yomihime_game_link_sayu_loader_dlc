@@ -8,7 +8,6 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
 from importlib.util import find_spec
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -16,14 +15,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.ai_journal_contract import PREFIX, reference  # noqa: E402
-from contracts.ai.archive import compare_storage  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.ai.ai_journal_contract import PREFIX, reference
+from contracts.support.worker_cases import compare_storage
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 NOW = int(time.time())
 CLOCK = SimpleNamespace(time=lambda: NOW)
@@ -412,5 +407,5 @@ async def run(worker, root, loader_only):
             await runtime.stop()
 
 
-if __name__ == "__main__":
-    compare_storage(run, __doc__, "Passed owner-scoped quote resolution, audit, delivery deduplication and activity checks")
+def run_case(parser):
+    compare_storage(parser, run, "Passed owner-scoped quote resolution, audit, delivery deduplication and activity checks")

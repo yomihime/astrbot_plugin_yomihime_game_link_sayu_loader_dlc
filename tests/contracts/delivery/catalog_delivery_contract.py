@@ -25,12 +25,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 HERE = Path(__file__).resolve().parent
-from contracts.delivery.catalog_contract_peer import CASES, HOST, LOCAL_COMMAND, peer  # noqa: E402
+
+from contracts.cli import case_command, current_command
+from contracts.delivery.catalog_contract_peer import CASES, HOST, LOCAL_COMMAND, peer
 
 
 async def check_core(args, work, dataset=None):
@@ -104,10 +103,7 @@ async def check_core(args, work, dataset=None):
         assert Path(source).is_dir() and Path(source).parent == Path(archive).parent
         return await spawn(
             exe,
-            "-IB",
-            "-X",
-            "utf8",
-            str(args.scripts / "player_delivery_contract.py"),
+            *case_command("delivery", "player_delivery", directory=args.scripts.parent),
             "--worker-child",
             str(archive),
             str(source),
@@ -370,8 +366,7 @@ def compare(record, native, args):
     )
 
 
-def arguments():
-    parser = argparse.ArgumentParser(description=__doc__)
+def arguments(parser):
     modes = parser.add_subparsers(dest="mode", required=True)
     native = modes.add_parser(
         "native", help="Run the upstream callbacks against the loopback source"
@@ -432,8 +427,8 @@ def arguments():
     return args
 
 
-def main():
-    args = arguments()
+def run_case(parser):
+    args = arguments(parser)
     # --scripts may point to the delivery fixtures in a separate checkout.
     sys.path.insert(0, str(args.scripts))
     from catalog_dataset_cases import DatasetCase
@@ -487,10 +482,7 @@ def main():
                 subprocess.run(
                     [
                         sys.executable,
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
+                        *current_command(),
                         *sys.argv[1:],
                         "--child-dir",
                         tmp,
@@ -507,7 +499,3 @@ def main():
     args.output.write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8"
     )
-
-
-if __name__ == "__main__":
-    main()

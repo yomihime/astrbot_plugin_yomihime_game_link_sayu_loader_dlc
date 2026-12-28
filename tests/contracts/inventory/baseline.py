@@ -4,7 +4,7 @@ import ast
 from collections import defaultdict
 
 from contracts.mys.schemas import declared_imports, model_samples, model_sources
-from .syntax import ROOT, parse
+from .sources import ROOT, parse
 
 
 def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):

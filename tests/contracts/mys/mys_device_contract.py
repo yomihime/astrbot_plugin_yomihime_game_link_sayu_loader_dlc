@@ -4,29 +4,21 @@ Collect --mode native --mys-stored --profile genshin, then pass --native and
 the frozen Core/DLC archive options to the loopback runner.
 """
 
-import argparse
-import asyncio
 from contextlib import asynccontextmanager, closing
 from functools import partial
 from hashlib import sha256
 import json
-from pathlib import Path
 import re
 import runpy
 import sqlite3
 import sys
-import tempfile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.mys.player import compare_player
 from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE
 from contracts.mys import mys_package_session_fixture as session
 from contracts.mys.mys_cookie_application_fixture import account_cookie_application, account_device
 from contracts.mys.mys_ledger_contract import Ledger, SEED
 from contracts.support.reference import COMMIT, verified_cases
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check
 
 
 def digest(value):
@@ -63,7 +55,7 @@ def message(stage):
     return "fixturedirect " + ("prepare" if stage == "renew" else stage) + " " + ACCOUNT
 
 
-def native_main(*, script=__file__, cases=None, callbacks=()):
+def native_main(*, cases=None, callbacks=()):
     from contracts.accounts import upstream_account_contract as runner
 
     def scenarios(key, stored):
@@ -115,8 +107,7 @@ def native_main(*, script=__file__, cases=None, callbacks=()):
     if "--current" not in sys.argv:
         raise ValueError("device comparisons require --current")
     session.scenarios = scenarios
-    runner.__file__ = script
-    runner.main(inherit_path=False, primary_adapter="test-platform-1")
+    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1")
 
 
 class Device(Ledger):
@@ -255,18 +246,7 @@ class Device(Ledger):
                     calls=self.calls)
 
 
-def main():
-    if "--mode" in sys.argv:
-        return native_main()
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_core_archive_options(parser)
-    for name in ("core", "package", "native", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=("genshin",), required=True)
-    args = parser.parse_args()
-    raw = args.native.read_bytes()
+def prepare_player(args, raw, folder):
     rows = {row["case"]: row for row in verified_cases(raw, args.profile)}
     for stage in STAGES:
         row = rows[stage]
@@ -281,14 +261,9 @@ def main():
         assert row["http_details"] == calls
         (part,) = row["parts"]
         assert part["text"] == EXPECTED[stage]
-    with tempfile.TemporaryDirectory(dir=ROOT / ".sayu-local") as folder:
-        case = Device(Path(folder))
-        args.source = case.source
-        report = asyncio.run(check(args, Path(folder), case))
-    report.update(native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
-                  core_archive=args.core_archive_sha256, reference=COMMIT)
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+    case = Device(folder)
+    return case, case.source
 
 
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    compare_player(parser, native_main, prepare_player, profiles=("genshin",), reference=COMMIT)

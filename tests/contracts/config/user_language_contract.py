@@ -1,23 +1,21 @@
 """Compare CoreUser language storage and event-local translation across two generations."""
 
-import argparse
 import asyncio
 from contextlib import nullcontext
 from functools import partial
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from build_local import worker_archive
+
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 
 async def observe_call_bot(make_bot):
@@ -328,16 +326,15 @@ async def check(mode, phase, worker):
     return result
 
 
-def main(*, exercise=check, script=__file__):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+def run_case(parser, *, exercise=check):
+    parser.loader_python()
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
     parser.add_argument("--child", choices=("loader", "native"))
     parser.add_argument("--phase", type=int)
     parser.add_argument("--worker", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if args.child:
         report = asyncio.run(exercise(args.child, args.phase, args.worker))
@@ -365,33 +362,12 @@ def main(*, exercise=check, script=__file__):
                 observations = []
                 for phase in (1, 2):
                     output = work / f"{mode}-{phase}.json"
-                    subprocess.run(
-                        [
-                            exe,
-                            "-IB",
-                            "-X",
-                            "utf8",
-                            script,
-                            "--child",
-                            mode,
-                            "--worker",
-                            str(worker),
-                            "--phase",
-                            str(phase),
-                            "--output",
-                            str(output),
-                        ],
-                        cwd=work / mode,
-                        check=True,
-                        timeout=60,
-                    )
-                    observations.append(json.loads(output.read_bytes()))
+                    observations.append(observe_child(
+                        exe, "--child", mode, "--worker", worker, "--phase", str(phase),
+                        output=output, cwd=work / mode, timeout=60,
+                    ))
                 report[mode] = observations
         assert [r["shared"] for r in report["native"]] == [
             r["shared"] for r in report["loader"]
         ]
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

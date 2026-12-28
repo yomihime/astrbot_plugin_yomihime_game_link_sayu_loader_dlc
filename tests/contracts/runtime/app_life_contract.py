@@ -1,6 +1,5 @@
 """Compare plugin FastAPI routes and static mounts without opening a socket."""
 
-import argparse
 import asyncio
 import base64
 import hashlib
@@ -8,18 +7,17 @@ import json
 import os
 from pathlib import Path
 from io import BytesIO
-import subprocess
 import sys
 import tempfile
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, MANIFEST_BLOBS, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from build_local import worker_archive
+
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, MANIFEST_BLOBS, copy_reference
+from contracts.support.native_contract import offline
 
 
 async def status_and_qr_cases():
@@ -301,11 +299,10 @@ async def exercise(mode, archive):
     return results
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--child", choices=("loader", "native"))
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.paths("output")
+    parser.loader_python()
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--worker-sha256")
     parser.add_argument(
@@ -339,29 +336,10 @@ def main():
                 ("loader", args.loader_python.resolve()),
             ):
                 dest = root / (kind + ".json")
-                subprocess.run(
-                    [
-                        str(exe),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--child",
-                        kind,
-                        "--output",
-                        str(dest),
-                        "--archive",
-                        str(worker),
-                    ],
-                    cwd=root / kind,
-                    check=True,
-                    timeout=90,
+                report[kind] = observe_child(
+                    exe, "--child", kind, "--archive", worker,
+                    output=dest, cwd=root / kind, timeout=90,
                 )
-                report[kind] = json.loads(dest.read_bytes())
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
     if not args.child and report["native"] != report["loader"]:
         raise SystemExit("native and Loader ASGI observations differ")
-
-
-if __name__ == "__main__":
-    main()

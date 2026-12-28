@@ -1,6 +1,5 @@
 """Compare push settings in native and archived Loader SQLite sessions."""
 
-import argparse
 import asyncio
 from contextlib import nullcontext
 import hashlib
@@ -12,13 +11,12 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import ROOT, worker_archive  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from build_local import ROOT, worker_archive
+
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 PLUGIN = "StarRailUID"
 MODEL = "StarRailUID/StarRailUID/utils/database/model.py"
@@ -378,19 +376,18 @@ async def check(mode, phase, archive, config_switch=False, builtin_only=False):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--builtin-only", action="store_true", help="compare built-in GsPush and account model identities")
     modes.add_argument("--config-switch", action="store_true", help="also exercise the pinned field-hint helper")
     modes.add_argument("--commands", action="store_true", help="dispatch the same private role settings plugin")
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--worker-sha256")
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.loader_python()
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--child", choices=("native", "loader"))
     parser.add_argument("--phase", choices=("seed", "reopen"))
     parser.add_argument("--libraries", type=Path)
@@ -449,37 +446,13 @@ def main():
                 report[mode] = []
                 for phase in ("seed", "reopen"):
                     out = work / "observation.json"
-                    subprocess.run(
-                        [
-                            str(exe),
-                            "-IB",
-                            "-X",
-                            "utf8",
-                            __file__,
-                            "--child",
-                            mode,
-                            *(["--config-switch"] if args.config_switch else []),
-                            *(["--builtin-only"] if args.builtin_only else []),
-                            *(["--commands"] if args.commands else []),
-                            "--libraries",
-                            libraries,
-                            "--phase",
-                            phase,
-                            "--output",
-                            str(out),
-                            "--worker",
-                            str(archive),
-                            "--worker-sha256",
-                            report["worker_sha256"],
-                        ],
-                        cwd=work,
-                        timeout=60,
-                        check=True,
-                    )
-                    report[mode].append(json.loads(out.read_bytes()))
+                    report[mode].append(observe_child(
+                        exe, "--child", mode, *(["--config-switch"] if args.config_switch else []),
+                        *(["--builtin-only"] if args.builtin_only else []),
+                        *(["--commands"] if args.commands else []), "--libraries", libraries,
+                        "--phase", phase, "--worker", archive,
+                        "--worker-sha256", report["worker_sha256"],
+                        output=out, cwd=work, timeout=60,
+                    ))
         assert report["native"] == report["loader"]
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), "utf8")
-
-
-if __name__ == "__main__":
-    main()

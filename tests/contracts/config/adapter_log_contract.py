@@ -10,9 +10,8 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+from contracts.cli import current_command
+
 
 async def observe(Bot, Event, GsLogger, connected, disconnect_error):
     import msgspec
@@ -97,18 +96,17 @@ async def observe(Bot, Event, GsLogger, connected, disconnect_error):
     }
 
 
-def main():
+def run_case(parser):
     from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
     from contracts.support.native_contract import ROOT, offline
 
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--worker", type=Path, default=ROOT / "worker")
     parser.add_argument("--worker-sha256")
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.loader_python()
     parser.add_argument("--side", choices=("loader", "native"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     worker = args.worker.resolve()
@@ -160,10 +158,7 @@ def main():
                     sys.executable
                     if side == "native"
                     else str(args.loader_python.resolve()),
-                    "-IB",
-                    "-X",
-                    "utf8",
-                    __file__,
+                    *current_command(),
                     "--side",
                     side,
                     "--worker",
@@ -178,7 +173,3 @@ def main():
         if result["native"] != result["loader"]:
             raise AssertionError(result)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

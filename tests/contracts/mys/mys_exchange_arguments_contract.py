@@ -1,6 +1,5 @@
 """Compare account method arguments through a frozen worker and loopback issuer."""
 
-import argparse
 import asyncio
 from dataclasses import replace
 import json
@@ -10,10 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command
 from contracts.mys.mys_cookie_application_fixture import CookieDevice, account_cookie_application
 from contracts.mys.mys_live_exchange_contract import Scenario as LiveExchange
 from contracts.mys.mys_package_session_fixture import ACCOUNT
@@ -30,7 +26,7 @@ class Arguments(LiveExchange):
             self.preparation = CookieDevice("a" * 13)
             self.initial_login_source = "sayu_player_cn"
             self.region = "cn_gf01" if self.game == "genshin" else "prod_gf_cn"
-        self.worker_script = __file__
+        self.worker_command = case_command("mys", "exchange_arguments")
         self.native_calls = []
         self.v2 = args.v2
         self.fields = {"stuid": ACCOUNT, "stoken": self.session_input}
@@ -211,12 +207,10 @@ class Arguments(LiveExchange):
         )
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:2] == ["--worker-child"]:
         return offline_worker(*sys.argv[2:])
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("core", "package", "native", "reference-source", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
+    parser.paths("core", "package", "native", "reference-source", "output")
     parser.add_argument("--core-commit", required=True)
     add_core_archive_options(parser)
     parser.add_argument("--v2", action="store_true")
@@ -239,7 +233,3 @@ def main():
     report["core_commit"] = head
     report["core_archive_sha256"] = args.core_archive_sha256
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

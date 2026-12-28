@@ -1,6 +1,5 @@
 """Index the pinned native Python surface and its static consumers without importing it."""
 
-import argparse
 import ast
 import hashlib
 import json
@@ -8,16 +7,11 @@ import zipfile
 import warnings
 from collections import defaultdict
 from pathlib import Path
-import sys
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.inventory.baseline import probes_by_symbol
 from contracts.inventory.current import current_probes
 from contracts.inventory.limits import CURRENT_LIMITS, PROBE_LIMITS
-from contracts.inventory.syntax import ROOT, parse
+from contracts.inventory.sources import ROOT, documented_imports, parse
 
 REFERENCE = "96cd7353be3100ff982bccc33e554961837c778e"
 SOURCE_INDEX = "c538fa380d3b5ed12afc013be0e6218d1f75e47eb33d19c3fab87b229b487ff0"
@@ -218,8 +212,7 @@ def check_probe_targets(probes, declarations):
         raise ValueError("No pinned implementation for " + ", ".join(sorted(missing)))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("reference", type=Path)
     parser.add_argument("--current", action="store_true", help="Use the 0.13.0 pin and only its own probes")
     parser.add_argument(
@@ -245,7 +238,6 @@ def main():
     guides = {}
     if args.current:
         from contracts.mys.schemas import declared_imports
-        from contracts.inventory.plugin_documents import documented_imports
 
         proofs = current_probes(request_imports=declared_imports(mys_dir))
         guides = documented_imports(args.reference)
@@ -356,7 +348,3 @@ def main():
             if "error_type" in observation:
                 record["import_error_type"] = observation["error_type"]
             print(json.dumps(record, ensure_ascii=False))
-
-
-if __name__ == "__main__":
-    main()

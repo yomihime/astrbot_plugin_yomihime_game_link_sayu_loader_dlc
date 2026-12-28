@@ -4,7 +4,6 @@ Run with the pinned gsuid_core lock environment. --worker selects a packaged
 worker zipapp, otherwise the comparison uses worker sources in this checkout.
 """
 
-import argparse
 import asyncio
 import hashlib
 import json
@@ -15,12 +14,8 @@ import tempfile
 import warnings
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import ROOT, offline  # noqa: E402
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import ROOT, offline
 
 
 def transport_for(requests):
@@ -172,8 +167,7 @@ async def compare(work, worker):
     return {**result, "urls": urls}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
@@ -203,7 +197,3 @@ def main():
     print(
         f"Matched {len(result['calls'])} calls and {len(result['cache'])} cache entries."
     )
-
-
-if __name__ == "__main__":
-    main()

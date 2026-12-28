@@ -1,10 +1,8 @@
 """Offline parity probes for private Core settings and severity-only worker diagnostics."""
 
-import argparse
 import asyncio
 import json
 import os
-import subprocess
 import sys
 import tempfile
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
@@ -13,10 +11,9 @@ from pathlib import Path
 from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.config.config_log_checks import (  # noqa: E402
+from contracts.cli import observe_child
+from contracts.config.config_log_checks import (
     history_cases,
     locale_cases,
     private_cases,
@@ -24,8 +21,8 @@ from contracts.config.config_log_checks import (  # noqa: E402
     processor_cases,
     setting_cases,
 )
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from contracts.support.native_contract import offline
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
 
 
 async def exception_probe(log):
@@ -395,18 +392,17 @@ async def observe(mode, worker):
     return results
 
 
-def main():
+def run_case(parser):
     import hashlib
 
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("native", "loader"))
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--worker", type=Path, required=True)
+    parser.paths("worker")
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.loader_python()
     args = parser.parse_args()
     if hashlib.sha256(args.worker.read_bytes()).hexdigest() != args.sha256:
         parser.error("worker digest mismatch")
@@ -421,34 +417,14 @@ def main():
                 if mode == "native":
                     copy_reference(args.reference.resolve(), work)
                 output = work / "observed.json"
-                subprocess.run(
-                    [
-                        sys.executable if mode == "native" else str(args.loader_python.resolve()),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--mode",
-                        mode,
-                        "--worker",
-                        str(args.worker.resolve()),
-                        "--sha256",
-                        args.sha256,
-                        "--output",
-                        str(output),
-                    ],
-                    cwd=work,
+                result[mode] = observe_child(
+                    sys.executable if mode == "native" else str(args.loader_python.resolve()),
+                    "--mode", mode, "--worker", args.worker.resolve(), "--sha256", args.sha256,
+                    output=output, cwd=work, timeout=60,
                     env={**os.environ, "HOME": str(work), "USERPROFILE": str(work)},
-                    check=True,
-                    timeout=60,
                 )
-                result[mode] = json.loads(output.read_bytes())
         if result["loader"] != result["native"]:
             raise AssertionError(result)
     args.output.write_text(
         json.dumps(result, ensure_ascii=True) + "\n", encoding="utf-8"
     )
-
-
-if __name__ == "__main__":
-    main()

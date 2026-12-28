@@ -1,23 +1,20 @@
 """Offline index, nested download, update and failure probes for the public mirror port."""
 
-import argparse
 import asyncio
 from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 
 def index(entries):
@@ -271,16 +268,15 @@ async def observe(mode, worker):
     return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--mode", choices=("loader", "native"))
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.paths("worker")
+    parser.loader_python()
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if hashlib.sha256(args.worker.read_bytes()).hexdigest() != args.sha256:
         parser.error("worker hash mismatch")
@@ -295,27 +291,11 @@ def main():
                 if mode == "native":
                     report.update(copy_reference(args.reference, work))
                 output = work / "observed.json"
-                subprocess.run(
-                    [
-                        sys.executable if mode == "native" else str(args.loader_python.resolve()),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--mode",
-                        mode,
-                        "--worker",
-                        str(args.worker.resolve()),
-                        "--sha256",
-                        args.sha256,
-                        "--output",
-                        str(output),
-                    ],
-                    cwd=work,
-                    check=True,
-                    timeout=60,
+                report[mode] = observe_child(
+                    sys.executable if mode == "native" else str(args.loader_python.resolve()),
+                    "--mode", mode, "--worker", args.worker.resolve(), "--sha256", args.sha256,
+                    output=output, cwd=work, timeout=60,
                 )
-                report[mode] = json.loads(output.read_bytes())
         reference = report["native"]
         candidate = report["loader"]
         for phase in reference:
@@ -341,7 +321,3 @@ def main():
                 reference[phase]["calls"] == [""] and reference[phase]["error"] is None
             )
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

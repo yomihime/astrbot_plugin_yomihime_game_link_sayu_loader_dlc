@@ -1,23 +1,15 @@
 """Compare private archive creation, restore, directory statistics and file helpers offline."""
 
-import argparse
-import asyncio
 import json
 import os
-import subprocess
 import sys
-import tempfile
 from contextlib import nullcontext
 from datetime import date, timedelta
-from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.support.worker_cases import compare_worker
 from contracts.storage.backup_archive_cases import (
     assert_invalid,
     common_cases,
@@ -36,8 +28,7 @@ from contracts.storage.backup_upload_cases import (
     retention,
     uploads,
 )
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def cleanup(clear, root):
@@ -317,47 +308,5 @@ async def exercise(worker, *, links=False):
                 archives=archives, uploads=chunks, retention=expired, tree=tree)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--links", action="store_true", help="Create private hardlink and directory link fixtures")
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--side", choices=("loader", "native"), help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    worker = args.worker.resolve()
-    if sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
-        parser.error("worker hash mismatch")
-    if args.side:
-        result = asyncio.run(exercise(worker if args.side == "loader" else None, links=args.links))
-    else:
-        result = dict(reference=COMMIT, worker_sha256=args.worker_sha256, links=args.links)
-        with tempfile.TemporaryDirectory() as tmp:
-            for side in ("native", "loader"):
-                work = Path(tmp) / side
-                work.mkdir()
-                if side == "native":
-                    result.update(copy_reference(args.reference.resolve(), work))
-                output = work / "result.json"
-                python = sys.executable if side == "native" else str(args.loader_python.resolve())
-                subprocess.run([python, "-IB", "-X", "utf8", __file__, "--side", side,
-                                *(["--links"] if args.links else []),
-                                "--worker", str(worker), "--worker-sha256", args.worker_sha256,
-                                "--output", str(output)], cwd=work, timeout=120, check=True)
-                result[side] = json.loads(output.read_bytes())
-        if result["native"] != result["loader"]:
-            for name, native in result["native"].items():
-                actual = result["loader"][name]
-                if native != actual:
-                    if name == "archives":
-                        for field, expected in native.items():
-                            assert expected == actual[field], (field, expected, actual[field])
-                    raise AssertionError(f"backup differences in {name}")
-            raise AssertionError("unexpected Loader backup observations")
-    args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    compare_worker(parser, exercise, links=True)

@@ -1,8 +1,8 @@
-"""Check a frozen package's optional publisher-linked sources against Core over controlled HTTP."""
+"""Check the publisher image ledger or exercise controlled delivery through a frozen Core."""
 
-import argparse
 import asyncio
 import base64
+from collections.abc import Iterator
 import hashlib
 from importlib import import_module
 from io import BytesIO
@@ -12,10 +12,10 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from PIL import Image
-
 
 async def check(package, digest, core, temp):
+    from PIL import Image
+
     assert hashlib.sha256(package.read_bytes()).hexdigest() == digest
     sys.path.insert(0, str(core.parent))
 
@@ -191,19 +191,51 @@ async def check(package, digest, core, temp):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, required=True)
-    parser.add_argument("--package", type=Path, required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+def string_values(document) -> Iterator[str]:
+    if isinstance(document, str):
+        yield document
+    elif isinstance(document, dict):
+        for child in document.values():
+            yield from string_values(child)
+    elif isinstance(document, list):
+        for child in document:
+            yield from string_values(child)
+
+
+def verify_ledger(args, parser):
+    from sayu_build.resource_policy import published_images
+
+    registry = Path(__file__).resolve().parents[3] / "profiles"
+    lock = json.loads((registry / "lock.json").read_bytes())[args.profile]
+    policy = json.loads((registry / "public_resources.json").read_bytes())[
+        lock["package"]
+    ]
+    if "published_images" not in policy:
+        parser.error("profile has no sealed image ledger")
+    images = published_images(args.snapshot, lock, policy, registry)
+    ledger = json.loads((registry / policy["published_images"]["ledger"]).read_bytes())
+    body = args.publisher_index.read_bytes()
+    if hashlib.sha256(body).hexdigest() != ledger["publisher_index_sha256"]:
+        raise ValueError("publisher index differs from the recorded revision")
+    published = set(string_values(json.loads(body)))
+    if not images.keys() <= published:
+        raise ValueError("sealed URL is absent from the immutable publisher index")
+    print(f"{len(images)} exact URLs verified")
+
+
+def run_case(parser):
+    modes = parser.add_subparsers(dest="mode", required=True)
+    ledger = modes.add_parser("ledger", help="Verify exact URLs from the immutable publisher index")
+    ledger.add_argument("--profile", required=True)
+    ledger.paths("snapshot", "publisher-index")
+    delivery = modes.add_parser("delivery", help="Exercise source delivery over controlled HTTP")
+    delivery.paths("core", "package", "output")
+    delivery.add_argument("--sha256", required=True)
     args = parser.parse_args()
+    if args.mode == "ledger":
+        return verify_ledger(args, ledger)
     with TemporaryDirectory() as tmp:
         report = asyncio.run(
             check(args.package.resolve(), args.sha256, args.core.resolve(), Path(tmp))
         )
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

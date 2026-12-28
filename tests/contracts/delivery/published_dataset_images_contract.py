@@ -5,7 +5,6 @@ file, sha256}, and an independent native callback receipt with its PNG beside it
 The receipt records public_dataset/public_avatar calls, their URLs and byte digests.
 """
 
-import argparse
 import asyncio
 from hashlib import sha256
 import json
@@ -19,9 +18,12 @@ from zipfile import ZipFile
 from aiohttp import web
 from PIL import Image, ImageChops
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+
+from contracts.cli import current_command
+from contracts.support.runtime_fixture import worker_bindings
+from contracts.delivery.catalog_contract_peer import peer
+from contracts.delivery.catalog_dataset_cases import DatasetCase
+from contracts.delivery.catalog_delivery_contract import check_core
 
 
 def compare_pixels(native, delivered):
@@ -57,17 +59,6 @@ def compare_pixels(native, delivered):
                 }
             )
         )
-
-
-if __name__ == "__main__" and sys.argv[1:2] == ["--pixels"]:
-    compare_pixels(*sys.argv[2:])
-    sys.exit(0)
-
-
-from contracts.support.runtime_fixture import worker_bindings
-from contracts.delivery.catalog_contract_peer import peer  # noqa: E402
-from contracts.delivery.catalog_dataset_cases import DatasetCase  # noqa: E402
-from contracts.delivery.catalog_delivery_contract import check_core  # noqa: E402
 
 
 def local_member(root, name):
@@ -136,12 +127,12 @@ class Ranking(DatasetCase):
         return {"image_sha256": sha256(raw).hexdigest()}
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__)
-    for key in ("package", "core", "native", "parent", "assets", "output"):
-        cli.add_argument("--" + key, type=Path, required=True)
-    cli.add_argument("--sha256", required=True)
-    args = cli.parse_args()
+def run_case(parser):
+    if sys.argv[1:2] == ["--pixels"]:
+        return compare_pixels(*sys.argv[2:])
+    parser.paths("package", "core", "native", "parent", "assets", "output")
+    parser.add_argument("--sha256", required=True)
+    args = parser.parse_args()
     args.scripts = Path(__file__).resolve().parent
     args.core = args.core.resolve()
     assert sha256(args.package.read_bytes()).hexdigest() == args.sha256
@@ -169,10 +160,7 @@ def main():
         checked = subprocess.check_output(
             [
                 binding[0],
-                "-IB",
-                "-X",
-                "utf8",
-                __file__,
+                *current_command(),
                 "--pixels",
                 source_image,
                 case.received,
@@ -185,7 +173,3 @@ def main():
     args.output.write_text(
         json.dumps(record, ensure_ascii=False, indent=2), encoding="utf8"
     )
-
-
-if __name__ == "__main__":
-    main()

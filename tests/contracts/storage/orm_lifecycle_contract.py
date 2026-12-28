@@ -1,16 +1,11 @@
 """Verify task-bound ORM startup and write cancellation using a supplied worker."""
 
-import argparse
 import asyncio
 import hashlib
 import json
 from pathlib import Path
 import sys
 import tempfile
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.support.native_contract import offline
 
@@ -195,14 +190,13 @@ async def verify(worker):
         }
 
 
-if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--worker", required=True, type=Path)
-    p.add_argument("--sha256", required=True)
-    p.add_argument("--output", required=True, type=Path)
-    args = p.parse_args()
+def run_case(parser):
+    parser.paths("worker")
+    parser.add_argument("--sha256", required=True)
+    parser.paths("output")
+    args = parser.parse_args()
     digest = hashlib.sha256(args.worker.read_bytes()).hexdigest()
     if digest != args.sha256:
-        p.error("worker SHA-256 mismatch")
+        parser.error("worker SHA-256 mismatch")
     receipt = asyncio.run(verify(args.worker.resolve()))
     args.output.write_text(json.dumps(dict(worker_sha256=digest, **receipt), indent=2), encoding="utf-8")

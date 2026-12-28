@@ -8,7 +8,6 @@ The separate catalog_delivery_contract exercises original callbacks over TLS.
 """
 
 import __future__
-import argparse
 import ast
 import datetime
 import functools
@@ -32,13 +31,9 @@ from zipfile import ZipFile
 
 import httpx
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
 from contracts.support.runtime_fixture import worker_bindings
-from contracts.services.minigg_catalog_contract import ResponsePipe, digest  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.services.minigg_catalog_contract import ResponsePipe, digest
+from contracts.support.native_contract import offline
 
 WAVES = {
     "get_tower_appear_rate_data": (
@@ -469,13 +464,12 @@ async def check(args, temp):
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, required=True)
+def run_case(parser):
+    parser.paths("core")
     parser.add_argument("--profile", choices=("genshin", "waves"), required=True)
-    parser.add_argument("--package", type=Path, required=True)
+    parser.paths("package")
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument(
         "--work-root", type=Path, help="Parent for disposable extracted package files"
     )
@@ -486,7 +480,3 @@ def main():
     args.output.write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8"
     )
-
-
-if __name__ == "__main__":
-    main()

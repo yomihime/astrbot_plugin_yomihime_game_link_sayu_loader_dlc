@@ -4,22 +4,17 @@ The hashed worker and native reference each get a new directory and fresh
 processes for writes, boundary checks and reopens.
 """
 
-import argparse
 import asyncio
 from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.support import reference as current_reference
 from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
 
@@ -388,20 +383,16 @@ async def exercise(side, phase, worker):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--current", action="store_true", help="verify and use the current SDK reference")
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", required=True)
-    parser.add_argument("--loader-python", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.worker()
+    parser.paths("loader-python", "output")
     parser.add_argument("--child", choices=("native", "loader"))
     phase_names = ("write", "reopen", "boundaries", "final_reopen")
     parser.add_argument("--phase", choices=phase_names)
     args = parser.parse_args()
-    worker = args.worker.resolve()
-    assert sha256(worker.read_bytes()).hexdigest() == args.worker_sha256
+    worker = parser.verified_worker(args)
     if args.child:
         result = asyncio.run(exercise(args.child, args.phase, worker))
     else:
@@ -437,32 +428,11 @@ def main():
                         TEMP=str(root / side),
                         TMPDIR=str(root / side),
                     )
-                    subprocess.run(
-                        [
-                            exe,
-                            "-IB",
-                            "-X",
-                            "utf8",
-                            Path(__file__).resolve(),
-                            "--child",
-                            side,
-                            "--phase",
-                            phase,
-                            "--worker",
-                            worker,
-                            "--worker-sha256",
-                            args.worker_sha256,
-                            "--loader-python",
-                            exe,
-                            "--output",
-                            output,
-                        ],
-                        cwd=root / side,
-                        env=env,
-                        check=True,
-                        timeout=120,
-                    )
-                    phases.append({"phase": phase, **json.loads(output.read_bytes())})
+                    phases.append({"phase": phase, **observe_child(
+                        exe, "--child", side, "--phase", phase, "--worker", worker,
+                        "--worker-sha256", args.worker_sha256, "--loader-python", exe,
+                        output=output, cwd=root / side, timeout=120, env=env,
+                    )})
                 first, second, boundaries, final_read = phases
                 assert first["pid"] != second["pid"]
                 assert (
@@ -490,7 +460,3 @@ def main():
                 ]
             )
     args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

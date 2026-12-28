@@ -6,29 +6,24 @@ Both sides create their own rows. Add --exercise-updates to verify writes and
 reads around cleanup and reopening. The external transport is offline.
 """
 
-import argparse
 from contextlib import closing
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import runpy
 import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import current_command
+from contracts.waves.owners import OWNERS, offline_backend
 from contracts.support.runtime_fixture import worker_bindings
 from contracts.accounts import upstream_account_contract as contract
 from contracts.mys.fixture_role_ids import PRIMARY_ROLE, SECOND_BINDING_ROLE
 from contracts.support import reference as current_reference
 from contracts.support.native_contract import copy_reference
-from contracts.waves.waves_owner_preference_contract import OWNERS, offline_startup
 
 
 ROLES = (PRIMARY_ROLE, SECOND_BINDING_ROLE)
@@ -86,16 +81,7 @@ def business_state(state):
 async def child(key, mode, work, libraries, stack, lifecycle, *_):
     phase = int(os.environ[PHASE])
     exercise_updates = os.environ.get(EXERCISE_UPDATES) == "1"
-    if mode == "native":
-        runpy.run_path(str(contract.ROOT / "worker/worker_storage.py"))["install_write_guard"](work, work / "data")
-    else:
-        lifecycle["resource_broker"] = contract.install_loader_io(stack, work)
-    sys.addaudithook(contract.offline)
-    offline_startup(stack)
-    runtime = (
-        contract.loader(work, key, lifecycle) if mode == "loader" else
-        contract.native(work, contract.LOCK[key]["package"], libraries, lifecycle)
-    )
+    runtime = offline_backend(key, mode, work, libraries, stack, lifecycle)
     cases = []
     before = snapshot(work)
     async with runtime as (send, handlers):
@@ -222,7 +208,7 @@ def run(args, root):
             if args.exercise_updates:
                 env[EXERCISE_UPDATES] = "1"
             out = work / f"phase-{phase}.json"
-            subprocess.run([sys.executable if side == "native" else exe, "-IB", "-X", "utf8", __file__,
+            subprocess.run([sys.executable if side == "native" else exe, *current_command(),
                             "--child", "--profile", "waves", "--mode", side, "--libraries", str(libs),
                             *(["--current"] if args.current else []),
                             "--output", str(out)], cwd=work, env=env, check=True, timeout=180)
@@ -298,17 +284,15 @@ def run(args, root):
             "creation_results": creation, **results}
 
 
-if __name__ == "__main__":
+def run_case(parser):
     if "--child" in sys.argv:
-        contract.child = child
-        contract.main()
+        contract.run_upstream(operation=child)
     else:
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--package", type=Path, required=True)
+        parser.paths("package")
         parser.add_argument("--sha256", required=True)
         parser.add_argument("--current", action="store_true", help="Use the current verified native core and SDK.")
         parser.add_argument("--exercise-updates", action="store_true", help="Also update and read back every stamina record.")
-        parser.add_argument("--output", type=Path, required=True)
+        parser.paths("output")
         args = parser.parse_args()
         with TemporaryDirectory(dir=contract.LOCAL) as tmp:
             receipt = run(args, Path(tmp))

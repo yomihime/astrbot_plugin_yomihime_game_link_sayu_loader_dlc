@@ -11,12 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import warnings
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.archive import compare_archive  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.support.worker_cases import compare_archive
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_discovery_contract.py"):
@@ -377,5 +373,5 @@ async def observe(kind, archive, sdk):
             await runtime.stop()
 
 
-if __name__ == "__main__":
-    compare_archive(__file__, observe, __doc__)
+def run_case(parser):
+    compare_archive(parser, observe)

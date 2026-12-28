@@ -1,13 +1,12 @@
-"""Run a frozen DLC chat through Core's trusted AstrBot ingress and a real worker.
+"""Verify Core command identity through AstrBot ingress or module restart.
 
 Uses Core's synthetic AstrBot event and a private extension directory. The
 receiver comes solely from the event's adapter accessor. No host or account
 service is contacted. The worker observer records only synthetic bot identities.
 """
 
-import argparse
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -19,9 +18,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+from contracts.cli import current_command
+from contracts.delivery.player_delivery_contract import (
+    ROOT, check, check_command_frames, command_port, private_text,
+)
+from contracts.mys.mys_package_session_fixture import ACCOUNT, COOKIE, UID
+
 
 COMMAND = "sr停云别名列表"
 EXPECTED = "[星铁] 角色【停云】别名列表：\n停云、屑狐狸、骚狐狸"
@@ -110,16 +112,22 @@ async def verify(args, work):
     async def spawn(exe, flag1, flag2, archive, source, data, **kwargs):
         assert (flag1, flag2) == ("-I", "-B") and digest(Path(archive)) == binding[2]
         assert Path(data).resolve() == profile
-        return await original_spawn(exe, "-IB", "-X", "utf8", __file__, "--worker-probe",
+        return await original_spawn(exe, *current_command(), "--worker-probe",
                                     str(archive), str(source), str(data), **kwargs)
 
     ingress = _AstrBotMessageIngress(object(), _MessageReceipts(), lambda *_: False)
     transport = _IdleTransport()
     key = secrets.token_bytes(32)
+    typed = hasattr(sdk, "CommandReply")
+    if typed:
+        context, port, cards = command_port(ingress, lambda: core.accepting)
+    else:
+        context, port, cards = None, _MessagePort(), None
     core = CoreRuntime(database=work / "core.sqlite", extension_root=work / "extensions",
                        file_root=work / "files", secret_root=work / "secret",
                        secret_codec=AESGCMSecretCodec(SimpleNamespace(get_key=lambda: key)),
-                       http_transport=transport, renderer=_Renderer(), message_port=_MessagePort(),
+                       http_transport=transport, renderer=_Renderer(), message_port=port,
+                       command_card_renderer=cards,
                        display_limits=sdk.DisplayLimits(2, 4096), admin_context_validator=lambda *_: False,
                        host_ingress_validator=ingress.validate, host_message_current_validator=ingress.current,
                        config_principal_id="synthetic", identity_namespace="synthetic",
@@ -142,6 +150,7 @@ async def verify(args, work):
         def write(payload):
             actual = json.loads(payload)
             assert actual["text"] == COMMAND and actual["owner_action"] is True
+            assert actual.get("ordered_reply", False) is typed
             assert actual["event"] == request["event"]
             rows[-1]["wire_receiver"] = actual["event"].get("bot_self_id")
             return original_write(payload)
@@ -165,7 +174,7 @@ async def verify(args, work):
         finally:
             admin.end(grant)
         for receiver in ("synthetic-bot-a", "synthetic-bot-b", None):
-            event = _Event("FriendMessage", message="/ygl sayusr direct " + COMMAND)
+            event = _Event("FriendMessage", context=context, message="/ygl sayusr direct " + COMMAND)
             event.platform, event.sender, event.conversation = "test-adapter", "synthetic-actor", "synthetic-dialog"
             event.extra = {"bot_self_id": "untrusted-extra"}
             if receiver is not None:
@@ -174,11 +183,20 @@ async def verify(args, work):
             assert admitted.bot_self_id == receiver
             row = {"ingress": receiver}
             rows.append(row)
+            before = len(context.calls) if typed else 0
             outcome = await core.invoke_command(owner, "direct", {"text": COMMAND}, ingress=admitted)
-            document = outcome.result.document
-            assert document is not None, (outcome.result.status, outcome.result.error, row)
-            parts = [b.text for b in document.ordered_blocks if b.kind == "text"]
-            assert len(parts) == len(document.ordered_blocks) and "\n".join(parts) == EXPECTED, parts
+            if typed:
+                assert outcome.result.status.value == "success", (outcome.result.error, row)
+                check_command_frames(outcome, context.calls[before:], event.conversation, adapter=event.platform)
+                (frame,) = outcome.result.command_reply.frames
+                assert all(part.kind == "text" for part in frame)
+                parts = [part.data for part in frame]
+            else:
+                document = outcome.result.document
+                assert document is not None, (outcome.result.status, outcome.result.error, row)
+                parts = [b.text for b in document.ordered_blocks if b.kind == "text"]
+                assert len(parts) == len(document.ordered_blocks)
+            assert "\n".join(parts) == EXPECTED, parts
             observed = [json.loads(line) for line in (profile / "fixture-receiver.jsonl").read_text("utf8").splitlines()]
             assert len(observed) == len(rows)
             actual = observed[-1]
@@ -186,7 +204,9 @@ async def verify(args, work):
             assert row["bound_scope"] == row["wire_receiver"] == receiver
             assert row["receiver_in_frame"] == (receiver is not None)
             assert actual["source"] == source_digest and actual["event_id"] == row["event_id"]
-            assert actual["adapter"] == event.platform and actual["socket"] == ""
+            # Only an ordered command with an authenticated receiver binds a connection.
+            assert actual["adapter"] == event.platform
+            assert actual["socket"] == (event.platform if typed and receiver else "")
             assert actual["event_receiver"] == actual["bot_receiver"] == (receiver or "")
             row.update(verified_business=parts, worker=actual)
     files = ("adapters/astrbot/runtime.py", "services/core_runtime.py", "services/module_services.py",
@@ -196,18 +216,89 @@ async def verify(args, work):
                 core_source_sha256={name: digest(args.core / name) for name in files}, cases=rows)
 
 
-if __name__ == "__main__":
+@contextmanager
+def observe_handler(entries):
+    """Record identity at the packaged Command.invoke entry without changing dispatch."""
+    from sayu_loader.sayu.module import Command
+
+    code = Command.invoke.__code__
+    previous = sys.getprofile()
+
+    def observe(frame, event, arg):
+        if event == "call" and frame.f_code is code:
+            handler = frame.f_locals["self"]
+            value = (handler, handler.module, handler.module.revision)
+            if value not in entries:
+                entries.append(value)
+
+    sys.setprofile(observe)
+    try:
+        yield
+    finally:
+        sys.setprofile(previous)
+
+
+class RestartScenario:
+    account = ACCOUNT
+    token = COOKIE
+    overseas = True
+    payload = {}
+
+    def test_plugin(self, generation):
+        return generation / "source"
+
+    async def check_restart(self, command, enable, login, binding, digest):
+        before, disabled, after = [], [], []
+        with observe_handler(before):
+            initial = await command("sr绑定UID " + UID)
+        assert initial.status.value == "success" and len(before) == 1
+        assert f"绑定UID{UID}成功" in private_text(initial)
+        assert (await command("fixture-revoke")).status.value == "success"
+        await enable(False)
+        with observe_handler(disabled):
+            try:
+                await command("sr解绑UID " + UID)
+            except PermissionError as denied:
+                assert str(denied) == "module is disabled"
+            else:
+                raise AssertionError("Core admitted a disabled module")
+        assert not disabled
+        await enable(True)
+        await login()
+        with observe_handler(after):
+            result = await command("sr解绑UID " + UID)
+        assert len(after) == 1
+        assert after[0][0] is before[0][0] and after[0][1] is before[0][1]
+        assert after[0][2] > before[0][2]
+        assert result.status.value == "success"
+        assert f"删除UID{UID}成功" in private_text(result)
+        return dict(package=digest, worker=binding[2], snapshot=binding[4],
+                    initial_bind="success", disabled_invocations=len(disabled),
+                    disabled_result="PermissionError: module is disabled", same_handler=True, same_module=True,
+                    revisions=[before[0][2], after[0][2]], reauthorized=True,
+                    after_restart=result.error.code.value if result.error else result.status.value)
+
+
+def run_case(parser):
     if sys.argv[1:2] == ["--worker-probe"]:
-        worker_probe(*sys.argv[2:])
-    else:
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--core", type=Path, required=True)
-        parser.add_argument("--package", type=Path, required=True)
-        parser.add_argument("--sha256", required=True)
-        parser.add_argument("--work-root", type=Path)
-        parser.add_argument("--output", type=Path, required=True)
-        args = parser.parse_args()
+        return worker_probe(*sys.argv[2:])
+
+    modes = parser.add_subparsers(dest="check", required=True)
+    receiver = modes.add_parser("receiver", help="Trace the adapter receiver to the plugin callback")
+    restart = modes.add_parser("restart", help="Verify handler identity across disable and enable")
+    for mode in (receiver, restart):
+        mode.paths("core", "package", "output")
+        mode.add_argument("--sha256", required=True)
+    receiver.add_argument("--work-root", type=Path)
+    restart.add_argument("--native", type=Path, required=True, help="original Star Rail session receipt")
+    restart.add_argument("--current", action="store_true", help="Require the current pinned native receipt")
+    args = parser.parse_args()
+    if args.check == "receiver":
         args.core, args.package = args.core.resolve(), args.package.resolve()
         with tempfile.TemporaryDirectory(prefix="receiver-contract-", dir=args.work_root) as tmp:
             receipt = asyncio.run(verify(args, Path(tmp).resolve()))
-        args.output.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf8")
+    else:
+        args.profile, args.source = "starrail", "sayu_player_os"
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            receipt = asyncio.run(check(args, Path(tmp), RestartScenario()))
+    args.output.write_text(json.dumps(receipt, ensure_ascii=args.check == "restart", indent=2), encoding="utf8")

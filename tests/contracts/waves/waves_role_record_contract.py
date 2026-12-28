@@ -1,40 +1,21 @@
 """Exercise original launcher role metadata methods through real account callbacks.
 
-Pass a frozen Waves worker via the standard upstream_account_contract CLI.
+Pass a frozen Waves worker via the standard accounts upstream_account CLI.
 The fixture supplies local synthetic metadata only, without performing login.
 """
 
 import importlib
 import json
-from pathlib import Path
-import runpy
 import sys
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.accounts import upstream_account_contract as contract
-from contracts.waves.waves_owner_preference_contract import offline_startup
+from contracts.waves.owners import offline_backend, owner_case
 
 UID = "200000097"
 
 
 async def child(key, mode, work, libraries, stack, lifecycle, *_):
-    if mode == "loader":
-        lifecycle["resource_broker"] = contract.install_loader_io(stack, work)
-    else:
-        runpy.run_path(str(contract.ROOT / "worker/worker_storage.py"))[
-            "install_write_guard"
-        ](work, work / "data")
-    sys.addaudithook(contract.offline)
-    offline_startup(stack)
-    backend = (
-        contract.loader(work, key, lifecycle)
-        if mode == "loader"
-        else contract.native(work, contract.LOCK[key]["package"], libraries, lifecycle)
-    )
+    backend = offline_backend(key, mode, work, libraries, stack, lifecycle)
     cases, attempts = [], []
     async with backend as (send, handlers):
         import aiohttp
@@ -178,10 +159,5 @@ def compare(native, loader):
     )
 
 
-if __name__ == "__main__":
-    if sys.argv[1] == "compare":
-        compare(*(json.loads(Path(p).read_bytes()) for p in sys.argv[2:]))
-    else:
-        contract.__file__ = __file__
-        contract.child = child
-        contract.main()
+def run_case(parser):
+    owner_case(parser, child, compare)

@@ -1,6 +1,5 @@
 """Check issuer-private references with both unmodified game packages on loopback."""
 
-import argparse
 import asyncio
 from contextlib import closing
 import hashlib
@@ -13,10 +12,7 @@ import sys
 import tempfile
 import uuid
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command
 from contracts.mys.mys_package_session_fixture import ACCOUNT, UID, account_response
 from contracts.mys.mys_role_card_contract import application_constants
 from contracts.delivery.player_delivery_contract import add_core_archive_options, check, private_text
@@ -45,7 +41,7 @@ def registered_fixture_device(account, rejected=False):
 
 
 class Scenario:
-    worker_script = __file__
+    worker_command = case_command("mys", "reference")
 
     def __init__(self, args, root):
         self.game = args.profile
@@ -221,7 +217,7 @@ class Scenario:
         )
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:2] == ["--worker-child"]:
         from contracts.delivery.player_delivery_contract import offline_worker
 
@@ -249,18 +245,16 @@ def main():
         finally:
             sys.setprofile(None)
         return
-    p = argparse.ArgumentParser(description=__doc__)
-    for arg in ("core", "package", "native", "output"):
-        p.add_argument("--" + arg, type=Path, required=True)
-    p.add_argument("--sha256", required=True)
-    p.add_argument("--expect-exchange-denied", action="store_true",
+    parser.paths("core", "package", "native", "output")
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--expect-exchange-denied", action="store_true",
                    help="Require the newer worker to reject a static-reference grant")
-    p.add_argument("--core-commit", required=True, help="Full Git commit of the clean Core checkout")
-    add_core_archive_options(p)
-    p.add_argument("--reference-source", type=Path, required=True, help="Pinned source used only for method comparison")
-    p.add_argument("--profile", choices=("genshin", "starrail"), required=True)
-    p.add_argument("--kind", choices=("ticket", "session"), required=True)
-    args = p.parse_args()
+    parser.add_argument("--core-commit", required=True, help="Full Git commit of the clean Core checkout")
+    add_core_archive_options(parser)
+    parser.add_argument("--reference-source", type=Path, required=True, help="Pinned source used only for method comparison")
+    parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
+    parser.add_argument("--kind", choices=("ticket", "session"), required=True)
+    args = parser.parse_args()
     args.source = "sayu_player_os"
     core_head = subprocess.check_output(["git", "-C", str(args.core), "rev-parse", "HEAD"], text=True).strip()
     assert args.core_commit == core_head and len(core_head) == 40
@@ -279,7 +273,3 @@ def main():
         services = (args.core / "yomihime_game_link_sdk/services.py").read_bytes()
     result["sdk_services_sha256"] = hashlib.sha256(services).hexdigest()
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

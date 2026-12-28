@@ -17,9 +17,9 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
+from contracts.cli import current_command
+
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 ACTOR = "fixture-actor"
 BOT = "fixture-adapter"
@@ -1089,14 +1089,13 @@ async def probe(
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--current", action="store_true", help="use the current verified native core and SDK")
     parser.add_argument("--only-filtered-updates", action="store_true", help="compare scoped updates and reopen")
     parser.add_argument("--worker", type=Path)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--output", required=True, type=Path)
+    parser.loader_python()
+    parser.paths("output")
     parser.add_argument("--role-upserts", action="store_true", help="compare role-based binding inserts and updates")
     parser.add_argument("--only-role-upserts", action="store_true", help="run just the role upsert cases, including reopen")
     parser.add_argument("--only-distinct", action="store_true", help="compare distinct binding columns and SQLAlchemy rows")
@@ -1147,11 +1146,7 @@ def main():
                     log = work / (phase + ".json")
                     command = [
                         str(args.loader_python.resolve()) if mode == "loader" else sys.executable,
-                        "-I",
-                        "-B",
-                        "-X",
-                        "utf8",
-                        str(Path(__file__).resolve()),
+                        *current_command(),
                         "--mode",
                         mode,
                         "--worker",
@@ -1197,7 +1192,3 @@ def main():
     args.output.write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-
-
-if __name__ == "__main__":
-    main()

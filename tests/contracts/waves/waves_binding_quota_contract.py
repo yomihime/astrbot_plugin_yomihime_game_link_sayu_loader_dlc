@@ -1,21 +1,15 @@
 """Compare the original Waves credential-UID lookup and binding quota across a restart.
 
-Use the upstream_account_contract CLI with --profile waves --mode native or loader
+Use the accounts upstream_account CLI with --profile waves --mode native or loader
 (pass --worker and --worker-sha256 on the loader run), then compare NATIVE LOADER.
 All accounts and roles are synthetic. No publisher or live chat connection is used.
 """
 
-import argparse
 import json
 import os
-from pathlib import Path
-import runpy
 import sys
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.waves.owners import OWNERS, offline_backend, owner_case
 from contracts.accounts import upstream_account_contract as contract
 from contracts.mys.fixture_role_ids import (
     OTHER_OWNER_ROLE,
@@ -24,7 +18,6 @@ from contracts.mys.fixture_role_ids import (
     RAIL_ROLE,
     SECOND_BINDING_ROLE,
 )
-from contracts.waves.waves_owner_preference_contract import OWNERS, generations, offline_startup
 
 PHASE = "SAYU_WAVES_BIND_QUOTA_PHASE"
 VALID = contract.SYNTHETIC
@@ -42,20 +35,7 @@ ROWS = (
 
 
 async def child(key, mode, work, libraries, stack, lifecycle, *_):
-    assert key == "waves"
-    if mode == "loader":
-        lifecycle["resource_broker"] = contract.install_loader_io(stack, work)
-    else:
-        runpy.run_path(str(contract.ROOT / "worker/worker_storage.py"))[
-            "install_write_guard"
-        ](work, work / "data")
-    sys.addaudithook(contract.offline)
-    offline_startup(stack)
-    backend = (
-        contract.loader(work, key, lifecycle)
-        if mode == "loader"
-        else contract.native(work, contract.LOCK[key]["package"], libraries, lifecycle)
-    )
+    backend = offline_backend(key, mode, work, libraries, stack, lifecycle)
     phase = int(os.environ[PHASE])
     observations = {}
     async with backend as (send, _):
@@ -180,18 +160,5 @@ def compare(native, loader):
     )
 
 
-if __name__ == "__main__":
-    if sys.argv[1:2] == ["compare"]:
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("native", type=Path)
-        parser.add_argument("loader", type=Path)
-        args = parser.parse_args(sys.argv[2:])
-        compare(
-            json.loads(args.native.read_bytes()), json.loads(args.loader.read_bytes())
-        )
-    elif "--child" in sys.argv and PHASE not in os.environ:
-        generations(script=__file__, phase_env=PHASE, count=2)
-    else:
-        contract.__file__ = __file__
-        contract.child = child
-        contract.main()
+def run_case(parser):
+    owner_case(parser, child, compare, phase=PHASE, count=2)

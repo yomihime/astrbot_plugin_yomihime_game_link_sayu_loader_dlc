@@ -4,31 +4,23 @@ Native --mys-stored selects the mainland row, --mys-session the overseas row.
 The packaged run reads the selected territory from the native receipt.
 """
 
-import argparse
-import asyncio
 from datetime import datetime
 from functools import partial
-from hashlib import sha256
 from http.cookies import SimpleCookie
 import json
 from pathlib import Path
 import re
 import runpy
 import shutil
-import sys
-import tempfile
 from urllib.parse import urlsplit
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.mys.player import compare_player
 from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
 from contracts.support.reference import COMMIT, verified_cases
 from contracts.mys import mys_package_session_fixture as session
 from contracts.mys.mys_role_card_contract import application_constants
 from contracts.mys.mys_multi_exchange_contract import document_lines
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check, private_text
+from contracts.delivery.player_delivery_contract import ROOT, private_text
 
 SEED = ROOT / "tests/player_fixture/cn_note_seed.py"
 OWNER_CASES = ("first", "repeat", "refused", "recovered")
@@ -286,23 +278,10 @@ def native_main():
         ]
 
     session.scenarios = scenarios
-    contract.__file__ = __file__
-    contract.main()
+    contract.run_upstream()
 
 
-def main():
-    if "--mode" in sys.argv:
-        return native_main()
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_core_archive_options(parser)
-    for name in ("core", "package", "native", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=GAMES, required=True)
-    parser.add_argument("--current", action="store_true", help="Require the current pinned native receipt")
-    args = parser.parse_args()
-    raw = args.native.read_bytes()
+def prepare_player(args, raw, folder):
     cases = verified_cases(raw, args.profile) if args.current else json.loads(raw)["cases"]
     rows = {r["case"]: r for r in cases}
     case = Ledger(args.profile, rows["first"]["http_details"][0]["overseas"])
@@ -331,13 +310,8 @@ def main():
     assert "102" in case.texts["first"] and "103" in case.texts["repeat"]
     assert str(REFUSAL) in case.texts["refused"] and "105" in case.texts["recovered"]
     assert case.texts["first"] != case.texts["repeat"]
-    args.source = case.source
-    with tempfile.TemporaryDirectory(dir=ROOT) as folder:
-        report = asyncio.run(check(args, Path(folder), case))
-    report.update(native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
-                  core_archive=args.core_archive_sha256)
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+    return case, case.source
 
 
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    compare_player(parser, native_main, prepare_player, profiles=GAMES, current=True, directory=ROOT)

@@ -1,6 +1,5 @@
 """Compare public account-request imports and one plugin record query in separate runtimes."""
 
-import argparse
 import ast
 import asyncio
 from contextlib import ExitStack
@@ -9,19 +8,15 @@ import hashlib
 from importlib import import_module
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.support.worker_cases import observe_sides
 from contracts.mys.mys_account_contract import Capture, COOKIE, DEVICE, FP, UID
 from contracts.mys.schemas import declared_imports
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, copy_reference
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT
 from contracts.support.native_contract import offline
 
 
@@ -199,12 +194,10 @@ async def child(mode, reference, worker):
                 await db.engine.dispose()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--worker", type=Path, required=True)
+def run_case(parser):
+    parser.paths("reference", "worker")
     parser.add_argument("--loader-python", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--child", choices=("native", "loader"))
     args = parser.parse_args()
     reference, worker = args.reference.resolve(), args.worker.resolve()
@@ -216,21 +209,10 @@ def main():
         record_methods = check_record_methods(reference, worker)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            native = root / "native"
-            copy_reference(reference, native)
-            (root / "loader").mkdir()
-            reports = {}
-            for mode, exe in (("native", sys.executable), ("loader", args.loader_python.resolve())):
-                output = root / (mode + ".json")
-                subprocess.run([exe, "-IB", "-X", "utf8", __file__, "--child", mode, "--reference", native,
-                                "--worker", worker, "--output", output], cwd=root / mode, check=True, timeout=90)
-                reports[mode] = json.loads(output.read_bytes())
+            flags = ["--reference", root / "native", "--worker", worker]
+            _, reports = observe_sides(args, root, "--child", flags, timeout=90)
             assert reports["native"] == reports["loader"]
             report = {"reference": REFERENCE_COMMIT, "worker": hashlib.sha256(worker.read_bytes()).hexdigest(),
                       "native_record_methods": record_methods,
                       **reports}
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

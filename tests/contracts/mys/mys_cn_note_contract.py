@@ -1,6 +1,5 @@
 """Compare mainland status reads using the original handlers and a stored device."""
 
-import argparse
 import asyncio
 import json
 import runpy
@@ -18,8 +17,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 from contracts.accounts.genshin_role_records_contract import COMMANDS, business_body
 from contracts.delivery.player_delivery_contract import private_text
@@ -429,12 +426,11 @@ class Scenario:
                     revoked_reads=0, note_sha256=sha256(self.text.encode()).hexdigest())
 
 
-def main():
+def run_case(parser):
     session.UID = UID
     if "--mode" in sys.argv or "--child" in sys.argv:
         from contracts.accounts import upstream_account_contract as contract
 
-        contract.__file__ = __file__
         session.install_test_issuer = lambda key: runpy.run_path(str(FIXTURE))
         session.reply = native_transport
         standard = session.scenarios
@@ -453,7 +449,7 @@ def main():
             ]
 
         session.scenarios = scenarios
-        contract.main()
+        contract.run_upstream()
         return
     from contracts.delivery.player_delivery_contract import (
         add_paired_options,
@@ -461,14 +457,12 @@ def main():
         core_test_root,
     )
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, required=True)
+    parser.paths("core")
     add_paired_options(parser)
     parser.add_argument("--profile", choices=GAMES, default="starrail")
-    parser.add_argument("--package", type=Path, required=True)
+    parser.paths("package")
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--native", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("native", "output")
     args = parser.parse_args()
     args.source = "sayu_player_cn"
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
@@ -491,7 +485,3 @@ def main():
                     report[label] = result
         report.update(core=args.core_commit, core_archive_sha256=core_digest)
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

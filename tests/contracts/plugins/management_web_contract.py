@@ -1,24 +1,17 @@
 """Load one page plugin against pinned WebConsole declarations and a packaged worker."""
 
-import argparse
-import asyncio
-from contextlib import chdir
 from hashlib import sha256
 import gzip
 from io import BytesIO
 from pathlib import Path
 import sys
-import tempfile
 from types import ModuleType
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.plugins.management_contract import NAME, REFERENCE, denied  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from sayu_build.registry import DIGESTS  # noqa: E402
+from contracts.support.worker_cases import local_case
+from contracts.plugins.management_contract import NAME, REFERENCE, denied
+from contracts.support.native_contract import offline
+from sayu_build.registry import DIGESTS
 
 
 def stage(work):
@@ -234,13 +227,6 @@ async def run(worker, work):
         save_image(sample)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", required=True, type=Path)
-    parser.add_argument("--work", required=True, type=Path)
-    args = parser.parse_args()
-    worker = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.work.resolve()) as folder, chdir(folder):
-        asyncio.run(run(worker, Path(folder)))
+def run_case(parser):
+    local_case(parser, run)
     print("Matched shared WebConsole routes, pages, roles, local assets and authentication denials")

@@ -1,9 +1,7 @@
 """Run one fixture against the pinned queue construction and a packaged Loader."""
 
-import argparse
 import ast
 import asyncio
-from contextlib import chdir
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
@@ -11,18 +9,14 @@ from hashlib import sha256
 from heapq import heappush
 from pathlib import Path
 import sys
-import tempfile
 import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import REFERENCE  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.support.worker_cases import local_case
+from contracts.support.reference import REFERENCE
+from contracts.support.native_contract import offline
 
 NAME = "DispatchProbe"
 FIXTURE = Path(__file__).resolve().parents[3] / "tests/trigger_fixture" / NAME / "__init__.py"
@@ -224,12 +218,5 @@ async def run(worker, work):
         await runtime.stop()
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--work", type=Path, required=True)
-    args = parser.parse_args()
-    worker = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.work.resolve()) as folder, chdir(folder):
-        asyncio.run(run(worker, Path(folder)))
+def run_case(parser):
+    local_case(parser, run)

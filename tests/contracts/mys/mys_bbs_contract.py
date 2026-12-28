@@ -1,6 +1,5 @@
 """Compare anonymous BBS reads at the original HTTP boundary."""
 
-import argparse
 import asyncio
 import hashlib
 import json
@@ -9,10 +8,6 @@ from pathlib import Path
 import sys
 import tempfile
 from unittest.mock import patch
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
 from contracts.mys.mys_account_contract import Capture, COOKIE
@@ -117,13 +112,12 @@ async def run(worker):
     }
 
 
-if __name__ == "__main__":
+def run_case(parser):
     sys.stdout.reconfigure(encoding="utf8")
     sys.stderr.reconfigure(encoding="utf8")
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, default=REFERENCE)
     parser.add_argument("--worker", type=Path, default=ROOT / "worker")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sayu-bbs-") as tmp:
         work = Path(tmp)

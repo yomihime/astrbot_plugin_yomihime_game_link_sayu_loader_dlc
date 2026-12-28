@@ -2,27 +2,20 @@
 
 from __future__ import annotations
 
-import argparse
 import ast
 import asyncio
-from contextlib import chdir
 from hashlib import sha256
-from pathlib import Path
 import sys
-import tempfile
 from types import ModuleType
 from unittest.mock import patch
 
 from sqlalchemy import Column, Integer, Table, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import REFERENCE  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
+from contracts.support.worker_cases import local_case
+from contracts.support.reference import REFERENCE
+from contracts.support.native_contract import offline
+from contracts.storage.orm_retention_contract import raises
 
 MEMORY = "sqlite+aiosqlite:///:memory:"
 
@@ -218,13 +211,6 @@ async def run(worker, work):
             pass
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", required=True, type=Path)
-    parser.add_argument("--work", required=True, type=Path)
-    args = parser.parse_args()
-    worker = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.work.resolve()) as folder, chdir(folder):
-        asyncio.run(run(worker, Path(folder)))
+def run_case(parser):
+    local_case(parser, run)
     print("Matched native SQLite override and transactions, denied expired and cross-owner access")

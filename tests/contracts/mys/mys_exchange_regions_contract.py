@@ -6,7 +6,6 @@ its device and proof headers stay inside the fixture.
 Each source requires its own successful login.
 """
 
-import argparse
 import ast
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -26,10 +25,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command
 from contracts.mys.mys_exchange_arguments_contract import Arguments
 from contracts.mys.mys_package_session_fixture import ACCOUNT, UID
 from contracts.mys.mys_reference_contract import sha
@@ -151,7 +147,7 @@ def check_issuers(peers):
 class Regions(Arguments):
     def __init__(self, args, root):
         super().__init__(args, root)
-        self.worker_script = __file__
+        self.worker_command = case_command("mys", "exchange_regions")
         self.inputs = {key: secrets.token_hex(24) for key in BUSINESS_CODES}
         self.by_digest = {sha(value): key for key, value in self.inputs.items()}
         self.native_visits = []
@@ -410,12 +406,10 @@ class Regions(Arguments):
         )
 
 
-def main():
+def run_case(parser):
     if sys.argv[1:2] == ["--worker-child"]:
         return offline_worker(*sys.argv[2:])
-    parser = argparse.ArgumentParser(description=__doc__)
-    for field in ("package", "core", "native", "reference-source", "output"):
-        parser.add_argument("--" + field, required=True, type=Path)
+    parser.paths("package", "core", "native", "reference-source", "output")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--core-commit", required=True)
     parser.add_argument("--profile", required=True, choices=("genshin", "starrail"))
@@ -439,7 +433,3 @@ def main():
     report["core_commit"] = head
     report["core_archive_sha256"] = args.core_archive_sha256
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

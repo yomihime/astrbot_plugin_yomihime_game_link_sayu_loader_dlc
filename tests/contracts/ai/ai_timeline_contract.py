@@ -7,16 +7,11 @@ import sys
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta
 from itertools import count
-from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.archive import compare_storage  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.support.worker_cases import compare_storage
+from contracts.support.native_contract import offline
 
 SCOPE = "user_global:101"
 START = datetime(2025, 1, 1, 12)
@@ -387,5 +382,5 @@ async def run(worker, root, loader_only):
             await runtime.stop()
 
 
-if __name__ == "__main__":
-    compare_storage(run, __doc__, "Passed private timeline, preference and scoped deletion checks")
+def run_case(parser):
+    compare_storage(parser, run, "Passed private timeline, preference and scoped deletion checks")

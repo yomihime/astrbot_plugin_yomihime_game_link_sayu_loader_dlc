@@ -1,6 +1,5 @@
 """Run each pinned game package under the original GsCore module importer and hooks."""
 
-import argparse
 import asyncio
 import hashlib
 import importlib
@@ -16,10 +15,7 @@ import tempfile
 import traceback
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import current_command
 from contracts.inventory.audit_package_init import guard_files, route_manifest
 from sayu_build.environments import selected
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference
@@ -269,11 +265,7 @@ def run_one(key, spec, args):
                 proc = subprocess.run(
                     [
                         sys.executable,
-                        "-I",
-                        "-B",
-                        "-X",
-                        "utf8",
-                        __file__,
+                        *current_command(),
                         "--child",
                         spec["package"],
                         "--libraries",
@@ -435,17 +427,14 @@ def compare_receipts(native_file, loader_file):
     return result
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--reference", type=Path, default=REFERENCE)
     parser.add_argument("--local", type=Path, default=LOCAL, help="Prepared environments and source archives")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--profile", choices=("genshin", "starrail", "waves"))
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--child")
-    parser.add_argument("--libraries", type=Path)
-    parser.add_argument("--compare-native", type=Path)
-    parser.add_argument("--compare-loader", type=Path)
+    parser.paths("libraries", "compare-native", "compare-loader", required=False)
     args = parser.parse_args()
     if args.child:
         asyncio.run(child(args.child, args.libraries))

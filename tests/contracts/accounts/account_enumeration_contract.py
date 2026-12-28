@@ -1,6 +1,5 @@
 """Compare protected inventory reads with actual fixed-core SQL queries on synthetic rows."""
 
-import argparse
 import asyncio
 import hashlib
 import json
@@ -9,10 +8,6 @@ from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.support.native_contract import ROOT, offline
 
@@ -223,9 +218,8 @@ async def compare(samples):
     return loader
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+def run_case(parser):
+    parser.paths("output")
     parser.add_argument("--current", action="store_true", help="use the current verified native core and SDK")
     parser.add_argument("--method", choices=sorted({method for _, method, _ in SAMPLES}))
     args = parser.parse_args()

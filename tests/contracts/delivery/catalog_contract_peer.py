@@ -8,10 +8,6 @@ from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
 
 HOST = "info.minigg.cn"
 WEAPON = "天空之刃"
@@ -22,6 +18,12 @@ LOCAL_COMMAND = "gs北斗用什么"
 
 @asynccontextmanager
 async def peer(folder, *, host=HOST, dataset_reply=None, extra_hosts=()):
+    # The pixel-only child runs with the sample Pillow lock and never hosts TLS.
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
     hosts = (host, *extra_hosts)
     observed = []
     key = ec.generate_private_key(ec.SECP256R1())

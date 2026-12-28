@@ -1,6 +1,5 @@
 """Exercise owner replies through the real Core command gate and an offline worker."""
 
-import argparse
 import asyncio
 import json
 from pathlib import Path
@@ -10,17 +9,16 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import MANIFEST, ROOT, archive, worker_archive  # noqa: E402
-from contracts.messaging.command_fixture import mounted, packaged_fixture  # noqa: E402
-from contracts.support.reference import REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline as deny_network  # noqa: E402
-from contracts.integration.paired_dispatch_contract import loopback, sha  # noqa: E402
-from contracts.paired import isolated_env  # noqa: E402
-from contracts.support.runtime_fixture import sample_plugins  # noqa: E402
+from build_local import MANIFEST, ROOT, archive, worker_archive
+
+from contracts.cli import current_command
+from contracts.messaging.command_fixture import mounted, packaged_fixture
+from contracts.support.reference import REFERENCE, copy_reference
+from contracts.support.native_contract import offline as deny_network
+from contracts.integration.paired_dispatch_contract import loopback, sha
+from contracts.paired import isolated_env
+from contracts.support.runtime_fixture import sample_plugins
 
 
 async def native():
@@ -92,7 +90,7 @@ def reference(python, *, single=False):
         target.parent.mkdir(parents=True)
         target.write_bytes((ROOT / "tests/dialogue_fixture.py").read_bytes())
         subprocess.run(
-            [python, "-IB", "-X", "utf8", Path(__file__).resolve(), "--native-child"],
+            [python, *current_command(), "--native-child"],
             cwd=root, env=isolated_env(root), check=True, timeout=90,
         )
         return json.loads((root / "results.json").read_bytes())
@@ -289,16 +287,15 @@ async def exercise(root, checkout, python, local):
         return observed
 
 
-if __name__ == "__main__":
+def run_case(parser):
     if sys.argv[1:] == ["--native-child"]:
         Path("results.json").write_text(json.dumps(asyncio.run(native())), encoding="utf8")
         raise SystemExit
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--core", required=True, type=Path)
+    parser.paths("core")
     fixture = parser.add_mutually_exclusive_group(required=True)
     fixture.add_argument("--python", type=Path)
     fixture.add_argument("--local", type=Path, help="private root with the prepared dialogue fixture")
-    parser.add_argument("--native", required=True, type=Path)
+    parser.paths("native")
     args = parser.parse_args()
     sys.addaudithook(loopback)
     with TemporaryDirectory() as temp:

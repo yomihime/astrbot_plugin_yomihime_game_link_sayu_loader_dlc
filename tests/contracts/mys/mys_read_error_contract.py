@@ -1,25 +1,22 @@
 """Run identical, offline record-GET failures through the original and packaged Bot."""
 
-import argparse
 import asyncio
 from contextlib import ExitStack
 import errno
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from contracts.mys.mys_account_contract import COOKIE, UID  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import ROOT, offline  # noqa: E402
+from build_local import worker_archive
+
+from contracts.cli import observe_child
+from contracts.mys.mys_account_contract import COOKIE, UID
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import ROOT, offline
 
 
 BAD = b"private-upstream-body-not-for-chat"
@@ -508,9 +505,8 @@ async def run(mode, worker):
         return {"common": shared, "guards": denied}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", required=True, type=Path)
+def run_case(parser):
+    parser.paths("output")
     parser.add_argument("--child", choices=("loader", "native"))
     parser.add_argument("--worker", type=Path)
     args = parser.parse_args()
@@ -537,28 +533,9 @@ def main():
             }
             for mode in ("native", "loader"):
                 output = work / f"{mode}.json"
-                subprocess.run(
-                    [
-                        sys.executable,
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--child",
-                        mode,
-                        "--worker",
-                        str(worker),
-                        "--output",
-                        str(output),
-                    ],
-                    cwd=work / mode,
-                    check=True,
-                    timeout=60,
+                report[mode] = observe_child(
+                    sys.executable, "--child", mode, "--worker", worker,
+                    output=output, cwd=work / mode, timeout=60,
                 )
-                report[mode] = json.loads(output.read_bytes())
             assert report["native"]["common"] == report["loader"]["common"]
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), "utf8")
-
-
-if __name__ == "__main__":
-    main()

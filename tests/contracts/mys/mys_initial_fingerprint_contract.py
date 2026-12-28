@@ -4,28 +4,21 @@ Use --mode native --profile genshin (or starrail) --mys-stored to capture
 the isolated baseline. Pass it as --native with the two frozen archives.
 """
 
-import argparse
-import asyncio
 from contextlib import asynccontextmanager, closing
 from functools import partial
 from hashlib import sha256
 import json
-from pathlib import Path
 import runpy
 import sqlite3
 import sys
-import tempfile
 from uuid import UUID
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.mys.player import compare_player
 from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP
 from contracts.mys import mys_package_session_fixture as session
 from contracts.mys.mys_ledger_contract import GAMES, Ledger, SEED
 from contracts.mys.mys_role_card_contract import application_constants
-from contracts.delivery.player_delivery_contract import ROOT, add_paired_options, check
+from contracts.delivery.player_delivery_contract import ROOT
 
 
 def digest(value):
@@ -91,8 +84,7 @@ def native_main():
         return [(stage, "A", message(stage, GAMES[key][0])) for stage in expectations("--current" in sys.argv)]
 
     session.scenarios = scenarios
-    runner.__file__ = __file__
-    runner.main(inherit_path=False, primary_adapter="test-platform-1")
+    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1")
 
 
 class Initial(Ledger):
@@ -210,38 +202,23 @@ class Initial(Ledger):
                     stored_after_revoke_and_restart=True, owner_isolation=True, stale_rejected=True)
 
 
-def main():
-    if "--mode" in sys.argv:
-        return native_main()
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_paired_options(parser, require_commit=True)
-    for name in ("core", "package", "native", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=GAMES, required=True)
-    args = parser.parse_args()
-    raw = args.native.read_bytes()
+def prepare_player(args, raw, folder):
     observed = json.loads(raw)
     lock = json.loads((ROOT / "profiles/lock.json").read_bytes())[args.profile]
     assert observed["commit"] == lock["commit"] and observed["snapshot"] == lock["snapshot_sha256"]
     rows = {row["case"]: row for row in observed["cases"]}
-    with tempfile.TemporaryDirectory(dir=ROOT / ".sayu-local") as folder:
-        case = Initial(args.profile, Path(folder))
-        case.texts = {}
-        for stage, expected in expectations(args.current).items():
-            row = rows[stage]
-            assert row["input"] == message(stage, case.prefix) and row["adapter"] == "test-platform-1"
-            assert not row["external_http"] and row["executed_handlers"] == ["<run_path>.initial_fingerprint"]
-            assert row["http_details"] == (["initialization"] if stage in EXTERNAL else [])
-            (part,) = row["parts"]
-            assert part["text"] == (expected if isinstance(expected, str) else json.dumps(expected)), stage
-            case.texts[stage] = part["text"]
-        args.source = case.source
-        report = asyncio.run(check(args, Path(folder), case))
-    report.update(native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
-                  core_archive=args.core_archive_sha256)
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+    case = Initial(args.profile, folder)
+    case.texts = {}
+    for stage, expected in expectations(args.current).items():
+        row = rows[stage]
+        assert row["input"] == message(stage, case.prefix) and row["adapter"] == "test-platform-1"
+        assert not row["external_http"] and row["executed_handlers"] == ["<run_path>.initial_fingerprint"]
+        assert row["http_details"] == (["initialization"] if stage in EXTERNAL else [])
+        (part,) = row["parts"]
+        assert part["text"] == (expected if isinstance(expected, str) else json.dumps(expected)), stage
+        case.texts[stage] = part["text"]
+    return case, case.source
 
 
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    compare_player(parser, native_main, prepare_player, profiles=GAMES, current=True)

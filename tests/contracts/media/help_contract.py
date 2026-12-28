@@ -1,10 +1,8 @@
 """Compare standalone legacy/new help renderers and registry with pinned native functions."""
 
-import argparse
 import asyncio
 import json
 import random
-import subprocess
 import sys
 import tempfile
 from hashlib import sha256
@@ -12,15 +10,15 @@ from io import BytesIO
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from sayu_build.help import HASHES  # noqa: E402
+from build_local import worker_archive
 
-from contracts.media.image_contract_fixture import set_image_quality  # noqa: E402
-from contracts.support import reference as current_reference  # noqa: E402
-from contracts.support.native_contract import (  # noqa: E402
+from contracts.cli import observe_child
+from sayu_build.help import HASHES
+
+from contracts.media.image_contract_fixture import set_image_quality
+from contracts.support import reference as current_reference
+from contracts.support.native_contract import (
     REFERENCE_COMMIT,
     copy_reference,
     offline,
@@ -317,11 +315,10 @@ async def observe(mode, archive, image_quality=False, current=False):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--mode", choices=("loader", "native"))
     parser.add_argument("--archive", type=Path)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
+    parser.loader_python()
     parser.add_argument(
         "--image-quality",
         action="store_true",
@@ -333,7 +330,7 @@ def main():
         help="check help renderers and icon APIs at the current pin",
     )
     parser.add_argument("--reference", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if args.mode:
         result = asyncio.run(
@@ -367,29 +364,12 @@ def main():
                             args.reference or ROOT / ".sayu-local/reference", work
                         )
                 output = work / "observed.json"
-                subprocess.run(
-                    [
-                        str(args.loader_python.resolve())
-                        if mode == "loader"
-                        else sys.executable,
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--mode",
-                        mode,
-                        "--archive",
-                        str(archive),
-                        "--output",
-                        str(output),
-                        *(["--current"] if args.current else []),
-                        *(["--image-quality"] if args.image_quality else []),
-                    ],
-                    cwd=work,
-                    timeout=90,
-                    check=True,
+                result[mode] = observe_child(
+                    str(args.loader_python.resolve()) if mode == "loader" else sys.executable,
+                    "--mode", mode, "--archive", archive, *(["--current"] if args.current else []),
+                    *(["--image-quality"] if args.image_quality else []),
+                    output=output, cwd=work, timeout=90,
                 )
-                result[mode] = json.loads(output.read_bytes())
         result["differences"] = [
             k
             for k in result["loader"]
@@ -400,7 +380,3 @@ def main():
     )
     if result.get("differences"):
         raise SystemExit(str(result["differences"]))
-
-
-if __name__ == "__main__":
-    main()

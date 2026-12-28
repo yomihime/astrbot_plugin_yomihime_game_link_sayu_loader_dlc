@@ -1,6 +1,5 @@
 """Compare native adapter frames to ordered SDK replies, including Core validation."""
 
-import argparse
 import asyncio
 import json
 from pathlib import Path
@@ -10,11 +9,10 @@ from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.reference import copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.cli import current_command
+from contracts.support.reference import copy_reference
+from contracts.support.native_contract import offline
 
 IMAGE = (
     "base64://iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC"
@@ -106,19 +104,17 @@ async def compare(core, work):
         raise AssertionError("blank frame or forward entry accepted")
 
 
-if __name__ == "__main__":
+def run_case(parser):
     if sys.argv[1:] == ["--native"]:
         asyncio.run(native())
     else:
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--reference", type=Path, required=True)
-        parser.add_argument("--core", type=Path, required=True)
+        parser.paths("reference", "core")
         args = parser.parse_args()
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
             copy_reference(args.reference.resolve(), work)
             subprocess.run(
-                [sys.executable, "-IB", "-X", "utf8", Path(__file__).resolve(), "--native"],
+                [sys.executable, *current_command(), "--native"],
                 cwd=work, check=True, timeout=40,
             )
             asyncio.run(compare(args.core.resolve(), work))

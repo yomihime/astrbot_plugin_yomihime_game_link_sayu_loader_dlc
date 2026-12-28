@@ -1,6 +1,5 @@
 """Compare owner binding lookups while a second SQLite connection holds an uncommitted write."""
 
-import argparse
 import asyncio
 from contextlib import closing, nullcontext
 import hashlib
@@ -8,18 +7,16 @@ import json
 from pathlib import Path
 import runpy
 import sqlite3
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 ACTOR, ADAPTER = "reader", "fixture"
 SNAPSHOT = json.loads((ROOT / "profiles/lock.json").read_bytes())["genshin"][
@@ -115,23 +112,20 @@ async def observe(mode, worker):
     return observations
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--reference", type=Path, default=REFERENCE)
-    p.add_argument("--worker", type=Path, required=True)
-    p.add_argument("--worker-sha256", required=True)
-    p.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--child", choices=("native", "loader"))
-    args = p.parse_args()
+def run_case(parser):
+    parser.add_argument("--reference", type=Path, default=REFERENCE)
+    parser.worker()
+    parser.loader_python()
+    parser.paths("output")
+    parser.add_argument("--child", choices=("native", "loader"))
+    args = parser.parse_args()
+    worker = parser.verified_worker(args)
     if args.child:
         args.output.write_text(
-            json.dumps(asyncio.run(observe(args.child, args.worker))), "utf8"
+            json.dumps(asyncio.run(observe(args.child, worker))), "utf8"
         )
         return
-    worker = args.worker.resolve()
-    digest = hashlib.sha256(worker.read_bytes()).hexdigest()
-    assert digest == args.worker_sha256
+    digest = args.worker_sha256
     snapshot = ROOT / ".sayu-local/runtime" / f"GenshinUID-{SNAPSHOT}.zip"
     assert hashlib.sha256(snapshot.read_bytes()).hexdigest() == SNAPSHOT
     with ZipFile(snapshot) as source:
@@ -154,32 +148,11 @@ def main():
             work = base / mode
             (work / "convert.py").write_bytes(convert)
             output = work / "result.json"
-            subprocess.run(
-                [
-                    str(exe),
-                    "-IB",
-                    "-X",
-                    "utf8",
-                    __file__,
-                    "--child",
-                    mode,
-                    "--worker",
-                    str(worker),
-                    "--worker-sha256",
-                    digest,
-                    "--output",
-                    str(output),
-                ],
-                cwd=work,
-                check=True,
-                timeout=60,
+            report[mode] = observe_child(
+                exe, "--child", mode, "--worker", worker, "--worker-sha256", digest,
+                output=output, cwd=work, timeout=60,
             )
-            report[mode] = json.loads(output.read_bytes())
     args.output.write_text(json.dumps(report, indent=2), "utf8")
     assert report["native"] == report["loader"] == EXPECTED, (
         "binding read snapshot differs"
     )
-
-
-if __name__ == "__main__":
-    main()

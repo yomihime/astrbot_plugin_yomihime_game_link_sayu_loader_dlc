@@ -5,29 +5,20 @@ or --mys-session (overseas). Use --resource exchange for both receipts and
 --resource regtime, calendar or index with the domestic one.
 """
 
-import argparse
-import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from hashlib import sha256
 from http.cookies import SimpleCookie
 import json
-from pathlib import Path
 import runpy
 import secrets
-import sys
-import tempfile
 from urllib.parse import urlsplit
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.mys.player import compare_player
 from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP
 from contracts.mys import mys_package_session_fixture as session
 from contracts.mys.mys_ledger_contract import Ledger, SEED
 from contracts.mys.mys_role_card_contract import application_constants
-from contracts.delivery.player_delivery_contract import ROOT, add_paired_options, check
 
 HOST = "hk4e-api.mihoyo.com"
 PATHS = {
@@ -317,54 +308,38 @@ def native_main():
         ]
 
     session.scenarios = scenarios
-    runner.__file__ = __file__
-    runner.main(inherit_path=False, primary_adapter="test-platform-1")
+    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1")
 
 
-def main():
-    if "--mode" in sys.argv:
-        return native_main()
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_paired_options(parser, require_commit=True)
-    for name in ("core", "package", "native", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=("genshin",), required=True)
-    parser.add_argument("--resource", choices=tuple(STAGES), required=True)
-    args = parser.parse_args()
-    raw = args.native.read_bytes()
+def prepare_player(args, raw, folder):
     rows = {r["case"]: r for r in json.loads(raw)["cases"]}
     overseas = rows["exchange-issued"]["http_details"][0]["overseas"]
-    with tempfile.TemporaryDirectory(dir=ROOT / ".sayu-local") as folder:
-        case = Badge(overseas, args.resource, Path(folder))
-        case.texts = {}
-        for stage in STAGES[args.resource]:
-            row = rows[args.resource + "-" + stage]
-            assert row["input"] == case.command and row["adapter"] == "test-platform-1" and not row["external_http"]
-            assert row["executed_handlers"] == [
-                "plugins.GenshinUID.GenshinUID.genshinuid_roleinfo.regtime" if case.signed
-                else "<run_path>.badge_record"
-            ]
-            calls = [{"post": True, "overseas": overseas, "checked_cookie": True}]
-            if args.resource != "exchange":
-                calls.append({"get": args.resource, "ordered": True, "signed": case.signed})
-            assert row["http_details"] == calls
-            (part,) = row["parts"]
-            case.texts[stage] = part["text"]
-        if case.signed:
-            assert "注册时间为" in case.texts["valid"] and "数据获取错误" in case.texts["malformed"]
-        elif args.resource == "exchange":
-            assert [json.loads(t) for t in case.texts.values()] == [None, digest(bundle(BADGE)), digest(bundle(BADGE))]
-        else:
-            assert [json.loads(t) for t in case.texts.values()] == [
-                {"operation": args.resource, "count": n, "role": []} for n in (1, 2)
-            ] + [-777, {"missing": "data"}]
-        args.source = case.initial_login_source
-        report = asyncio.run(check(args, Path(folder), case))
-    report.update(native_sha256=sha256(raw).hexdigest(), core=args.core_commit,
-                  core_archive=args.core_archive_sha256)
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+    case = Badge(overseas, args.resource, folder)
+    case.texts = {}
+    for stage in STAGES[args.resource]:
+        row = rows[args.resource + "-" + stage]
+        assert row["input"] == case.command and row["adapter"] == "test-platform-1" and not row["external_http"]
+        assert row["executed_handlers"] == [
+            "plugins.GenshinUID.GenshinUID.genshinuid_roleinfo.regtime" if case.signed
+            else "<run_path>.badge_record"
+        ]
+        calls = [{"post": True, "overseas": overseas, "checked_cookie": True}]
+        if args.resource != "exchange":
+            calls.append({"get": args.resource, "ordered": True, "signed": case.signed})
+        assert row["http_details"] == calls
+        (part,) = row["parts"]
+        case.texts[stage] = part["text"]
+    if case.signed:
+        assert "注册时间为" in case.texts["valid"] and "数据获取错误" in case.texts["malformed"]
+    elif args.resource == "exchange":
+        assert [json.loads(t) for t in case.texts.values()] == [None, digest(bundle(BADGE)), digest(bundle(BADGE))]
+    else:
+        assert [json.loads(t) for t in case.texts.values()] == [
+            {"operation": args.resource, "count": n, "role": []} for n in (1, 2)
+        ] + [-777, {"missing": "data"}]
+    return case, case.initial_login_source
 
 
-if __name__ == "__main__":
-    main()
+def run_case(parser):
+    parser.add_argument("--resource", choices=tuple(STAGES), required=True)
+    compare_player(parser, native_main, prepare_player, profiles=("genshin",), current=True)

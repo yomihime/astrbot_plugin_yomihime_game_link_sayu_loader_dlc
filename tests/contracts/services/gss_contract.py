@@ -5,17 +5,13 @@ import asyncio
 from hashlib import sha256
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.cli import observe_child
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.native_contract import offline
 
 
 class LocalAdapter:
@@ -350,12 +346,11 @@ async def exercise_registry(registry):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--reference", type=Path, default=REFERENCE)
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--worker-sha256")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.native_child:
@@ -367,15 +362,12 @@ def main():
             work = Path(tmp)
             copy_reference(args.reference, work)
             output = work / "native.json"
-            subprocess.run([sys.executable, "-IB", "-X", "utf8", __file__,
-                            "--native-child", "--output", str(output)], cwd=work, timeout=120, check=True)
-            expected = json.loads(output.read_bytes())
+            expected = observe_child(
+                sys.executable, "--native-child",
+                output=output, cwd=work, timeout=120,
+            )
         with tempfile.TemporaryDirectory() as tmp:
             actual = asyncio.run(loader(args.worker.resolve(), Path(tmp)))
         assert expected == actual, (expected["queues"], actual["queues"])
         result = dict(reference=COMMIT, worker_sha256=args.worker_sha256, native=expected, loader=actual)
     args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

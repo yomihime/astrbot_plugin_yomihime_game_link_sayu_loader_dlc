@@ -1,6 +1,5 @@
 """Compare pinned type and endpoint declarations through native and archive imports."""
 
-import argparse
 import ast
 import hashlib
 import importlib
@@ -13,10 +12,6 @@ from types import ModuleType
 import typing
 from unittest.mock import patch
 import zipfile
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from sayu_build.bundle import MYS_SCHEMA, verify_models
 from contracts.mys.schemas import model_samples, model_sources
@@ -206,13 +201,11 @@ def check(reference, *, worker=None, worker_sha256=None):
     }
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument(
         "--reference", type=Path, default=REFERENCE
     )
-    parser.add_argument("--output", type=Path)
-    parser.add_argument("--worker", type=Path)
+    parser.paths("output", "worker", required=False)
     parser.add_argument("--worker-sha256")
     args = parser.parse_args()
     result = json.dumps(

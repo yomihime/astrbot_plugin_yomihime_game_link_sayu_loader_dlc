@@ -1,6 +1,6 @@
 """Compare local WavesUser lookups with the frozen worker in two fresh processes.
 
-Use the upstream_account_contract.py CLI for --profile waves --mode native/loader.
+Use the accounts upstream_account CLI for --profile waves --mode native/loader.
 For the worker pass --worker and --worker-sha256. Run compare NATIVE.json LOADER.json.
 All publisher access is disabled. Only synthetic owners and role rows are seeded.
 """
@@ -9,19 +9,13 @@ from contextlib import closing
 import importlib
 import json
 import os
-from pathlib import Path
-import runpy
 import sqlite3
 import sys
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.waves.owners import OWNERS, offline_backend, owner_case
 from contracts.accounts import upstream_account_contract as contract
 from contracts.mys.fixture_role_ids import OTHER_ROLE, PRIMARY_ROLE
-from contracts.waves.waves_owner_preference_contract import OWNERS, generations, offline_startup
 
 PHASE = "WAVES_LOOKUP_FIXTURE_PHASE"
 COOKIE = contract.SYNTHETIC
@@ -75,20 +69,7 @@ def stored_rows(work):
 
 
 async def child(key, mode, work, libraries, stack, lifecycle, *_):
-    if key != "waves":
-        raise ValueError("this fixture uses the fixed Waves package")
-    if mode == "loader":
-        lifecycle["resource_broker"] = contract.install_loader_io(stack, work)
-    else:
-        runpy.run_path(str(contract.ROOT / "worker/worker_storage.py"))[
-            "install_write_guard"
-        ](work, work / "data")
-    sys.addaudithook(contract.offline)
-    offline_startup(stack)
-    backend = (
-        contract.loader(work, key, lifecycle) if mode == "loader"
-        else contract.native(work, contract.LOCK[key]["package"], libraries, lifecycle)
-    )
+    backend = offline_backend(key, mode, work, libraries, stack, lifecycle)
     phase = int(os.environ[PHASE])
     cases, attempts = [], []
     before_start = stored_rows(work)
@@ -213,18 +194,5 @@ def compare(native, loader):
     print(f"{count} Waves user lookups matched")
 
 
-if __name__ == "__main__":
-    if sys.argv[1:2] == ["compare"]:
-        import argparse
-
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("native", type=Path)
-        parser.add_argument("loader", type=Path)
-        args = parser.parse_args(sys.argv[2:])
-        compare(json.loads(args.native.read_bytes()), json.loads(args.loader.read_bytes()))
-    elif "--child" in sys.argv and PHASE not in os.environ:
-        generations(script=__file__, phase_env=PHASE, count=2)
-    else:
-        contract.__file__ = __file__
-        contract.child = child
-        contract.main()
+def run_case(parser):
+    owner_case(parser, child, compare, phase=PHASE, count=2)

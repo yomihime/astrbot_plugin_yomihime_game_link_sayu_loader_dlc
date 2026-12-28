@@ -1,23 +1,18 @@
 """Compare the owner refresh handler in the pinned native Core and offline worker."""
 
-import argparse
 import asyncio
 import hashlib
 from contextlib import closing, nullcontext
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import sqlite3
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.mys.fixture_role_ids import OTHER_OWNER_ROLE, OTHER_ROLE, PRIMARY_ROLE, RAIL_ROLE
 from contracts.support.reference import COMMIT, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
@@ -426,19 +421,18 @@ async def probe(mode, phase, worker, sdk, consent):
     return result
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     for arg in ("reference", "worker", "loader-python", "output", "sdk"):
-        ap.add_argument("--" + arg, type=Path)
-    ap.add_argument("--consent")
-    ap.add_argument("--phase", choices=["seed", "reopen"])
-    ap.add_argument("--mode", choices=["native", "loader"])
-    args = ap.parse_args()
+        parser.add_argument("--" + arg, type=Path)
+    parser.add_argument("--consent")
+    parser.add_argument("--phase", choices=["seed", "reopen"])
+    parser.add_argument("--mode", choices=["native", "loader"])
+    args = parser.parse_args()
     if args.mode:
         record = asyncio.run(probe(args.mode, args.phase, args.worker, args.sdk, args.consent))
     else:
         if not args.sdk or not args.sdk.exists():
-            ap.error("--sdk must point to the SDK import root or Core package")
+            parser.error("--sdk must point to the SDK import root or Core package")
         record = {}
         with tempfile.TemporaryDirectory() as temp:
             for mode, python in (
@@ -459,33 +453,15 @@ def main():
                         in {"SYSTEMROOT", "WINDIR", "LANG", "PROCESSOR_ARCHITECTURE"}
                     }
                     env.update(TEMP=str(work), TMP=str(work), TMPDIR=str(work))
-                    subprocess.run(
-                        [
-                            str(python),
-                            "-B",
-                            "-I",
-                            "-X",
-                            "utf8",
-                            str(Path(__file__).resolve()),
-                            "--mode",
-                            mode,
-                            "--phase",
-                            phase,
-                            "--worker",
-                            str(args.worker.resolve()),
-                            "--sdk",
-                            str(args.sdk.resolve()),
-                            *(["--consent", record["native"][len(record[mode])]["issuer"]["consent"]]
-                              if mode == "loader" else []),
-                            "--output",
-                            str(dst),
-                        ],
-                        cwd=work,
-                        env=env,
-                        check=True,
-                        timeout=90,
-                    )
-                    record[mode].append(json.loads(dst.read_bytes()))
+                    flags = []
+                    if mode == "loader":
+                        expected = record["native"][len(record[mode])]
+                        flags = ["--consent", expected["issuer"]["consent"]]
+                    record[mode].append(observe_child(
+                        python, "--mode", mode, "--phase", phase,
+                        "--worker", args.worker.resolve(), "--sdk", args.sdk.resolve(), *flags,
+                        output=dst, cwd=work, timeout=90, env=env,
+                    ))
         for a, b in zip(record["native"], record["loader"], strict=True):
             assert a == b
             for item in (a, b):
@@ -503,7 +479,3 @@ def main():
         record["reference"] = COMMIT
         record["manifest"] = manifest
     args.output.write_text(json.dumps(record, ensure_ascii=False, indent=2), "utf8")
-
-
-if __name__ == "__main__":
-    main()

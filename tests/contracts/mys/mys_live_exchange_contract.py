@@ -1,6 +1,5 @@
 """Replay the account handler through the issuer's live exchange and recovery protocol."""
 
-import argparse
 import asyncio
 from dataclasses import replace
 from http.cookies import SimpleCookie
@@ -11,10 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import case_command
 from contracts.mys.mys_package_session_fixture import ACCOUNT, UID, account_response
 from contracts.mys.mys_reference_contract import Scenario as ProjectionScenario, sha
 from contracts.delivery.player_delivery_contract import check
@@ -386,25 +382,23 @@ class Scenario(ProjectionScenario):
         return report
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    for name in ("package", "core", "native", "output", "reference-source"):
-        p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--sha256", required=True)
-    p.add_argument("--profile", choices=("genshin", "starrail"), required=True)
-    p.add_argument("--kind", choices=("ticket", "session"), required=True)
-    p.add_argument("--core-commit", required=True)
-    p.add_argument(
+def live_exchange(parser):
+    parser.paths("package", "core", "native", "output", "reference-source")
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
+    parser.add_argument("--kind", choices=("ticket", "session"), required=True)
+    parser.add_argument("--core-commit", required=True)
+    parser.add_argument(
         "--native-python",
         type=Path,
         help="Run the original enrollment and daily handlers in a fresh native database",
     )
-    p.add_argument(
+    parser.add_argument(
         "--development",
         action="store_true",
         help="Exercise an uncommitted private Core checkout",
     )
-    args = p.parse_args()
+    args = parser.parse_args()
     args.source = "sayu_player_os"
     head = subprocess.check_output(
         ["git", "-C", str(args.core), "rev-parse", "HEAD"], text=True
@@ -421,7 +415,7 @@ def main():
         root = Path(folder)
         scenario = Scenario(args, root)
         scenario.development = args.development
-        scenario.worker_script = __file__
+        scenario.worker_command = case_command("mys", "live_exchange")
         report = asyncio.run(check(args, root, scenario))
     report["core_commit"], report["development_checkout"] = head, args.development
     args.output.write_text(
@@ -429,9 +423,9 @@ def main():
     )
 
 
-if __name__ == "__main__":
+def run_case(parser):
     if sys.argv[1:2] == ["--worker-child"]:
-        from contracts.mys.mys_reference_contract import main as base_main
+        from contracts.mys.mys_reference_contract import run_case as run_reference
 
         # Reuse the hash-only trace for dictionary results. Capture the
         # original package's explicit integer business result as well.
@@ -480,6 +474,6 @@ if __name__ == "__main__":
             original_profile(traced)
 
         sys.setprofile = install
-        base_main()
+        run_reference(parser)
     else:
-        main()
+        live_exchange(parser)

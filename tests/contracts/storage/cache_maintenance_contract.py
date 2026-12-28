@@ -5,7 +5,6 @@ GsCore database; Loader allocates one database per actor and adapter. Each side
 is restarted in a separate process. No account service or host is contacted.
 """
 
-import argparse
 import asyncio
 from contextlib import closing, nullcontext
 import hashlib
@@ -13,14 +12,10 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 import tempfile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
+from contracts.cli import observe_child
 from contracts.mys.fixture_role_ids import OTHER_ROLE, PRIMARY_ROLE, RAIL_ROLE
 from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
 
@@ -203,18 +198,15 @@ async def exercise(side, phase, worker):
     return {"before": before, "after": snapshot(root), "events": events, "pid": os.getpid()}
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--reference", type=Path, default=Path(__file__).resolve().parents[3] / ".sayu-local/reference")
-    p.add_argument("--worker", type=Path, required=True)
-    p.add_argument("--worker-sha256", required=True)
-    p.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    p.add_argument("--child", choices=("native", "loader"))
-    p.add_argument("--phase", type=int)
-    p.add_argument("--output", type=Path, required=True)
-    args = p.parse_args()
-    worker = args.worker.resolve()
-    assert hashlib.sha256(worker.read_bytes()).hexdigest() == args.worker_sha256
+def run_case(parser):
+    parser.add_argument("--reference", type=Path, default=Path(__file__).resolve().parents[3] / ".sayu-local/reference")
+    parser.worker()
+    parser.loader_python()
+    parser.add_argument("--child", choices=("native", "loader"))
+    parser.add_argument("--phase", type=int)
+    parser.paths("output")
+    args = parser.parse_args()
+    worker = parser.verified_worker(args)
     if args.child:
         result = asyncio.run(exercise(args.child, args.phase, worker))
     else:
@@ -228,17 +220,13 @@ def main():
                 for phase in (1, 2, 3):
                     out = tmp / f"{side}-{phase}.json"
                     exe = args.loader_python.resolve() if side == "loader" else sys.executable
-                    subprocess.run([str(exe), "-IB", "-X", "utf8", str(Path(__file__).resolve()),
-                                    "--child", side, "--phase", str(phase), "--output", str(out),
-                                    "--worker", str(worker), "--worker-sha256", args.worker_sha256],
-                                   cwd=tmp / side, check=True, timeout=120)
-                    phases.append(json.loads(out.read_bytes()))
+                    phases.append(observe_child(
+                        exe, "--child", side, "--phase", str(phase), "--worker", worker,
+                        "--worker-sha256", args.worker_sha256,
+                        output=out, cwd=tmp / side, timeout=120,
+                    ))
                 assert len({ph["pid"] for ph in phases}) == 3
                 assert phases[0]["after"] == phases[1]["before"]
                 assert phases[1]["after"] == phases[2]["before"] == phases[2]["after"]
                 result[side] = phases
     args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
-
-
-if __name__ == "__main__":
-    main()

@@ -13,9 +13,9 @@ from hashlib import sha256
 from pathlib import Path
 from typing import get_args
 
+from contracts.cli import current_command
+
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 
 DAY = "2001-02-03"
@@ -444,12 +444,10 @@ def child(work, archive):
         return {"shared": shared, "framework_store": framework}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path)
-    parser.add_argument("--worker", type=Path)
+def run_case(parser):
+    parser.paths("reference", "worker", required=False)
     parser.add_argument("--sha256")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--compare", type=Path)
     parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--archive", type=Path, help=argparse.SUPPRESS)
@@ -466,11 +464,7 @@ def main():
         work = Path(tmp)
         command = [
             sys.executable,
-            "-I",
-            "-B",
-            "-X",
-            "utf8",
-            str(Path(__file__).resolve()),
+            *current_command(),
             "--child",
             tmp,
             "--output",
@@ -510,7 +504,3 @@ def main():
         if differences:
             raise SystemExit(f"configuration manager differences: {differences}")
         print(f"matched {len(receipt['shared'])} shared configuration observations")
-
-
-if __name__ == "__main__":
-    main()

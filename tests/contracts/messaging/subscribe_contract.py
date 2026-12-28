@@ -1,24 +1,22 @@
 """Exercise subscription persistence against the native reference and the private worker."""
 
-import argparse
 import asyncio
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from build_local import worker_archive  # noqa: E402
-from sayu_build.environments import selected  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference, MANIFEST_BLOBS  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from build_local import worker_archive
+
+from contracts.cli import observe_child
+from sayu_build.environments import selected
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference, MANIFEST_BLOBS
+from contracts.support.native_contract import offline
 
 
 def event(kind, group="room"):
@@ -636,8 +634,7 @@ async def child(args):
     return {"observations": results, "denied": rejected}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(parser):
     parser.add_argument("--mode", choices=("loader", "native"))
     parser.add_argument("--phase", choices=("write", "reopen"))
     parser.add_argument(
@@ -647,7 +644,7 @@ def main():
     parser.add_argument("--worker-sha256")
     parser.add_argument("--loader-python", type=Path)
     parser.add_argument("--profile", choices=("starrail", "genshin", "waves"), default="starrail")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     args = parser.parse_args()
     if args.mode:
         result = asyncio.run(child(args))
@@ -676,27 +673,10 @@ def main():
                 phases = []
                 for phase in ("write", "reopen"):
                     out = work / (phase + ".json")
-                    subprocess.run(
-                        [
-                            str(python),
-                            "-IB",
-                            "-X",
-                            "utf8",
-                            __file__,
-                            "--mode",
-                            kind,
-                            "--phase",
-                            phase,
-                            "--archive",
-                            str(archive),
-                            "--output",
-                            str(out),
-                        ],
-                        cwd=work,
-                        check=True,
-                        timeout=120,
+                    data = observe_child(
+                        str(python), "--mode", kind, "--phase", phase, "--archive", archive,
+                        output=out, cwd=work, timeout=120,
                     )
-                    data = json.loads(out.read_bytes())
                     phases.append(data["observations"])
                     if kind == "loader":
                         result["denied"].append(data["denied"])
@@ -709,7 +689,3 @@ def main():
     args.output.write_text(
         json.dumps(result, ensure_ascii=True) + "\n", encoding="utf-8"
     )
-
-
-if __name__ == "__main__":
-    main()

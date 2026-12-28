@@ -1,6 +1,5 @@
 """Exercise task ownership through a loaded plugin and a real SQLite worker ORM."""
 
-import argparse
 import asyncio
 from contextlib import closing
 from pathlib import Path
@@ -512,8 +511,7 @@ async def check(worker, folder):
     print("Managed gather preserved order, deduplication, ordinary sibling execution and output; owner rows stayed scoped across detach, failure, cancellation and generation replacement")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
+def run_case(parser):
+    parser.paths("worker")
     with TemporaryDirectory() as temp:
         asyncio.run(check(parser.parse_args().worker.resolve(), Path(temp).resolve()))

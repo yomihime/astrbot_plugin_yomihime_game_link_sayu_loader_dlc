@@ -4,9 +4,7 @@ Run using the Waves interpreter/dependency lock. Pass the exact packaged worker
 whose profile-local ORM implementation should be checked.
 """
 
-import argparse
 import asyncio
-import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -172,14 +170,11 @@ async def check(work):
     }
 
 
-if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--worker", type=Path, required=True)
-    p.add_argument("--worker-sha256", required=True)
-    p.add_argument("--output", type=Path, required=True)
-    args = p.parse_args()
-    assert hashlib.sha256(args.worker.read_bytes()).hexdigest() == args.worker_sha256
-    sys.path.insert(0, str(args.worker.resolve()))
+def run_case(parser):
+    parser.worker()
+    parser.paths("output")
+    args = parser.parse_args()
+    sys.path.insert(0, str(parser.verified_worker(args)))
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         result = asyncio.run(check(Path(tmp)))
     result["worker_sha256"] = args.worker_sha256

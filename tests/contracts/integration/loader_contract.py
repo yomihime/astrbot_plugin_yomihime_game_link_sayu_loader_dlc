@@ -1,6 +1,5 @@
 """Exercise the shared Sayu fixture through the packaged worker on two generations."""
 
-import argparse
 import asyncio
 import importlib
 import json
@@ -11,12 +10,9 @@ import zipfile
 from pathlib import Path
 from types import ModuleType
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from build_local import ROOT, archive, digest, worker_archive  # noqa: E402
-from contracts.support.contract_inputs import PHASES, event_for  # noqa: E402
+from build_local import ROOT, archive, digest, worker_archive
+from contracts.support.runtime_fixture import PHASES, event_for
 
 
 def single_file_snapshot(root, plugin, content):
@@ -172,9 +168,8 @@ async def run(core, interpreter, *, single_file=False):
         }
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, required=True)
+def run_case(parser):
+    parser.paths("core")
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--single-file", action="store_true", help="Stage the same fixture from a pinned standalone Git file")

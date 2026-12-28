@@ -10,7 +10,6 @@ For Waves, --mode policy compares the frozen and offline Loader receipts
 against the same native result and asserts the exact request-field differences.
 """
 
-import argparse
 import asyncio
 import base64
 from contextlib import asynccontextmanager, closing, ExitStack, nullcontext
@@ -31,11 +30,10 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from build_local import ROOT, LOCAL, worker_archive
+
+from contracts.cli import CaseParser, current_command
 from sayu_build.environments import selected
 from contracts.mys.fixture_role_ids import PRIMARY_ROLE, SECOND_BINDING_ROLE
 from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
@@ -771,10 +769,10 @@ async def child(
             )
         async with backend as (send, handlers):
             if inventory_card:
-                from contracts.media.inventory_card_contract import exercise
+                from contracts.accounts.account_status_contract import exercise_inventory
 
                 hits.clear()
-                cards = await exercise(send, status_source, work / "data", compact_worker)
+                cards = await exercise_inventory(send, status_source, work / "data", compact_worker)
                 assert not hits
                 return dict(inventory_cards=cards, lifecycle=lifecycle)
             if binding_card:
@@ -1141,8 +1139,10 @@ def compare_waves_policies(native, frozen, offline):
     }
 
 
-def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_case(
+    parser, *, inherit_path=True, primary_adapter="onebot", child_args=(),
+    operation=child, operations=None, spawn=subprocess.run,
+):
     parser.add_argument("--profile", choices=LOCK, required=True)
     parser.add_argument(
         "--local", type=Path, default=LOCAL,
@@ -1151,7 +1151,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
     parser.add_argument(
         "--mode", choices=["native", "loader", "compare", "policy"], required=True
     )
-    parser.add_argument("--output", type=Path, required=True)
+    parser.paths("output")
     parser.add_argument("--child", action="store_true")
     parser.add_argument("--interactive-export", action="store_true")
     parser.add_argument("--account-status", action="store_true")
@@ -1184,14 +1184,17 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
         type=Path,
         help="exercise the worker GET channel with real SDK policy and an offline fixture origin",
     )
-    parser.add_argument("--native-result", type=Path)
-    parser.add_argument("--loader-result", type=Path)
-    parser.add_argument("--offline-result", type=Path)
+    parser.paths("native-result", "loader-result", "offline-result", required=False)
     parser.add_argument(
         "--worker", type=Path, help="use these frozen pyz bytes without rebuilding"
     )
     parser.add_argument("--worker-sha256", help="expected hex digest of --worker")
+    if operations is not None:
+        parser.add_argument("--operation", choices=operations, required=True)
     args = parser.parse_args()
+    if operations is not None:
+        operation = operations[args.operation]
+        child_args = (*child_args, "--operation", args.operation)
     current = args.current or args.binding_card or args.inventory_card
     reference = current_reference.COMMIT if current else REFERENCE_COMMIT
     if args.inventory_card and (
@@ -1250,7 +1253,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
             )
         )
     elif args.mode == "compare" and args.inventory_card:
-        from contracts.media.inventory_card_contract import compare as compare_inventory
+        from contracts.accounts.account_status_contract import compare_inventory
 
         result = compare_inventory(
             json.loads(args.native_result.read_bytes()), json.loads(args.loader_result.read_bytes()),
@@ -1299,7 +1302,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
         with ExitStack() as outer:
             try:
                 result = asyncio.run(
-                    child(
+                    operation(
                         args.profile,
                         args.mode,
                         Path.cwd(),
@@ -1404,10 +1407,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
             out = work / "observed.json"
             command = [
                 sys.executable if args.mode == "native" else str(exe),
-                "-IB",
-                "-X",
-                "utf8",
-                str(Path(__file__).resolve()),
+                *current_command(),
                 "--child",
                 "--local", str(local),
                 *child_args,
@@ -1446,7 +1446,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
             try:
                 # Original upstream debug messages may contain request credentials.
                 quiet = subprocess.DEVNULL if args.mys_session else None
-                exit_code = subprocess.run(
+                exit_code = spawn(
                     command, cwd=work, env=env, timeout=240, stdout=quiet, stderr=quiet
                 ).returncode
             except subprocess.TimeoutExpired:
@@ -1469,5 +1469,6 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
         raise SystemExit(exit_code)
 
 
-if __name__ == "__main__":
-    main()
+def run_upstream(**options):
+    """Run an adapter-specific scenario with the standard account contract arguments."""
+    run_case(CaseParser(description=__doc__), **options)
