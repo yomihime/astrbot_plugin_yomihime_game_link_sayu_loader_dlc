@@ -36,6 +36,8 @@ def fixture(binding, user):
         )
         if hasattr(user, "last_used_time"):
             fields["last_used_time"] = int(time.time()) if recent else 1
+        elif n == 3:
+            fields["push_switch"] = "on"
         users.append(user(**fields))
     bindings = [
         binding(**identity(1), uid=PRIMARY_ROLE + "_" + OTHER_ROLE),
@@ -71,6 +73,35 @@ async def exercise(profile, runtime, source):
         called.append("deadline")
         raise TimeoutError
 
+    async def switches():
+        # The SQL switch query includes invalid and cookieless rows. An
+        # unknown switch name falls back to push_switch, not sign_switch.
+        signed = await user.get_switch_open_list("sign_switch")
+        fallback = await user.get_switch_open_list("unknown_switch")
+        return ",".join(str(row.id) for row in signed) + "/" + ",".join(str(row.id) for row in fallback)
+
+    async def distinct():
+        rows = await user.get_distinct_list(user.uid)
+        assert all(row._mapping[user.uid] == row[0] for row in rows)
+        return len(rows)
+
+    async def detached():
+        from sqlalchemy import inspect
+
+        records = await user.get_all_data()
+        for row in records:
+            state = inspect(row)
+            assert state.detached and state.identity == (row.id,)
+            assert not row.model_fields_set and not row.model_dump(exclude_unset=True)
+        if records:
+            records[0].sign_switch = "off"
+            assert (await user.get_all_data())[0].sign_switch == "on"
+        return len(records)
+
+    if profile != "waves":
+        register_status(icon, "user queries", {
+            "switches": switches, "distinct": distinct, "detached": detached,
+        })
     register_status(icon, "fixture", {"before": retired})
     register_status(icon, "fixture", {
         "count": count, "failure": failure, "deadline": deadline, "excess": retired,
@@ -128,16 +159,32 @@ async def exercise(profile, runtime, source):
                     pass
                 else:
                     raise AssertionError("inherited status grant")
-                if original:
-                    try:
-                        await runtime.collect_status((binding,))
-                    except (Unsupported, EnumerationUnavailable):
-                        pass
-                    else:
-                        raise AssertionError("missing user table accepted")
+                try:
+                    await runtime.collect_status((binding,))
+                except (Unsupported, EnumerationUnavailable):
+                    pass
+                else:
+                    raise AssertionError("missing user table accepted")
+                if populated and profile != "waves":
+                    from plugin_status_inventory import status_inventory
+
+                    async with status_inventory(runtime, (user,)):
+                        try:
+                            await user.update_data_by_data({"id": 1}, {"sign_switch": "off"})
+                        except Unsupported:
+                            pass
+                        else:
+                            raise AssertionError("user snapshot accepted an update")
+                    assert source["users"][0]["sign_switch"] == "on"
         assert called == ["count", "failure", "deadline"]
         called.clear()
         assert rows[-1].badges == [("count", len(bindings)), ("failure", "未知"), ("deadline", "超时")]
+        if profile != "waves":
+            assert rows[-2].badges == [
+                ("switches", "1,3,4/3" if populated else "/"),
+                ("distinct", 2 if populated else 0),
+                ("detached", len(users)),
+            ]
         if original:
             expected = {"waves": [3, 3, 2], "genshin": [2, 1, 1]}[profile]
             assert [value for _, value in rows[0].badges] == (expected if populated else [0, 0, 0])

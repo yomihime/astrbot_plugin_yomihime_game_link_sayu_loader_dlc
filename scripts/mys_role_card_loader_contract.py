@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -15,9 +14,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mys_role_card_contract import (
-    DEFAULT_GAME, account_test_device, application_constants, device_boundary_case, header_observation, role_cases,
+    DEFAULT_GAME, ENROLLED_GAME, account_test_device, application_constants,
+    device_boundary_case, enrolled_device, header_observation, role_cases,
 )
-from player_delivery_contract import ROOT, check, private_text
+from current_reference import COMMIT
+from player_delivery_contract import ROOT, add_paired_options, check, observe_read_reuse, private_text
 
 
 @dataclass
@@ -29,6 +30,7 @@ class Scenario:
     account: str
     native_headers: dict
     policy: str
+    native_requests: int
     token: str = "local-test-input"
 
     def delivery_options(self):
@@ -41,10 +43,16 @@ class Scenario:
         )}
 
     def watch_peer(self, stack, core):
-        sys.path.insert(0, str(core.resolve()))
         from tests.fixtures import player_delivery
 
         assert Path(player_delivery.__file__).resolve().is_relative_to(core.resolve())
+        self.core_files = {
+            path: sha256((core / path).read_bytes()).hexdigest() for path in (
+                "services/player_delivery.py", "services/player_source.py",
+                "services/module_services.py", "tests/fixtures/player_delivery.py",
+            )
+        }
+        self.reuse = observe_read_reuse(stack)
         self.arrivals = []
         self.resource_headers = []
         peer_type = player_delivery.PlayerPeer
@@ -53,8 +61,11 @@ class Scenario:
             async def observed(peer, request):
                 self.arrivals.append(stage)
                 if stage == "resource":
+                    device = enrolled_device(self.account) if self.name == ENROLLED_GAME else {
+                        "id": "fixture-existing-device", "fp": "fixture-existing-fp",
+                    }
                     self.resource_headers.append(header_observation(
-                        request.headers, self.overseas, "fixture-existing-device", "fixture-existing-fp", self.account
+                        request.headers, self.overseas, device["id"], device["fp"], self.account
                     ))
                 return await original(peer, request)
             return observed
@@ -75,12 +86,13 @@ class Scenario:
         if self.policy == "account-application":
             def issue_test_device(subject):
                 assert subject == self.account
-                return account_test_device(subject)
+                return enrolled_device(subject) if self.name == ENROLLED_GAME else account_test_device(subject)
             peer.device_for_account = issue_test_device
         before = len(peer.receipts)
         assert self.arrivals == ["login"] and not self.resource_headers
-        if self.name == DEFAULT_GAME:
-            seed = await command(f"rolefixture {self.account} {zone} seed_device")
+        if self.name in (DEFAULT_GAME, ENROLLED_GAME):
+            mode = "seed_enrolled" if self.name == ENROLLED_GAME else "seed_device"
+            seed = await command(f"rolefixture {self.account} {zone} {mode}")
             if hasattr(seed, "command_reply"):
                 assert private_text(seed) == "role fixture confirmed stored device"
             else:
@@ -89,7 +101,7 @@ class Scenario:
                     for block in seed.document.ordered_blocks
                 )
         result = await command(f"rolefixture {self.account} {zone} {self.name}")
-        if self.name == DEFAULT_GAME:
+        if self.name == DEFAULT_GAME or self.name == ENROLLED_GAME and self.policy == "baseline":
             code = result.error.code.value if result.error else None
             if (result.status.value, code) != ("error", "unsupported"):
                 # Frozen negative controls can return a business code. Expose only
@@ -123,25 +135,31 @@ class Scenario:
         requests = peer.receipts[before:]
         assert requests == [
             ("material", path, expected_query), ("resource", path, expected_query)
-        ], (self.name, requests)
-        assert self.arrivals == ["login", "issue", "resource"]
-        headers, = self.resource_headers
+        ] * self.native_requests, (self.name, requests)
+        assert self.arrivals == ["login"] + ["issue", "resource"] * self.native_requests
+        repeated = self.name in {"cn", "os", "stored", "error", "alternate_error", "subclass", "argument_keys"}
+        assert self.reuse == ([True] * self.native_requests if repeated else []), (self.name, self.reuse)
+        headers = self.resource_headers[0]
+        assert self.resource_headers == [headers] * self.native_requests
         received, native = set(headers["present"]), set(self.native_headers["present"])
         assert {"ds", "cookie"} <= received
         extra = received - native
         assert extra <= {"accept", "accept-encoding", "host", "connection"}
         if self.policy == "account-application":
             assert not native - received
-            for field in ("native_static_matches", "issuer_account_device_matches"):
+            device_check = (
+                "stored_test_device_matches" if self.name == ENROLLED_GAME else "issuer_account_device_matches"
+            )
+            for field in ("native_static_matches", device_check):
                 assert all(self.native_headers[field].values())
                 assert headers[field] == self.native_headers[field]
-            assert len(peer.application_receipts) == 1
+            assert len(peer.application_receipts) == self.native_requests
         else:
             assert not any(headers["native_static_matches"].values())
             assert not any(headers["issuer_account_device_matches"].values())
             assert "x-rpc-device_id" not in received and "x-rpc-device_fp" not in received
-        return dict(case=self.name, result=value, territory=zone, resource_requests=1,
-                    credential_and_proof_verified=True, worker=binding[2], package=digest,
+        return dict(case=self.name, result=value, territory=zone, resource_requests=self.native_requests,
+                    reuse_checks=len(self.reuse), credential_and_proof_verified=True, worker=binding[2], package=digest,
                     native_headers=self.native_headers, tls_received_headers=headers,
                     only_native_header_names=sorted(native-received), only_tls_header_names=sorted(received-native))
 
@@ -155,10 +173,13 @@ def main():
     parser.add_argument("--oracle", type=Path, required=True, help="native role-card receipt")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--case", type=int)
-    parser.add_argument("--policy", choices=("baseline", "account-application"), default="baseline")
+    parser.add_argument("--policy", choices=("baseline", "account-application"), default="account-application")
+    add_paired_options(parser)
+    parser.set_defaults(current=True)
     args = parser.parse_args()
     cases = [*role_cases(), device_boundary_case()]
     oracle = json.loads(args.oracle.read_bytes())
+    assert oracle["reference"] == COMMIT
     assert oracle["oracle_script_sha256"] == sha256(
         (ROOT / "scripts/mys_role_card_contract.py").read_bytes()
     ).hexdigest()
@@ -167,19 +188,15 @@ def main():
     ).hexdigest()
     if args.case is not None:
         expected = [*oracle["calls"], oracle["device_boundary"]][args.case]
-        scenario = Scenario(*cases[args.case], str(700000000 + args.case), expected["headers"], args.policy)
+        scenario = Scenario(*cases[args.case], str(700000000 + args.case), expected["headers"],
+                            args.policy, expected["requests"])
         assert expected["case"] == scenario.name and expected["result"] == scenario.expected
         args.source = "sayu_player_os" if scenario.overseas else "sayu_player_cn"
         args.profile = "genshin"
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder, ExitStack() as stack:
-            scenario.watch_peer(stack, args.core)
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as folder:
             result = asyncio.run(check(args, Path(folder), scenario))
         result["host_policy"] = args.policy
-        result["core_files_sha256"] = {
-            path: sha256((args.core / path).read_bytes()).hexdigest() for path in (
-                "services/player_delivery.py", "services/player_source.py", "tests/fixtures/player_delivery.py"
-            )
-        }
+        result["core_files_sha256"] = scenario.core_files
         args.output.write_text(json.dumps(result), encoding="utf8")
         return
     results = []

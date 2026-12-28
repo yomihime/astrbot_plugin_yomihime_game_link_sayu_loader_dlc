@@ -113,7 +113,8 @@ class Worker:
             raise ValueError("unknown operation")
         event = request["event"]
         with delivery_scope(
-            game_profile, request, player_write=player_write, conversation=conversation, reads=self.reads
+            game_profile, request, player_write=player_write, conversation=conversation,
+            reads=self.reads, saved_reads=self.plugin.saved_reads,
         ):
             route = current_reply()
             if route is not None and route.ordered and route.receiver:

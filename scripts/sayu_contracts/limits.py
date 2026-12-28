@@ -4,6 +4,50 @@ from interface_samples import LIMITS as INTERFACE_LIMITS
 
 # These are the observed limits of each probe, not blanket claims about a module.
 PROBE_LIMITS = {
+    "inbound_profile": (
+        "Direct sender names, language preservation and a later update. The Loader requires trusted "
+        "account metadata and rejects group, public and substituted identities."
+    ),
+    "service_discovery": (
+        "Own package discovery and imports with local files, repeated lookup and retirement. "
+        "No loading from shared server paths."
+    ),
+    "orm_retry": (
+        "Transient SQLite failures in a private read transaction. Writes, expired owners and "
+        "cancellation do not qualify for retry."
+    ),
+    "worker_ports": (
+        "Plugin-owned SDK channel with ordered frames, local blobs and registered resources. "
+        "No native worker bootstrap, host bot interception or remote service."
+    ),
+    "db_ports": (
+        "SQL parameters, rows, validation and a caller-owned channel with a memory database. "
+        "No host database server or replacement of the default engine."
+    ),
+    "ai_channel": (
+        "Explicit tool catalogs, invocation, removal and local knowledge synchronization. "
+        "Uses a controlled embedding provider and a private vector database."
+    ),
+    "ai_migrations": (
+        "Private SQL grounding, alias cleanup and migration reports with scoped writes. "
+        "No shared database migration or vector backfill."
+    ),
+    "ai_http_runs": (
+        "Session-bound run registration, cancellation, persona selection and local history. "
+        "No HTTP listener, authentication server or inference."
+    ),
+    "ai_turns": (
+        "Turn guards, clock, budget, output and tool messages under local authority. "
+        "No hosted agent loop or model execution."
+    ),
+    "ai_task_state": (
+        "Private task transitions, authorized approval records, existing templates and trigger parsing. "
+        "No scheduler registration, master approval request or background execution."
+    ),
+    "ai_thread_handles": (
+        "Private session selection, thread recall, episode and knowledge handles with scoped storage. "
+        "Candidate inputs are controlled. No shared index or live model."
+    ),
     "sdk_proxy": (
         "Private catalog fields, local patch callbacks and writeback. Includes removal, replacement and "
         "shutdown. No cross-process delivery, shared settings, file transfer or HTTP routes."
@@ -95,7 +139,8 @@ PROBE_LIMITS = {
     ),
     "ai_provider": (
         "Offline local tools with provider SDKs installed. Compares four model factories, task settings, "
-        "client rotation and OpenAI requests against an in-memory transport. No external model calls."
+        "local provider settings, catalog responses, client rotation and OpenAI requests against an "
+        "in-memory transport. No external model calls or WebConsole login."
     ),
     "ai_binding": (
         "Private UID lookup on the active built-in and plugin binding tables. Includes rejection of "
@@ -444,6 +489,14 @@ CURRENT_LIMITS = {
         "plugin across process generations. --builtin-only checks model identities and owner isolation. "
         "--config-switch uses the original Star Rail Push model. No scheduled delivery."
     ),
+    "scripts/mys_role_card_loader_contract.py": (
+        "Private account requests, argument-sensitive cache identity, custom overrides, headers and "
+        "enrolled game devices against a loopback issuer. An unissued device is rejected."
+    ),
+    "scripts/mys_read_error_contract.py": (
+        "Synthetic read replies, malformed completed GETs and exceptions. No retry of an unknown "
+        "request outcome and no live challenge service."
+    ),
     "scripts/gss_contract.py": (
         "Memory adapters only. Connection callbacks, send and broadcast, retained connection "
         "identities, expiry, overlapping reconnect, priority task dispatch, ordered sends, local "
@@ -451,6 +504,7 @@ CURRENT_LIMITS = {
     ),
     "scripts/upstream_account_contract.py": (
         "Synthetic role writes, table readiness, card pixels, account counters and errors. "
+        "Inventory rendering requires the explicit private test snapshot. "
         "Owner isolation differs for a shared role. --ordered-reply checks worker frames, "
         "including direct forward nodes. Transport headers depend on the HTTP client version. "
         "No external authentication or platform receipt."

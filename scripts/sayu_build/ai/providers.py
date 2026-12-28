@@ -8,9 +8,10 @@ def model_settings(data, declarations):
         declarations(
             data,
             """from __future__ import annotations
-import hashlib, json, math, threading
+import asyncio, hashlib, json, math, re, threading
+from urllib.parse import urlsplit
 from collections.abc import Callable
-from plugin_ai.providers import require_local_model, offline_transport, vertex_file
+from plugin_ai.providers import require_local_model, offline_transport, vertex_file, probe_client as _SafeProxyAsyncClient
 from .. import local_tools as _local_tools
 from ..gate import require_ai_enabled
 from ..request_effort import capture_model_request_effort
@@ -60,6 +61,8 @@ get_gemini_model_by_name get_vertex_model_by_name
 _VERTEX_OAUTH_SCOPES _VERTEX_CREDENTIALS_CACHE _VERTEX_CREDENTIALS_CACHE_MAX
 _VERTEX_CREDENTIALS_LOCK _cache_get_vertex_credentials _cache_put_vertex_credentials
 _load_vertex_credentials _build_vertex_provider
+_VERTEX_MODEL_LIST_MAX_PAGES _ANTHROPIC_VERSION_SUFFIX_RE _validate_probe_base_url
+_extract_probed_model_ids list_vertex_models list_provider_models
 _MODEL_BUILDERS _build_model_by_full_name get_model_by_full_name get_model_for_task
 """,
         )
@@ -70,6 +73,9 @@ _MODEL_BUILDERS _build_model_by_full_name get_model_by_full_name get_model_for_t
     for fn in tree.body:
         if isinstance(fn, ast.FunctionDef):
             _bind_factory(fn)
+        elif getattr(fn, "name", "") in ("list_vertex_models", "list_provider_models"):
+            index = int(ast.get_docstring(fn) is not None)
+            fn.body[index:index] = ast.parse("require_local_model()").body
     return ast.unparse(tree).encode()
 
 

@@ -148,6 +148,24 @@ class BindingFieldsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.model.insert_uid("a", "bot", "002"), 0)
             self.assertEqual(await self.model.get_uid_by_game("a", "bot"), "002")
 
+    async def test_uid_only_normalizes_empty_groups_without_clearing_an_extra_row(self):
+        model = self.model
+        with binding_scope("b", "bot", True, uid_write=True):
+            for value in ("", None):
+                self.assertEqual(await model.update_data("b", "bot", group_id=value), 0)
+                self.assertEqual((await model.select_data("b", "bot")).group_id, value)
+            for bad in (False, 0, "room", " "):
+                with self.assertRaises(NotImplementedError):
+                    await model.update_data("b", "bot", group_id=bad)
+        with binding_scope("b", "bot", True, writable=True, account_records=True):
+            await model.full_insert_data(user_id="b", bot_id="bot", uid="0003", group_id="extra-room")
+        with binding_scope("b", "bot", True, uid_write=True):
+            for value in ("", None):
+                with self.assertRaises(NotImplementedError):
+                    await model.update_data("b", "bot", group_id=value)
+                rows = await model.select_data_list("b", "bot")
+                self.assertEqual([r.group_id for r in rows], [None, "extra-room"])
+
     async def test_multirow_native_ids_survive_legacy_inserts(self):
         model = self.model
         with binding_scope("a", "bot", True, account_records=True):

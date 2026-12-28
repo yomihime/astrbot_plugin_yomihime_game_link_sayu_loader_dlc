@@ -151,7 +151,7 @@ async def retirement(mode, archive, old, stop):
         if mode == "loader":
             from port_errors import Unsupported
 
-            for operation in (old.start, old.resume, lambda: old.add_job(in_flight, "date")):
+            for operation in (old.start, old.resume, old.configure, lambda: old.add_job(in_flight, "date")):
                 try:
                     operation()
                 except Unsupported:

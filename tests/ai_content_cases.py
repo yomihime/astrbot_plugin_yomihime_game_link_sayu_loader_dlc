@@ -198,7 +198,7 @@ async def outputs(runtime, ctx, blank):
 
             await denied(read(Call(ToolContext(ev=event("789"))), "to_local"))
             await denied(tools.read_image(Call(ToolContext(ev=event("789"))), "link://" + file.id))
-            await denied(read(ctx, "kb_kbdoc:doc"))
+            await denied(read(Call(ToolContext(ev=event("789"))), "kb_kbdoc:doc"))
             await denied(Record.batch_insert_data([make("to_bad", payload_path=str(folder.parent / "bad"))]))
             foreign = make("to_foreign")
             foreign.owner_user_id = "789"

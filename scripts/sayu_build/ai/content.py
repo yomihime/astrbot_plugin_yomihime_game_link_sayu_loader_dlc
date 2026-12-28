@@ -223,15 +223,29 @@ def _resolver(data, declarations):
     tree = ast.parse(data)
     tree.body = [n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                  or n.name in {"handle_kind_of", "_mime_for_tool_output", "_from_tool_output", "_from_artifact",
-                               "_from_knowledge", "_plugin_article_text", "joined_kbdoc",
+                               "_from_knowledge", "_plugin_article_text", "joined_kbdoc", "_kbdoc_pieces",
+                               "_kbdoc_article_text", "kbdoc_char_offsets", "resolve_thread_handle", "resolve_episode_handle",
                                "_resolve_artifact_by_id", "resolve_handle", "format_resolved"}]
+    # The low-level resolver is public as well as reachable via read_handle.
+    # A caller-supplied viewer cannot extend a delivery's read grant.
+    for kind, row in (("thread", "th"), ("episode", "ep")):
+        resolve = _function(tree, f"resolve_{kind}_handle")
+        lookup = next(i for i, stmt in enumerate(resolve.body)
+                      if isinstance(stmt, ast.Assign) and ast.unparse(stmt.targets[0]) == row)
+        resolve.body[lookup:lookup] = ast.parse("""
+from plugin_ai.bulk import exact
+from plugin_ai.store import owner
+if viewer_user_id and viewer_user_id.strip() != owner().actor:
+    raise _Unsupported("memory viewer belongs to another user")
+""").body
+        missing = next(i for i, stmt in enumerate(resolve.body)
+                       if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == f"{row} is None")
+        resolve.body[missing+1:missing+1] = ast.parse(f"exact([{row}.scope_key])").body
     fn = _function(tree, "resolve_handle")
     for node in fn.body:
         if not isinstance(node, ast.If):
             continue
         test = ast.unparse(node.test)
-        if test in {f"hid.startswith('{kind}:')" for kind in ("kb_kbdoc", "thread", "episode")}:
-            node.body = _unavailable("document or conversation archive access requires host authorization")
         if test == "hid.startswith('note:')":
             node.body[2].body = _unavailable("private notes require an authorized note store")
     return tree
@@ -242,7 +256,7 @@ def _output_tools(data, declarations):
 from datetime import datetime, timedelta
 from plugin_ai.content import check_reader
 from ..control.delegation import load_delegation, format_delegation, is_delegation_handle
-from .handle_resolver import ResolvedHandle, resolve_handle, format_resolved
+from .handle_resolver import ResolvedHandle, resolve_handle, format_resolved, resolve_thread_handle, resolve_episode_handle
 from .tool_output_store import AIToolOutputRecord, load_payload_text
 """, """
 _owner_scope _require_owner _tool_output_access_allowed _handle_access_allowed _line
@@ -251,12 +265,8 @@ list_persisted_outputs grep_persisted_outputs
 """))
     auth = _function(tree, "_handle_access_allowed")
     auth.body = [n for n in auth.body if not (isinstance(n, ast.If) and
-                 ast.unparse(n.test) in {f"resolved.source == '{s}'" for s in ("thread", "episode", "note")})]
+                 ast.unparse(n.test) == "resolved.source == 'note'")]
     fn = _function(tree, "_read_single_handle")
-    for index, node in enumerate(fn.body):
-        if isinstance(node, ast.If) and ast.unparse(node.test).startswith("hid.startswith(("):
-            fn.body[index:index+1] = node.orelse
-            break
     fn.body[:0] = ast.parse("check_reader(ctx)").body
     owner = _function(tree, "_require_owner")
     owner.body[-1:-1] = ast.parse("check_reader(ctx)").body

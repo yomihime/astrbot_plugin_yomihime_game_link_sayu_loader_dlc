@@ -104,9 +104,7 @@ from plugin_settings import _check_write
             for branch in method.body[:]:
                 if not isinstance(branch, ast.If):
                     continue
-                if "HTTP_AGENT" in ast.unparse(branch.test):
-                    branch.body = ast.parse("raise _Unsupported('HTTP persona overrides require a host')").body
-                elif ast.unparse(branch.test) == "is_private_chat and user_id":
+                if ast.unparse(branch.test) == "is_private_chat and user_id":
                     branch.test = ast.parse(
                         "is_private_chat and user_id and has_private_preferences(user_id, parts[1])", mode="eval"
                     ).body

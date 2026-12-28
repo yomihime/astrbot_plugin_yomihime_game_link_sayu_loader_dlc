@@ -19,7 +19,7 @@ from native_contract import offline  # noqa: E402
 FIXTURE = ROOT / "tests/surface_fixture/SurfaceFixture/__init__.py"
 
 
-async def native_frames(invoke_adapter, frame, followup=None, *, register=False, **options):
+async def native_frames(invoke_adapter, frame, followup=None, *, register=False, on_response=None, **options):
     from gsuid_core.bot import _Bot
     from gsuid_core.gss import gss
     from starlette.websockets import WebSocketState
@@ -49,6 +49,8 @@ async def native_frames(invoke_adapter, frame, followup=None, *, register=False,
     process = asyncio.create_task(bot._process())
     try:
         response = await invoke_adapter(bot, frame, **options)
+        if on_response:
+            await on_response(response)
         await asyncio.wait_for(bot.queue.join(), 10)
         await asyncio.wait_for(bot._send_queue.join(), 10)
         if options.get("http"):
@@ -81,6 +83,12 @@ async def adapter_events(plugin, runtime):
                                      user_id="reader", user_pm=level, msg_id=mid,
                                      content=[plugin.Message("text", text)])
 
+    async def reconnect():
+        nonlocal ws, socket
+        await registry.detach("adapter", socket)
+        socket = Socket()
+        ws = await registry.attach("adapter", socket)
+
     if runtime:
         from target_transport import BoundTarget
         from port_errors import Unsupported
@@ -89,9 +97,10 @@ async def adapter_events(plugin, runtime):
         socket = Socket()
         ws = await registry.attach("adapter", socket)
 
-    async def run(frame, follow=None, *, register=False, **options):
+    async def run(frame, follow=None, *, register=False, on_response=None, **options):
         if not runtime:
-            result = await native_frames(plugin.invoke_adapter, frame, follow, register=register, **options)
+            result = await native_frames(plugin.invoke_adapter, frame, follow, register=register,
+                                         on_response=on_response, **options)
             if not options.get("http"):
                 return [[p for p in part["content"] if p["type"] != "group"] for part in result]
             return result
@@ -104,9 +113,12 @@ async def adapter_events(plugin, runtime):
                 async with registry.inbound(ws, follow, target):
                     await plugin.invoke_adapter(ws, follow)
 
-        target = BoundTarget(frame.user_type, "reader" if frame.user_type == "direct" else "8", emit)
+        recipient = frame.user_id if frame.user_type == "direct" else frame.group_id
+        target = BoundTarget(frame.user_type, recipient or "8", emit)
         async with registry.inbound(ws, frame, target):
             response = await plugin.invoke_adapter(ws, frame, **options)
+            if on_response:
+                await on_response(response)
         if options.get("http"):
             assert not frames and response is not None
             return response
@@ -131,6 +143,7 @@ async def adapter_events(plugin, runtime):
         values["http"] = [response.bot_id, response.bot_self_id, response.target_type, response.target_id,
                           response.msg_id, response.content[0].data]
         assert values["http"][-1].endswith("|6|True")
+        values["http_command"] = await check_http_commands(plugin, runtime, run, message, reconnect)
         meta = plugin.MessageReceive(bot_id="adapter", bot_self_id="events", user_type="group", msg_id="join",
                                      content=[plugin.Message("meta-group_increase", {"user_id": "reader", "group_id": 8})])
         values["meta"] = await run(meta, meta=True)
@@ -144,10 +157,33 @@ async def adapter_events(plugin, runtime):
         assert values["history"]["after"]["values"]["receive"] == 2
         assert values["history"]["received"] == ["dialogue", "selected"]
         assert values["history"]["sent"] == ["choose", "saved", "done"]
+        values["quoted_prefix"] = await quoted_prefix(plugin, run, message)
+        gap_history = []
+
+        @plugin.service.on_fullmatch("multi-gap", prefix=False)
+        async def multi_gap(bot, event):
+            # The adapter responds while the callback is between waits.
+            try:
+                await bot.receive_mutiply_resp(timeout=0.01)
+            except TimeoutError:
+                await bot.send("ready")
+            await asyncio.wait_for(bot.mutiply_event.wait(), 2)
+            gap_history.append(inbound_snapshot(plugin, event))
+            reply = await bot.receive_mutiply_resp(timeout=1)
+            gap_history.append(inbound_snapshot(plugin, event))
+            bot.release_mutiply_waiter()
+            await bot.send(reply.text)
+
+        values["multi_gap"] = await run(message("multi-gap", receiver="multi"),
+                                        message("queued", receiver="multi", mid="queued"))
+        assert [p[0]["data"] for p in values["multi_gap"]] == ["ready", "queued"]
+        assert gap_history == [(2, ["multi-gap", "queued"])] * 2, gap_history
         if runtime:
             from unittest import TestCase
 
             rejects = TestCase().assertRaises
+
+            await check_multi_waiters(plugin, run, reconnect)
             with rejects(Unsupported):
                 await plugin.invoke_adapter(ws, frame)
             sent = []
@@ -205,6 +241,236 @@ async def adapter_events(plugin, runtime):
         plugin.handler._INBOUND_SLOT_WAIT_S = original
         if runtime:
             await registry.detach("adapter", socket)
+
+
+async def check_http_commands(plugin, runtime, run, message, reconnect):
+    from contextlib import nullcontext
+    from unittest import TestCase
+    from unittest.mock import patch
+    from gsuid_core import bot as adapter
+    from gsuid_core.handler import sp_config
+
+    if runtime:
+        import plugin_handler
+        from service_settings import management_scope
+        from target_transport import UnsupportedMessage
+
+    replies = {}
+    release, finished, silent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    retained = []
+    waiting, cleaned = asyncio.Event(), asyncio.Event()
+    calls = []
+    observed = []
+
+    def configure(settings):
+        with management_scope(writable=True) if runtime else nullcontext():
+            for name, value in settings.items():
+                sp_config.set_config(name, value)
+
+    @plugin.service.on_fullmatch("local-result", prefix=False)
+    async def task(bot, ev):
+        calls.append(ev.msg_id)
+        if ev.msg_id == "silent":
+            silent.set()
+            return
+        if ev.msg_id == "wrong":
+            ev.group_id = "other"
+        if ev.msg_id == "foreign-task":
+            ev.task_event = asyncio.Event()
+        if ev.msg_id == "target":
+            return await bot.target_send("outside", ev.user_type, ev.group_id)
+        if ev.msg_id in ("blocked", "abandoned", "disconnect"):
+            retained.append(bot)
+            try:
+                if ev.msg_id == "abandoned":
+                    await bot.send("before closing")
+                waiting.set()
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+        if ev.msg_id == "split":
+            body = plugin.Message("node", [plugin.Message("text", "one"), plugin.Message("text", "two")])
+        else:
+            body = "answer"
+        metadata = {"proactive": True} if ev.msg_id == "plain" else None
+        result = await bot.send(body, at_sender=ev.msg_id == "explicit", extra_metadata=metadata, wait_recall=True)
+        observed.append((result, ev.task_event.is_set(), plugin.counters(ev)["values"]["send"]))
+        if ev.msg_id == "early":
+            try:
+                await release.wait()
+            finally:
+                finished.set()
+
+    async def received(response):
+        assert response.content and not finished.is_set()
+        release.set()
+        await asyncio.wait_for(finished.wait(), 2)
+
+    def group(mid):
+        frame = message("local-result", receiver="http-group", mid=mid)
+        frame.user_type, frame.group_id = "group", "room"
+        return frame
+
+    settings = dict(ReplyWithMention=True, ReplyWithQuote=True, AtSenderPos="消息最前")
+    previous = {key: sp_config.get_config(key).data for key in settings}
+    rejects = TestCase().assertRaises
+    try:
+        configure(settings)
+        with patch.object(adapter, "enable_forward", "全部拆成单独消息"):
+            for mid in ("early", "explicit", "plain", "split"):
+                response = await asyncio.wait_for(
+                    run(group(mid), http=True, on_response=received if mid == "early" else None), 5
+                )
+                assert (response.target_type, response.target_id, response.msg_id) == ("group", "room", mid)
+                replies[mid] = [(p.type, p.data) for p in response.content]
+        assert replies["early"] == [("reply", "early"), ("at", "reader"), ("text", "\nanswer"), ("group", "room")]
+        assert replies["explicit"] == [("reply", "explicit"), ("at", "reader"), ("text", "answer"), ("group", "room")]
+        assert replies["plain"] == [("text", "answer"), ("group", "room")]
+        assert replies["split"] == [("text", "two"), ("group", "room")]
+        assert observed == [(None, True, n) for n in (1, 2, 3, 5)]
+        # A handler that returns without sending does not complete an HTTP
+        # request. Cancel that wait, then exercise the worker's own deadline.
+        with rejects(TimeoutError):
+            await asyncio.wait_for(run(group("silent"), http=True), 0.5)
+        assert silent.is_set() and calls == ["early", "explicit", "plain", "split", "silent"]
+        if runtime:
+            with patch.object(plugin_handler, "_HTTP_TIMEOUT", 0.05), rejects(TimeoutError):
+                await run(group("silent"), http=True)
+            for mid in ("wrong", "foreign-task", "target"):
+                with rejects(UnsupportedMessage):
+                    await run(group(mid), http=True)
+            for mid in ("abandoned", "blocked", "disconnect"):
+                waiting.clear()
+                cleaned.clear()
+                if mid == "abandoned":
+                    response = await asyncio.wait_for(run(group(mid), http=True), 3)
+                    assert response.msg_id == mid
+                else:
+                    pending = asyncio.create_task(run(group(mid), http=True))
+                    try:
+                        await asyncio.wait_for(waiting.wait(), 3)
+                        if mid == "disconnect":
+                            await reconnect()
+                        else:
+                            pending.cancel()
+                        with rejects(asyncio.CancelledError):
+                            await asyncio.wait_for(asyncio.shield(pending), 3)
+                    finally:
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+                assert waiting.is_set() and cleaned.is_set()
+                with rejects(UnsupportedMessage):
+                    await retained[-1].send("too late")
+            assert not runtime.adapters.inflight
+        return replies
+    finally:
+        release.set()
+        configure(previous)
+
+
+def inbound_snapshot(plugin, event):
+    from gsuid_core.message_history import get_history_manager
+
+    counters = plugin.handler.get_platform_val(event.real_bot_id, event.bot_self_id)
+    records = get_history_manager().get_history(event)
+    return counters["receive"], [r.content for r in records if r.role == "user"]
+
+
+async def quoted_prefix(plugin, run, message):
+    """A prefix must not restore the temporary media IDs replaced by history."""
+    seen = []
+    ids = []
+
+    @plugin.service.on_fullmatch(("plain", "photo", "origin", "quoted"), prefix=False)
+    async def inspect_quote(bot, event):
+        seen.append(event.raw_text)
+        if event.raw_text == "photo":
+            assert event.image_id_list and not event.reply_image_id_list
+        elif event.node:
+            rid = event.node_media_ids[0]
+            assert plugin.RM.peek(rid) == "base64://cGlj"
+            ids.append(rid)
+        await bot.send(event.raw_text)
+
+    previous = plugin.handler._command_start
+    try:
+        plugin.handler._command_start = ["!"]
+        for name in ("plain", "photo", "origin", "quoted"):
+            frame = message("!" + name, receiver="quote-probe", mid=name)
+            if name == "photo":
+                frame.content[:0] = [plugin.Message("reply_id", "plain"), plugin.Message("image", "base64://cGlj")]
+            elif name in ("origin", "quoted"):
+                frame.content.insert(0, plugin.Message("node", [plugin.Message("image", "base64://cGlj")]))
+                if name == "quoted":
+                    frame.content.insert(0, plugin.Message("reply_id", "origin"))
+            assert await run(frame) == [[dict(type="text", data=name)]]
+    finally:
+        plugin.handler._command_start = previous
+    assert seen == ["plain", "photo", "origin", "quoted"]
+    assert len(ids) == 2 and ids[0] == ids[1]
+    return seen
+
+
+async def check_multi_waiters(plugin, run, reconnect):
+    """Exercise the authenticated frame route independently of command prompts."""
+    from unittest import TestCase
+    from target_transport import UnsupportedMessage
+
+    ready, resume, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    observed = []
+    snapshots = []
+
+    def frame(text, actor="reader", group="room", receiver="survey"):
+        return plugin.MessageReceive(bot_id="adapter:device", bot_self_id=receiver, user_type="group",
+                                     user_id=actor, group_id=group, user_pm=6, msg_id=text,
+                                     content=[plugin.Message("text", text)])
+
+    @plugin.service.on_fullmatch("survey", prefix=False)
+    async def survey(bot, event):
+        observed.append((await bot.receive_mutiply_resp("ready", timeout=3)).text)
+        ready.set()
+        await resume.wait()
+        snapshots.append(inbound_snapshot(plugin, event))
+        for _ in range(2):
+            observed.append((await bot.receive_mutiply_resp(timeout=1)).text)
+        bot.release_mutiply_waiter()
+        snapshots.append(inbound_snapshot(plugin, event))
+        released.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(run(frame("survey"), frame("one")))
+    try:
+        await asyncio.wait_for(ready.wait(), 3)
+        assert await run(frame("gate", actor="other"))
+        assert await run(frame("gate", group="elsewhere"))
+        assert await run(frame("gate", receiver="other"))
+        assert not await run(frame("gate"))
+        with TestCase().assertRaises(UnsupportedMessage):
+            await run(frame("gate"))
+        assert not await run(frame("three"))
+        assert not await run(frame("discarded"))
+        resume.set()
+        await asyncio.wait_for(released.wait(), 3)
+        assert observed == ["one", "gate", "three"]
+        assert snapshots == [(5, ["survey", "one", "gate", "three", "discarded"])] * 2, snapshots
+        assert await run(frame("gate"))
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    ready.clear()
+    resume.clear()
+    task = asyncio.create_task(run(frame("survey"), frame("one")))
+    try:
+        await asyncio.wait_for(ready.wait(), 3)
+        assert not await run(frame("gate"))
+        await reconnect()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+        assert task.cancelled()
+        assert await run(frame("gate"))
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def dialogue(plugin, runtime):

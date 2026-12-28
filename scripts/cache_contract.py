@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from collections import OrderedDict
 from contextlib import nullcontext
 from contextvars import copy_context
 import hashlib
@@ -56,6 +57,12 @@ async def check_replacement_row(users, scope, uid):
         assert await pinned(return_first=True) is None
     assert (await pinned()).id == candidate.id
     assert (await pinned(return_first=True)).id == first.id
+    # A duplicate is no longer eligible when the original owner row recovers.
+    assert await users.update_data_by_xx({"id": first.id}, status=None) == 0
+    assert await users.get_random_cookie(uid, game_name="gs") == first.cookie
+    assert await pinned() is None and await pinned(return_first=True) is None
+    assert await users.update_data_by_xx({"id": first.id}, status=first.status) == 0
+    assert (await pinned()).id == candidate.id
 
 
 async def plugin_account_source(mode, scope, reopen):
@@ -70,7 +77,24 @@ async def plugin_account_source(mode, scope, reopen):
                     user_id="one", bot_id="fixture", game_uid=uid, region="local", cookie=cookie
                 )
             assert await RoleUser.get_random_cookie(uid, GameCache, game_name="game") == primary
+            ordered = OrderedDict([("region", "local"), ("ignored", "unused")])
+            assert await RoleUser.get_random_cookie(uid, condition=ordered, game_name="game") == primary
             await RoleUser.mark_invalid(primary, "expired")
+            assert await RoleUser.get_random_cookie(uid, condition=ordered, game_name="game") == secondary
+            if mode == "loader":
+                from port_errors import Unsupported
+
+                class CustomOrder(OrderedDict):
+                    def items(self):
+                        raise AssertionError("untrusted selector executed")
+
+                for bad, error in ((CustomOrder(ordered), TypeError), (OrderedDict(region=[]), Unsupported)):
+                    try:
+                        await RoleUser.get_random_cookie(uid, condition=bad, game_name="game")
+                    except error:
+                        pass
+                    else:
+                        raise AssertionError("invalid account selector was accepted")
             assert await RoleUser.get_random_cookie(uid, GameCache, {"region": "local"}, "game") == secondary
             await RoleUser.mark_invalid(secondary, "limit30")
         assert await GameCache.select_cache_cookie(uid, "game") == secondary
@@ -366,6 +390,62 @@ async def plugin_cache_policy(mode, scope, reopen):
     return observed
 
 
+async def scoped_cookie_lookup(mode, role, primary):
+    from unittest.mock import patch
+    from plugins.Fixture.session_cache import ReviewCache, ReviewUser, RoleUser
+
+    key = dict(user_id="one", bot_id="fixture", game_uid=role)
+    calls = []
+
+    async def lookup(cls, uid, game_name=None):
+        assert (uid, game_name) == (role, "game")
+        if mode == "loader":
+            from gsuid_core.utils.database.base_models import with_read_session
+            from port_errors import Unsupported
+
+            @with_read_session
+            async def custom(model, session, **filters):
+                raise AssertionError("an unrelated ORM callback was invoked")
+
+            for attempt in (
+                cls.select_rows(game_uid=uid),
+                cls.select_rows(**{**key, "user_id": "other"}),
+                cls.select_rows(**{**key, "bot_id": "other"}),
+                cls.select_rows(**{**key, "game_uid": "other"}),
+                cls.select_rows(**key, status=None),
+                RoleUser.select_rows(**key),
+                cls.update_data_by_data(key, {"status": "expired"}),
+                custom(cls, **key),
+                asyncio.create_task(cls.select_rows(**key)),
+            ):
+                try:
+                    await attempt
+                except Unsupported:
+                    pass
+                else:
+                    raise AssertionError("cookie lookup exceeded the current owner and role")
+        row = await cls.base_select_data(**key)
+        calls.append(row.game_uid == uid)
+        return row.cookie
+
+    with patch.object(ReviewUser, "get_user_cookie_by_uid", classmethod(lookup)):
+        for cache in (None, ReviewCache):
+            assert await ReviewUser.get_random_cookie(role, cache, game_name="game") == primary
+    assert calls == [True, True]
+    if mode == "loader":
+        from port_errors import Unsupported
+
+        # The same selector is not a grant to read during another hook.
+        with patch.object(ReviewUser, "cookie_validate", classmethod(lookup)):
+            try:
+                await ReviewUser.get_random_cookie(role, game_name="game")
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("bound lookup leaked into the validation hook")
+    return len(calls)
+
+
 async def plugin_session_policy(mode, scope, reopen):
     from plugins.Fixture.session_cache import ReviewCache, ReviewUser, cleanup_calls, selection_calls
 
@@ -379,6 +459,7 @@ async def plugin_session_policy(mode, scope, reopen):
         if not reopen:
             for cookie in (primary, "fixture-review-backup", last):
                 await ReviewUser.full_insert_data(user_id="one", bot_id="fixture", game_uid=role, cookie=cookie)
+            observed["scoped_lookup"] = await scoped_cookie_lookup(mode, role, primary)
             cleanup_calls.clear()
             selection_calls.clear()
             assert await ReviewUser.get_random_cookie(role, ReviewCache, game_name="game") == primary

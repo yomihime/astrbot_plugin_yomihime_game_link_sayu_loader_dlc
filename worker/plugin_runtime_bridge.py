@@ -6,6 +6,7 @@ import inspect
 from pathlib import Path
 import sys
 
+from plugin_ipc import WorkerPorts
 from plugin_service_reads import read_service
 from port_errors import Unsupported
 
@@ -170,6 +171,7 @@ def install_bridge(package, runtime, check):
     PluginSupervisor.__module__ = prefix + ".supervisor"
     PluginSupervisor.__qualname__ = "PluginSupervisor"
     instance = PluginSupervisor()
+    root._ports = instance._ports = WorkerPorts(runtime, check)
 
     def get_plugin_supervisor():
         check()

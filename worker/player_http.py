@@ -41,9 +41,11 @@ class Lease:
     actor: str
     adapter: str
     policies: tuple = field(default=(), kw_only=True)
+    saved_reads: object = field(default=None, kw_only=True)
     task: object = field(default_factory=asyncio.current_task)
     sequence: int = 0
     io_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    reads: dict = field(default_factory=dict, init=False)
 
     def __post_init__(self):
         self.policies = player_policies(self.module, self.policies)
@@ -74,10 +76,10 @@ def has_role_read_lease():
 
 
 @contextmanager
-def player_scope(module, nonce, write, actor, adapter, *, policies=()):
+def player_scope(module, nonce, write, actor, adapter, *, policies=(), saved_reads=None):
     if type(nonce) is not str or not re.fullmatch("[0-9a-f]{32}", nonce):
         raise MissingPlayerAuthority()
-    lease = Lease(module, nonce, write, actor, adapter, policies=policies)
+    lease = Lease(module, nonce, write, actor, adapter, policies=policies, saved_reads=saved_reads)
     token = _current.set(lease)
     try:
         with reply_channel() as io_lock:
@@ -85,6 +87,7 @@ def player_scope(module, nonce, write, actor, adapter, *, policies=()):
             yield io_lock
     finally:
         lease.task = None
+        lease.reads.clear()
         _current.reset(token)
 
 
@@ -134,7 +137,7 @@ def read_target(url, query, account_id, cookie, *, unsigned=False):
     return lease, source, role, region, fields
 
 
-async def read_account(url, query, account_id, cookie, *, application_sha256=None, unsigned=False):
+async def read_account(url, query, account_id, cookie, *, application_sha256=None, unsigned=False, guard=None):
     from player_sources import APPLICATION_READS, REQUIRED_APPLICATION_READS
 
     lease, source, role, region, fields = read_target(url, query, account_id, cookie, unsigned=unsigned)
@@ -149,18 +152,17 @@ async def read_account(url, query, account_id, cookie, *, application_sha256=Non
         ):
             raise MissingPlayerAuthority()
         fields["application_sha256"] = application_sha256
-    return await _exchange(
-        lease,
-        source,
-        {
-            "player_get": source,
-            "account_id": account_id,
-            "role_id": role,
-            "region": region,
-            "credential_sha256": hashlib.sha256(cookie.encode("utf8")).hexdigest(),
-            **fields,
-        },
-    )
+    import player_cache
+
+    frame = {
+        "player_get": source,
+        "account_id": account_id,
+        "role_id": role,
+        "region": region,
+        "credential_sha256": hashlib.sha256(cookie.encode("utf8")).hexdigest(),
+        **fields,
+    }
+    return await player_cache.fetch(lease, frame, guard)
 
 
 async def read_form(module, source, choice, digest, deadline_ns):
@@ -322,11 +324,18 @@ async def _exchange(lease, source, frame):
             session_owner(lease)
         elif not has_player_lease():
             raise MissingPlayerAuthority()
+        if "player_get" not in frame:
+            # Session renewal or material exchange may change every stored key.
+            import player_cache
+
+            player_cache.invalidate(lease)
         result = await _locked_exchange(lease, source, frame)
         if role_get:
             # The parent may have resumed after another branch failed, or
             # the generation may have retired while we drained the reply.
             session_owner(lease)
+        elif "player_get" in frame and not has_player_lease():
+            raise MissingPlayerAuthority()
         return result
 
 
@@ -357,7 +366,7 @@ async def _locked_exchange(lease, source, frame):
     except OSError:
         raise unconfirmed() from None
     try:
-        reply = json.loads(raw, object_pairs_hook=_receipt_object if exchange else None)
+        reply = json.loads(raw, object_pairs_hook=_receipt_object)
         if (
             not raw.endswith(b"\n")
             or type(reply) is not dict
@@ -373,6 +382,10 @@ async def _locked_exchange(lease, source, frame):
             if reply["error"] == "player_read_unavailable":
                 raise MissingPlayerAuthority()
             raise unconfirmed()
+        if "verify_read" in frame:
+            if set(reply) != {"source", "invocation", "seq", "reusable"} or type(reply["reusable"]) is not bool:
+                raise PlayerReadFailed()
+            return reply["reusable"]
         if exchange:
             from player_sources import (
                 DEVICE_OPERATIONS, valid_device_result,
@@ -413,6 +426,11 @@ async def _locked_exchange(lease, source, frame):
                 raise PlayerExchangeUnknown()
             return reply["code"] if reply["code"] else reply["reference"]
         keys = {"source", "invocation", "seq", "body"}
+        if "remember" in frame:
+            keys.add("receipt")
+            receipt = reply.get("receipt")
+            if receipt is not None and (type(receipt) is not str or not re.fullmatch("[a-f0-9]{32}", receipt)):
+                raise PlayerReadFailed()
         if form:
             mime = reply.get("mime")
             if type(mime) is not str or not mime.isascii() or not 0 < len(mime) <= 128:
@@ -427,4 +445,8 @@ async def _locked_exchange(lease, source, frame):
         raise unconfirmed() from None
     if len(body) > MAX_BODY:
         raise PlayerReadFailed()
+    if "remember" in frame:
+        from player_cache import accept_receipt
+
+        accept_receipt(receipt)
     return (body, mime) if form else body

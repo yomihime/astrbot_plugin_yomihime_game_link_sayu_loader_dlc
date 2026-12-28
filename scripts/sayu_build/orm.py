@@ -279,11 +279,13 @@ def verified_orm_models(reference=None):
         "import asyncio",
         "from collections.abc import Coroutine",
         "import aiosqlite",
+        "from sqlalchemy.exc import OperationalError",
         "from sqlalchemy.ext.asyncio import AsyncSession",
         "from gsuid_core.logger import logger",
         "from gsuid_core.i18n import t as i18n_t",
     ]
     budget_names = {
+        "_is_pool_timeout", "_is_transient_db_error",
         "DatabaseWriteTimeout", "_SqliteDriverLease", "_budget_label", "_consume_task_exception",
         "_capture_sqlite_driver", "_interrupt_driver", "_close_driver", "_track_close",
         "_run_driver_op", "_close_driver_bounded", "_stop_write_task",

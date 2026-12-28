@@ -68,8 +68,8 @@ class PackageDiscoveryTests(unittest.TestCase):
         )
         self.assertFalse(self.layout.should_load_plugin(single, True))
         unsuffixed = self.write("Example", "not a Python entry")
-        self.assertEqual(self.layout.resolve_plugin_path("Example"), unsuffixed)
-        self.assertEqual(self.layout.load_plugin("Example"), [])
+        self.assertEqual(self.layout.resolve_plugin_path("Example"), single)
+        self.assertEqual(self.layout.load_plugin("Example"), [("plugins.Example", single, "single")])
         self.assertEqual(self.layout.load_plugin("Example.py"), [("plugins.Example", single, "single")])
         unsuffixed.unlink()
         init = self.write("Example/__init__.py", "raise AssertionError('read only')")
@@ -82,6 +82,18 @@ class PackageDiscoveryTests(unittest.TestCase):
         self.write("Example/__meta_plugin__.py")
         self.assertTrue(self.layout.should_load_plugin(self.root, True))
 
+    def test_empty_layout_does_not_shadow_single_file(self):
+        self.write("Example/pyproject.toml")
+        self.assertEqual(self.layout.resolve_plugin_path("Example"), self.root)
+        single = self.write("Example.py")
+        self.assertEqual(self.layout.resolve_plugin_path("Example"), single)
+        self.write("Example/__nest__.py")
+        self.write("Example/__init__.py")
+        self.assertEqual(self.layout.resolve_plugin_path("Example"), single)
+        self.write("Example/Example/sub/__init__.py")
+        self.assertEqual(self.layout.resolve_plugin_path("Example"), self.root)
+        self.assertEqual(self.layout.resolve_plugin_path("Example.py"), single)
+
     def test_source_images_belong_to_the_selected_file_or_development_directory(self):
         from plugin_public_http import PublishedImages
 
@@ -91,6 +103,8 @@ class PackageDiscoveryTests(unittest.TestCase):
         self.write("Other.py", f"IMAGE = {other!r}")
         self.assertEqual(PublishedImages(self.source, "Single-dev").urls, {url})
         self.write("Single-dev/module.py", f"IMAGE = {other!r}")
+        self.assertEqual(PublishedImages(self.source, "Single-dev").urls, {url})
+        self.write("Single-dev/__init__.py")
         self.assertEqual(PublishedImages(self.source, "Single-dev").urls, {other})
         for name in ("../Single-dev", "Single-dev-dev", "_Private-dev"):
             with self.assertRaises(ValueError):

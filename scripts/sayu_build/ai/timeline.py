@@ -133,11 +133,10 @@ def add_timeline_api(files, declarations, guarded):
         elif name == "memory/database/clear_ops.py":
             _clear(tree)
         elif name == "turn_pipeline.py":
-            tree = ast.parse(declarations(source(name), """from __future__ import annotations
-import re
-from datetime import datetime, timezone
-from typing import Mapping
-""", "_CLOCK_AT_RE parse_clock_at turn_clock_naive_utc"))
+            from sayu_build.ai.turns import add_turn_api
+
+            add_turn_api(files, tree)
+            continue
         elif name.startswith("buildin_tools/"):
             _tools(tree)
         elif name == "memory/__init__.py":

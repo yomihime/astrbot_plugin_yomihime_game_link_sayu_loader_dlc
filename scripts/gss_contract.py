@@ -149,6 +149,42 @@ async def exercise(server, module, attach, detach):
     return result
 
 
+async def local_task_encoding():
+    from unittest.mock import patch
+    from gsuid_core import bot
+    from gsuid_core.models import Event, Message
+
+    connection = bot._Bot("local-task")
+    event = Event(bot_id="adapter", real_bot_id="adapter", bot_self_id="self", user_type="group",
+                  user_id="actor", group_id="room", task_id="preview", task_event=asyncio.Event())
+    wrapper = bot.Bot(connection, event, is_command=True)
+    try:
+        await wrapper.send(Message("custom", object()))
+    except TypeError:
+        assert not event.task_event.is_set() and not connection.send_dict
+    else:
+        raise AssertionError("non-serializable local reply completed")
+
+    frames = []
+    encode = bot.msgjson.encode
+
+    def capture(send):
+        data = encode(send)
+        frames.append(json.loads(data)["content"][0]["data"])
+        return data
+
+    with (
+        patch.object(bot, "msgjson", SimpleNamespace(encode=capture)),
+        patch.object(bot, "enable_forward", "全部拆成单独消息"),
+    ):
+        await wrapper.send(Message("node", [Message("text", "first"), Message("text", "last")]))
+    assert frames == ["first", "last"] and event.task_event.is_set()
+    result = await connection.wait_task(event.task_id, event.task_event)
+    assert result.content[0].data == "last" and not connection.send_dict
+    assert connection.clear_send_queue() == 0
+    return frames
+
+
 async def adapter_tasks(module):
     from gsuid_core.models import TaskContext
 
@@ -187,7 +223,7 @@ async def adapter_tasks(module):
             assert not connection.send_dict and not connection.bot.frames
             messages.append([result.bot_id, result.bot_self_id, result.target_type, result.target_id,
                              result.msg_id, result.echo, [[m.type, m.data] for m in result.content]])
-        return {"order": seen, "messages": messages}
+        return {"order": seen, "messages": messages, "local_encoding": await local_task_encoding()}
     finally:
         tasks = [consumer]
         if connection._send_task:

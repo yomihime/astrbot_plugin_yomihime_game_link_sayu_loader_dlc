@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest import TestCase
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1049,6 +1050,7 @@ def observe_layouts(side, worker, locks, source, runner):
         sys.path.insert(0, str(worker))
         import sayu_compat
         from plugin_runtime import PluginRuntime, module_entries
+        from port_errors import Unsupported
         from service_settings import management_scope
 
     cases = {}
@@ -1069,15 +1071,18 @@ def observe_layouts(side, worker, locks, source, runner):
         # All three pinned distributions have an inner package of the same name.
         modes = [server.should_load_plugin(path, mode) for mode in (False, True)]
         meta = server.read_meta_plugin_info(path)
-        entries = api.load_dir_plugins(path / name, "plugins", nest=True)
+        # Directory traversal registers import paths for this generation.
+        if side == "loader":
+            before_paths = list(sys.path)
+            with TestCase().assertRaises(Unsupported):
+                api.load_dir_plugins(path / name, "plugins", nest=True)
+            assert sys.path == before_paths
+        with management_scope(writable=True) if side == "loader" else nullcontext():
+            entries = api.load_dir_plugins(path / name, "plugins", nest=True)
+            dev_entries = api.load_dir_plugins(path / name, "plugins", nest=True, dev_mode=True)
+            assert server.GsServer.load_dir_plugins(api, path / name, "plugins", nest=True) == entries
         assert api.load_plugin(name) == api.load_plugin(path) == entries
-        assert api.load_plugin(path, dev_mode=True) == api.load_dir_plugins(
-            path / name, "plugins", nest=True, dev_mode=True
-        )
-        assert (
-            server.GsServer.load_dir_plugins(api, path / name, "plugins", nest=True)
-            == entries
-        )
+        assert api.load_plugin(path, dev_mode=True) == dev_entries
         # Use the real manifests but give both interpreters the same empty
         # package inventory. Discovery alone never flushes the install plan.
         server.installed_dependencies = {}

@@ -521,6 +521,12 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 request.await_args.args[1], {"role_id": self.uid, "server": row.region, "game_id": 2}
             )
+            # The first selection was direct. Installing an alias invalidates
+            # it even when the previous credential row has not changed.
+            models.GsUID.get_main_uid.return_value = "100000009"
+            with self.assertRaises(MissingPlayerAuthority):
+                await request.await_args.kwargs["guard"]()
+            self.assertEqual(request.await_count, 2)
 
     async def test_domestic_profile_rechecked_after_read(self):
         from port_errors import Unsupported
@@ -543,7 +549,9 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
             )
 
         with (
-            patch.object(mys, "_owner_models", return_value=SimpleNamespace(GsUser=users)),
+            patch.object(mys, "_owner_models", return_value=SimpleNamespace(
+                GsUser=users, GsUID=SimpleNamespace(get_main_uid=AsyncMock(return_value=self.uid)),
+            )),
             patch("player_http.read_account", request),
         ):
             self.assertEqual(
@@ -564,7 +572,15 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
             expected = request.await_args
             result = await read({"User-Agent": "ignored", "x-rpc-device_id": "ignored"})
             self.assertEqual(result["data"], {"ok": True})
-            self.assertEqual(request.await_args, expected)
+            self.assertEqual(request.await_args.args, expected.args)
+            actual_fields, expected_fields = dict(request.await_args.kwargs), dict(expected.kwargs)
+            users.select_data_by_uid.side_effect = [row(profile), row(None)]
+            self.assertTrue(await actual_fields.pop("guard")())
+            self.assertFalse(await expected_fields.pop("guard")())
+            self.assertEqual(actual_fields, expected_fields)
+            users.select_data_by_uid.side_effect = [row(profile)]
+            mys._owner_models().GsUID.get_main_uid.side_effect = [self.uid, "100000009"]
+            self.assertFalse(await request.await_args.kwargs["guard"]())
 
     async def test_mapped_role_requires_a_private_signed_cookie_read_in_its_territory(self):
         models = SimpleNamespace(GsUser=SimpleNamespace(select_data_by_uid=AsyncMock()))
@@ -600,7 +616,9 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
         users = SimpleNamespace(select_data_by_uid=AsyncMock())
         request = AsyncMock(return_value=b'{"retcode":0,"data":{"ok":true}}')
         with (
-            patch.object(mys, "_owner_models", return_value=SimpleNamespace(GsUser=users)),
+            patch.object(mys, "_owner_models", return_value=SimpleNamespace(
+                GsUser=users, GsUID=SimpleNamespace(get_main_uid=AsyncMock(return_value=account.uid)),
+            )),
             patch("player_http.read_account", request),
         ):
             for name in ("GCG_INFO", "GCG_DECK", "PLAYER_INFO"):

@@ -256,6 +256,11 @@ def verified_cookie_input(reference=REFERENCE):
         raise ValueError("native binding card source mismatch")
     return {
         "plugin_utils/_mihoyo_compat.py": _compat_helpers(),
+        "plugin_public_ports/mys_api.py": GENERATED.encode() + verified_source(
+            reference, "gsuid_core/utils/api/mys_api.py",
+            "4540879db0c6a922baad5c3537301f96b88e688e38e9321100c28ca66ac29e19",
+            commit=COMMIT,
+        ),
         "native_account_services/core_command/core_user/__init__.py": _render("", card),
         "native_account_services/core_command/core_user/draw_user_card.py": (
             GENERATED.encode() + drawing.replace(

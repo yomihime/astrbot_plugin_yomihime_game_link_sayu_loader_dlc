@@ -124,8 +124,8 @@ def catalogs(bridge):
     import msgspec
     from gscore_sdk.wire import catalog as c
 
-    store = bridge.pending_ai_catalog_store
-    assert isinstance(store, bridge.PendingAiCatalogStore) and not store.list_plugins()
+    pending = bridge.pending_ai_catalog_store
+    assert isinstance(pending, bridge.PendingAiCatalogStore) and not pending.list_plugins()
 
     def sample(value):
         triggers = [c.TriggerSpec(k, "svc", "fixture", "command", value, to_ai_doc=doc)
@@ -140,6 +140,9 @@ def catalogs(bridge):
             skills=[c.SkillMetaSpec("fixture", "skill", value)], tool_packs={"pack": [value]},
         )
 
+    # Only the owning plugin can publish to the live catalog. Test mixed
+    # plugin names on an independent collection, as an SDK consumer would.
+    store = bridge.PendingAiCatalogStore()
     store.save_catalog(c.PluginCatalog("empty"))
     store.save_catalog(sample("old"))
     store.save_catalog(c.PluginCatalog("second", tool_packs={"test": ["item"]}))
@@ -149,10 +152,11 @@ def catalogs(bridge):
     merged, = store.pop_all()
     assert [t.name for t in merged.tools] == ["first", "old", "new"] and merged.tools[0].description == "new"
     assert [t.trigger_id for t in merged.to_ai_triggers] == ["keep"] and not store.list_plugins()
-    local = bridge.PendingAiCatalogStore()
-    local.save_catalog(sample("old"))
-    local.save_catalog(sample("new"), replace=True)
-    replaced, = local.pop_all()
+    assert not pending.list_plugins()
+    pending.save_catalog(sample("old"))
+    pending.save_catalog(sample("new"), replace=True)
+    assert pending.list_plugins() == ["fixture"]
+    replaced, = pending.pop_all()
     assert [t.name for t in replaced.tools] == ["first", "new"]
     return msgspec.to_builtins(merged), msgspec.to_builtins(replaced)
 
@@ -194,16 +198,13 @@ def decoded_context(loader):
         pass
     else:
         raise AssertionError("invalid tool payload accepted")
-    if loader:
-        from port_errors import MissingPort
-
-        dto.extra_json, dto.has_bot = "{}", True
-        try:
-            worker.build_worker_run_context(None, dto, invoke_id="outbound")
-        except MissingPort:
-            pass
-        else:
-            raise AssertionError("wire context issued an outbound bot")
+    dto.extra_json, dto.has_bot = "{}", True
+    try:
+        worker.build_worker_run_context(None, dto, invoke_id="outbound")
+    except RuntimeError as exc:
+        assert str(exc) == "WorkerRuntimeState is not initialized"
+    else:
+        raise AssertionError("wire context issued an outbound bot")
 
     point = worker.WorkerScoredPoint("point", 0.75, {"value": "test"})
     artifact = shim.WorkerArtifactRef("artifact", "note.txt", 8)
@@ -259,10 +260,10 @@ async def worker_bindings():
 async def check(loader):
     from gsuid_core.runtime_bridge import ai_bridge as bridge
 
-    if loader:
-        assert set(bridge.__all__) == {name for name in probes()[0][2].split() if "." not in name}
-        assert not hasattr(bridge, "mount_remote_ai_catalog")
-        assert not hasattr(bridge, "handle_host_ai_service_rpc")
+    from ai_channel_contract import probes as channel_probes
+
+    names = probes()[0][2].split() + channel_probes()[0][2].split()
+    assert set(bridge.__all__) == {name for name in names if "." not in name}
     return dict(exports=public_packages(), decoded=decoded_context(loader), bindings=await worker_bindings(),
                 protocol=str(signature(bridge.RemoteRpcCaller.__call__)), validation=validation(bridge),
                 arguments=arguments(bridge), contexts=contexts(bridge), patches=patches(bridge),
@@ -278,13 +279,15 @@ async def exercise(side, worker):
     from plugin_runtime import PluginRuntime
     from port_errors import Unsupported
     from sayu_compat import install
+    from service_settings import management_scope
 
     data = Path.cwd() / "data"
-    install("fixture", "", data)
+    install("fixture", "", data, source_root=Path.cwd(), runtime_mode="package")
     runtime = PluginRuntime(data)
     runtime.install(Path.cwd(), "fixture")
     try:
-        report = await check(True)
+        with management_scope(writable=True):
+            report = await check(True)
         from gsuid_core.runtime_bridge import ai_bridge as bridge, worker_proxies, worker_shim
     finally:
         await runtime.stop()

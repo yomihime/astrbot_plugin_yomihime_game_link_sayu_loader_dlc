@@ -27,6 +27,19 @@ def offline_transport(http):
     return Transport()
 
 
+def probe_client(*, timeout, follow_redirects):
+    """Give the provider SDK an isolated, non-networked discovery client."""
+    require_local_model()
+    import httpx2
+
+    return httpx2.AsyncClient(
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        trust_env=False,
+        transport=offline_transport(httpx2),
+    )
+
+
 def vertex_file(value):
     from gsuid_core.ai_core.resource import VERTEX_CONFIGS_PATH
 

@@ -82,9 +82,10 @@ def owner_inventory(bot_id):
 
 
 class ProfileInventory:
-    def __init__(self, admins, read_rows):
+    def __init__(self, admins, read_rows, *, user_model=None):
         self._admins = frozenset(admins)
         self._read_rows = read_rows
+        self._user_model = user_model
         self._generation = object()
 
     def retire(self):
@@ -155,6 +156,20 @@ class ProfileInventory:
                 row = model._from_storage(deepcopy(values))
             elif hasattr(model, "__table__"):
                 row = model(**deepcopy(values))
+                if table == "users" and model is self._user_model:
+                    from sqlalchemy import inspect
+                    from sqlalchemy.orm import make_transient_to_detached
+
+                    state = inspect(row, raiseerr=False)
+                    if state is not None and state.transient and all(
+                        values.get(column.key) is not None and state.dict.get(column.key) is not None
+                        for column in state.mapper.primary_key
+                    ):
+                        # A loaded SQLModel row has no caller-supplied fields.
+                        # Never give a partial or unregistered object an ORM identity.
+                        if hasattr(row, "model_fields_set"):
+                            row.model_fields_set.clear()
+                        make_transient_to_detached(row)
             else:
                 row = model()
                 vars(row).update(deepcopy(values))
@@ -169,7 +184,7 @@ def install_enumeration(models, *, admins=(), read_rows=None):
     profile. Without a provider and an administrator allowlist no rows can be read.
     """
     global _installed
-    authority = ProfileInventory(admins, read_rows)
+    authority = ProfileInventory(admins, read_rows, user_model=models.GsUser)
     binding_model = models.GsBind
 
     class BindingQueries:

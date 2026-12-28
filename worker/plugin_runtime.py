@@ -57,6 +57,9 @@ class PluginRuntime:
         self.inventory_reader = inventory_reader
         self.upload_service = upload_service
         self._mcp_credentials = mcp_credentials
+        from player_cache import SavedReads
+
+        self.saved_reads = SavedReads()
         self.data = data
         self.request_restart = None
         self.delivery_gate = asyncio.Lock()
@@ -98,6 +101,7 @@ class PluginRuntime:
             if not name.startswith("_"):
                 setattr(bot.Bot, name, method)
         server = package("gsuid_core.server")
+        server._DefHook = Hook
         server.F = TypeVar("F", bound=Callable[..., Any])
         server.discover_and_register_plugin_locales = sys.modules["gsuid_core.i18n"].discover_and_register_plugin_locales
         server.core_plugins_config = sys.modules["gsuid_core.utils.plugins_config.gs_config"].core_plugins_config
@@ -291,16 +295,17 @@ class PluginRuntime:
         refresh_installed_dependencies()
         layout = self.layout
         plugin = layout.owner
-        root = layout.root
         server = self.adapters.server
         record = self.registry.refresh_entry_sync(plugin)
         with management_scope(writable=True):
             self.registry.seed_sync([record] if record is not None else [])
-        path = layout.resolve_plugin_path(plugin)
-        if path is not None and not layout.should_load_plugin(path, dev_mode):
+        root = layout.resolve_plugin_path(plugin)
+        if root is None:
+            raise ImportError(f"missing package initializer for {plugin}")
+        if not layout.should_load_plugin(root, dev_mode):
             flush_loaded_service_settings()
             return
-        entries = server.load_plugin(plugin, dev_mode and path is not None and path.name.endswith("-dev"))
+        entries = server.load_plugin(plugin, dev_mode and root.name.endswith("-dev"))
         if not isinstance(entries, list) or not entries:
             raise ImportError(f"missing package initializer for {plugin}")
         for name, path, kind in entries:
@@ -406,6 +411,7 @@ class PluginRuntime:
         if self.shutdown_event.is_set() and self.orm.retired:
             return
         retire(self.orm)
+        self.saved_reads.close()
         self.orm.history.cache.stop()
         self.shutdown_event.set()
         self.status.retired = True

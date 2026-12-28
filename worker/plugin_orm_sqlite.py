@@ -73,6 +73,11 @@ def _authorizer(orm, access, rejected):
     protected = orm.derived_mapping if issuance_scoped() and not access.startup else None
 
     def authorize(action, first, second, database, trigger):
+        # RELEASE can commit the first SQLite savepoint even without BEGIN.
+        # Observe raw SQL as well as SQLAlchemy's transaction methods.
+        if ((action == sqlite3.SQLITE_TRANSACTION and first == "COMMIT")
+                or (action == sqlite3.SQLITE_SAVEPOINT and first == "RELEASE")):
+            access.replayable = False
         if not access.live() and not (
             action == sqlite3.SQLITE_TRANSACTION and first == "ROLLBACK"
         ):
@@ -173,6 +178,7 @@ def _authorizer(orm, access, rejected):
                     and (first or "").casefold() in access.plugin_tables
                 )
         if not allowed:
+            access.replayable = False
             rejected.append(action)
         return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
 
@@ -290,6 +296,7 @@ async def open_engine(orm, access):
 
     @event.listens_for(db.sync_engine, "commit")
     def before_commit(conn):
+        access.replayable = False
         access.check()
         if access.derived is not None:
             access.derived.finish()

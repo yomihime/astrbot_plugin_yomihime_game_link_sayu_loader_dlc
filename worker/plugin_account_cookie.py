@@ -1,5 +1,7 @@
 """Select a stored session in the active owner's account database."""
 
+from collections import OrderedDict
+
 from sqlalchemy import func, or_, select
 
 from plugin_bindings import _current
@@ -34,7 +36,7 @@ def registered_cache(cache_model):
 
 async def get_random_cookie(cls, uid, cache_model=None, condition=None, game_name=None):
     _private_owner(cls)
-    if condition is not None and type(condition) is not dict:
+    if condition is not None and type(condition) not in (dict, OrderedDict):
         raise TypeError("expected a condition mapping")
     # Freeze the selector before waiting for a connection or write lease.
     first = next(iter(condition.items()), None) if condition else None
@@ -73,7 +75,7 @@ async def replacement_row(user, session, uid, game, first_id, cookie, row_id=Non
         role.collate("BINARY") == uid,
     )
     first = await session.scalar(select(user).where(*owned_role).limit(1))
-    if first is None or first.id != first_id or not first.mys_id:
+    if first is None or first.id != first_id or not first.mys_id or not first.status:
         return None
     region_field = "region" if game == "gs" else f"{game}_region"
     region = getattr(user, region_field)
@@ -142,7 +144,11 @@ async def _select_cookie(session, user, uid, game_name, first, cache, *, read_on
             if row is None:
                 return None
             if exists and await user.cookie_validate(uid, game_name):
-                selected = await user.get_user_cookie_by_uid(uid, game_name)
+                access.cookie_lookup = (col_name, uid)
+                try:
+                    selected = await user.get_user_cookie_by_uid(uid, game_name)
+                finally:
+                    access.cookie_lookup = None
                 if selected is not None and not (type(selected) is str and selected == row.cookie):
                     await require_owner_cookie(owner, session, selected, {col_name: uid}, [user])
                 return selected

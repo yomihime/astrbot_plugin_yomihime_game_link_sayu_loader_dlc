@@ -17,7 +17,6 @@ DIGESTS = {
     "cognition/extra_backends": "2acd07e5cbe81870d67bfc13002d66031dc8c67f0bff1a8ff0a263daee43fa60",
     "buildin_tools/memory_dossier": "4fb0c63d108653efc3562e03e93fdb7db47d8f87dec85decad039d54c06a596c",
     "buildin_tools/memory_period": "2cc04b60ab4a748faaf6a5507fa7e0f61e39e11b619f24937f83d2c3bb454659",
-    "memory/retrieval/thread_recall": "ab09fc77b7991a2ad4fea0d8b35d61cf2519c1a096337629da2981ad826b9c7f",
     "memory/retrieval/prompt_render": "41715a93ce295b1bc99e2a0e0e5333301d4ace51b134ea103f69eddbf93e3d72",
     "buildin_tools/rag_search": "a0b92e9f868aaad5fb87cc854c6cf419fce925823eae2167140d3ae1ff60fc33",
     "planning/tool_output_store": "13eef9420755b61c810fa3004e58bba96a00713dfd1c1ebdb36cef1eda514e9a",
@@ -240,14 +239,6 @@ def _imports(tree, code):
 
 
 def _add_dossier(files, declarations):
-    _emit(files, "memory/retrieval/thread_recall", declarations(_source("memory/retrieval/thread_recall"), """
-from __future__ import annotations
-from datetime import datetime
-from typing import Sequence, TypeVar
-from gsuid_core.ai_core.time_display import to_display
-""", """
-_SampleT sample_equidistant format_utc_local_day filter_dm_thread_edges edge_state_tag compose_thread_summary
-"""))
     _emit(files, "cognition/_sensitive", declarations(_source("memory/retrieval/prompt_render"), """
 import re
 from typing import Sequence

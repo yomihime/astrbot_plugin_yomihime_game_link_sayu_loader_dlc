@@ -28,7 +28,20 @@ class _StoredSession:
             from plugin_account_cookie import mapped_role_row
 
             return await mapped_role_row(users, account.uid, game, self)
-        return await self.select_row(users, account.uid, game)
+        from plugin_mys import _owner_models
+
+        models = _owner_models()
+        if models is None or models.GsUser is not users:
+            return None
+        # An initially direct role can become an alias between commands or
+        # while the host is checking a receipt. The old row can still exist.
+        target = account.uid
+        if await models.GsUID.get_main_uid(target, game) != target:
+            return None
+        row = await self.select_row(users, target, game)
+        if await models.GsUID.get_main_uid(target, game) != target:
+            return None
+        return row
 
     async def select_row(self, users, uid, game):
         if self.selection is None:
@@ -44,11 +57,63 @@ class _StoredSession:
 class _StoredRecordMethods:
     """Private MysApi calls. Resolve the owning API's active grant at call time."""
 
+    async def _read_card_for_device(self, url, query, credential, game, overseas):
+        """Compare the selected game device without forwarding any caller headers."""
+        import re
+
+        from player_http import MissingPlayerAuthority, read_account, read_target
+        from plugin_mys import _owner_models, _read_player_get
+
+        models = _owner_models()
+        uid = query["uid"]
+        if models is None or game not in (None, "gs", "sr") or not credential:
+            raise MissingPlayerAuthority()
+        read_target(url, query, uid, credential)
+
+        async def selected():
+            if _owner_models() is not models or await self.get_uid(uid, game) != uid:
+                raise MissingPlayerAuthority()
+            row = await models.GsUser.select_data_by_uid(uid, game)
+            if (
+                row is None or row.mys_id != uid or row.cookie != credential
+                or type(row.device_id) is not str
+                or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", row.device_id)
+                or type(row.fp) is not str or not re.fullmatch(r"[0-9a-f]{13}", row.fp)
+                or (self.is_legacy_shared_fp(row.fp) and not row.device_info)
+            ):
+                raise MissingPlayerAuthority()
+            return row.id, row.device_id, row.fp, row.device_info
+
+        original = await selected()
+        _, device, fp, info = original
+        application = dict(self._HEADER_OS if overseas else self._HEADER)
+        application["x-rpc-device_id"] = device
+        application["x-rpc-device_fp"] = fp
+        if info is not None:
+            application["User-Agent"] = self._device_user_agent(info, application.get("User-Agent"))
+        comparison = ["ds", sorted((k.lower(), v) for k, v in application.items())]
+        digest = hashlib.sha256(json.dumps(comparison, separators=(",", ":")).encode("ascii")).hexdigest()
+
+        async def current():
+            return await selected() == original
+
+        async def read(retrying):
+            if retrying and not await current():
+                raise MissingPlayerAuthority()
+            raw = await read_account(
+                url, query, uid, credential, application_sha256=digest, guard=current,
+            )
+            if not await current():
+                raise MissingPlayerAuthority()
+            return raw
+
+        return await _read_player_get(read)
+
     async def _read_stored_session(self, url, header, game, proof, params, *, selection=None):
         """Session requests still require one exact, enrolled owner role."""
         from player_http import MissingPlayerAuthority, read_account
         from player_sources import resolve_route, role_arguments, WEB_SESSION_ARGUMENTS
-        from plugin_mys import ROLE_MODULES, _WebProofIntent, _decode_response, _owner_models
+        from plugin_mys import ROLE_MODULES, _WebProofIntent, _owner_models, _read_player_get
 
         models = _owner_models()
         route = resolve_route(ROLE_MODULES.get(game), url)
@@ -86,15 +151,14 @@ class _StoredRecordMethods:
                 holder = stored.main_uid or account.uid
                 if row.id != stored.row_id or getattr(row, column) != holder:
                     raise MissingPlayerAuthority()
-                if stored.main_uid is not None:
-                    current = await stored.current_row(users, account, game)
-                    if (
-                        current is None or current.id != row.id or current.mys_id != row.mys_id
-                        or current.stoken != credential or getattr(current, column) != holder
-                        or getattr(current, territory) != getattr(row, territory)
-                        or getattr(row, territory) != self.get_server_id(holder, game)
-                    ):
-                        raise MissingPlayerAuthority()
+                current = await stored.current_row(users, account, game)
+                if (
+                    current is None or current.id != row.id or current.mys_id != row.mys_id
+                    or current.stoken != credential or getattr(current, column) != holder
+                    or getattr(current, territory) != getattr(row, territory)
+                    or getattr(row, territory) != self.get_server_id(holder, game)
+                ):
+                    raise MissingPlayerAuthority()
             return (row.id, row.mys_id, getattr(row, column), getattr(row, territory),
                     row.device_id, row.fp, row.device_info)
 
@@ -110,13 +174,23 @@ class _StoredRecordMethods:
             ensure_ascii=True, separators=(",", ":"),
         ).encode("ascii")
         # Role and region are verified against the grant, never added to the URL.
-        raw = await read_account(
-            url, {"role_id": role, "server": region, **params}, account_id, credential,
-            application_sha256=hashlib.sha256(encoded).hexdigest(),
-        )
-        if await selected() != original or not proof.current():
-            raise MissingPlayerAuthority()
-        return _decode_response(raw, complete_json=True)
+        query = {"role_id": role, "server": region, **params}
+        digest = hashlib.sha256(encoded).hexdigest()
+
+        async def current():
+            return await selected() == original and proof.current()
+
+        async def read_session(retrying):
+            if retrying and not await current():
+                raise MissingPlayerAuthority()
+            raw = await read_account(
+                url, query, account_id, credential, application_sha256=digest, guard=current,
+            )
+            if not await current():
+                raise MissingPlayerAuthority()
+            return raw
+
+        return await _read_player_get(read_session)
 
     async def _stored_device(self, stored, account, game, credential, *, initialize):
         from plugin_mys import _owner_models
@@ -163,11 +237,11 @@ class _StoredRecordMethods:
         from player_http import read_account
         from plugin_mys import (
             ROLE_MODULES, _IssuerProofIntent, _RequestIdentifier, _WebProofIntent,
-            _decode_response, _owner_models, _require_root_operation,
+            _decode_response, _owner_models, _read_player_get, _require_root_operation,
         )
         from player_sources import (
             ACTIVITY_READS, FIXED_GETS, LEDGER_ROUTES, ORDERED_GETS, OVERSEAS_ENROLLED_RECORDS, REQUEST_ID_READS,
-            resolve_route, role_parameters,
+            ROLE_JSON, resolve_route, role_parameters,
         )
         from port_errors import Unsupported
 
@@ -332,14 +406,31 @@ class _StoredRecordMethods:
         context = {} if application_sha256 is None else {"application_sha256": application_sha256}
         if fixed:
             context["unsigned"] = unsigned
-        raw = await read_account(url, params, row.mys_id, bundle, **context)
-        after = await stored.current_row(users, account, game)
-        if not authorized() or not matches(after) or after.mys_id != row.mys_id:
-            if stored.main_uid is not None:
-                raise Unsupported("role mapping or account changed during read")
-            return -51
-        if (enrolled_record or application_sha256 is not None) and (
-            after.device_info != row.device_info or after.device_id != row.device_id or after.fp != row.fp
-        ):
-            return -51
-        return _decode_response(raw, complete_json=True)
+        query = dict(params)
+
+        async def same_row():
+            after = await stored.current_row(users, account, game)
+            if not matches(after) or after.mys_id != row.mys_id:
+                if stored.main_uid is not None:
+                    raise Unsupported("role mapping or account changed during read")
+                return False
+            return not (enrolled_record or application_sha256 is not None) or (
+                after.device_info == row.device_info and after.device_id == row.device_id and after.fp == row.fp
+            )
+
+        async def current():
+            return await same_row() and authorized()
+
+        async def read_role(retrying):
+            if retrying and not await current():
+                return None
+            # The nested account lease ends after this method returns. A cache
+            # hit must re-read the selected row under the caller's live lease.
+            raw = await read_account(url, query, row.mys_id, bundle, guard=same_row, **context)
+            return raw if await current() else None
+
+        # JSON operations can use POST, even on a read-only player source.
+        if route[0] in ROLE_JSON:
+            raw = await read_role(False)
+            return -51 if raw is None else _decode_response(raw, complete_json=True)
+        return await _read_player_get(read_role)

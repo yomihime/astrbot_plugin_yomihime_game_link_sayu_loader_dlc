@@ -316,7 +316,10 @@ class SdkScope:
         # Release the remaining SDK references without reopening those ports.
         self._retired = True
         try:
-            await self._retire_configs()
+            try:
+                await self.supervisor._ports.retire()
+            finally:
+                await self._retire_configs()
         finally:
             self._module._REGISTERED_PLUGINS.clear()
             self._module._LOCAL_META_SERVICES.clear()

@@ -66,13 +66,31 @@ class PackageLayout:
 
     def resolve_plugin_path(self, plugin_name):
         single = self.root.with_suffix(".py")
+        if self.owner.lower() == "core_command":
+            return None
         if plugin_name == single.name:
             return single if self._checked(single).is_file() else None
         if plugin_name != self.owner:
             return None
-        if self._checked(self.root).exists():
+        directory = self._checked(self.root).is_dir()
+        if not self._checked(single).is_file():
+            return self.root if directory else None
+        # GsServer prefers a loadable directory, then the single file.
+        # Registry lookup alone would also prefer an empty directory.
+        if directory and self._loadable_directory():
             return self.root
-        return single if self._checked(single).is_file() else None
+        return single
+
+    def _loadable_directory(self):
+        directory = self.root
+        if not self._checked(directory / "__full__.py").is_file():
+            inner = self._checked(directory / self.base_name)
+            if not self._checked(directory / "__nest__.py").is_file() and not inner.is_dir():
+                return self._checked(directory / "__init__.py").is_file()
+            if not inner.is_dir():
+                return False
+            directory = inner
+        return bool(self.load_dir_plugins(directory, "plugins"))
 
     def should_load_plugin(self, plugin, dev_mode):
         path = Path(plugin).absolute()

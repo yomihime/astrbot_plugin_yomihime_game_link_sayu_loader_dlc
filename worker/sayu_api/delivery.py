@@ -1,19 +1,39 @@
 """Open and retire the current command's reply, resource and data scopes."""
 
+import asyncio
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 
 from player_sources import FORM_CAPABILITY, REMOTE_FORM_PORTS
-from plugin_bindings import binding_scope
+from plugin_bindings import _current as binding_owner, binding_scope
 from port_errors import Unsupported
 from reply_stream import reply_channel
 from resource_httpx import stream_scope
 from service_settings import management_scope
-from target_transport import command_reply
+from target_transport import command_reply, current_reply
+
+
+_sender = ContextVar("command_sender", default=None)
+
+
+def take_sender(event):
+    """Consume only the first command's verified input, never a plugin-created Event."""
+    snapshot = _sender.get()
+    if snapshot is None:
+        return None
+    owner, route, nickname = snapshot
+    if (owner is not binding_owner.get() or owner.task is not asyncio.current_task()
+            or route is not current_reply() or not route.matches(event)
+            or owner.subscription_event != (event.bot_self_id, event.msg_id)
+            or event.msg_id != route.message or event.sender.get("nickname") != nickname):
+        return None
+    _sender.set(None)
+    return owner, nickname
 
 
 @contextmanager
 def delivery_scope(
-    profile, request, *, player_write=None, conversation=None, reads=None
+    profile, request, *, player_write=None, conversation=None, reads=None, saved_reads=None
 ):
     event = request["event"]
     capability = request.get("capability_id")
@@ -88,6 +108,11 @@ def delivery_scope(
                 else None,
             )
         )
+        if account and ordered and event.get("sender_name") and current_reply() is not None:
+            # Only command_input supplies a nickname. Do not retain the request,
+            # message text, attachments, or any account material.
+            token = _sender.set((binding_owner.get(), current_reply(), event["sender_name"]))
+            stack.callback(_sender.reset, token)
         nonce = request.get("player_invocation")
         if "subject_invocation" in request:
             from .subjects import subject_scope
@@ -112,6 +137,7 @@ def delivery_scope(
                     event["actor_id"],
                     event["adapter_id"],
                     policies=getattr(profile, "PLAYER_POLICIES", ()),
+                    saved_reads=saved_reads,
                 )
             )
         if dialogue is not None:

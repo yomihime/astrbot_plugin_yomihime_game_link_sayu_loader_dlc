@@ -4,6 +4,7 @@ import ast
 
 from current_reference import COMMIT, REFERENCE
 from sayu_build.sign import verified_source
+from sayu_build.worker_ports import verified_worker_ports
 
 
 DIGESTS = {
@@ -187,7 +188,7 @@ RemoteStringConfigProxy, mount_remote_configs, unmount_remote_configs = _sdk_pro
 
 
 def verified_runtime_views() -> dict[str, bytes]:
-    files = {}
+    files = verified_worker_ports()
     for name, digest in DIGESTS.items():
         path = f"gsuid_core/runtime_bridge/{name}.py"
         source = verified_source(REFERENCE, path, digest, commit=COMMIT).decode("utf-8")

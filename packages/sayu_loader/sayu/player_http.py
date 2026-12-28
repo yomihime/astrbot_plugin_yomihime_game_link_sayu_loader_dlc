@@ -6,6 +6,7 @@ import json
 import time
 from email.message import Message
 import re
+import secrets
 
 from .. import _api_v2 as ygl
 from .player_sources import (
@@ -64,13 +65,14 @@ def complete_json(headers):
 
 
 class PlayerReads:
-    def __init__(self, module, nonce, http, *, policies=()):
+    def __init__(self, module, nonce, http, *, policies=(), receipts=None):
         self.module = module
         self.declared = policies
         self.nonce = nonce
         self.http = http
         self.sequence = 0
         self.pending_sessions = set()
+        self._reads = {} if receipts is None else receipts
 
     @property
     def policies(self):
@@ -252,6 +254,10 @@ class PlayerReads:
         else:
             operation = "player_get"
             keys.update((operation, "account_id", "role_id", "region"))
+            if "verify_read" in frame:
+                keys.add("verify_read")
+            elif "remember" in frame:
+                keys.add("remember")
             if "arguments" in frame:
                 keys.add("arguments")
             if "role_json" in frame:
@@ -342,6 +348,14 @@ class PlayerReads:
                 ):
                     raise ValueError("invalid application comparison")
                 compare["application_sha256"] = application
+        reusable = not form and source not in ROLE_JSON
+        if "verify_read" in frame and (
+            not reusable or type(frame["verify_read"]) is not str
+            or not re.fullmatch("[a-f0-9]{32}", frame["verify_read"])
+        ):
+            raise ValueError("invalid player read receipt")
+        if "remember" in frame and (not reusable or frame["remember"] is not True):
+            raise ValueError("invalid player read cache request")
         self.sequence = seq
         result = {"source": source, "invocation": self.nonce, "seq": seq}
         rejected = {**result, "error": "player_read_unavailable"}
@@ -362,13 +376,30 @@ class PlayerReads:
                 return failed
             self.pending_sessions.add(target)
         try:
-            pending = fetch(
-                ygl.HttpRequest(
-                    source_id, path, "POST" if form or body is not None else "GET",
-                    query=query, body=body,
-                ),
-                expected=expectation(credential_sha256=digest, **compare),
+            request = ygl.HttpRequest(
+                source_id, path, "POST" if form or body is not None else "GET",
+                query=query, body=body,
             )
+            expected = expectation(credential_sha256=digest, **compare)
+            if "verify_read" in frame:
+                check = getattr(self.http, "can_reuse_player_read", None)
+                if check is None:
+                    return rejected
+                prior = self._reads.get(frame["verify_read"])
+                if prior is None:
+                    return {**result, "reusable": False}
+                # Host validation normalizes absent headers to an empty mapping.
+                # Bind all GET inputs to the original, canonical request instance.
+                previous_source, previous, identity = prior
+                if (
+                    (previous_source, identity) != (source, expected)
+                    or previous.method != "GET" or previous.body is not None or previous.headers
+                    or (previous.source_id, previous.path, previous.query) != (source_id, path, query)
+                ):
+                    return rejected
+                pending = check(previous, expected=expected)
+            else:
+                pending = fetch(request, expected=expected)
         except TypeError:
             # Older hosts exposed a fetch_player overload without compare-only identity.
             return rejected
@@ -394,6 +425,10 @@ class PlayerReads:
             ygl.InvalidInvocation,
         ):
             return rejected
+        if "verify_read" in frame:
+            if type(response) is not bool:
+                return rejected
+            return {**result, "reusable": response}
         if (
             response.status_code != 200
             or response.final_url != f"https://{host}{path}"
@@ -426,4 +461,17 @@ class PlayerReads:
                 and type(envelope.get("msg", "")) is str
             ):
                 self.pending_sessions.discard(target)
+        if "remember" in frame:
+            # Only an opaque handle leaves this port. Core checks the original
+            # request instance, caller, grant revision and issuer expiry on reuse.
+            result["receipt"] = None
+            if (
+                callable(getattr(self.http, "can_reuse_player_read", None))
+                and not any(k.lower() == "cache-control" for k in response.headers)
+            ):
+                receipt = secrets.token_hex(16)
+                self._reads[receipt] = source, request, expected
+                if len(self._reads) > 16:
+                    del self._reads[next(iter(self._reads))]
+                result["receipt"] = receipt
         return {**result, "body": base64.b64encode(response.body).decode("ascii")}

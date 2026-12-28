@@ -242,6 +242,22 @@ def core_test_root(args, root):
     return package
 
 
+def observe_read_reuse(stack):
+    """Observe the bound SDK without replacing its authorization decision."""
+    from ygl_test_subject.services.module_services import _BoundHttp
+
+    approved = []
+    original = _BoundHttp.can_reuse_player_read
+
+    async def checked(http, request, *, expected):
+        allowed = await original(http, request, expected=expected)
+        approved.append(allowed)
+        return allowed
+
+    stack.enter_context(patch.object(_BoundHttp, "can_reuse_player_read", checked))
+    return approved
+
+
 async def check(args, root, scenario=None):
     core_root = core_test_root(args, root)
     sys.path[:0] = [str(core_root), str(ROOT / "scripts")]
@@ -469,6 +485,8 @@ async def check(args, root, scenario=None):
 
     ingress = _AstrBotMessageIngress(object(), _MessageReceipts(), lambda *_: False)
     async with AsyncExitStack() as stack:
+        if hasattr(scenario, "watch_peer"):
+            scenario.watch_peer(stack, core_root)
         stack.enter_context(patch.object(asyncio, "create_subprocess_exec", guarded))
         peer = await stack.enter_async_context(
             scenario.external_peer(policy) if hasattr(scenario,"external_peer")

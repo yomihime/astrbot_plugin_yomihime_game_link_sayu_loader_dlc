@@ -403,6 +403,9 @@ def _upsert_binding_chunk(model, rows, update_key, index_elements):
 
 
 def _insert_binding(model, user_id, bot_id, data, *, unconditional):
+    unassigned_id = "id" in data and data["id"] is None
+    if unassigned_id:
+        del data["id"]
     fields = _checked_fields(data)
     owner_key = (user_id, bot_id)
     with _transaction(model, *owner_key, write=True, account=True) as db:
@@ -414,6 +417,8 @@ def _insert_binding(model, user_id, bot_id, data, *, unconditional):
         ]
         key = next((field for field in ("mys_id", "uid") if field in fields), None)
         update = not unconditional and any(key is None or r[key] == fields[key] for r in rows)
+        if update and unassigned_id:
+            raise MissingPort("an existing binding cannot be assigned a new identity")
         if "group_id" in fields and not _current.get().writable:
             group = fields["group_id"]
             if group or (update and any(r["group_id"] not in (None, "") for r in rows)):
@@ -538,11 +543,11 @@ class GsBind:
 
     @classmethod
     async def update_data_by_data(cls, select_data, update_data):
-        return cls._update_matching(select_data, update_data, skip_empty=True)
+        return cls._update_matching(select_data, update_data, skip_empty=True, explicit_owner=True)
 
     @classmethod
     async def update_data_by_xx(cls, by, **data):
-        return cls._update_matching(by, data, skip_empty=False)
+        return cls._update_matching(by, data, skip_empty=False, explicit_owner=True)
 
     @classmethod
     def _role_update_target(cls, uid, game_name, data):
@@ -608,10 +613,25 @@ class GsBind:
         return 0
 
     @classmethod
-    def _update_matching(cls, select_data, update_data, *, skip_empty):
+    def _update_matching(cls, select_data, update_data, *, skip_empty, explicit_owner=False):
         filters = dict(select_data)
         owner_key = (filters.pop("user_id", None), filters.pop("bot_id", None))
-        fields = _checked_fields(update_data)
+        values = dict(update_data)
+        identity = {}
+        if explicit_owner and values.keys() & {"user_id", "bot_id"}:
+            # Only the caller's complete selector can justify repeating the
+            # same identity. A role-only lookup cannot supply that evidence.
+            owner = _current.get()
+            if (not owner or not all(type(part) is str and part for part in owner_key)
+                    or owner_key != (owner.actor, owner.adapter)):
+                raise MissingPort("binding identity requires the current user and adapter")
+            for key, expected in zip(("user_id", "bot_id"), owner_key):
+                if key in values:
+                    value = values.pop(key)
+                    if type(value) is not str or value != expected:
+                        raise MissingPort("binding updates cannot change the owner")
+                    identity[key] = expected
+        fields = {**_checked_fields(values), **identity}
         write = bool(fields) or not skip_empty
         with _transaction(cls, *owner_key, write=write, account=True) as db:
             if not write:
@@ -669,8 +689,6 @@ class GsBind:
     @classmethod
     async def full_insert_data(cls, **data):
         user_id, bot_id = data.pop("user_id", None), data.pop("bot_id", None)
-        if "id" in data and data["id"] is None:
-            del data["id"]
         return _insert_binding(cls, user_id, bot_id, data, unconditional=True)
 
     @classmethod
@@ -706,19 +724,25 @@ class GsBind:
                 # Native BaseModel.update_data does not inspect rowcount.
                 return 0
         owner = _current.get()
-        if (
-            owner
-            and not owner.writable
-            and owner.uid_write
-            and data["group_id"] in (None, "")
-        ):
-            # The pinned get_uid refreshes an empty group on direct lookups.
-            # A UID-only grant can acknowledge an existing, already-empty association.
+        group = data["group_id"]
+        empty_group = group is None or (type(group) is str and not group)
+        key = (user_id, bot_id)
+        if owner and not owner.writable and owner.uid_write and empty_group:
+            if type(user_id) is not str or type(bot_id) is not str:
+                raise MissingPort("group normalization requires an explicit owner")
             rows = await cls.select_data_list(user_id, bot_id)
-            if all(row.group_id in (None, "") for row in rows or ()):
+            if all(row.group_id == group for row in rows or ()):
                 return 0
-        with _transaction(cls, user_id, bot_id, write=True) as db:
-            _update_rows(db, (user_id, bot_id), data)
+        with _transaction(cls, *key, write=True, uid_write=empty_group) as db:
+            if not owner.writable:
+                # A direct lookup may normalize NULL to '' or vice versa.
+                # Check all rows under the write lock before changing any.
+                for table in _tables(db):
+                    if db.execute(
+                        f"SELECT 1 FROM {table} WHERE user_id=? AND bot_id=? AND group_id COLLATE BINARY <> '' LIMIT 1", key
+                    ).fetchone():
+                        raise MissingPort("UID authority cannot remove a group association")
+            _update_rows(db, key, data)
             return 0
 
     @classmethod
@@ -746,6 +770,8 @@ class GsBind:
     ):
         with _uid_list(cls, user_id, bot_id, game_name, new_group=group_id) as (values, save):
             if lenth_limit and len(uid) != lenth_limit:
+                return -1
+            if not is_digit and type(uid) is str and not uid:
                 return -1
             if not _current.get().writable and (
                 type(uid) is not str

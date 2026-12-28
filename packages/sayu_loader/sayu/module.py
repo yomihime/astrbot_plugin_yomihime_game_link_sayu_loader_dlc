@@ -56,6 +56,7 @@ class Module:
                 self.service_exports.add(operation)
         self.player_policies = getattr(runtime, "PLAYER_POLICIES", {}).get(key, ())
         self.services = services
+        self.player_receipts = {}
         self.generation = None
         self.tasks = set()
         self.revision = 0
@@ -110,6 +111,7 @@ class Module:
             self.discarding = asyncio.gather(task, return_exceptions=True)
 
     async def _launch(self, binding):
+        self.player_receipts.clear()
         # Recovery gets here only after the old process has been reaped.
         if self.standby is not None:
             task, activate = self.standby
@@ -277,6 +279,7 @@ class Module:
                 await self._drain_tasks(pending)
                 drained = True
             finally:
+                self.player_receipts.clear()
                 self.recovery = self.retiring = self.binding = None
                 process, self.process = self.process, None
                 try:

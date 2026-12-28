@@ -114,7 +114,7 @@ async def exercise(side, worker):
             result = await observe(game_profile.PACKAGE)
         from gsuid_core.webconsole import ai_task_models_api as api, provider_config_api as slots
 
-        assert app.routes == routes and not hasattr(slots, "get_task_config")
+        assert app.routes == routes
         with management_scope():
             before = await api.get_ai_task_models()
             forged = {"user": {"role": "admin"}}
@@ -124,6 +124,11 @@ async def exercise(side, worker):
                 (api.clear_ai_task_model, ("subagent",)),
                 (api.clear_all_ai_task_models, ()),
                 (slots.set_task_config, ("low", {"config_name": "Fast"})),
+                (slots.get_task_config, ("low",)),
+                (slots.get_config_detail, ("openai", "Primary")),
+                (slots.create_or_update_config, ("openai", "Primary", {"config": {"model_name": "other"}})),
+                (slots.delete_config, ("openai", "Primary")),
+                (slots.probe_vertex_models, (slots.VertexProbeRequest(api_key="local"),)),
             ):
                 with TestCase().assertRaises(Unsupported):
                     await fn(*args, forged)

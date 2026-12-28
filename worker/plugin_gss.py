@@ -377,6 +377,16 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
         if not can_load():
             raise Unsupported("loading this profile requires active lifecycle permissions")
 
+    def declare(entries):
+        for name, path, kind in entries:
+            if name in declarations and declarations[name] != (path, kind):
+                raise Unsupported("conflicting package entry declaration")
+        for name, path, kind in entries:
+            declarations[name] = (path, kind)
+            parent = path.parent.parent
+            if parent.is_relative_to(layout.root):
+                registry.imports.add_path(parent)
+
     class GsServer(_ServerRegistry):
         _instance = None
         is_initialized = False
@@ -412,7 +422,7 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
                 raise Unsupported("package discovery requires an active profile")
             entries = layout.load_plugin(plugin, dev_mode)
             if isinstance(entries, list):
-                if layout.root.is_dir():
+                if layout.root.is_dir() and (not entries or entries[0][2] != "single"):
                     from gsuid_core.i18n import discover_and_register_plugin_locales
 
                     discover_and_register_plugin_locales(layout.root, layout.owner)
@@ -429,13 +439,8 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
                                     "Plugin dependency changes pending. Rebuild the private worker "
                                     "environment to apply them. Automatic installation is disabled."
                                 )
-                source = layout.root.parent
-                registry.imports.add_path(source)
-                for name, path, kind in entries:
-                    declarations[name] = (path, kind)
-                    parent = path.parent.parent
-                    if parent.is_relative_to(source):
-                        registry.imports.add_path(parent)
+                registry.imports.add_path(layout.root.parent)
+                declare(entries)
             return entries
 
         def cached_import(self, module_name, filepath, _type):
@@ -450,6 +455,7 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
                 return modules[module_name]
             if module_name in importing:
                 return sys.modules[module_name]
+            check_service_mutation()
             if module_name in sys.modules:
                 spec = getattr(sys.modules[module_name], "__spec__", None)
                 origin = getattr(spec, "origin", None)
@@ -496,7 +502,12 @@ def install_gss(package, server_module, *, layout=None, import_profile=None):
 
     if layout is not None:
         def load_dir_plugins(self, plugin, plugin_parent, nest=False, dev_mode=False):
-            return layout.load_dir_plugins(plugin, plugin_parent, nest, dev_mode)
+            require_load()
+            if layout.resolve_plugin_path(layout.owner) != layout.root:
+                raise Unsupported("directory is not the selected package")
+            entries = layout.load_dir_plugins(plugin, plugin_parent, nest, dev_mode)
+            declare(entries)
+            return entries
 
         GsServer.resolve_plugin_path = staticmethod(layout.resolve_plugin_path)
         GsServer.load_dir_plugins = load_dir_plugins

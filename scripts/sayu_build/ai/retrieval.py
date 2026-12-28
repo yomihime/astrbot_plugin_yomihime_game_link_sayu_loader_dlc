@@ -485,8 +485,39 @@ mem = MemoryContext(episodes=episodes, entities=entities, edges=edges, preferenc
     return tree
 
 
-def _render(files, emit, declarations):
-    prefix = "plugin_ai_resources/memory/retrieval/"
+def _thread_recall(data):
+    tree = ast.parse(data)
+    candidates = _get(tree, "recall_thread_candidates")
+    span = _get(tree, "recall_span_threads")
+    # Search can return no points when vectors are disabled. Validate the
+    # complete scope selection before either search or SQL expansion.
+    validate = """
+from plugin_ai.bulk import exact
+scope_keys = list(exact(scope_keys))
+"""
+    check_viewer = """
+from plugin_ai.lexical import check_query
+from .lexical import memory_scope_key
+if user_id:
+    fallback_scope = memory_scope_key(user_id, group_id)
+    check_query(user_id, fallback_scope)
+"""
+    for fn, code in ((candidates, validate), (span, validate + check_viewer)):
+        pos = next(i for i, stmt in enumerate(fn.body) if isinstance(stmt, ast.If)) + 1
+        fn.body[pos:pos] = ast.parse(code).body
+    # The model can see several keys on one delivery. Bare session IDs
+    # and legacy milestone links must stay within this query's selection.
+    rows, = [stmt for stmt in candidates.body if isinstance(stmt, ast.For) and ast.unparse(stmt.iter) == "rows"]
+    rows.body[:0] = ast.parse("if row.scope_key not in scope_keys: continue").body
+    link, = [stmt for stmt in ast.walk(span) if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "row is not None"]
+    link.test = ast.parse("row is not None and row.scope_key == th.scope_key", mode="eval").body
+    fallback, = [stmt for stmt in span.body if isinstance(stmt, ast.If)
+                 and ast.unparse(stmt.test) == "not episodes and user_id"]
+    fallback.test = ast.parse("not episodes and user_id and fallback_scope in scope_keys", mode="eval").body
+    return tree
+
+
+def _render(emit, declarations):
     for module in ("lexical_excerpt", "lexical_cover", "lexical_pack", "order_reconstruct", "prompt_render"):
         path = "memory/retrieval/" + module + ".py"
         tree = ast.parse(_source(path))
@@ -499,9 +530,8 @@ def _render(files, emit, declarations):
             tree.body.remove(algebra)
             _prepend(_get(context, "_render_edges_block"), ast.unparse(algebra))
         emit(path, tree)
-    files[prefix + "thread_recall.py"] += b"\n" + declarations(
-        _source("memory/retrieval/thread_recall.py"), "", "_content_tokens _group_key tokens_too_close chrono_diverse_episodes"
-    ) + b"\n"
+    path = "memory/retrieval/thread_recall.py"
+    emit(path, _thread_recall(_source(path)))
     route = ast.parse(declarations(_source("memory/retrieval/route_helpers.py"), """from __future__ import annotations
 from typing import Sequence
 from datetime import datetime
@@ -536,4 +566,4 @@ def add_retrieval_api(files, declarations, guarded):
 
     files[prefix + "memory/vector/"] = b""
     _vectors(emit, declarations)
-    _render(files, emit, declarations)
+    _render(emit, declarations)

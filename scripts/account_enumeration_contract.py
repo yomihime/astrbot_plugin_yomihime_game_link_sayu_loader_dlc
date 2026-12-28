@@ -11,7 +11,7 @@ import tempfile
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline
+from native_contract import ROOT, offline
 
 
 SAMPLES = [
@@ -90,6 +90,41 @@ async def observe(pair, samples):
     return result
 
 
+async def check_mapped_users(native_user, given):
+    from sqlalchemy import inspect
+    from sqlalchemy.orm import registry
+    from sqlmodel import Field, SQLModel
+    from plugin_bindings import GsBind, binding_scope
+    from plugin_enumeration import install_enumeration
+
+    class FixtureBase(SQLModel, registry=registry()):
+        pass
+
+    class FixtureUser(FixtureBase, table=True):
+        id: int | None = Field(default=None, primary_key=True)
+        user_id: str
+        bot_id: str
+
+    def state(row):
+        info = inspect(row)
+        return info.detached, info.identity, sorted(row.model_fields_set)
+
+    expected = [state(row) for row in await native_user.get_all_data()]
+    models = SimpleNamespace(GsBind=GsBind, GsUser=FixtureUser)
+    rows = [{key: row[key] for key in ("id", "user_id", "bot_id")} for row in given]
+    admin = ("admin", "test-adapter")
+    authority = install_enumeration(models, admins={admin}, read_rows={"users": rows}.__getitem__)
+    with binding_scope(*admin, True, writable=True), authority.delivery():
+        records = await FixtureUser.get_all_data()
+        assert [state(row) for row in records] == expected
+        assert all(inspect(row).transient for row in authority.rows("users", native_user))
+        rows[0].pop("id")
+        rows[1]["id"] = None
+        partial = await FixtureUser.get_all_data()
+        assert all(inspect(row).transient and inspect(row).identity is None for row in partial[:2])
+        assert [state(row) for row in partial[2:]] == expected[2:]
+
+
 async def compare(samples):
     sys.addaudithook(offline)
     from gsuid_core.utils.database import base_models as db
@@ -164,6 +199,8 @@ async def compare(samples):
         "users": [r.model_dump() for r in users],
     }
     native = await observe({"bindings": GsBind, "users": GsUser}, samples)
+    if ("users", "get_all_data", ()) in samples:
+        await check_mapped_users(GsUser, given["users"])
     await db.engine.dispose()
     models = SimpleNamespace(GsBind=BindingPort, GsUser=AccountPort)
     authority = install_enumeration(
@@ -186,13 +223,20 @@ async def compare(samples):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--current", action="store_true", help="use the current verified native core and SDK")
     parser.add_argument("--method", choices=sorted({method for _, method, _ in SAMPLES}))
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf8")
     sys.stderr.reconfigure(encoding="utf8")
     with tempfile.TemporaryDirectory(prefix="sayu-enumeration-") as tmp:
         work = Path(tmp)
-        copy_reference(ROOT / ".sayu-local/reference", work)
+        if args.current:
+            from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+        else:
+            from native_contract import REFERENCE_COMMIT, copy_reference
+
+            REFERENCE = ROOT / ".sayu-local/reference"
+        copy_reference(REFERENCE, work)
         sys.path[:0] = [str(work), str(ROOT / "worker")]
         try:
             cases = asyncio.run(compare([s for s in SAMPLES if not args.method or s[1] == args.method]))

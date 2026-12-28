@@ -6,7 +6,7 @@ import sys
 import time
 import uuid
 from contextlib import nullcontext
-from copy import deepcopy
+from copy import copy, deepcopy
 from heapq import heappush
 from typing import NamedTuple
 
@@ -204,7 +204,19 @@ def command_event(
 
 
 async def dispatch(text, **identity):
-    return await dispatch_event(command_event(text, **identity), mapped=False)
+    event = command_event(text, **identity)
+    if not event.sender.get("nickname") or not sys.modules["gsuid_core.handler"].IS_HANDDLE:
+        return await dispatch_event(event, mapped=False)
+    from .delivery import take_sender
+
+    snapshot = take_sender(event)
+    try:
+        return await dispatch_event(event, mapped=False)
+    finally:
+        if snapshot is not None:
+            from plugin_core_user import flush_sender
+
+            await flush_sender(*snapshot)
 
 
 async def dispatch_event(incoming, *, mapped, reply_to=None):
@@ -243,7 +255,7 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
     if not is_meta and incoming.raw_text and handler._command_start:
         for prefix in handler._command_start:
             if incoming.raw_text.strip().startswith(prefix):
-                incoming = deepcopy(incoming)
+                incoming = copy(incoming)
                 incoming.raw_text = incoming.raw_text.replace(prefix, "", 1)
                 break
         else:
@@ -266,6 +278,12 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
     if not is_meta and history is not None:
         if not private:
             record = history.record_inbound(original)
+            if incoming is not original:
+                # History resolves quoted images and can replace temporary node
+                # IDs. Dispatch that resolved event with only its prefix removed.
+                text = incoming.raw_text
+                incoming = copy(original)
+                incoming.raw_text = text
         handler.get_platform_val(incoming.real_bot_id, incoming.bot_self_id)[
             "receive"
         ] += 1
@@ -372,6 +390,7 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
         command = route.type not in ("message", "meta")
         if http and command:
             event.task_event = asyncio.Event()
+            conversation.bind_http(event)
         heappush(queued, _QueuedCallback(route, route.func, event, command, time.perf_counter()))
     keys = {}
     if history is not None and not is_meta:
@@ -387,7 +406,7 @@ async def _dispatch_event(incoming, *, mapped, history, reply_to=None):
         and conversation.admitted is not None
         and (listeners or commands)
     ):
-        conversation.admitted.set_result(True)
+        conversation.admitted.set_result(conversation if http and commands else True)
         await asyncio.sleep(0)
         conversation.check()
 

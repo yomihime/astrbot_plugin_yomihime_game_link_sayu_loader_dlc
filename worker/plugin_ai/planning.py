@@ -88,7 +88,13 @@ async def prepare_workspace(plan):
 
     current = owner(write=True)
     check_scope(plan.scope_key, plan.owner_user_id)
-    if plan.root_task_id != "adhoc":
+    from gscore_sdk.runtime.spool import sanitize_plugin_slug
+    from gsuid_core.ai_core import skill_files
+
+    # Native worker RPC namespaces ad-hoc IDs by plugin. Both forms are
+    # still rooted in the active delivery's private artifact directory.
+    direct = "adhoc_" + sanitize_plugin_slug(skill_files.plugin)
+    if plan.root_task_id != "adhoc" and not (plan.root_task_id == plan.task_id == direct):
         task = await AIAgentTask.get_by_id(plan.task_id)
         if (not task or task.root_task_id != plan.root_task_id or task.owner_user_id != current.actor
                 or task.bot_id != current.adapter):
@@ -112,9 +118,42 @@ def check_routing(owner_user_id, scope_key, bot_id, bot_self_id="", group_id=Non
         raise Unsupported("task belongs to another account")
 
 
-def check_task_fields(fields):
-    if fields.get("recurring_trigger") or fields.get("not_before"):
+def check_filters(owner_user_id, scope_key, bot_id, group_id):
+    check_scope(scope_key, owner_user_id)
+    adapter, _, _, group = partition_key()
+    if (bot_id and bot_id != adapter) or (group_id and group_id != group):
+        raise Unsupported("task filter is outside this conversation")
+
+
+async def stored_task(task, *, approval=False):
+    """Never apply another partition's detached task to this owner's rows."""
+    from gsuid_core.ai_core.planning.models import AIAgentTask
+    from plugin_ai.catalog import require_management
+
+    if type(task) is not AIAgentTask:
+        raise Unsupported("expected a private task")
+    check_routing(task.owner_user_id, task.scope_key, task.bot_id, task.bot_self_id, task.group_id)
+    current = await AIAgentTask.get_by_id(task.id)
+    if current is None or current.root_task_id != task.root_task_id or current.node_kind != task.node_kind:
+        raise Unsupported("task is not in the current conversation")
+    if approval and task.status == "waiting_approval":
+        require_management()
+        if current.status != task.status:
+            raise Unsupported("obsolete task approval")
+    return current
+
+
+def check_task_fields(fields, *, snapshot=False):
+    if fields.get("not_before"):
         raise Unsupported("scheduled task execution requires a host runner")
+    if fields.get("recurring_trigger") or fields.get("recurring_status") == "armed":
+        # A managed import can preserve a template's recorded status. It
+        # cannot create a schedule, nor may ordinary writes claim to arm it.
+        if not snapshot:
+            raise Unsupported("recurring task execution requires a host scheduler")
+        from plugin_ai.catalog import require_management
+
+        require_management()
     if fields.get("workspace_policy", "artifact_only") != "artifact_only":
         raise Unsupported("unrestricted workspaces are unavailable")
 

@@ -28,6 +28,7 @@ from sayu_build.ai.kit import add_kit_api
 from sayu_build.ai.lexical import add_lexical_api
 from sayu_build.ai.media import add_media_api
 from sayu_build.ai.meme import add_meme_api
+from sayu_build.ai.migrations import add_migrations_api
 from sayu_build.ai.multimodal import add_multimodal_api, provider_files
 from sayu_build.ai.outbound import outbound
 from sayu_build.ai.planning import add_planning_api
@@ -244,9 +245,9 @@ from port_errors import Unsupported
     return ast.unparse(tree).encode()
 
 
-def _declarations(data, prelude, names, *, reexports=()):
+def _declarations(data, prelude, names):
     missing = set(names.split())
-    visible = missing.union(reexports)
+    visible = missing.copy()
     parts = [prelude]
     for node in ast.parse(data).body:
         if isinstance(node, ast.Assign):
@@ -395,14 +396,14 @@ def _guarded(data, name):
     if name == "register.py":
         tree.body.insert(start, ast.parse("from gsuid_core.ai_core import check_local_tools as _check_tools").body[0])
     for node in ast.walk(tree):
-        if isinstance(node, ast.Await) and (name.startswith("web_search/") or name in (
+        if isinstance(node, ast.Await) and (name.startswith(("web_search/", "migrations/", "runtime_bridge/")) or name in (
             "register.py", "startup.py", "trigger_bridge.py", "delivery.py",
             "tool_risk.py", "tool_safety.py", "buildin_tools/call_tool.py",
             "background_tools.py", "async_delivery.py",
             "command_aside/capture.py", "hooks/dispatch.py", "kits/compose.py", "kits/__init__.py",
             "agent_node/semantic_routing.py", "configs/provider_router.py", "meme/filter.py", "meme/selector.py",
-            "configs/openai_wire.py", "configs/anthropic_wire.py",
-            "migrations/cross_group_isolation_v1.py", "journal/manager.py",
+            "configs/openai_wire.py", "configs/anthropic_wire.py", "configs/models.py",
+            "journal/manager.py",
             "rag/base.py", "rag/reranker.py", "control/policy_ring.py",
             "web_http.py", "planning/context.py", "planning/pocket_planner.py", "mcp/bind_command.py",
             "handle_ai.py", "capability_agents/runner.py",
@@ -724,6 +725,7 @@ tool_output_is_error tool_return_is_hard_error
     add_kit_api(files, _declarations, _guarded)
     add_web_api(files, _declarations, _guarded)
     add_wire_api(files, _declarations, _guarded)
-    add_bridge_api(files, _declarations, _guarded)
+    add_bridge_api(files, _guarded)
+    add_migrations_api(files, _declarations, _guarded)
     finalize_tools(files)
     return files

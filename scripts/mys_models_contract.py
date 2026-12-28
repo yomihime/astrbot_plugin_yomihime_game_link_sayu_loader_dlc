@@ -133,12 +133,16 @@ def check(reference, *, worker=None, worker_sha256=None):
                 else:
                     from plugin_mys import install_mys
 
+                    sys.modules["gsuid_core.utils.api"].__path__.append(
+                        str(archive / "plugin_public_ports")
+                    )
                     add_namespace("gsuid_core.utils.plugins_config")
                     config = add_namespace("gsuid_core.utils.plugins_config.gs_config")
                     config.core_plugins_config = object()
                     install_mys(add_namespace)
                     parent = sys.modules[PREFIX]
-                    legacy = sys.modules["gsuid_core.utils.api.mys_api"]
+                    legacy = importlib.import_module("gsuid_core.utils.api.mys_api")
+                    assert str(archive) in legacy.__file__
                     assert legacy.gsconfig is config.core_plugins_config
                     if any(
                         getattr(parent, name) is not getattr(parent.models, name)

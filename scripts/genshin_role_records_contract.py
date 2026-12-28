@@ -14,8 +14,8 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mys_package_session_fixture as session
 from mys_role_card_contract import account_test_device, application_constants
-from mys_multi_exchange_contract import document_lines
-from player_delivery_contract import ROOT, add_core_archive_options, check
+from mys_multi_exchange_contract import result_text
+from player_delivery_contract import ROOT, add_paired_options, check, observe_read_reuse
 
 TEST_ACCOUNT = "700000007"
 PREFIX = "/game_record/genshin/api/"
@@ -233,6 +233,9 @@ class Scenario:
             assert not second["http_details"] and not second["external_http"]
             assert second["parts"] == row["parts"]
 
+    def watch_peer(self, stack, core):
+        self.reuse = observe_read_reuse(stack)
+
     def test_plugin(self, generation):
         return generation / "source"
 
@@ -342,19 +345,14 @@ class Scenario:
         repeat = None
         if self.allowed and self.name == "index":
             before = len(peer.receipts)
+            approvals = len(self.reuse)
             repeated = await command(COMMANDS[self.name][0])
             assert repeated.status.value == "success" and self.native_text in text(
                 repeated
             )
-            assert [r[:2] for r in peer.receipts[before:]] == [
-                ("material", self.role_path),
-                ("resource", self.role_path),
-            ]
-            repeat = {
-                "native_repeat_reads": 0,
-                "loader_repeat_reads": 1,
-                "reason": "A new private invocation revalidates current publisher authorization.",
-            }
+            assert not peer.receipts[before:]
+            assert self.reuse[approvals:] == [True]
+            repeat = {"native_repeat_reads": 0, "loader_repeat_reads": 0, "authorization_checks": 1}
         before = len(peer.receipts)
         for case in cases:
             other = await command(COMMANDS[case.name][0], "bob")
@@ -363,7 +361,7 @@ class Scenario:
         for case in cases:
             assert (await command(COMMANDS[case.name][0])).status.value == "error"
         assert len(peer.receipts) == before
-        assert self.verified_requests == sum(reads) + int(repeat is not None)
+        assert self.verified_requests == sum(reads)
         return {
             "package": digest,
             "snapshot": binding[4],
@@ -385,7 +383,7 @@ class Scenario:
 
 
 def text(result):
-    return "\n".join(document_lines(result.document, require_text=True))
+    return result_text(result)
 
 
 def main():
@@ -394,8 +392,8 @@ def main():
         return native_main()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=Path, required=True)
-    parser.add_argument("--core-commit")
-    add_core_archive_options(parser)
+    add_paired_options(parser)
+    parser.set_defaults(current=True)
     parser.add_argument("--record", choices=COMMANDS)
     parser.add_argument("--together", action="store_true", help="Use one enrollment for all Star Rail records")
     parser.add_argument("--grant", choices=("matching", "note_only"))

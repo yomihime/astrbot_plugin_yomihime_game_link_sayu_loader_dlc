@@ -45,7 +45,10 @@ from port_errors import Unsupported
 from service_settings import _grant
 from sqlalchemy import event
 from sqlalchemy.dialects.sqlite.aiosqlite import SQLiteDialect_aiosqlite
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.orm import Session
 
 
 def _trace_rows(*args, **kwargs):
@@ -61,6 +64,7 @@ _runtime = None
 _bound = ContextVar("plugin_orm_session", default=None)
 _suspended = ContextVar("plugin_suspended_databases", default=())
 _boot = ContextVar("plugin_orm_startup", default=None)
+_retry = ContextVar("plugin_orm_retry", default=None)
 
 
 @dataclass
@@ -111,6 +115,7 @@ class Access:
     cache_operation: str | None = None
     maintaining_cache: bool = False
     reading_cache_user: type | None = None
+    cookie_lookup: tuple[str, str | int] | None = None
     cache_callback: RoleCacheCall | None = None
     role: str | None = None
     profile_write: str | None = None
@@ -127,6 +132,7 @@ class Access:
     immediate: bool = False
     partition: str | None = None
     plugin_tables: frozenset[str] | None = None
+    replayable: bool = False
 
     def live(self):
         if self.revoked or not self.root.live():
@@ -261,6 +267,22 @@ def independent_transaction(runtime):
         _bound.reset(token)
 
 
+@dataclass
+class _Attempt:
+    access: Access | None = None
+    failure: OperationalError | None = None
+
+    async def call(self, function, /, *args, **kwargs):
+        # Only the callback can request a replay. Connection loss, commit,
+        # savepoint exit and cleanup failures have an uncertain outcome.
+        try:
+            return await function(*args, **kwargs)
+        except OperationalError as exc:
+            if not exc.connection_invalidated and not asyncio.current_task().cancelling():
+                self.failure = exc
+            raise
+
+
 def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, bind=None, scope=None):
     signature = inspect.signature(function)
 
@@ -270,9 +292,44 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
             raise Unsupported("database generation has stopped")
         runtime = _runtime.databases.resolve(self, bind)
         with independent_transaction(runtime):
-            return await invoke(runtime, read_only, self, *args, **kwargs)
+            owner = plugin_bindings._current.get()
+            parent = _retry.get()
+            bound = _bound.get()
+            # A nested writer can retry only inside our own savepoint. Never
+            # replay an explicit write_session, joined read or cross-store call.
+            nested = (bound is not None and not read_only and parent is not None
+                      and parent.access is bound[1] and bound[1].replayable)
+            external = any(isinstance(v, (AsyncSession, AsyncConnection, Session, Connection))
+                           for v in (self, *args, *kwargs.values()))
+            if external and parent is not None and parent.access is not None:
+                parent.access.replayable = False
+            if (not getattr(owner, "private", False) or bind_reads or _suspended.get() or external
+                    or (bound is not None or parent is not None) and not nested):
+                return await invoke(runtime, read_only, None, self, *args, **kwargs)
 
-    async def invoke(runtime, read_only, /, self, *args, **kwargs):
+            from plugin_db_budget import _is_pool_timeout, _is_transient_db_error
+
+            identity = owner.actor, owner.adapter
+            for number in range(3):
+                attempt = _Attempt()
+                token = _retry.set(attempt)
+                try:
+                    return await invoke(runtime, read_only, attempt, self, *args, **kwargs)
+                except OperationalError as exc:
+                    if (number == 2 or attempt.failure is not exc or not attempt.access.replayable
+                            or asyncio.current_task().cancelling() or _is_pool_timeout(exc)
+                            or not _is_transient_db_error(exc)):
+                        raise
+                finally:
+                    _retry.reset(token)
+                # Release the session and write gate before native backoff.
+                await asyncio.sleep(0.5 * (2 ** number))
+                if (asyncio.current_task().cancelling() or plugin_bindings._current.get() is not owner or not owner.active
+                        or owner.task is not asyncio.current_task() or (owner.actor, owner.adapter) != identity
+                        or not runtime.live() or _runtime.databases.resolve(self, bind) is not runtime):
+                    raise Unsupported("database owner changed during retry")
+
+    async def invoke(runtime, read_only, attempt, /, self, *args, **kwargs):
         from plugin_status_inventory import active_snapshot
 
         snapshot = active_snapshot()
@@ -308,6 +365,18 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
                 bound_args.apply_defaults()
             values = bound_args.arguments
         access = runtime.access(read_only, self, function, values)
+        if attempt is not None:
+            if (access.partition or access.startup or access.preference or access.binding or access.account
+                    or access.cache or access.role or access.profile_write or access.subscription
+                    or access.push_settings or access.cleanup or access.record or access.touch or access.derived
+                    or access.issuance or access.nested_read or access.origin is not plugin_bindings._current.get()
+                    or not read_only and not access.writable):
+                attempt = None
+            elif bound is None:
+                attempt.access = access
+                access.replayable = True
+            else:
+                attempt.access = bound[1]
         if not access.startup and access.partition in (None, "ai-task", "ai-relationship"):
             if values is None:
                 values = signature.bind(self, None, *args, **kwargs).arguments
@@ -340,9 +409,19 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
                 callback = previous.cache_callback
                 if callback and self is callback.model and access.origin is previous.origin:
                     return await callback.leaf(previous, function, session, values)
-                if (read_only and access.origin is previous.origin and self is previous.reading_cache_user
-                        and function in runtime.native_user_reads):
-                    return await function(self, session, *args, **kwargs)
+                if read_only and access.origin is previous.origin and self is previous.reading_cache_user:
+                    if function in runtime.native_user_reads:
+                        return await function(self, session, *args, **kwargs)
+                    # A bound-cookie hook may use base_select_data, which calls
+                    # the inherited select_rows. Replay only this exact lookup.
+                    if (previous.cookie_lookup is not None and function is runtime.native_user_rows
+                            and not args and previous.root is runtime):
+                        column, uid = previous.cookie_lookup
+                        expected = {"user_id": previous.origin.actor, "bot_id": previous.origin.adapter, column: uid}
+                        if (kwargs.keys() == expected.keys()
+                                and all(type(kwargs[key]) is type(value) and kwargs[key] == value
+                                        for key, value in expected.items())):
+                            return await function(self, session, **expected)
                 raise Unsupported("credential cache requires its own owner transaction")
             if access.role is not None or previous.role is not None:
                 raise Unsupported("role records require their own owner transaction")
@@ -356,6 +435,8 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
             if read_only:
                 return await function(self, session, *args, **kwargs)
             async with session.begin_nested():
+                if attempt is not None:
+                    return await attempt.call(function, self, session, *args, **kwargs)
                 return await function(self, session, *args, **kwargs)
         async def run(driver):
             import plugin_db_budget
@@ -405,6 +486,8 @@ def session_decorator(function, read_only, budget_s=None, *, bind_reads=False, b
                         )
                         if access.cleanup.failed:
                             raise Unsupported("record cleanup rejected an operation")
+                    elif attempt is not None:
+                        result = await attempt.call(function, self, session, *args, **kwargs)
                     else:
                         result = await function(self, session, *args, **kwargs)
                     access.check()
@@ -491,6 +574,7 @@ class PluginORM:
         self.default_cookie_users = set()
         self.native_cookie_selector = None
         self.native_user_reads = ()
+        self.native_user_rows = None
         self.index_model = None
         self.index_reads = {}
         self.partition_models = {}
@@ -932,6 +1016,10 @@ class PluginORM:
             yield
 
     def open_engine(self, access):
+        attempt = _retry.get()
+        if attempt is not None and attempt.access is not None and access is not attempt.access:
+            # A separate engine may commit independently of this callback.
+            attempt.access.replayable = False
         return plugin_orm_sqlite.open_engine(self, access)
 
     @asynccontextmanager
@@ -1040,6 +1128,7 @@ def install_orm(package, data_root, plugin):
     _runtime.native_user_reads = (
         native.User.get_all_user.__func__.__wrapped__, native.User.select_data_by_uid.__func__.__wrapped__,
     )
+    _runtime.native_user_rows = native.BaseIDModel.select_rows.__func__.__wrapped__
     base = package("gsuid_core.utils.database.base_models")
     for name in ("BaseIDModel", "BaseBotIDModel", "BaseModel", "Bind", "User", "Cache", "Push"):
         model = getattr(native, name)

@@ -15,7 +15,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_local import worker_archive  # noqa: E402
 from mys_account_contract import COOKIE, UID  # noqa: E402
-from native_contract import ROOT, REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
+from native_contract import ROOT, offline  # noqa: E402
 
 
 BAD = b"private-upstream-body-not-for-chat"
@@ -24,6 +25,8 @@ ACCOUNT_REPLIES = {
     "invalid": BAD,
     "blank": b" \t ",
     "ok": OK,
+    "roles": b'{"retcode":0,"data":{"list":[{"game_id":2}]}}',
+    "challenge": b'{"retcode":1034}',
     "expired": b'{"retcode":-100,"message":"fixture session expired"}',
     "code_only": b'{"code":10102,"data":null}',
     "retcode_first": b'{"retcode":-100,"code":0}',
@@ -170,6 +173,109 @@ class Exchange:
         self.order.append(text)
 
 
+async def player_cases(api, target, exchange, native, shared, denied):
+    """Native aiohttp wire vs worker player frames, with no external issuer."""
+    from gsuid_core.utils.api.mys.api import DAILY_NOTE, WIDGET_RESIN
+
+    account = "700000077"
+    # Native caches every non-None role-card result for 360 s, including errors.
+    # Each independent fault series therefore gets its own synthetic account.
+    cards = iter(range(700000100, 700000200))
+    sources = {
+        "card": ("sayu_record_card_cn", "/game_record/card/wapi/getGameRecordCard", {"uid": account}),
+        "note": ("sayu_gs_note_cn", "/game_record/app/genshin/api/dailyNote",
+                 {"role_id": UID, "server": "cn_gf01"}),
+        "widget": ("sayu_gs_widget_cn", "/game_record/genshin/aapi/widget/v2", {"game_id": 2}),
+    }
+
+    async def invoke(bot, name):
+        if name == "card":
+            sources[name][2]["uid"] = str(next(cards))
+            return await api.get_mihoyo_bbs_info(sources[name][2]["uid"], cookie=COOKIE)
+        if name == "note":
+            return await api.endpoint_request(DAILY_NOTE, UID, params=dict(sources[name][2]))
+        return await api.endpoint_request(
+            WIDGET_RESIN, UID, params={"game_id": 2}, cookie_type="stoken",
+            ds_mode="web", header={"x-rpc-channel": "miyousheluodi"},
+        )
+
+    async def receipt(lease, source, frame):
+        expected_account = sources[name][2]["uid"] if name == "card" else account
+        assert source == sources[name][0] and frame["account_id"] == expected_account
+        assert frame["credential_sha256"] == hashlib.sha256(COOKIE.encode()).hexdigest()
+        assert (frame["role_id"], frame["region"]) == (
+            (None, None) if name == "card" else (UID, "cn_gf01")
+        )
+        assert frame.get("arguments") == ({"game_id": 2} if name == "widget" else None)
+        assert ("application_sha256" in frame) == (name != "card")
+        assert not exchange.requests or frame == exchange.requests[0]
+        exchange.requests.append(frame)
+        fault = exchange.attempt()
+        if fault == "unknown":
+            raise player_http.PlayerReadFailed()
+        if fault == "cancel":
+            raise asyncio.CancelledError
+        return ACCOUNT_REPLIES[fault]
+
+    with ExitStack() as stack:
+        if not native:
+            import player_http
+
+            stack.enter_context(player_http.player_scope("sayugs", "a" * 32, None, "actor", "adapter"))
+            stack.enter_context(patch.object(player_http, "_locked_exchange", receipt))
+        for name, (_, path, query) in sources.items():
+            ok = "roles" if name == "card" else "ok"
+            success = [{"game_id": 2}] if name == "card" else json.loads(OK)
+            for case, replies, result, order in (
+                ("recover", ["invalid", ok], success, ["GET", INVALID, "GET"]),
+                ("exhaust", ["invalid", "invalid"], -999, ["GET", INVALID, "GET", INVALID]),
+                ("expired", ["expired"], -100, ["GET"]),
+            ):
+                exchange.reset(replies)
+                value = await invoke(target, name)
+                assert value == result and exchange.order == order and not exchange.faults, (
+                    name, case, native, value == result, exchange.order == order,
+                    len(exchange.requests), len(exchange.faults), value == -51,
+                )
+                if native:
+                    assert all(
+                        request["path"] == path and request["signed"] and request["owner_cookie"]
+                        and request["query"] == [(key, str(v)) for key, v in query.items()]
+                        for request in exchange.requests
+                    )
+                shared[f"player_{name}_{case}"] = {"result": value, "order": exchange.order}
+            if native:
+                continue
+            exchange.reset(["challenge"])
+            assert await invoke(target, name) == 1034 and exchange.order == ["GET"]
+            for fault, failure in (("unknown", player_http.PlayerReadFailed), ("cancel", asyncio.CancelledError)):
+                exchange.reset([fault])
+                try:
+                    await invoke(target, name)
+                except failure:
+                    assert exchange.order == ["GET"]
+                else:
+                    raise AssertionError("unconfirmed player read was swallowed")
+            exchange.reset(["invalid"])
+            original = target.send
+
+            async def revoke(*args, **kwargs):
+                await original(*args, **kwargs)
+                player_http._current.get().task = None
+
+            lease = player_http._current.get()
+            with patch.object(target, "send", revoke):
+                try:
+                    await invoke(target, name)
+                except player_http.MissingPlayerAuthority:
+                    assert exchange.order == ["GET", INVALID]
+                else:
+                    raise AssertionError("revoked player lease was reused")
+                finally:
+                    lease.task = asyncio.current_task()
+            denied[f"player_{name}"] = ["challenge", "unknown", "cancel", "revoked"]
+
+
 async def run(mode, worker):
     sys.addaudithook(offline)
     native = mode == "native"
@@ -218,6 +324,7 @@ async def run(mode, worker):
             uid=UID,
             region="cn_gf01",
             cookie=COOKIE,
+            stoken=COOKIE,
             device_id="fixture",
             fp="fixture",
         )
@@ -326,6 +433,7 @@ async def run(mode, worker):
         else:
             raise AssertionError("unexpected success for whitespace-only JSON")
         denied = {}
+        await player_cases(api, target, exchange, native, shared, denied)
         if native:
             await db.engine.dispose()
         else:
@@ -408,7 +516,7 @@ def main():
     else:
         with tempfile.TemporaryDirectory(prefix="mys-read-") as temp:
             work = Path(temp)
-            checked = copy_reference(ROOT / ".sayu-local/reference", work / "native")
+            checked = copy_reference(REFERENCE, work / "native")
             (work / "loader").mkdir()
             worker = args.worker.resolve() if args.worker else work / "worker.pyz"
             if args.worker is None:

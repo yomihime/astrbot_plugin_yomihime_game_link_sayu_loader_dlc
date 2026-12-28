@@ -123,6 +123,11 @@ async def status_inventory(runtime, models):
         if model in aliases:
             name = aliases[model]
             view.rows[name] = deepcopy(list(authority._authorized_records(name)))
+            # Built-in User inherits SQL queries in addition to its enumeration
+            # methods. Both must see the same granted snapshot, never an owner DB.
+            if (model is GsUser and model is authority._user_model
+                    and model in runtime.orm.accounts and issubclass(model, User)):
+                tables[model] = view.rows[name]
         elif (
             model in runtime.orm.bindings or model in runtime.orm.accounts
         ) and issubclass(model, (Bind, User)):

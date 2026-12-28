@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from types import ModuleType
+from unittest import TestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -26,6 +27,66 @@ async def job_a():
 
 async def job_b():
     return "b"
+
+
+async def reconfigure(aps, mode):
+    from apscheduler.events import EVENT_EXECUTOR_ADDED, EVENT_JOBSTORE_ADDED
+    from apscheduler.schedulers import SchedulerAlreadyRunningError
+
+    scheduler = aps.scheduler
+    denied = TestCase().assertRaises
+    events = []
+
+    def registered(event):
+        if mode == "loader":
+            # APScheduler dispatches these listeners synchronously during start.
+            with denied(Unsupported):
+                scheduler.add_jobstore("memory", "foreign")
+            with denied(Unsupported):
+                scheduler.remove_executor("default")
+        events.append((event.code, event.alias))
+
+    scheduler.add_listener(registered, EVENT_EXECUTOR_ADDED | EVENT_JOBSTORE_ADDED)
+    before = scheduler.add_job(job_a, "date", run_date="2090-01-01", id="before")
+    scheduler.configure({
+        "local.timezone": "Asia/Shanghai",
+        "local.job_defaults.coalesce": "false",
+        "local.job_defaults.max_instances": "3",
+        "local.job_defaults.misfire_grace_time": "19",
+        "local.jobstore_retry_interval": "2.5",
+        "other.job_defaults.max_instances": "9",
+    }, prefix="local.", timezone="UTC")
+    after = scheduler.add_job(job_b, "date", run_date="2090-01-01", id="after", max_instances=2)
+    assert not events and before.pending and after.pending
+    if mode == "loader":
+        from port_errors import Unsupported
+        from service_settings import management_scope
+
+        with management_scope(service_read=True), denied(Unsupported):
+            scheduler.configure(timezone="Asia/Shanghai")
+        for option in ("executors.foreign.type", "jobstores.foreign.type", "event_loop"):
+            with denied(Unsupported):
+                scheduler.configure({"apscheduler." + option: "foreign"})
+        with denied(Unsupported):
+            scheduler.configure(jobstores={"default": {"type": "memory"}})
+    scheduler.start(paused=True)
+    assert events == [(EVENT_EXECUTOR_ADDED, "default"), (EVENT_JOBSTORE_ADDED, "default")]
+    scheduler.remove_listener(registered)
+    with denied(SchedulerAlreadyRunningError):
+        scheduler.configure(timezone="Asia/Shanghai")
+    jobs = [
+        [j.id, j.next_run_time.isoformat(), j.coalesce, j.misfire_grace_time, j.max_instances]
+        for j in (before, after)
+    ]
+    assert jobs == [
+        ["before", "2090-01-01T00:00:00+08:00", False, 19, 3],
+        ["after", "2090-01-01T00:00:00+00:00", False, 19, 2],
+    ]
+    result = dict(events=events, jobs=jobs, retry=scheduler.jobstore_retry_interval)
+    await aps.shutdown_scheduler()
+    await asyncio.sleep(0)
+    scheduler.configure(job_defaults=aps.job_defaults, timezone="Asia/Shanghai")
+    return result
 
 
 async def observe(mode, archive):
@@ -53,6 +114,7 @@ async def observe(mode, archive):
         ]
 
     results = {
+        "configure": await reconfigure(aps, mode),
         "defaults": [aps.misfire_grace_time, aps.job_defaults],
         "list_parameters": list(inspect.signature(aps.get_all_aps_job).parameters),
         "add_parameters": list(inspect.signature(aps.add_scheduled_job).parameters),

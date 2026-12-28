@@ -63,6 +63,29 @@ def _adapter_and_storage_probes():
     )
 
 
+def _player_read_probes():
+    card = "scripts/mys_role_card_loader_contract.py"
+    errors = "scripts/mys_read_error_contract.py"
+    records = "scripts/genshin_role_records_contract.py"
+    inbound = "scripts/inbound_profile_contract.py"
+    inventory = "scripts/upstream_account_contract.py"
+    request = "utils.api.mys.request.MysApi"
+    base = "utils.api.mys.base_request.BaseMysApi"
+    return (
+        ("utils.api.mys_api", card, "__getattr__"),
+        (request, card, "get_mihoyo_bbs_info get_daily_data"),
+        (base, card, "simple_mys_req_by_region simple_mys_req get_ck"),
+        (base, errors, "_mys_request _mys_req_get endpoint_request"),
+        (request, errors, "get_mihoyo_bbs_info"),
+        (base, records, "simple_mys_req endpoint_request"),
+        (request, records, "get_info get_gcg_info get_gcg_deck get_poetry_abyss_data"),
+        ("handler", inbound, "handle_event _flush_user_group_buffer"),
+        ("utils.database.models.CoreUser", inbound, "set_user_lang get_names_by_ids"),
+        ("utils.database.base_models.Bind", inventory, "get_all_uid_list_by_game"),
+        ("utils.database.base_models.User", inventory, "get_all_cookie get_all_stoken"),
+    )
+
+
 def _transport_probes():
     group = "scripts/database_group_contract.py"
     notifications = "scripts/notification_contract.py"
@@ -225,6 +248,16 @@ def current_probes(*, request_imports=None):
     from ai_library_contract import probes as library_probes
     from ai_bulk_contract import probes as bulk_probes
     from ai_bridge_contract import probes as bridge_probes
+    from ai_channel_contract import probes as channel_probes
+    from ai_migrations_contract import probes as migration_probes
+    from ai_http_runs_contract import probes as run_probes
+    from ai_task_state_contract import probes as task_probes
+    from ai_thread_handles_contract import probes as thread_probes
+    from ai_turns_contract import probes as turn_probes
+    from db_ports_contract import probes as db_probes
+    from orm_retry_contract import probes as retry_probes
+    from service_discovery_contract import probes as discovery_checks
+    from worker_ports_contract import probes as port_probes
     from ai_memory_writes_contract import probes as memory_writes_probes
     from ai_nodes_contract import probes as nodes_probes
     from ai_federation_contract import probes as federation_probes
@@ -274,6 +307,17 @@ def current_probes(*, request_imports=None):
         *scheduler_probes(),
         ("utils.cookie_manager.add_ck", "scripts/mys_empty_roles_contract.py", "deal_ck refresh_ck_by_uid_list"),
         *bridge_probes(),
+        *channel_probes(),
+        *migration_probes(),
+        *run_probes(),
+        *task_probes(),
+        *thread_probes(),
+        *turn_probes(),
+        *db_probes(),
+        *_player_read_probes(),
+        *retry_probes(),
+        *discovery_checks(),
+        *port_probes(),
         *manager_probes(),
         *_transport_probes(),
         *archive_probes,
@@ -310,7 +354,13 @@ def current_probes(*, request_imports=None):
         ("ai_core.configs.models", "scripts/ai_provider_contract.py", (
             "get_model_for_task get_model_by_full_name get_openai_model_by_name get_anthropic_chat_model_by_name "
             "get_gemini_model_by_name get_vertex_model_by_name get_model_fingerprint_for_task "
-            "reset_shared_model_http_client reset_shared_model_http_client_by_full_name"
+            "reset_shared_model_http_client reset_shared_model_http_client_by_full_name "
+            "list_vertex_models list_provider_models"
+        )),
+        ("webconsole.provider_config_api", "scripts/ai_provider_contract.py", (
+            "ProviderModelsProbeRequest VertexProbeRequest get_provider_presets get_provider_list "
+            "create_default_config get_task_config create_or_update_config get_config_detail "
+            "get_all_configs get_config_options copy_config delete_config probe_vertex_models probe_provider_models"
         )),
         ("ai_core.configs.openai_wire", "scripts/ai_provider_contract.py", (
             "AutoUsageOpenAIChatModel RecoveringOpenAIChatModel RecoveringOpenAIResponsesModel "

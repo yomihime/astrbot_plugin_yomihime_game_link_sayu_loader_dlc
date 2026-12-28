@@ -262,7 +262,9 @@ async def bind_invocation(module, request, owner_context, context):
         ):
             raise ygl.AccessDenied()
         nonce = os.urandom(16).hex()
-        player = PlayerReads(route, nonce, getattr(scope, "http", None), policies=policies)
+        player = PlayerReads(
+            route, nonce, getattr(scope, "http", None), policies=policies, receipts=module.player_receipts,
+        )
         request["player_invocation"] = nonce
     reads = None
     route = route_for_read(module.key, context)

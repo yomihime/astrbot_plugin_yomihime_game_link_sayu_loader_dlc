@@ -72,6 +72,8 @@ py -3.12 scripts/build_local.py --profile starrail --profile genshin --profile w
 
 账号操作使用私聊 `/ygl <路由> account <上游指令>`。宿主必须为命令提供可信的私聊类型、所有者和对应来源授权。账号记录按插件、平台和用户隔离。账号库为本机明文 SQLite，聊天平台也可能保存输入。请勿在聊天框输入生产凭据。
 
+账号查询只有在 Core 提供 `SourceHttp.can_reuse_player_read` 时才能复用已完成的 GET。每次复用都要重新核对当前角色、凭据和授权。每个 worker 在内存中最多保留 16 份响应，每份不超过 256 KiB，最长 60 秒，重载或停用时清除。指定缓存控制的响应和带请求体的操作不参加复用。授权被撤销或复核出错时拒绝返回旧数据。
+
 插件用 `Plugins(force=True)` 替换同名声明后，原有服务仍绑定注册时的声明。Loader 同时检查当前声明的限制，停用新声明也会阻止旧服务响应。原生 GsCore 只检查服务注册时的声明。
 
 需要原生图文顺序、附件和多轮对话时，请使用提供 `CommandInput`、`CommandReply` 和 `MessageAccess.ask` 的 YGL Core。旧版显示接口只适合可由文档或卡片表达的内容。

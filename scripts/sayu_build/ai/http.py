@@ -3,6 +3,7 @@
 import ast
 
 from current_reference import COMMIT, REFERENCE
+from sayu_build.ai.http_runs import runtime
 from sayu_build.sign import verified_source
 
 DIGESTS = {
@@ -39,18 +40,11 @@ def _capture(data):
     history = methods["_record_history"]
     add, = [n for n in ast.walk(history) if isinstance(n, ast.If) and isinstance(n.test, ast.BoolOp)
             and ast.unparse(n.test).startswith("content and ")]
-    # Synthetic sessions cannot resolve a host persona or private DM lease.
-    # Preserve an explicit local speaking context for attribution.
-    add.body = [n for n in add.body if getattr(n, "module", None) != "gsuid_core.ai_core.persona.settings"]
-    speaker, = [n for n in add.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "_speaker"]
-    speaker.value = ast.parse("get_speaking_persona() or ''", mode="eval").body
     add.body[:0] = ast.parse("""
 if metadata.get("skip_ai_history"):
     return
-from plugin_ai.store import owner
-caller = owner(write=True)
-if (self.ev.WS_BOT_ID != "HTTP_AGENT" or self.ev.bot_id != caller.adapter or self.ev.user_id != caller.actor):
-    raise _Unsupported("HTTP Agent history requires the current owner")
+from plugin_ai.http_runs import check_event
+check_event(self, self.ev)
 """).body
     for method in methods.values():
         method.body.insert(int(ast.get_docstring(method) is not None), ast.parse("_check_active()").body[0])
@@ -82,17 +76,7 @@ def load_http_agent_settings() -> HttpAgentSettings:
     return _settings_from_parsed({})
 """
         else:
-            tree = ast.parse(declarations(data, """
-from __future__ import annotations
-import asyncio
-from gsuid_core.models import Event
-from .capture_bot import CaptureBot, CaptureItem
-""", "make_capture_bot run_http_agent_turn register_http_agent_routes"))
-            factory, run, register = tree.body[-3:]
-            factory.body[0].value.args[0] = ast.Constant(None)
-            for fn in (run, register):
-                fn.body = ast.parse('raise _Unsupported("HTTP Agent service is unavailable")').body
-            source = ast.unparse(tree)
+            source = runtime(data, declarations)
         output = guarded(source, f"http_agent/{name}.py")
         compile(output, name, "exec")
         notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"

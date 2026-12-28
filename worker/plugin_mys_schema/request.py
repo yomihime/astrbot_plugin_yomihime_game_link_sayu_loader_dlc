@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Literal, Optional, Union, cast
 
 from plugin_mys import MysApi as _RecordBase
-from plugin_mys_cache import cache_decorator as gs_cache
+from player_cache import gs_cache
 from .sign_request import SignMysApi
 from .tools import generate_os_ds as generate_os_ds
 from .api import (  # noqa: F401 - upstream also exposes these names to plugins
@@ -299,8 +299,3 @@ class MysApi(SignMysApi, _RecordBase):
         if isinstance(data, Dict):
             data = cast(WidgetResin, data["data"])
         return data
-
-
-class _MysApi(MysApi):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)

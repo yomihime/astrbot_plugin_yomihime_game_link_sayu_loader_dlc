@@ -57,6 +57,8 @@ class _Registry:
 class Conversation:
     """A single adapter request. A caller must supply a pre-bound recipient."""
 
+    record_on_admission = False
+
     def __init__(self, target: BoundTarget, *, adapter, receiver, actor, message_id, files=False):
         if not (adapter and receiver and actor and message_id and target.recipient):
             raise UnsupportedMessage("incomplete conversation identity")
@@ -77,6 +79,9 @@ class Conversation:
         # An invocation-local transport pushes directly to accept().
         return nullcontext()
 
+    def release_if_idle(self):
+        """Adapter conversations may also hold a route for future replies."""
+
     @contextmanager
     def open(self, event):
         identity = tuple(event.get(key) for key in ("adapter_id", "bot_self_id", "actor_id", "message_id"))
@@ -96,6 +101,7 @@ class Conversation:
             self.closed = True
             self.task = None
             self.waiters.clear()
+            self.release_if_idle()
             _active.reset(token)
 
     def check(self):
@@ -164,19 +170,26 @@ class Conversation:
 def _deliver(waiters, seen, reply):
     if not reply.msg_id or reply.msg_id in seen or len(seen) > 64:
         raise UnsupportedMessage("invalid conversation message id")
+
+    def admit(bot):
+        bot._validate_reply(reply)
+        # Reserve the ID before recording. A failed history write must not
+        # wake the waiter or allow a retry to duplicate a partial write.
+        seen.add(reply.msg_id)
+        if bot._record_admission is not None:
+            bot._record_admission(reply)
+
     who = reply.user_id if reply.user_type == "direct" else reply.group_id
     key = f"{reply.bot_id}%%%{who}%%%{reply.user_id}"
     single = waiters.instances.get(key)
     if single and single.receive_tag:
-        single._validate_reply(reply)
-        seen.add(reply.msg_id)
+        admit(single)
         single.resp.append(reply)
         single.set_event()
         return
     multi = waiters.mutiply_instances.get(waiters.mutiply_map.get(who))
     if multi and multi.mutiply_tag:
-        multi._validate_reply(reply)
-        seen.add(reply.msg_id)
+        admit(multi)
         multi.mutiply_resp.append(reply)
         multi.set_mutiply_event()
         return
@@ -402,7 +415,7 @@ class ReplyState:
             _local.set(self._local_waiters)
         else:
             self._local_waiters = None
-        self._record_followup = None
+        self._record_admission = self._record_followup = None
         self.resp = []
         self.mutiply_resp = []
         self.event = asyncio.Event()
@@ -473,6 +486,8 @@ class ReplyState:
             del waiters.mutiply_instances[self.session_id]
             if waiters.mutiply_map.get(self.temp_gid) == self.session_id:
                 del waiters.mutiply_map[self.temp_gid]
+            if isinstance(self._interaction, Conversation):
+                self._interaction.release_if_idle()
 
     def release_waiters(self):
         self.release_single_waiter()

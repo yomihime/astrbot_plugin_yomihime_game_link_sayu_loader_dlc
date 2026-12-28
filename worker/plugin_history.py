@@ -175,6 +175,15 @@ class HistoryStore:
 
             get_platform_val(incoming.real_bot_id, incoming.bot_self_id)["receive"] += 1
 
+        def admission(incoming):
+            # The adapter owns the follow-up task. Use the validated event
+            # after normalization of the direct conversation's group ID.
+            self.partition()
+            with self.delivery(incoming):
+                if self.partition() != partition:
+                    raise Unsupported("reply outside its original history partition")
+                followup(incoming)
+
         def reply(message, parts, metadata, *, sender_id):
             self.partition()
             capture.note_outbound(message)
@@ -185,12 +194,16 @@ class HistoryStore:
 
         if record is not None:
             bot._record_reply = reply
-            bot._record_followup = followup
+            if getattr(bot._interaction, "record_on_admission", False):
+                partition = self.partition()
+                bot._record_admission = admission
+            else:
+                bot._record_followup = followup
         try:
             yield
         finally:
             bot._record_reply = None
-            bot._record_followup = None
+            bot._record_admission = bot._record_followup = None
 
     async def stop_conversations(self):
         from plugin_ai.conversation import expire

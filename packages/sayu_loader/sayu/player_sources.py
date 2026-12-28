@@ -217,6 +217,7 @@ REQUIRED_APPLICATION_READS = frozenset({
 })
 APPLICATION_READS = frozenset({
     *REQUIRED_APPLICATION_READS,
+    *((module, f"sayu_record_card_{territory}") for module in MODULES.values() for territory in HOSTS),
     ("sayusr", "sayu_sr_note_os"),
     ("sayugs", "sayu_gs_app_combat_os"),
 })

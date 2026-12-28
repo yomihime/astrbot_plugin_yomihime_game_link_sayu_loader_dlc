@@ -20,6 +20,7 @@ import uuid
 import plugin_bindings
 import plugin_logger
 from plugin_account_intake import AccountExchangeMethods, DeviceExchangeMethods
+from player_cache import cache_player_calls
 from plugin_mys_records import _RandomSelection, _StoredRecordMethods, _StoredSession
 from plugin_mys_schema import api as endpoint_schema
 from plugin_mys_schema.api import ApiEndpoint
@@ -329,9 +330,24 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
         return uid
 
     async def get_ck(self, uid, mode="RANDOM", game_name=None):
+        target = uid
         uid, users = await _account_reader(self, uid, game_name)
         if mode != "RANDOM":
-            return await users.get_user_cookie_by_uid(uid, game_name=game_name)
+            credential = await users.get_user_cookie_by_uid(uid, game_name=game_name)
+            if users is not GsUser and credential:
+                from player_cache import guard_selection
+
+                async def current():
+                    models = _owner_models()
+                    return (
+                        models is not None and models.GsUser is users
+                        and await models.GsUID.get_main_uid(target, game_name) == uid
+                        and await users.get_user_cookie_by_uid(uid, game_name=game_name) == credential
+                        and await models.GsUID.get_main_uid(target, game_name) == uid
+                    )
+
+                guard_selection(current)
+            return credential
         condition = None
         if game_name in ("gs", "sr") or (game_name == "zzz" and len(uid) >= 10):
             column = "region" if game_name == "gs" else f"{game_name}_region"
@@ -534,15 +550,19 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
         if url == endpoint_schema.MIHOYO_BBS_PLAYER_INFO.get(is_os):
             from player_http import MissingPlayerAuthority
 
-            # An omitted game selects the native game-device lookup. The
-            # account-scoped grant only covers the explicitly account-level read.
-            if game_name != "account" or type(params) is not dict or set(params) != {"uid"}:
+            if type(params) is not dict or set(params) != {"uid"}:
                 raise MissingPlayerAuthority()
             if set(header or ()) - {"Cookie"}:
                 raise MissingPlayerAuthority()
             credential = cookie if cookie is not None else headers.get("Cookie")
-            raw = await _role_card_response(url, params, credential)
-            return -51 if raw is None else _decode_response(raw, complete_json=True)
+            query = dict(params)
+            if game_name != "account":
+                return await self._read_card_for_device(url, query, credential, game_name, is_os)
+
+            async def read_card(retrying):
+                return await _role_card_response(url, query, credential)
+
+            return await _read_player_get(read_card)
         uid = (query or {}).get("role_id") or (query or {}).get("uid")
         if not self._matches_role_region(uid, is_os, game_name):
             return -51
@@ -891,17 +911,39 @@ class BaseMysApi(DeviceExchangeMethods, _StoredRecordMethods):
                 try:
                     return _decode_response(raw, complete_json=True)
                 except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                    message = (
-                        "[mys_request] 请求错误, 请联系Bot主人检查控制台! 错误信息: {e}"
-                    )
+                    message = _JSON_ERROR
                     fields = {"e": _response_error_detail(exc)}
             if not authorized():
                 return -51
-            from gsuid_core.bot import call_bot
-
-            bot = call_bot()
-            await bot.send(await bot.t(message, **fields))
+            await _send_read_error(message, **fields)
         return -999
+
+
+_JSON_ERROR = "[mys_request] 请求错误, 请联系Bot主人检查控制台! 错误信息: {e}"
+
+
+async def _send_read_error(message, **fields):
+    from gsuid_core.bot import call_bot
+
+    bot = call_bot()
+    await bot.send(await bot.t(message, **fields))
+
+
+async def _read_player_get(read):
+    """Only a complete GET body can trigger a second, independently authorized read."""
+    for retrying in (False, True):
+        raw = await read(retrying)
+        if raw is None:
+            return -51
+        try:
+            return _decode_response(raw, complete_json=True)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            from player_cache import discard_body
+
+            discard_body()
+            detail = _response_error_detail(exc)
+        await _send_read_error(_JSON_ERROR, e=detail)
+    return -999
 
 
 def _decode_response(raw, *, complete_json=False):
@@ -929,7 +971,11 @@ async def _role_card_response(url, params, cookie):
         raise MissingPlayerAuthority()
     if not cookie:
         return None
-    return await read_account(url, params, params["uid"], cookie)
+
+    async def current():
+        return _owner_models() is not None
+
+    return await read_account(url, params, params["uid"], cookie, guard=current)
 
 
 class PassMysApi(BaseMysApi):
@@ -1116,6 +1162,7 @@ class MysApi(BBSMysApi):
             cookie = await self.get_ck(mys_id, "OWNER")
         return await _role_card_response(MIHOYO_BBS_PLAYER_INFO.get(is_os), {"uid": mys_id}, cookie)
 
+    @cache_player_calls(360)
     async def get_mihoyo_bbs_info(self, mys_id, cookie=None, is_os=False):
         from gsuid_core.utils.api.mys.api import MIHOYO_BBS_PLAYER_INFO
 
@@ -1133,9 +1180,11 @@ class MysApi(BBSMysApi):
         return result["data"] if isinstance(result, dict) else result
 
     async def _cached_record(self, name, uid, ck, params=None):
+        from player_http import has_player_lease, has_role_read_lease
+
         account = _account(uid, "gs")
         args = () if params is None else (params,)
-        if not account or (ck is not None and ck != account.cookie):
+        if has_player_lease() or has_role_read_lease() or not account or (ck is not None and ck != account.cookie):
             # Only this lease may use its cached result. Dispatch cache misses
             # through the plugin override; endpoint_request checks transport access.
             return await self._record(name, uid, *args, cookie=ck)
@@ -1149,9 +1198,11 @@ class MysApi(BBSMysApi):
             cache[key] = (time.monotonic() + 360, result)
         return result
 
+    @cache_player_calls(360)
     async def get_info(self, uid, ck=None):
         return await self._cached_record("PLAYER_INFO", uid, ck)
 
+    @cache_player_calls(360)
     async def get_spiral_abyss_info(self, uid, schedule_type="1", ck=None):
         return await self._cached_record(
             "PLAYER_ABYSS_INFO",
@@ -1258,14 +1309,10 @@ def install_mys(package):
     api.sign_request = import_module(prefix + ".sign_request")
     api.request = request = import_module(prefix + ".request")
     api.MysApi = request.MysApi
-    legacy = package("gsuid_core.utils.api.mys_api")
-    from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
-
-    legacy.MysApi = request.MysApi
-    request._MysApi.__module__ = legacy.__name__
-    legacy._MysApi = request._MysApi
-    legacy.gsconfig = legacy.core_plugins_config = core_plugins_config
-    legacy.mys_api = legacy._MysApi()
+    # Keep the pinned lazy resolver. A loaded provider takes precedence over
+    # the legacy singleton and can change during a plugin generation.
+    sys.modules.pop("gsuid_core.utils.api.mys_api", None)
+    vars(sys.modules["gsuid_core.utils.api"]).pop("mys_api", None)
     sys.modules["gsuid_core.utils.database.models"].GsUser = GsUser
 
 

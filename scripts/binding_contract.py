@@ -321,24 +321,40 @@ async def filtered_update_probe(mode, phase, model):
     by = {"user_id": actor, "bot_id": adapter}
     others = ((actor, "second-platform"), ("second-owner", adapter))
 
-    def scope(user, bot):
+    def scope(user, bot, *, uid_write=False):
         if mode == "native":
             return nullcontext()
         from plugin_bindings import binding_scope
 
-        return binding_scope(user, bot, True, account_records=True)
+        return binding_scope(user, bot, True, account_records=True, uid_write=uid_write)
 
     async def states():
         return [(row.uid, row.sr_uid) for row in await model.select_data_list(actor, adapter)]
 
     if phase == "write":
+        with scope(actor, adapter, uid_write=True):
+            assert await model.insert_uid(actor, adapter, "", is_digit=False) == -1
+            assert await model.insert_uid(actor, adapter, "", is_digit=True) == -3
+            assert await model.select_data(actor, adapter) is None
         for user, bot in ((actor, adapter), *others):
             with scope(user, bot):
-                await model.full_insert_data(user_id=user, bot_id=bot, uid="first")
-        with scope(actor, adapter):
-            await model.full_insert_data(**by, uid="second")
-            assert await model.update_data_by_xx({**by, "sr_uid": None}, sr_uid="both") == 0
-            assert await model.update_data_by_xx({**by, "uid": "second"}, sr_uid=None) == 0
+                assert await model.insert_data(user, bot, uid="first", id=None) == 0
+        with scope(actor, adapter, uid_write=True):
+            assert await model.insert_data(**by, uid="second", id=None) == 0
+            assert len({r.id for r in await model.select_data_list(actor, adapter) if r.id is not None}) == 2
+            for value in ("", None, ""):
+                assert await model.update_data(actor, adapter, group_id=value) == 0
+                assert [row.group_id for row in await model.select_data_list(actor, adapter)] == [value, value]
+            assert await model.update_data_by_data(by, {}) == -1
+            assert await model.update_data_by_data(by, by) == 0
+            assert await model.update_data_by_xx(by, **by) == 0
+            assert await model.update_data_by_xx({**by, "sr_uid": None}, **by, sr_uid="both") == 0
+            assert await states() == [("first", "both"), ("second", "both")]
+            assert await model.update_data_by_data(
+                {**by, "uid": "second"}, {**by, "sr_uid": None}
+            ) == 0
+            assert await model.update_data_by_xx(by, user_id=actor) == 0
+            assert await model.update_data_by_data({**by, "uid": "missing"}, {"bot_id": adapter}) == 0
             assert await model.update_data_by_xx({**by, "uid": "missing"}, sr_uid="unused") == 0
             try:
                 await model.update_data_by_xx(by)
@@ -350,7 +366,15 @@ async def filtered_update_probe(mode, phase, model):
     with scope(actor, adapter):
         expected = [("first", "both"), ("second", None)]
         assert await states() == expected
+        assert [row.group_id for row in await model.select_data_list(actor, adapter)] == ["", ""]
         if mode == "loader":
+            async def denied(call):
+                try:
+                    await call
+                except NotImplementedError:
+                    return
+                raise AssertionError("update escaped its owner scope")
+
             for target in (
                 {},
                 {"bot_id": adapter},
@@ -358,12 +382,20 @@ async def filtered_update_probe(mode, phase, model):
                 {"user_id": others[1][0], "bot_id": adapter},
                 {"user_id": actor, "bot_id": others[0][1]},
             ):
-                try:
-                    await model.update_data_by_xx(target, sr_uid="denied")
-                except NotImplementedError:
-                    pass
-                else:
-                    raise AssertionError("update escaped its owner scope")
+                await denied(model.update_data_by_xx(target, sr_uid="denied"))
+                await denied(model.update_data_by_xx(target, **by, sr_uid="denied"))
+                await denied(model.update_data_by_data(target, by))
+            for changed in (
+                {"user_id": "second-owner"}, {"bot_id": "second-platform"},
+                {"user_id": None}, {"bot_id": None}, {**by, "group_id": "other-room"},
+            ):
+                await denied(model.update_data_by_xx(by, **changed, sr_uid="denied"))
+                await denied(model.update_data_by_data(by, {**changed, "sr_uid": "denied"}))
+            await denied(model.update_data_by_uid_without_bot_id("first", **by))
+            await denied(model.insert_data(actor, adapter, id=None, uid="first", sr_uid="denied"))
+            for bad_id in (False, 10, "10"):
+                await denied(model.insert_data(actor, adapter, id=bad_id, uid="third"))
+            await denied(model.update_data(actor, adapter, group_id=None))
             try:
                 await model.update_data_by_xx(by, group_id="other-room")
             except NotImplementedError:
@@ -894,7 +926,7 @@ async def distinct_bindings(mode, phase, model):
     return result
 
 
-async def probe(mode, phase, worker, expect_batch_unavailable=False, role_updates=False, role_upserts=False, only_role_upserts=False, only_distinct=False):
+async def probe(mode, phase, worker, expect_batch_unavailable=False, role_updates=False, role_upserts=False, only_role_upserts=False, only_distinct=False, only_filtered_updates=False):
     from native_contract import offline
 
     sys.addaudithook(offline)
@@ -925,6 +957,8 @@ async def probe(mode, phase, worker, expect_batch_unavailable=False, role_update
             await connection.run_sync(GsBind.__table__.create, checkfirst=True)
         scope = nullcontext()
     from gsuid_core.utils.database.models import GsBind
+    if only_filtered_updates:
+        return {"filtered_update": await filtered_update_probe(mode, phase, GsBind)}
     if only_distinct:
         return {"distinct": await distinct_bindings(mode, phase, GsBind)}
     if only_role_upserts:
@@ -1045,7 +1079,9 @@ async def probe(mode, phase, worker, expect_batch_unavailable=False, role_update
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, default=ROOT / ".sayu-local/reference")
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--current", action="store_true", help="use the current verified native core and SDK")
+    parser.add_argument("--only-filtered-updates", action="store_true", help="compare scoped updates and reopen")
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", required=True, type=Path)
@@ -1058,6 +1094,9 @@ def main():
     parser.add_argument("--mode", choices=["native", "loader"], help=argparse.SUPPRESS)
     parser.add_argument("--phase", choices=["write", "reopen"], help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.only_filtered_updates and (args.only_distinct or args.only_role_upserts or args.role_updates
+                                       or args.role_upserts or args.expect_batch_unavailable):
+        parser.error("--only-filtered-updates cannot be combined with other binding checks")
     if args.only_distinct and (args.only_role_upserts or args.role_updates or args.role_upserts or args.expect_batch_unavailable):
         parser.error("--only-distinct cannot be combined with other binding checks")
     if args.only_role_upserts:
@@ -1067,9 +1106,14 @@ def main():
     if args.expect_batch_unavailable and not args.worker:
         parser.error("historical comparison requires an explicit --worker")
     if args.mode:
-        result = asyncio.run(probe(args.mode, args.phase, args.worker, args.expect_batch_unavailable, args.role_updates, args.role_upserts, args.only_role_upserts, args.only_distinct))
+        result = asyncio.run(probe(args.mode, args.phase, args.worker, args.expect_batch_unavailable, args.role_updates, args.role_upserts, args.only_role_upserts, args.only_distinct, args.only_filtered_updates))
     else:
-        from native_contract import REFERENCE_COMMIT, copy_reference
+        if args.current:
+            from current_reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+        else:
+            from native_contract import REFERENCE_COMMIT, copy_reference
+
+            REFERENCE = ROOT / ".sayu-local/reference"
 
         result = {"reference": REFERENCE_COMMIT}
         with tempfile.TemporaryDirectory(prefix="sayu-bindings-") as folder:
@@ -1085,7 +1129,7 @@ def main():
                 work = Path(folder) / mode
                 work.mkdir()
                 if mode == "native":
-                    copy_reference(args.reference.resolve(), work)
+                    copy_reference((args.reference or REFERENCE).resolve(), work)
                 phases = []
                 for phase in ["write", "reopen"]:
                     log = work / (phase + ".json")
@@ -1109,6 +1153,7 @@ def main():
                         *(["--role-upserts"] if args.role_upserts else []),
                         *(["--only-role-upserts"] if args.only_role_upserts else []),
                         *(["--only-distinct"] if args.only_distinct else []),
+                        *(["--only-filtered-updates"] if args.only_filtered_updates else []),
                     ]
                     env = {
                         k: v
@@ -1121,7 +1166,7 @@ def main():
                 result[mode] = phases
         # Native queries every adapter when bot_id is absent. Keep the measured
         # results for both engines while comparing explicit-adapter rows directly.
-        if not args.only_role_upserts and not args.only_distinct:
+        if not args.only_role_upserts and not args.only_distinct and not args.only_filtered_updates:
             result["list_without_adapter"] = {
                 mode: [phase.pop("list_without_adapter") for phase in result[mode]]
                 for mode in ("native", "loader")

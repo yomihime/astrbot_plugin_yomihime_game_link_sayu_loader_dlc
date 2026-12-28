@@ -106,6 +106,7 @@ class Bot(ReplyState):
         self._dispatched = False
         self._record_reply = None
         self._interaction = None
+        self._http_command = False
         self._prompts = None
         self.receive_tag = False
         self.mutiply_tag = False
@@ -135,6 +136,7 @@ class Bot(ReplyState):
         instance = cls(bot, ev if ev is not None else Event(), is_command=is_command)
         instance._local_waiters = None
         instance._interaction = interaction
+        instance._http_command = is_command and isinstance(interaction, Conversation) and interaction.http
         instance._target_transport = target_transport
         return instance
 
@@ -251,6 +253,10 @@ class Bot(ReplyState):
             )
         if at_sender or sender_id or send_source_group or wait_recall:
             raise UnsupportedMessage("target metadata or recall unsupported")
+        if self._http_command:
+            # Bot.target_send has no HTTP task event in GsCore. A local result
+            # must never stand in for a separately authorized platform send.
+            raise UnsupportedMessage("HTTP tasks cannot authorize a targeted send")
         if isinstance(self._interaction, Conversation):
             target = self._interaction.target
             if (target_type, target_id) != (target.kind, target.recipient):
@@ -410,14 +416,14 @@ class Bot(ReplyState):
         route = self._reply_route
         if route is not None:
             require_reply(route, ev, ev.user_type, ev.group_id or ev.user_id)
-        if wait_recall and not (route and route.ordered and route.connection):
+        if wait_recall and not self._http_command and not (route and route.ordered and route.connection):
             raise UnsupportedMessage("host recall capability is unknown")
         if extra_metadata and (
             not isinstance(extra_metadata, Mapping)
             or not (self._record_reply or self._dispatched and route and route.ordered)
         ):
             raise UnsupportedMessage("host reply metadata unavailable")
-        if at_sender and self.ev.user_id and self.ev.user_type != "direct" and not (
+        if at_sender and not self._http_command and self.ev.user_id and self.ev.user_type != "direct" and not (
             route and route.ordered
         ):
             raise UnsupportedMessage("host reply cannot mention the sender")
@@ -435,10 +441,16 @@ class Bot(ReplyState):
         if message and not selected:
             self.delivery_attempted = previous_attempt
         if isinstance(self._interaction, Conversation):
-            await self._interaction.send_frames(ev, selected)
+            results = None
+            if self._http_command:
+                results = self._interaction.project(ev, selected, at_sender, automatic)
+            else:
+                await self._interaction.send_frames(ev, selected)
             if self._record_reply is not None:
                 self._record_reply(original, message, extra_metadata, sender_id=sender)
             self._count_send(len(selected))
+            if results:
+                self._interaction.publish(results)
             return
         encoder = FrameEncoder(
             bool(route and route.ordered), route, ev,

@@ -16,15 +16,21 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid3
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_contract import REFERENCE_COMMIT, copy_reference, offline
+from current_reference import COMMIT as REFERENCE_COMMIT, copy_reference
+from native_contract import offline
 
 
 DEFAULT_GAME = "direct_default_game"
+ENROLLED_GAME = "direct_enrolled_game"
+
+
+def enrolled_device(account):
+    return {"id": f"00000000-0000-4000-8000-{account.zfill(12)}", "fp": account.zfill(13)}
 
 
 def account_test_device(account):
     """Controlled issuer's registry, limited to these fixed synthetic identities."""
-    if account not in {str(700000000 + index) for index in range(14)}:
+    if account not in {str(700000000 + index) for index in range(len(role_cases()) + 1)}:
         raise ValueError("account is outside the synthetic issuer fixture")
     device = str(uuid3(NAMESPACE_URL, account))
     return {"id": device, "fp": md5(device.encode(), usedforsecurity=False).hexdigest()[:13]}
@@ -87,6 +93,8 @@ def role_cases():
         ("direct_precedence", False, envelope, envelope),
         ("direct_error", True, {"retcode": -779}, -779),
         ("subclass", True, envelope, roles),
+        (ENROLLED_GAME, False, envelope, envelope),
+        ("argument_keys", False, envelope, roles),
     ]
 
 
@@ -128,9 +136,12 @@ async def check():
         assert location.path == "/game_record/card/wapi/getGameRecordCard"
         assert method == "GET" and kwargs["params"] == {"uid": account}
         assert headers.get("Cookie") == credential and headers.get("DS")
-        exposure = header_observation(headers, overseas, plugin.DEVICE_ID, plugin.DEVICE_FP, account)
+        device = enrolled_device(account) if name == ENROLLED_GAME else {
+            "id": plugin.DEVICE_ID, "fp": plugin.DEVICE_FP,
+        }
+        exposure = header_observation(headers, overseas, device["id"], device["fp"], account)
         assert all(exposure["native_static_matches"].values())
-        if name == DEFAULT_GAME:
+        if name in (DEFAULT_GAME, ENROLLED_GAME):
             assert all(exposure["stored_test_device_matches"].values())
         else:
             assert headers.get("x-rpc-device_id") == mys_api.get_overseas_device_id(account)
@@ -144,22 +155,24 @@ async def check():
         for index, (name, overseas, payload, expected) in enumerate([*role_cases(), device_boundary_case()]):
             account = str(700000000 + index)
             credential = "account_id=" + account + ";cookie_token=local-test-input"
-            if name == "stored":
+            if name in ("stored", "argument_keys"):
                 await GsUser.insert_data(user_id="reader", bot_id="test", uid=account,
                                          mys_id=account, cookie=credential)
-            if name == DEFAULT_GAME:
-                await plugin.seed_game_device("reader", "test", account, credential)
+            if name in (DEFAULT_GAME, ENROLLED_GAME):
+                await plugin.seed_game_device("reader", "test", account, credential, name == ENROLLED_GAME)
             supplied = None if name == "stored" else credential
             before = len(calls)
             try:
                 result = await plugin.role_query(account, overseas, name, supplied)
             except (KeyError, TypeError) as exc:
                 result = type(exc).__name__
-            assert len(calls) == before + 1 and result == expected, name
+            count = len(calls) - before
+            assert count == (3 if name == "argument_keys" else 1) and result == expected, name
+            assert all(call == calls[-1] for call in calls[before:])
             assert calls[-1]["host"] == (
                 "bbs-api-os.hoyolab.com" if overseas else "api-takumi-record.mihoyo.com"
             )
-            rows.append({"case": name, "result": result, **calls[-1]})
+            rows.append({"case": name, "result": result, "requests": count, **calls[-1]})
     await base_models.engine.dispose()
     fixture = Path(spec.origin)
     return {"reference": REFERENCE_COMMIT, "calls": rows[:-1], "device_boundary": rows[-1],

@@ -1,5 +1,6 @@
 """Bind the pinned CoreUser model to either a lifecycle or a private owner grant."""
 
+import asyncio
 from functools import wraps
 
 import plugin_bindings
@@ -113,3 +114,26 @@ def _install(model):
 
 
 PROFILE_WRITES = _install(CoreUser)
+
+
+async def flush_sender(owner, nickname):
+    """Finish the direct sender update before the current private grant expires."""
+    if (owner is not plugin_bindings._current.get() or not owner.active or not owner.private
+            or owner.task is not asyncio.current_task() or owner.task.cancelling()
+            or not owner.preferences or not owner.account_records):
+        return
+    try:
+        # The SDK sends no avatar. Keep any stored icon and let the native
+        # model apply its missing-icon default only for a new row.
+        previous = await CoreUser.base_select_data(
+            bot_id=owner.adapter, user_id=owner.actor, group_id=None,
+        )
+        if previous is None or previous.user_name != nickname:
+            await CoreUser.insert_user(
+                owner.adapter, owner.actor, None, nickname, previous.user_icon if previous else None,
+            )
+    except Exception:
+        from gsuid_core.logger import logger
+
+        # Native bookkeeping is best effort and never replays the command.
+        logger.warning("Unable to update the current sender profile")

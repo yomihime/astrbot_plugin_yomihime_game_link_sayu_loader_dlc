@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 from unittest import TestCase
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_contract import offline  # noqa: E402
@@ -131,6 +132,89 @@ async def prepare(loader):
     return result
 
 
+async def provider_config(loader):
+    """Exercise the plugin's own provider directory. Replace only network responses."""
+    import httpx2
+    from google.genai.models import AsyncModels
+    from gsuid_core.ai_core.configs import models
+    from gsuid_core.webconsole import provider_config_api as api
+
+    name = "ProbeLocal"
+    assert (await api.get_provider_presets())["data"]["presets"]
+    assert (await api.create_default_config("openai", name))["status"] == 0
+    assert (await api.create_or_update_config("openai", name, {
+        "config": {"session_id_header": "Authorization"},
+    }))["status"] == 1
+    source = "https://fixture.invalid/v1"
+    assert (await api.create_or_update_config("openai", name, {
+        "config": {"model_name": "fixture-model", "api_key": ["local"], "base_url": source},
+    }))["status"] == 0
+    assert (await api.copy_config("openai", name, {"new_name": "Second"}))["status"] == 0
+    copied = (await api.get_config_detail("openai", "Second"))["data"]["config"]
+    assert copied["model_name"]["data"] == "fixture-model"
+    assert (await api.get_task_config("high"))["data"]["current_config"] == "openai++local"
+    assert (await api.delete_config("openai", "local"))["status"] == 1
+    assert (await api.delete_config("openai", "Second"))["status"] == 0
+    assert (await api.get_config_detail("openai", "Second"))["status"] == 1
+    assert (await api.get_config_options("openai"))["status"] == 0
+    assert (await api.get_provider_list())["status"] == 0
+    assert (await api.get_all_configs())["status"] == 0
+
+    calls = []
+
+    async def response(client, request, **kwargs):
+        assert not client.follow_redirects and request.method == "GET"
+        assert request.url.host == "fixture.invalid"
+        assert request.headers.get("authorization", "").removeprefix("Bearer ") == "local" or any(
+            request.headers.get(key) == "local" for key in ("x-api-key", "x-goog-api-key")
+        )
+        calls.append([request.method, request.url.path, list(request.url.params.items())])
+        return httpx2.Response(200, request=request, json={
+            "data": [{"name": "model"}, {"id": "model"}, {"id": "other"}],
+            "models": [{"name": "models/gemini"}, {"name": "models/gemini"}],
+        })
+
+    class PublisherPage:
+        page = ()
+
+        def __init__(self):
+            from types import SimpleNamespace
+
+            self.page = [SimpleNamespace(name="publishers/google/models/" + name)
+                         for name in ("embed", "gemini-v", "embed")]
+
+        async def next_page(self):
+            raise IndexError
+
+    async def publisher(client, *, config):
+        assert config.query_base and config.page_size == 100
+        calls.append(["publisher", config.page_size])
+        return PublisherPage()
+
+    values = {}
+    with patch.object(httpx2.AsyncClient, "send", response), patch.object(AsyncModels, "list", publisher):
+        for provider in ("openai", "anthropic", "gemini"):
+            data = api.ProviderModelsProbeRequest(provider=provider, base_url=source, api_key=["local"])
+            result = await api.probe_provider_models(data)
+            assert result["status"] == 0
+            values[provider] = result["data"]["models"]
+            assert values[provider] == (["gemini"] if provider == "gemini" else ["model", "other"])
+        values["vertex"] = (await api.probe_vertex_models(api.VertexProbeRequest(api_key="local")))["data"]["models"]
+        assert values["vertex"] == ["gemini-v", "embed"]
+        assert len(calls) == 4
+        with TestCase().assertRaises(ValueError):
+            await models.list_provider_models(provider="openai", base_url=source + "?extra=1", api_key="local")
+        assert len(calls) == 4
+    if loader:
+        from port_errors import Unsupported
+
+        with TestCase().assertRaises(Unsupported):
+            await models.list_provider_models(provider="openai", base_url=source, api_key="local")
+        with TestCase().assertRaises(Unsupported):
+            await api.probe_provider_models(data)
+    return dict(calls=calls, values=values, copied=copied["model_name"]["data"])
+
+
 async def tool(loader):
     from pydantic_ai import RunContext
     from pydantic_ai.usage import RunUsage
@@ -167,7 +251,8 @@ async def exercise(side, worker):
     root = Path.cwd()
     if side == "native":
         sys.path.insert(0, str(root))
-        return dict(models=await prepare(False), wire=await local_request(), task=await tool(False))
+        return dict(models=await prepare(False), providers=await provider_config(False),
+                    wire=await local_request(), task=await tool(False))
 
     sys.path.insert(0, str(worker))
     import game_profile
@@ -184,6 +269,7 @@ async def exercise(side, worker):
     try:
         with management_scope(writable=True):
             result = await prepare(True)
+            providers = await provider_config(True)
             from gsuid_core.ai_core.configs import models
         wire = await local_request()
         task = await tool(True)
@@ -192,7 +278,7 @@ async def exercise(side, worker):
     assert not models._MODEL_HTTP_CLIENTS and not models._MODEL_HTTPX2_CLIENTS
     with TestCase().assertRaises(Unsupported):
         models.get_model_for_task("high")
-    return dict(models=result, wire=wire, task=task)
+    return dict(models=result, providers=providers, wire=wire, task=task)
 
 
 if __name__ == "__main__":

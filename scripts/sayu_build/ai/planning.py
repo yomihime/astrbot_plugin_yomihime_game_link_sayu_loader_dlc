@@ -29,6 +29,7 @@ DIGESTS = {
     "planning/trigger.py": "590080e0860b8fc90475f3e88fcdeb3290264d133f4ae28d44b6415bc3aa5077",
     "planning/resolver.py": "32257cff2c5699f865849a116e38cd27a644f49dac7fca4c5fd7f6b8f52fed1a",
     "planning/kanban.py": "7fb9ddbd3167d94523184686dfc978e31d5f82828a170fc12f81c7efb9c91d86",
+    "planning/recurring.py": "95dce801732779e14d6c01c2568c37fb482873dbfccc56095031fb05cb086618",
     "planning/kanban_tools.py": "fda8d2217470f5ae5b2f3af128305c5f5df3e19e6e2b18097d3c55d899b3e63d",
     "planning/workspace.py": "1921625d436cd4b9fda0f69b2f51ef870f1c713c83672e16d00a4beab845468c",
     "planning/tool_output_store.py": "13eef9420755b61c810fa3004e58bba96a00713dfd1c1ebdb36cef1eda514e9a",
@@ -86,7 +87,7 @@ for row in rows:
         raise _Unsupported("unexpected planning row")
     if cls is AIAgentTask:
         _check_routing(row.owner_user_id, row.scope_key, row.bot_id, row.bot_self_id, row.group_id)
-        _check_fields(vars(row))
+        _check_fields(vars(row), snapshot=True)
     if cls is AIAgentArtifact and row.payload_path:
         _payload(row.payload_path)
 """).body
@@ -139,20 +140,51 @@ class _ManualTree(ast.NodeTransformer):
     visit_For = visit_If
 
 
+def _recurring(data, declarations):
+    # Parsing is independent of the scheduler. Retain the public job signatures
+    # so unsupported calls fail before any gate registration or state change.
+    tree = ast.parse(declarations(data, """import re
+from typing import Callable, Optional, Tuple
+from gsuid_core.i18n import t
+""", "_WEEKDAY_NAME _WEEKDAY_NAME_RE _dow_token_bounds _dow_int _normalize_cron_dow parse_trigger_spec"))
+    for fn in ast.parse(data).body:
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith(
+            ("register_recurring_", "schedule_", "unschedule_", "restore_")
+        ):
+            fn.body = _reject("recurring task execution requires a host scheduler")
+            tree.body.append(fn)
+    return ast.unparse(tree).encode()
+
+
 def _kanban(data):
     tree = ast.parse(data)
     exclude = {
-        "arm_template", "arm_recurring_subtask", "disarm_template", "disarm_subtask_template",
-        "clone_tree_for_fire", "clone_subtask_for_fire", "list_armed_subtask_templates", "list_armed_templates",
         "_drop_not_before_job", "_drop_subtask_recurring_job", "_rearm_not_before_job", "_unlink_artifact_file",
-        "hard_delete_task_tree", "bulk_delete_task_trees", "recover_zombie_subtasks", "request_subtask_approval",
-        "approve_subtask",
+        "hard_delete_task_tree", "bulk_delete_task_trees",
     }
     tree.body = [n for n in tree.body if getattr(n, "name", "") not in exclude]
     _ManualTree().visit(tree)
     tree.body[:0] = ast.parse("""
-from plugin_ai.planning import planning_session as _session, check_task_fields as _check_fields
+from plugin_ai.planning import (
+    planning_session as _session, check_task_fields as _check_fields, stored_task as _stored_task,
+    partition_key as _partition, check_filters as _check_filters,
+)
 """).body
+    _get(tree, "_get_or_create_lock").body[:0] = ast.parse("key = (_partition(), key)").body
+    _get(tree, "list_root_tasks").body[:0] = ast.parse(
+        "_check_filters(owner_user_id, scope_key, bot_id, group_id)"
+    ).body
+    for name in ("arm_template", "arm_recurring_subtask"):
+        _get(tree, name).body = _reject("recurring templates require a task scheduler")
+    _get(tree, "request_subtask_approval").body = _reject("task approval requests require a host workflow")
+    for name, arg in (("clone_tree_for_fire", "template_root"), ("clone_subtask_for_fire", "template")):
+        _get(tree, name).body[1:1] = ast.parse(f"{arg} = await _stored_task({arg})").body
+    approve = _get(tree, "approve_subtask")
+    # Validate the persisted waiting state under the same lock as the write.
+    # Approval records a decision only. It never resumes an agent or sends a DM.
+    locked = ast.parse("async with get_task_node_lock(task.id): await _stored_task(task, approval=True)").body[0]
+    locked.body.extend(approve.body[1:])
+    approve.body[1:] = [locked]
     create = _get(tree, "create_kanban_tree")
     index = next(i for i, n in enumerate(create.body) if isinstance(n, ast.Assign) and n.targets[0].id == "routing")
     create.body[index:index] = ast.parse("""
@@ -166,20 +198,33 @@ for item in subtasks:
             continue
         for n in ast.walk(fn):
             if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "async_maker":
-                write = fn.name in {"mark_subtask_running", "_pause_tree_nodes_atomic"}
+                write = fn.name in {"mark_subtask_running", "_pause_tree_nodes_atomic", "recover_zombie_subtasks"}
                 n.func = ast.Name("_session")
                 n.keywords.append(ast.keyword(arg="write", value=ast.Constant(write)))
-            if isinstance(n, ast.If):
-                test = ast.unparse(n.test)
-                if test in {"root.recurring_trigger", "deps_satisfied_for(child, siblings)"}:
-                    n.body = _reject("recurring templates require a task scheduler")
-                if "task.respawn_count >= respawn_limit" in test:
-                    n.body = _reject("retry limit requires a host approval workflow")
-    validate = deepcopy(_get(tree, "resume_task_tree"))
-    validate.name = "_validate_resume"
-    lock = next(n for n in validate.body if isinstance(n, ast.AsyncWith))
+    # Check for required rearming before changing the root or any siblings.
+    # Expired and dependency-blocked templates can still transition locally.
+    tree.body.extend(ast.parse("""
+def _needs_scheduler(child, siblings, now):
+    return (child.status == "paused" and is_recurring_subtask_template(child)
+            and child.recurring_status == RecurringStatus.PAUSED
+            and (child.recurring_until is None or child.recurring_until >= now)
+            and deps_satisfied_for(child, siblings))
+""").body)
+    _get(tree, "_resume_subtask_locked").body[1:1] = ast.parse("""
+if _needs_scheduler(child, siblings, now):
+    raise _Unsupported("recurring templates require a task scheduler")
+""").body
+    resume = _get(tree, "resume_task_tree")
+    lock = next(n for n in resume.body if isinstance(n, ast.AsyncWith))
     index = next(i for i, n in enumerate(lock.body) if isinstance(n, ast.If) and
                  ast.unparse(n.test) == "root.status != 'paused'")
+    lock.body[index + 1:index + 1] = ast.parse("""
+if any(_needs_scheduler(c, children, now) for c in children):
+    raise _Unsupported("recurring templates require a task scheduler")
+""").body
+    validate = deepcopy(resume)
+    validate.name = "_validate_resume"
+    lock = next(n for n in validate.body if isinstance(n, ast.AsyncWith))
     lock.body[index + 1:] = _reject("resumption requires a host task runner")
     tree.body.append(validate)
     return ast.unparse(tree).encode()
@@ -422,66 +467,6 @@ _ledgers = {}
     return ast.unparse(tree).encode()
 
 
-def _guards(data, declarations):
-    tree = ast.parse(declarations(data, """from __future__ import annotations
-from dataclasses import dataclass
-from gsuid_core.i18n import t as i18n_t
-from gsuid_core.logger import logger
-from .. import output_gate
-from ..control import angle_guard as angle_bracket_guard
-from ..control.lines import (
-    THRASH_FUSE_NUDGE as _THRASH_FUSE_NUDGE, TOOL_FAIL_FUSE_NUDGE, BACKGROUND_TOOL_PENDING_PREFIX,
-    ASYNC_DISPATCH_ACK_NUDGE, ASYNC_DISPATCH_SILENCE_NUDGE,
-)
-from ..protocol_text import is_silence_marker, remainder_after_protocol_tags
-from ..capability_agents.delegation_contracts import (
-    DELEGATION_INFLIGHT_KEY as _DELEGATION_INFLIGHT_KEY,
-    tool_return_is_delegation_refusal as _tool_return_is_delegation_refusal,
-    receipt_has_rendered_image as _receipt_has_rendered_image,
-    POST_TOOL_FAIL_CONTRACT as _POST_TOOL_FAIL_CONTRACT,
-    POST_TOOL_OUTPUT_CONTRACT as _POST_TOOL_OUTPUT_CONTRACT,
-    POST_TOOL_FAIL_CONTRACT_CAPABILITY as _POST_TOOL_FAIL_CONTRACT_CAPABILITY,
-    POST_TOOL_OUTPUT_CONTRACT_CAPABILITY as _POST_TOOL_OUTPUT_CONTRACT_CAPABILITY,
-    POST_TOOL_FAIL_CONTRACT_RENDER as _POST_TOOL_FAIL_CONTRACT_RENDER,
-    POST_TOOL_OUTPUT_CONTRACT_RENDER as _POST_TOOL_OUTPUT_CONTRACT_RENDER,
-    POST_TOOL_OUTPUT_CONTRACT_RENDER_NO_EMBED as _POST_TOOL_OUTPUT_CONTRACT_RENDER_NO_EMBED,
-    post_tool_contracts_for as _post_tool_contracts_for,
-    web_search_delegate_line as _web_search_delegate_line,
-)
-from .state import RunOnceState, _require_context
-from .support import (
-    _update_thrash_streak_for_response, thrash_limit_for, _CIRCUIT_BREAKER_CREATE_BY,
-    _tool_return_is_async_pending, _tool_return_looks_failed, canonical_tool_call, record_output_block,
-    _HARD_BLOCK_FAIL_CREATE_BY, _INTERACTIVE_CREATE_BY,
-)
-from .speech_policy import content_is_render_candidate, turn_needs_async_ack
-""", """
-_MAX_TOOL_CALLS_PER_RESPONSE _BACKGROUND_INFLIGHT_KEY DeliveryGuard ToolCircuitBreaker ToolReturnSummary
-_CAPABILITY_DELIVERY_TOOLS _is_background_tool_pending
-"""))
-    for cls in (_get(tree, "DeliveryGuard"), _get(tree, "ToolCircuitBreaker")):
-        cls.body = [n for n in cls.body if getattr(n, "name", "") not in {
-            "process_tool_returns", "process_gated_text_part",
-        }]
-        for method in cls.body:
-            if not isinstance(method, ast.FunctionDef):
-                continue
-            i = int(ast.get_docstring(method) is not None)
-            method.body[i:i] = ast.parse("_check_active()").body
-            if method.name in ("inject_request_contracts", "maybe_inject_thrash_fuse", "inject_post_return_nudges"):
-                method.body[i+1:i+1] = ast.parse("from pydantic_ai.messages import UserPromptPart, ToolReturnPart").body
-            if method.name == "sanitize_and_cap_response":
-                method.body[i+1:i+1] = ast.parse("""
-from pydantic_ai.messages import ToolCallPart
-from ..thinking import _split_embedded_thinking
-from ..history_compact import (
-    normalize_escaped_control_tags_in_parts, _sanitize_tool_call_artifacts_in_parts,
-    _canonicalize_tool_call_args_in_parts,
-)
-""").body
-    return ast.unparse(tree).encode()
-
-
 def _mixin():
     def method(path, name):
         return next(n for n in ast.walk(ast.parse(_source("agent_run/" + path))) if getattr(n, "name", "") == name)
@@ -513,19 +498,12 @@ from .state import BUDGET_GATE_PASS
 
 def _run_helpers(files, emit, declarations):
     prefix = "plugin_ai_resources/"
-    files[prefix + "agent_run/support.py"] += b"\n" + declarations(
-        _source("agent_run/support.py"), "import json", """
-_THRASH_SAME_TOOL_LIMIT _INTERACTIVE_CREATE_BY _CIRCUIT_BREAKER_CREATE_BY _canonical_tool_args _HARD_BLOCK_FAIL_CREATE_BY
-canonical_tool_call thrash_limit_for _update_thrash_streak_for_response record_output_block
-_tool_return_is_async_pending _tool_return_looks_failed
-""")
     files[prefix + "thinking.py"] = b"from __future__ import annotations\n" + files[prefix + "thinking.py"]
     files[prefix + "thinking.py"] += b"\n" + declarations(
         _source("thinking.py"), "from typing import List, Set, Sequence",
         "_dedupe_thinking_parts _split_embedded_thinking"
     )
     emit("agent_run/speech_policy.py", _source("agent_run/speech_policy.py"))
-    emit("agent_run/guards.py", _guards(_source("agent_run/guards.py"), declarations))
     emit("agent_run/mixin.py", _mixin())
     emit("agent_run/__init__.py", _source("agent_run/__init__.py"))
 
@@ -559,6 +537,7 @@ def add_planning_api(files, declarations, guarded):
     emit("capability_agents/persistence.py", _profiles(_source("capability_agents/persistence.py"), declarations))
     emit("planning/models.py", _private_models(_source("planning/models.py"), "ai-planning", "SQLModel"))
     emit("planning/kanban.py", _kanban(_source("planning/kanban.py")))
+    emit("planning/recurring.py", _recurring(_source("planning/recurring.py"), declarations))
     emit("planning/workspace.py", _workspace(_source("planning/workspace.py"), declarations))
     emit("planning/kanban_tools.py", _tools(_source("planning/kanban_tools.py"), declarations))
     emit("planning/tool_output_store.py", _output(_source("planning/tool_output_store.py"), declarations))

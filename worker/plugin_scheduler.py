@@ -168,7 +168,6 @@ class GenerationScheduler(AsyncIOScheduler):
     remove_listener = _mutation(AsyncIOScheduler.remove_listener)
 
     def __init__(self, gconfig=None, **options):
-        self._sealed = False
         self._children = WeakSet()
         if self._owner is None:
             self._lifetime = self._shutdown_event = None
@@ -215,6 +214,12 @@ class GenerationScheduler(AsyncIOScheduler):
     def start(self, paused=False):
         # Manual shutdown and restart are valid inside one live generation.
         self._check_active()
+        # Like APScheduler, register defaults only at first start after
+        # configure(). Listeners never get permission to install their own.
+        if "default" not in self._executors:
+            super().add_executor(_StreamExecutor())
+        if "default" not in self._jobstores:
+            super().add_jobstore(MemoryJobStore())
         return super().start(paused)
 
     @_mutation
@@ -228,45 +233,26 @@ class GenerationScheduler(AsyncIOScheduler):
         self._check_active()
         return super().add_job(*args, **kwargs)
 
-    def _private_only(self):
-        if self._sealed:
-            raise Unsupported("the worker owns its in-memory scheduler configuration")
-
     @_mutation
+    @wraps(AsyncIOScheduler.configure)
     def configure(self, *args, **kwargs):
-        if self._owner is None:
-            self._private_only()
-        else:
-            self._owner._check_active()
+        self._check_active()
         return super().configure(*args, **kwargs)
 
     def _configure(self, config):
         # Check the merged configuration, including APScheduler's dotted keys.
-        if config.get("jobstores") or config.get("executors") or config.get("event_loop"):
+        if (
+            config.pop("jobstores", None)
+            or config.pop("executors", None)
+            or config.pop("event_loop", None) is not None
+        ):
             raise Unsupported("the worker owns scheduler stores, executors and event loops")
-        config["jobstores"] = {"default": MemoryJobStore()}
-        config["executors"] = {"default": _StreamExecutor()}
-        self._sealed = False
-        try:
-            super()._configure(config)
-        finally:
-            self._sealed = True
+        super()._configure(config)
 
-    def add_jobstore(self, *args, **kwargs):
-        self._private_only()
-        return super().add_jobstore(*args, **kwargs)
+    def _private_only(self, *args, **kwargs):
+        raise Unsupported("the worker owns its in-memory scheduler configuration")
 
-    def remove_jobstore(self, *args, **kwargs):
-        self._private_only()
-        return super().remove_jobstore(*args, **kwargs)
-
-    def add_executor(self, *args, **kwargs):
-        self._private_only()
-        return super().add_executor(*args, **kwargs)
-
-    def remove_executor(self, *args, **kwargs):
-        self._private_only()
-        return super().remove_executor(*args, **kwargs)
+    add_jobstore = remove_jobstore = add_executor = remove_executor = _private_only
 
     def scheduled_job(self, *args, **kwargs):
         kwargs.pop("replace_existing", None)

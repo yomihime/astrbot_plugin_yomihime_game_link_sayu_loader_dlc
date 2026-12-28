@@ -515,6 +515,7 @@ async def child(
     account_status=False,
     binding_card=False,
     ordered=False,
+    inventory_card=False,
 ):
     if mode == "loader":
         lifecycle["resource_broker"] = install_loader_io(stack, work)
@@ -732,17 +733,18 @@ async def child(
             digest=public_http_sha,
             worker_hash=worker_hash,
         )
-    status_source = {} if account_status else None
+    status_source = {} if account_status or inventory_card else None
+    include_card = binding_card or inventory_card
     backend = (
         loader(
             work, key, lifecycle, anonymous,
-            **({"status_source": status_source} if account_status else {}),
-            **({"include_card": True} if binding_card else {}),
+            **({"status_source": status_source} if status_source is not None else {}),
+            **({"include_card": True} if include_card else {}),
             **({"ordered": True} if ordered else {}),
         )
         if mode == "loader"
         else native(
-            work, LOCK[key]["package"], libraries, lifecycle, include_core_login, binding_card
+            work, LOCK[key]["package"], libraries, lifecycle, include_core_login, include_card
         )
     )
     with ExitStack() as stack:
@@ -765,6 +767,13 @@ async def child(
                 patch.object(aiohttp.ClientSession, "_request", kuro_transport)
             )
         async with backend as (send, handlers):
+            if inventory_card:
+                from inventory_card_contract import exercise
+
+                hits.clear()
+                cards = await exercise(send, status_source, work / "data", compact_worker)
+                assert not hits
+                return dict(inventory_cards=cards, lifecycle=lifecycle)
             if binding_card:
                 from binding_card_contract import exercise
 
@@ -1151,6 +1160,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
     parser.add_argument("--interactive-export", action="store_true")
     parser.add_argument("--account-status", action="store_true")
     parser.add_argument("--binding-card", action="store_true")
+    parser.add_argument("--inventory-card", action="store_true")
     parser.add_argument(
         "--ordered-reply", action="store_true",
         help="Require structured worker frames for the ordinary account comparison.",
@@ -1190,8 +1200,13 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
     )
     parser.add_argument("--worker-sha256", help="expected hex digest of --worker")
     args = parser.parse_args()
-    current = args.current or args.binding_card
+    current = args.current or args.binding_card or args.inventory_card
     reference = current_reference.COMMIT if current else REFERENCE_COMMIT
+    if args.inventory_card and (
+        args.profile != "genshin" or args.mys_session or args.mys_stored or args.binding_card
+        or args.account_status or args.interactive_export or args.public_http_core or args.ordered_reply
+    ):
+        parser.error("--inventory-card requires an isolated GenshinUID profile")
     if args.ordered_reply and (
         args.mode not in ("loader", "compare") or args.historical_forward or args.mys_session
         or args.mys_stored or args.binding_card or args.account_status or args.interactive_export
@@ -1241,6 +1256,13 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
                 json.loads(p.read_bytes())
                 for p in (args.native_result, args.loader_result, args.offline_result)
             )
+        )
+    elif args.mode == "compare" and args.inventory_card:
+        from inventory_card_contract import compare as compare_inventory
+
+        result = compare_inventory(
+            json.loads(args.native_result.read_bytes()), json.loads(args.loader_result.read_bytes()),
+            reference, LOCK[args.profile],
         )
     elif args.mode == "compare" and args.binding_card:
         from binding_card_contract import compare as compare_cards
@@ -1302,6 +1324,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
                         args.account_status,
                         args.binding_card,
                         args.ordered_reply,
+                        args.inventory_card,
                     )
                 )
             except Exception as exc:
@@ -1399,6 +1422,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
                 *(["--interactive-export"] if args.interactive_export else []),
                 *(["--account-status"] if args.account_status else []),
                 *(["--binding-card"] if args.binding_card else []),
+                *(["--inventory-card"] if args.inventory_card else []),
                 *(["--ordered-reply"] if args.ordered_reply else []),
                 *(["--current"] if current else []),
                 *(["--mys-session"] if args.mys_session else []),
