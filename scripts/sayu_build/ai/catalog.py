@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 def _manager(data):
@@ -165,7 +164,7 @@ def add_service_api(files, declarations, guarded):
         "mcp/startup.py": ("56a9e83093ea598035a5490b8698fa5945d0294de73a2fada7f4f5f9455bd8c7", ()),
     }
     for path, (digest, names) in gates.items():
-        raw = verified_source(REFERENCE, "gsuid_core/ai_core/" + path, digest, commit=COMMIT)
+        raw = verified_source(REFERENCE, "gsuid_core/ai_core/" + path, digest)
         if path == "evidence/providers.py":
             code = raw
         elif path == "mcp/startup.py":
@@ -185,7 +184,7 @@ def finalize_tools(files):
     """Derive native re-exports from declarations actually present in this archive."""
     source = verified_source(
         REFERENCE, "gsuid_core/ai_core/buildin_tools/__init__.py",
-        "211a7237f920942d63983f06f1325da2dc8bd0b26973b411b319289294b1277e", commit=COMMIT,
+        "211a7237f920942d63983f06f1325da2dc8bd0b26973b411b319289294b1277e",
     )
     exports = {}
     for entry in ast.parse(source).body:

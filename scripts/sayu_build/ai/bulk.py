@@ -2,9 +2,8 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
+from sayu_build.reference import REFERENCE, verified_source
 from sayu_build.ai.retrieval import _get, _prepend
-from sayu_build.sign import verified_source
 
 
 PATH = "memory/database/bulk_ops.py"
@@ -60,7 +59,7 @@ for model in order:
 
 
 def bulk_tree():
-    tree = ast.parse(verified_source(REFERENCE, "gsuid_core/ai_core/" + PATH, DIGEST, commit=COMMIT))
+    tree = ast.parse(verified_source(REFERENCE, "gsuid_core/ai_core/" + PATH, DIGEST))
     tree.body = [n for n in tree.body if getattr(n, "module", "") not in {
         "gsuid_core.utils.database", "gsuid_core.utils.database.write_gate", "gsuid_core.ai_core.cognition.nodes",
         "gsuid_core.ai_core.memory.vector.ops",

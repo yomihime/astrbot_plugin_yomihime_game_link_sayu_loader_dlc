@@ -1,11 +1,9 @@
 """Build-only input for gsuid_core image_tools, pinned to native commit and bytes."""
 
-from hashlib import sha256
 from pathlib import Path
-from urllib.request import urlopen
 
-COMMIT = "96cd7353be3100ff982bccc33e554961837c778e"
-BASE = f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/"
+from sayu_build.reference import REFERENCE, verified_source
+
 TEXTURES = "gsuid_core/utils/image/texture2d/"
 CARD = "gsuid_core/buildin_plugins/core_command/core_user/texture2d/"
 ASSETS = {
@@ -32,18 +30,11 @@ ASSETS = {
 }
 
 
-def verified_assets(reference=None):
+def verified_assets(reference=REFERENCE):
     """Return worker archive members. A provided local tree takes precedence."""
     members = {}
     for name, expected in ASSETS.items():
-        if reference is not None and Path(reference).is_dir():
-            stream = (Path(reference) / name).open("rb")
-        else:
-            stream = urlopen(BASE + name, timeout=30)
-        with stream:
-            data = stream.read(256 * 1024 + 1)
-        if sha256(data).hexdigest() != expected:
-            raise ValueError(f"native image asset checksum mismatch: {name}")
+        data = verified_source(reference, name, expected, limit=256 * 1024)
         members["plugin_image_assets/" + Path(name).name] = data
     names = tuple(Path(name).name for name in ASSETS if name.startswith(TEXTURES))
     cards = tuple(Path(name).name for name in ASSETS if name.startswith(CARD))

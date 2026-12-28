@@ -5,10 +5,12 @@ import json
 from pathlib import Path
 from zipfile import ZipFile
 
+from sayu_build import ROOT
+
 
 def catalog_tables(snapshot, lock):
     declarations = json.loads(
-        (Path(__file__).resolve().parents[2] / "profiles/public_catalogs.json").read_bytes()
+        (ROOT / "profiles/public_catalogs.json").read_bytes()
     ).get(lock["package"])
     if declarations is None:
         return None

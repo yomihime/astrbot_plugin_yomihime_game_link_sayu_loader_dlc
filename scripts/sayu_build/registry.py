@@ -1,11 +1,8 @@
 """Build the local registry and manifest API from verified GsCore 0.13.0 sources."""
 
 import ast
-from hashlib import sha256
-from pathlib import Path
-from urllib.request import urlopen
 
-from current_reference import COMMIT, REFERENCE
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 from sayu_build.management import MANAGEMENT_DIGESTS, management_module
 
 DIGESTS = {
@@ -407,14 +404,7 @@ def verified_registry(reference=REFERENCE):
     members = {"plugin_utils/plugins_update/": b"", "plugin_utils/colortext/": b""}
     for name, digest in DIGESTS.items():
         path = "gsuid_core/" + name
-        if Path(reference).is_dir():
-            data = (Path(reference) / path).read_bytes()
-        else:
-            url = f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/{path}"
-            with urlopen(url, timeout=30) as stream:
-                data = stream.read(256 * 1024)
-        if sha256(data).hexdigest() != digest:
-            raise ValueError(f"registry source checksum mismatch: {name}")
+        data = verified_source(reference, path, digest, limit=256 * 1024)
         target = "registry_api/" + name
         if name == "utils/zip_safe.py":
             target = "plugin_utils/zip_safe.py"

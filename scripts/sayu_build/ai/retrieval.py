@@ -3,8 +3,7 @@
 import ast
 
 from sayu_build.ai.knowledge import knowledge
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 DIGESTS = {
@@ -36,7 +35,7 @@ DIGESTS = {
 
 
 def _source(path):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + path, DIGESTS[path], commit=COMMIT)
+    return verified_source(REFERENCE, "gsuid_core/ai_core/" + path, DIGESTS[path])
 
 
 def _get(tree, name):

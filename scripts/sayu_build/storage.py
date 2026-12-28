@@ -2,15 +2,14 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 from sayu_build.trace import verified_traces
 
 
 def verified_day_store(reference=REFERENCE):
     source = verified_source(
         reference, "gsuid_core/day_jsonl_store.py",
-        "d1d77c73d86f572db8c5acb3d8b8e06582032c0eb2be2f4268d02f4cad42c0b3", commit=COMMIT,
+        "d1d77c73d86f572db8c5acb3d8b8e06582032c0eb2be2f4268d02f4cad42c0b3",
     )
     tree = ast.parse(source)
     functions = {fn.name: fn for fn in tree.body if isinstance(fn, ast.FunctionDef)}

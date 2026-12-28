@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 DIGESTS = {
@@ -83,7 +82,7 @@ def _guard_files(tree):
 
 def add_skill_api(files, declarations, guarded):
     for name, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest, commit=COMMIT)
+        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
         if name == "skills/operations.py":
             tree = _operations(data, declarations)
         else:

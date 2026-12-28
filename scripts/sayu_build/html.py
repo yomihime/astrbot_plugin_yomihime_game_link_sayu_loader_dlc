@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 DIGESTS = {
     "__init__.py": "6471cb0a2cc5e596b921983f220fdd0b4183b55ae99656042719d2ed1f3efa97",
@@ -89,7 +88,7 @@ def _adapt(name, data):
 def verified_html():
     files = {}
     for name, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/utils/html_render/" + name, digest, commit=COMMIT)
+        data = verified_source(REFERENCE, "gsuid_core/utils/html_render/" + name, digest)
         if name in ("__init__.py", "mermaid_ink.py"):
             data = _adapt(name, data)
         notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"

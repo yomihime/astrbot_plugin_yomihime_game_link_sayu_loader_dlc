@@ -17,8 +17,8 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-from runtime_fixture import sample_plugins  # noqa: E402
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
+from contracts.support.runtime_fixture import sample_plugins  # noqa: E402
 
 
 MODULE = ROOT / "packages/sayu_loader/sayu/module.py"

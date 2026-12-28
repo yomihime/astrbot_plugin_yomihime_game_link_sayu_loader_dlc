@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 from sayu_build.worker_ports import verified_worker_ports
 
 
@@ -191,7 +190,7 @@ def verified_runtime_views() -> dict[str, bytes]:
     files = verified_worker_ports()
     for name, digest in DIGESTS.items():
         path = f"gsuid_core/runtime_bridge/{name}.py"
-        source = verified_source(REFERENCE, path, digest, commit=COMMIT).decode("utf-8")
+        source = verified_source(REFERENCE, path, digest).decode("utf-8")
         if name == "web_proxy":
             tree = _web_proxy(source)
         else:

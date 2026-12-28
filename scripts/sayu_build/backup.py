@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 def _restore_port(source):
@@ -39,7 +38,7 @@ _upload_append_lock = _driver.lock
 
 def verified_backup(reference=REFERENCE):
     def read(name, digest):
-        return verified_source(reference, "gsuid_core/utils/backup/" + name, digest, commit=COMMIT)
+        return verified_source(reference, "gsuid_core/utils/backup/" + name, digest)
 
     manifest = read("zip_manifest.py", "a4f6c0c22c5c0415d97cb5ef31619022adf6b1c3edcca26c9d5d8dbb14b4343a")
     restore = read("restore.py", "b7661d54b0a6358e9ad2e600b23c9c546bcd303edf2fc1faf432bbac01186582")

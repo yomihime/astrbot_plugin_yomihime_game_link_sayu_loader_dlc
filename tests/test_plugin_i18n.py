@@ -14,7 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
 sys.path.insert(0, str(ROOT / "scripts"))
-from current_reference import COMMIT, REFERENCE  # noqa: E402
+from sayu_build.reference import COMMIT, REFERENCE  # noqa: E402
 from sayu_build import locale as locale_assets  # noqa: E402
 from sayu_build.locale import I18N_DIGEST, MEMBER, verified_locales  # noqa: E402
 from plugin_i18n import Catalog, install_i18n  # noqa: E402
@@ -130,7 +130,7 @@ class LocaleTest(unittest.TestCase):
         "needs pinned native comparison source",
     )
     def test_native_comparison(self):
-        self.assertEqual(locale_assets.COMMIT, COMMIT)
+        self.assertTrue(locale_assets.BASE.endswith(f"/{COMMIT}/"))
         self.assertEqual(locale_assets.REFERENCE, REFERENCE)
         path = REFERENCE / "gsuid_core/i18n.py"
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), I18N_DIGEST)

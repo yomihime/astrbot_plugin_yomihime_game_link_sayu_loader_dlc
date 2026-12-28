@@ -2,7 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT
+from sayu_build.reference import COMMIT
 
 NOTICE = f'# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n'
 

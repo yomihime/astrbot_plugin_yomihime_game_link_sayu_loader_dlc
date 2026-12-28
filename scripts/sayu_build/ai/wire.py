@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 DIGESTS = {
@@ -104,7 +103,7 @@ except ImportError as exc:
 def add_wire_api(files, declarations, guarded):
     notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
     for path, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + path, digest, commit=COMMIT)
+        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + path, digest)
         if path.startswith("configs/"):
             data = _wire(data, declarations, path.removeprefix("configs/").removesuffix("_wire.py"))
         result = guarded(data, path)

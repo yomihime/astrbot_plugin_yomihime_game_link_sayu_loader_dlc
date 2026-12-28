@@ -3,8 +3,7 @@
 import ast
 
 from sayu_build.bot_capture import capture_source
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 LICENSE = f"# Genshin-bots/gsuid_core {COMMIT[:8]}, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n".encode()
 
@@ -58,7 +57,7 @@ def verified_bot_hooks():
     """Keep only the base Bot stream policy and public state enums, never the WS client."""
     source = verified_source(
         REFERENCE, "gsuid_core/bot.py",
-        "cb22e0ea17723a3fa424e77acff971c221f07c2d8ff7824700ed1c9df7736d0c", commit=COMMIT,
+        "cb22e0ea17723a3fa424e77acff971c221f07c2d8ff7824700ed1c9df7736d0c",
     )
     classes = {node.name: node for node in ast.parse(source).body if isinstance(node, ast.ClassDef)}
     names = {"reset_text_stream", "enqueue_text_delta", "flush_text_delta",
@@ -82,7 +81,7 @@ def verified_bot_hooks():
 def verified_lifecycle():
     source = verified_source(
         REFERENCE, "gsuid_core/buildin_plugins/core_command/core_restart/restart.py",
-        "bee0bbf41967c196ce48664bbb1210b7bcfa038957e7118f5e034d9195bd6dd0", commit=COMMIT,
+        "bee0bbf41967c196ce48664bbb1210b7bcfa038957e7118f5e034d9195bd6dd0",
     )
     names = {"parse_restart_timestamps", "filter_restart_timestamps", "restart_guard_path",
              "record_restart_and_allow", "RESTART_GUARD_WINDOW_SECONDS", "RESTART_GUARD_MAX_IN_WINDOW"}
@@ -104,19 +103,19 @@ def verified_lifecycle():
     compile(guard, "plugin_restart_guard.py", "exec")
     cors = verified_source(
         REFERENCE, "gsuid_core/web_cors_middleware.py",
-        "ebe0d03eb18cbb4cb400a68eaedcb726f60d5cb7b86236e385f4729870625803", commit=COMMIT,
+        "ebe0d03eb18cbb4cb400a68eaedcb726f60d5cb7b86236e385f4729870625803",
     )
     startup = verified_source(
         REFERENCE, "gsuid_core/startup_info.py",
-        "f257bdcc7faf1edad534c61b9889a374cba5b58371dd66b2657ab5a992ae07d0", commit=COMMIT,
+        "f257bdcc7faf1edad534c61b9889a374cba5b58371dd66b2657ab5a992ae07d0",
     )
     supervisor = verified_source(
         REFERENCE, "gsuid_core/supervisor.py",
-        "77145a9b80b99082b74b280745ee7ee0f4f98d8a7037a3740df36541caa47e0a", commit=COMMIT,
+        "77145a9b80b99082b74b280745ee7ee0f4f98d8a7037a3740df36541caa47e0a",
     )
     server = verified_source(
         REFERENCE, "gsuid_core/server.py",
-        "3c7a83bb2cfd81fc720d00525c594350a441faac4b0c1b6bde5da0c7398a5539", commit=COMMIT,
+        "3c7a83bb2cfd81fc720d00525c594350a441faac4b0c1b6bde5da0c7398a5539",
     )
     policy = _supervisor_policy(supervisor)
     dependency_plan = _planning_api(

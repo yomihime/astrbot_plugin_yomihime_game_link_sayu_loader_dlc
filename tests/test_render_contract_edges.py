@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "worker"), str(ROOT / "scripts")]
-from current_reference import REFERENCE  # noqa: E402
+from sayu_build.reference import REFERENCE  # noqa: E402
 from sayu_build.html import verified_html  # noqa: E402
 from plugin_render import install_render  # noqa: E402
 from port_errors import Unsupported  # noqa: E402

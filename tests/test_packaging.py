@@ -8,8 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from snapshot import file_digest, pinned_snapshot, safe_name, write_snapshot
-from environments import prepare_environment, selected
+from sayu_build.snapshot import file_digest, pinned_snapshot, safe_name, write_snapshot
+from sayu_build.environments import prepare_environment, selected
 
 
 class EnvironmentTest(unittest.TestCase):

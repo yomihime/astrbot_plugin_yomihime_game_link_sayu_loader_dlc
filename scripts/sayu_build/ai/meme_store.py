@@ -2,10 +2,9 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
+from sayu_build.reference import REFERENCE, verified_source
 from sayu_build.ai.store import _models
 from sayu_build.orm import DIGEST, PATH
-from sayu_build.sign import verified_source
 
 
 def _sessions(cls):
@@ -62,7 +61,7 @@ def storage(pack_source, record_source):
 
     # Only inherit the two native columns. Generic BaseBotIDModel mutation
     # helpers would bypass the dictionary's adapter and scope checks.
-    base = ast.parse(verified_source(REFERENCE, PATH, DIGEST, commit=COMMIT))
+    base = ast.parse(verified_source(REFERENCE, PATH, DIGEST))
     knowledge = next(n for n in models.body if getattr(n, "name", "") == "AiMemeKnowledge")
     knowledge.bases = [ast.Name("SQLModel", ast.Load())]
     knowledge.body[1:1] = [

@@ -3,8 +3,7 @@
 import ast
 
 from sayu_build.ai.store import _models
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 DIGESTS = {
@@ -146,7 +145,7 @@ def add_approval_api(files, declarations, guarded):
     files[root] = b""
     for path, digest in DIGESTS.items():
         name = "approval/" + path
-        raw = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest, commit=COMMIT)
+        raw = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
         tree = ast.parse(raw)
         if path == "models.py":
             _approval_models(tree)

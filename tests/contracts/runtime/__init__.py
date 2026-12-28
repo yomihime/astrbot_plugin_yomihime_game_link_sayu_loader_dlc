@@ -1,0 +1,1 @@
+"""Generation lifecycle and scheduling."""

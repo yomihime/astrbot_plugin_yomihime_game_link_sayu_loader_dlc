@@ -4,8 +4,7 @@ import ast
 
 from sayu_build.ai.conversation import _private_tables, _scope_methods
 from sayu_build.ai.session import session_logger
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 DIGESTS = {
@@ -198,7 +197,7 @@ def add_proactive_api(files, declarations, guarded):
         path = "gsuid_core/ai_core/" + name
         if name == "proactive/_scope.py":
             path = "gsuid_core/buildin_plugins/core_command/core_ai_control/state.py"
-        data = verified_source(REFERENCE, path, digest, commit=COMMIT)
+        data = verified_source(REFERENCE, path, digest)
         if name == "session_logger.py":
             data = session_logger(data)
         elif name == "proactive/_scope.py":

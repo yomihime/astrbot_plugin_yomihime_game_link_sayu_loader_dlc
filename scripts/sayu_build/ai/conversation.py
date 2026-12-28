@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 DIGESTS = {
@@ -171,7 +170,7 @@ _scope = _tool_scope(deps)
 
 def add_conversation_api(files, declarations, guarded):
     for name, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest, commit=COMMIT)
+        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
         if name == "async_delivery.py":
             data = _delivery(data)
         elif name == "background_tools.py":

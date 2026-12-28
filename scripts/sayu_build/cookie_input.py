@@ -2,8 +2,7 @@
 
 import ast
 
-from sayu_build.sign import verified_source
-from current_reference import REFERENCE, COMMIT
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 COOKIE = "gsuid_core/utils/cookie_manager/add_ck.py"
@@ -25,7 +24,6 @@ def _compat_helpers():
     source = verified_source(
         REFERENCE, "gsuid_core/utils/_mihoyo_compat.py",
         "d68b38123746d5c0798eeadecddabf4270486c60595ddb887d73c765a1e76051",
-        commit=COMMIT,
     )
     # Keep resolution, including caller-sensitive warnings, verbatim. The host
     # owns table creation and may never open a process-global account database.
@@ -53,7 +51,7 @@ def _compat_helpers():
 def _account_methods(source, digest, public_class, methods, prelude):
     """Publish the pinned request builders on the worker's transport-aware classes."""
     raw = verified_source(REFERENCE, "gsuid_core/utils/api/mys/" + source,
-                          digest, commit=COMMIT)
+                          digest)
     cls, = [n for n in ast.parse(raw).body if isinstance(n, ast.ClassDef) and n.name == public_class]
     selected = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and n.name in methods]
@@ -103,7 +101,6 @@ def _qr_proxy(reference):
     source = verified_source(
         reference, "gsuid_core/utils/cookie_manager/qrlogin.py",
         "7d0aa285628c1ee72271d3871917836293232194dfe53f3f7765f8edf65c2183",
-        commit=COMMIT,
     )
     nodes = {
         node.name: node for node in ast.parse(source).body
@@ -137,7 +134,7 @@ def verified_cookie_input(reference=REFERENCE):
     cookie = verified_source(
         reference,
         COOKIE,
-        "8dcb379c779826be92966d06029d51bf3d63761ceecd2cb2e4f567c7d13c6293", commit=COMMIT,
+        "8dcb379c779826be92966d06029d51bf3d63761ceecd2cb2e4f567c7d13c6293",
     )
     intake = next(
         node
@@ -166,16 +163,16 @@ def verified_cookie_input(reference=REFERENCE):
         verified_source(
             reference,
             BUILTIN + "__init__.py",
-            "7eadbf3ad5729279014ecfd4187f3cede527a0b3c2cac7b0523fe20cb9b025d6", commit=COMMIT,
+            "7eadbf3ad5729279014ecfd4187f3cede527a0b3c2cac7b0523fe20cb9b025d6",
         )
     )
     device = verified_source(
         REFERENCE, "gsuid_core/utils/cookie_manager/add_fp.py",
-        "69a4d9d3ee4696f4909409f501d9457623bc621a8426339b9b34918bb454a8ff", commit=COMMIT,
+        "69a4d9d3ee4696f4909409f501d9457623bc621a8426339b9b34918bb454a8ff",
     )
     request = ast.parse(verified_source(
         REFERENCE, "gsuid_core/utils/api/mys/base_request.py",
-        "b4856378f4ee5af9d842ca8cff7ef6eba40b70023e552ecd3fdd0510ffca7973", commit=COMMIT,
+        "b4856378f4ee5af9d842ca8cff7ef6eba40b70023e552ecd3fdd0510ffca7973",
     ))
     sdk = next(n for n in request.body if isinstance(n, ast.AnnAssign) and n.target.id == "_ANDROID_SDK_MAP")
     base = next(n for n in request.body if isinstance(n, ast.ClassDef) and n.name == "BaseMysApi")
@@ -201,7 +198,6 @@ def verified_cookie_input(reference=REFERENCE):
     login = ast.parse(verified_source(
         REFERENCE, BUILTIN + "user_login/__init__.py",
         "fa6b18666177cc69d37e69b9e3a194f4d138e24c57076b45f394a85057ca4d2b",
-        commit=COMMIT,
     ))
     # Follow the new registration function rather than duplicating its keywords.
     # Profile refresh also requires a private inventory lease at invocation.
@@ -235,7 +231,7 @@ def verified_cookie_input(reference=REFERENCE):
     }
     account = ast.parse(verified_source(
         reference, BUILTIN + "core_user/__init__.py",
-        "d627e42d97e550aa806738e8d3825c20c2ef36861abcbdf40db2cbc24f7d3627", commit=COMMIT,
+        "d627e42d97e550aa806738e8d3825c20c2ef36861abcbdf40db2cbc24f7d3627",
     ))
     # Only expose the owner query. The neighbouring direct-send service
     # requires an independent target-delivery grant.
@@ -249,7 +245,6 @@ def verified_cookie_input(reference=REFERENCE):
     drawing = verified_source(
         REFERENCE, BUILTIN + "core_user/draw_user_card.py",
         "d22565ab097d035f792e481b453a0276b610795dd2069ac566bd52a351033326",
-        commit=COMMIT,
     )
     path = b'TEXT_PATH = Path(__file__).parent / "texture2d"'
     if drawing.count(path) != 1 or len(card) != 8:
@@ -259,7 +254,6 @@ def verified_cookie_input(reference=REFERENCE):
         "plugin_public_ports/mys_api.py": GENERATED.encode() + verified_source(
             reference, "gsuid_core/utils/api/mys_api.py",
             "4540879db0c6a922baad5c3537301f96b88e688e38e9321100c28ca66ac29e19",
-            commit=COMMIT,
         ),
         "native_account_services/core_command/core_user/__init__.py": _render("", card),
         "native_account_services/core_command/core_user/draw_user_card.py": (

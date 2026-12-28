@@ -3,8 +3,7 @@
 import ast
 from textwrap import indent
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import REFERENCE, verified_source
 
 LICENSE = "# Genshin-bots/gsuid_core 88a124ae, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n"
 DIGESTS = {
@@ -25,7 +24,7 @@ DIGESTS = {
 
 
 def source(name):
-    return verified_source(REFERENCE, f"gsuid_core/{name}.py", DIGESTS[name], commit=COMMIT).decode()
+    return verified_source(REFERENCE, f"gsuid_core/{name}.py", DIGESTS[name]).decode()
 
 
 def declarations(name, keys):

@@ -6,7 +6,7 @@ from gsuid_core.utils.database.models import GsUser
 if __package__:
     from .fixture_role_ids import NOTE_PROFILE
 else:
-    from fixture_role_ids import NOTE_PROFILE
+    from contracts.mys.fixture_role_ids import NOTE_PROFILE
 
 
 service = SV("Stored device fixture", area="DIRECT")

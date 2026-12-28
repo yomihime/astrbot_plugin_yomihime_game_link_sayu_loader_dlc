@@ -3,7 +3,7 @@
 import ast
 
 from sayu_build.ai.media import CSS, PRESENT, _function, _guard, _source, _until
-from current_reference import COMMIT
+from sayu_build.reference import COMMIT
 
 
 RECEIPT = "32d82c45e1d72b60afbbd27377fc5e22229ef22cd27f1e4dbdf4cd6effaad0ad"

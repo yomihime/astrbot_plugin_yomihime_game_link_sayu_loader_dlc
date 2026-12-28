@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 PATH = "planning/outputs_fts.py"
@@ -101,7 +100,7 @@ class _OwnerTask(ast.NodeTransformer):
 
 
 def add_fts_api(files, declarations, guarded):
-    raw = verified_source(REFERENCE, "gsuid_core/ai_core/" + PATH, DIGEST, commit=COMMIT)
+    raw = verified_source(REFERENCE, "gsuid_core/ai_core/" + PATH, DIGEST)
     tree = ast.parse(raw)
     # The host backup registry and background jobs are not private resources.
     tree.body = [n for n in tree.body if not (

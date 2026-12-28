@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 def _codecs(tree):
@@ -98,7 +97,7 @@ def verified_db_ports():
         ("db_rpc_worker", "859bad51ac11529d24a62274c21994e24f4637efbf81529345ebd1cdd131722c", _client),
     ):
         tree = ast.parse(verified_source(
-            REFERENCE, f"gsuid_core/runtime_bridge/{name}.py", digest, commit=COMMIT,
+            REFERENCE, f"gsuid_core/runtime_bridge/{name}.py", digest,
         ))
         project(tree)
         for node in tree.body:

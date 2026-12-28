@@ -17,7 +17,7 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "worker")]
 from port_errors import Unsupported  # noqa: E402
 from plugin_public_http import PublishedImages  # noqa: E402
 from resource_broker import MAX_FILE, MAX_INDEX, allowed, fetch  # noqa: E402
-from resource_policy import from_snapshot, published_images  # noqa: E402
+from sayu_build.resource_policy import from_snapshot, published_images  # noqa: E402
 import resource_broker  # noqa: E402
 from port_errors import StartupTransferLimit  # noqa: E402
 

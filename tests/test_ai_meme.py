@@ -14,7 +14,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "worker"), str(ROOT / "scripts")]
 from sayu_build.ai.package import verified_ai  # noqa: E402
-from current_reference import REFERENCE  # noqa: E402
+from sayu_build.reference import REFERENCE  # noqa: E402
 from port_errors import Unsupported  # noqa: E402
 import sayu_compat  # noqa: E402
 

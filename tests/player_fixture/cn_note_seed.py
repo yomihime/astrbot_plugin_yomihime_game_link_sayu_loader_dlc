@@ -11,7 +11,7 @@ from gsuid_core.utils.database.models import GsUser
 if __package__:
     from .fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE, OTHER_ROLE, PRIMARY_ROLE
 else:
-    from fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE, OTHER_ROLE, PRIMARY_ROLE
+    from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE, OTHER_ROLE, PRIMARY_ROLE
 
 
 service = SV("CN note fixture", area="DIRECT")

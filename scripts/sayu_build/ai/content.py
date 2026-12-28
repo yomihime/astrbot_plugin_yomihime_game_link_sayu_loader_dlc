@@ -3,7 +3,7 @@
 import ast
 
 from sayu_build.ai.media import PRELUDE, _function, _guard, _source, _until
-from current_reference import COMMIT
+from sayu_build.reference import COMMIT
 
 DIGESTS = {
     "planning/tool_output_tools.py": "88d933d96fca083662755e5d5f3ced84f4875244a57e1ecd2562366714a2923f",

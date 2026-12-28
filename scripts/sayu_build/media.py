@@ -2,12 +2,11 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 def _read(name, digest):
-    return verified_source(REFERENCE, "gsuid_core/utils/" + name, digest, commit=COMMIT)
+    return verified_source(REFERENCE, "gsuid_core/utils/" + name, digest)
 
 
 def _codec():

@@ -5,9 +5,10 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from audit_package_init import active_registrations, registration_audit, route_manifest
-from native_package_contract import MANIFEST_BLOBS, REFERENCE_COMMIT, compare_receipts
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
+from contracts.inventory.audit_package_init import active_registrations, registration_audit, route_manifest
+from contracts.plugins.native_package_contract import MANIFEST_BLOBS, REFERENCE_COMMIT, compare_receipts
 
 
 def handler():

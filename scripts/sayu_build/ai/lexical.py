@@ -2,9 +2,8 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 from sayu_build.ai.retrieval import _BoundCalls, _get, _prepend, _source
-from sayu_build.sign import verified_source
 
 
 LEXICAL = "memory/retrieval/lexical.py"
@@ -50,7 +49,7 @@ return await _like_episode_ids(scope_keys, tokens, limit)
 
 
 def _lexical():
-    tree = ast.parse(verified_source(REFERENCE, "gsuid_core/ai_core/" + LEXICAL, DIGEST, commit=COMMIT))
+    tree = ast.parse(verified_source(REFERENCE, "gsuid_core/ai_core/" + LEXICAL, DIGEST))
     expand = _get(tree, "expand_lexical_recall")
     # A direct delivery does not confer a group grant. Only the host could
     # authorize the cross-group watermark and speaker-map expansion.

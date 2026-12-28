@@ -41,8 +41,7 @@ from sayu_build.ai.timeline import add_timeline_api
 from sayu_build.ai.trigger import trigger_bridge
 from sayu_build.ai.web import add_web_api
 from sayu_build.ai.wire import add_wire_api
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 DIGESTS = {
     **agent.DIGESTS,
@@ -516,7 +515,7 @@ def verified_ai():
         ),
     }
     for name, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest, commit=COMMIT)
+        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
         if name in agent.DIGESTS:
             data = _guarded(agent.build(name, data, _declarations), name)
         elif name == "startup.py":

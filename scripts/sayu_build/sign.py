@@ -1,32 +1,15 @@
 """Build current sign helpers with private account and scheduler boundaries."""
 
 import ast
-from hashlib import sha256
-from pathlib import Path
-from urllib.request import urlopen
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.image import BASE
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 SOURCE = "gsuid_core/utils/sign/sign.py"
 DIGEST = "c31cb215a4540254ca6e142aa750a7c16cf6f0b18c4d1d57372928885f349a2b"
 
 
-def verified_source(reference, name, digest, *, commit=None):
-    if reference is not None and Path(reference).is_dir():
-        stream = (Path(reference) / name).open("rb")
-    else:
-        origin = BASE if commit is None else f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{commit}/"
-        stream = urlopen(origin + name, timeout=30)
-    with stream:
-        data = stream.read(120_000)
-    if sha256(data).hexdigest() != digest:
-        raise ValueError(f"native source checksum mismatch: {name}")
-    return data
-
-
 def verified_sign(reference=REFERENCE):
-    tree = ast.parse(verified_source(reference, SOURCE, DIGEST, commit=COMMIT))
+    tree = ast.parse(verified_source(reference, SOURCE, DIGEST))
     hooks = {
         node.name: node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
     }

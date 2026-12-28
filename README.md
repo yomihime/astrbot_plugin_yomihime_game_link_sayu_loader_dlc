@@ -4,12 +4,10 @@
 
 ## 接入插件
 
-只加载可信源码。独立进程仍有当前系统用户的权限。下面的 Windows 示例在仓库根目录运行，需要 Git 和 Python 3.12。将自己的插件放在 `.sayu-local/Notes`。构建器从两份固定源码中校验并提取接口定义、绘图资源和翻译。
+只加载可信源码。独立进程仍有当前系统用户的权限。下面的 Windows 示例在仓库根目录运行，需要 Git 和 Python 3.12。将自己的插件放在 `.sayu-local/Notes`。构建器从固定版本的 GsCore 源码校验并提取接口定义、绘图资源和翻译。
 
 ```powershell
-git clone --no-checkout https://github.com/Genshin-bots/gsuid_core.git .sayu-local/reference
-git -C .sayu-local/reference -c core.autocrlf=false checkout --detach 96cd7353be3100ff982bccc33e554961837c778e
-git clone --no-checkout .sayu-local/reference .sayu-local/gs-88a124ae/reference
+git clone --no-checkout https://github.com/Genshin-bots/gsuid_core.git .sayu-local/gs-88a124ae/reference
 git -C .sayu-local/gs-88a124ae/reference -c core.autocrlf=false checkout --detach 88a124ae57ea728d5d836d22106edc453c500680
 
 py -3.12 scripts/prepare.py --plugin .sayu-local/Notes --route notes
@@ -25,6 +23,7 @@ py -3.12 scripts/build_local.py --plugin notes --offline
 - 本地路由默认只声明私聊 `direct`。只有确认指令允许公开调用和展示时才在准备阶段添加 `--public`，开放 `query`。不会自动继承样本的账号、网络来源或资源授权。
 - 构建时用 `--plugin` 选已准备的路由，用 `--profile` 选样本。二者都可重复，只有列出的插件会装入同一个包。`--fresh-data` 分配新的空数据目录。`--offline` 禁用外网，省略时上游代码可能直接联网。`--public-resources-only` 仅用于带有固定资源策略的样本，与 `--offline` 互斥。
 - ZIP 引用本机解释器、worker 和源码快照的绝对路径，不能跨机器分发。回退需要保留旧 ZIP、基础 Python、原私有环境和归档。重装旧包不会撤销数据写入。
+- 环境记录缺失、损坏或与依赖锁不符时，重新运行该路由的准备命令，再构建新包。准备成功后才切换环境。已绑定的插件不会借用其他版本的解释器。
 
 ## 按需开放能力
 
@@ -86,6 +85,12 @@ py -3.12 scripts/build_local.py --profile starrail --profile genshin --profile w
 消息缓存默认关闭。启用 `CacheHours` 后，有个人写入授权的普通私聊可将消息正文、原始消息段及发送者信息缓存在本机明文 SQLite 中。群聊和账号指令不进入该缓存。设回 `0` 会停止缓存和过期清理，已保存的消息不会自动删除。
 
 当前会话以外的投递、主动推送、外部账号服务和远程管理都需要独立的宿主能力与授权。请勿假定所有 GsCore 接口均可用，也不要将宿主 WebConsole 视为原生 GsCore 的管理面板。
+
+## 代码与构建
+
+- `packages/sayu_loader/` 对接 YGL，`worker/` 实现插件进程内的兼容接口。新增运行文件时同步更新 [打包清单](scripts/sayu_build/inputs.toml)。清单区分宿主、worker 和两端共用的文件。插件快照、上游资源和二进制文件保持原始字节。
+- `scripts/prepare.py` 与 `scripts/build_local.py` 是准备和构建入口，内部工具位于 `scripts/sayu_build/`。构建不需要测试目录。
+- 使用装有 [星铁样本锁定依赖](profiles/starrail-requirements.txt) 的独立 Python 3.12 环境，在仓库根目录运行 `python -B -m unittest discover -s tests`。原生对照与集成工具在 `tests/contracts/`，例如 `python tests/contracts/integration/check_local.py --help`。原生对照另用隔离环境。
 
 ## 许可
 

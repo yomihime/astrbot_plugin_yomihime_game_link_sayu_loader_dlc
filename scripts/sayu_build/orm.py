@@ -2,19 +2,14 @@
 
 import ast
 import builtins
-import hashlib
 import symtable
-from pathlib import Path
-from urllib.request import urlopen
 
-from sayu_build.image import BASE
-from current_reference import REFERENCE, COMMIT
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 PATH = "gsuid_core/utils/database/base_models.py"
 DIGEST = "91bf12e21616c91395ec7394e01c3f095dbc845e09b7972476d2f33c0ca018f8"
 ACCOUNT_PATH = "gsuid_core/utils/database/models.py"
 ACCOUNT_DIGEST = "4cbcd3da0c1f5d97e2647f3a47aa364d83b9e6711ad33c48fe79158e91a5bf11"
-CURRENT_BASE = f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/"
 GATE_PATH = "gsuid_core/utils/database/write_gate.py"
 GATE_DIGEST = "32c0b8fe5fbcc6517224f3c1152d7d83d1f8035fed8c6d782a7375f1c9f06833"
 SWITCH_PATH = "gsuid_core/utils/database/config_switch.py"
@@ -51,15 +46,8 @@ _db_type = "sqlite"
 '''
 
 
-def _verified_source(reference, path, digest, *, base=BASE):
-    if reference is not None and Path(reference).is_dir():
-        raw = (Path(reference) / path).read_bytes()
-    else:
-        with urlopen(base + path, timeout=30) as stream:
-            raw = stream.read(256 * 1024)
-    if hashlib.sha256(raw).hexdigest() != digest:
-        raise ValueError("native SQLModel declarations checksum mismatch")
-    return raw.decode("utf-8")
+def _source(path, digest):
+    return verified_source(REFERENCE, path, digest, limit=256 * 1024).decode("utf-8")
 
 
 def _plugin_tables(node):
@@ -88,7 +76,7 @@ def _managed_call(node):
 def private_console_models():
     """Give the plugin's WebUser table its own metadata and lifecycle database."""
     path = "gsuid_core/utils/database/auth_models.py"
-    tree = ast.parse(_verified_source(REFERENCE, path, CONSOLE_DIGEST, base=CURRENT_BASE))
+    tree = ast.parse(_source(path, CONSOLE_DIGEST))
     model, = (node for node in tree.body if isinstance(node, ast.ClassDef))
     if model.name != "WebUser" or [ast.unparse(base) for base in model.bases] != ["BaseIDModel"]:
         raise ValueError("unexpected console table")
@@ -104,8 +92,8 @@ class _ConsoleModel(BaseIDModel, registry=_registry()):
 
 
 def startup_declarations():
-    source = _verified_source(
-        REFERENCE, "gsuid_core/utils/database/startup.py", STARTUP_DIGEST, base=CURRENT_BASE
+    source = _source(
+        "gsuid_core/utils/database/startup.py", STARTUP_DIGEST
     )
     names = {"CORE_DATABASE_MODEL_MODULES", "AI_DATABASE_MODEL_MODULES"}
     declarations = [
@@ -123,7 +111,7 @@ def management_declarations():
     ports = {}
     for module, digest in (("admin_api", ADMIN_DIGEST), ("csv_import", CSV_DIGEST)):
         path = f"gsuid_core/utils/database/{module}.py"
-        source = _verified_source(REFERENCE, path, digest, base=CURRENT_BASE)
+        source = _source(path, digest)
         parts = [f'"""GsCore {COMMIT}, {path}. GPL-3.0, see licenses/gsuid_core-COPYING.txt."""']
         for node in ast.parse(source).body:
             if isinstance(node, ast.ImportFrom) and node.module in {
@@ -167,10 +155,10 @@ def _batch_settings(source, module, setting):
     return "".join(lines), ast.unparse(default)
 
 
-def verified_orm_models(reference=None):
+def verified_orm_models():
     from sayu_build.database import database_ports
 
-    source = _verified_source(REFERENCE, PATH, DIGEST, base=CURRENT_BASE)
+    source = _source(PATH, DIGEST)
     source, upsert_size = _batch_settings(source, "base_models", "_UPSERT_CHUNK")
     # install_orm binds the shared base to this generation's core_db after the
     # public package has been constructed. Never capture the previous runtime.
@@ -209,13 +197,11 @@ def verified_orm_models(reference=None):
                     f"missing dependency for native SQLModel declarations: {key}"
                 )
         todo.extend(scope.get_children())
-    accounts = _verified_source(REFERENCE, ACCOUNT_PATH, ACCOUNT_DIGEST, base=CURRENT_BASE)
+    accounts = _source(ACCOUNT_PATH, ACCOUNT_DIGEST)
     accounts, group_size = _batch_settings(accounts, "models", "_GROUP_COUNT_UPDATE_CHUNK")
-    account_source = _verified_source(
-        REFERENCE,
+    account_source = _source(
         "gsuid_core/utils/database/_legacy_mihoyo_models.py",
         "e90fa62d8f844c6b5e47a5d682d6e33ca96485121f4d7a4f9d2ca3a35c3033f9",
-        base=f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/",
     )
     declarations = [
         ast.get_source_segment(account_source, cls)
@@ -303,13 +289,13 @@ def verified_orm_models(reference=None):
     if budget_names:
         raise ValueError("missing pinned SQLite cancellation implementation")
     return {
-        **database_ports(lambda path, digest: _verified_source(REFERENCE, path, digest, base=CURRENT_BASE)),
+        **database_ports(_source),
         **management_declarations(),
         "plugin_db_ports/auth_models.py": private_console_models(),
         "plugin_db_ports/model_modules.py": startup_declarations(),
         "plugin_orm_models.py": body.encode("utf-8"),
         "plugin_account_models.py": account_models.encode("utf-8"),
-        "plugin_db_ports/config_switch.py": _verified_source(reference, SWITCH_PATH, SWITCH_DIGEST).encode("utf-8"),
-        "plugin_db_ports/write_gate.py": _verified_source(reference, GATE_PATH, GATE_DIGEST).encode("utf-8"),
+        "plugin_db_ports/config_switch.py": _source(SWITCH_PATH, SWITCH_DIGEST).encode("utf-8"),
+        "plugin_db_ports/write_gate.py": _source(GATE_PATH, GATE_DIGEST).encode("utf-8"),
         "plugin_db_budget.py": "\n\n".join(budget_port).encode("utf-8"),
     }

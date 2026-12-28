@@ -2,8 +2,7 @@
 
 import ast
 
-from sayu_build.sign import verified_source
-from current_reference import COMMIT, REFERENCE
+from sayu_build.reference import REFERENCE, verified_source
 
 
 def verified_public_apis():
@@ -21,7 +20,7 @@ def verified_public_apis():
     ):
         name = f"{package}/__init__.py"
         files["plugin_public_ports/" + name] = verified_source(
-            REFERENCE, "gsuid_core/utils/api/" + name, digest, commit=COMMIT,
+            REFERENCE, "gsuid_core/utils/api/" + name, digest,
         )
     for name, expected in (
         ("types.py", "d6e9bb59bf51375e3ab3e57c7ca3c7e81adb36df052834fbc493ae582144df5f"),
@@ -29,7 +28,7 @@ def verified_public_apis():
         ("hakush/models.py", "3e0424293c9c6132a258bc9100819e40eee82e31e1656be39e56732d023b6ac8"),
         ("hakush/request.py", "09bed65c56113e35468500371f3d73375747c1a7770cec1c552734bdc577668e"),
     ):
-        raw = verified_source(REFERENCE, "gsuid_core/utils/api/" + name, expected, commit=COMMIT)
+        raw = verified_source(REFERENCE, "gsuid_core/utils/api/" + name, expected)
         if name == "hakush/request.py":
             tree = ast.parse(raw)
             request = next(node for node in tree.body if getattr(node, "name", None) == "_hakush_request")

@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 _SHA256 = "7e200cd467833b7f166b5eab787d210e10cdb646c9381c598a83eb710d36dae3"
@@ -112,7 +111,7 @@ def _rpc(tree):
 
 def add_bridge_api(files, guarded):
     path = "runtime_bridge/ai_bridge.py"
-    tree = ast.parse(verified_source(REFERENCE, "gsuid_core/" + path, _SHA256, commit=COMMIT))
+    tree = ast.parse(verified_source(REFERENCE, "gsuid_core/" + path, _SHA256))
     _catalog(tree)
     _rpc(tree)
     tree.body.extend(ast.parse("""

@@ -4,15 +4,17 @@ import argparse
 import hashlib
 import io
 import json
-import os
 import pprint
 import tempfile
 import zipfile
 from pathlib import Path
 
+from sayu_build import ROOT
+from sayu_build.artifacts import publish_bytes
+from sayu_build.bundle import source_files
 from sayu_build.catalog import catalog_index, public_ids
-from environments import selected
-from plugin_profiles import (
+from sayu_build.environments import selected
+from sayu_build.plugin_profiles import (
     enable_account_apis,
     enable_local_ai_tools,
     enable_mcp_vaults,
@@ -22,13 +24,12 @@ from plugin_profiles import (
     sample_locks,
     select_profiles,
 )
-from snapshot import file_digest, pinned_snapshot, zip_entry
+from sayu_build.snapshot import file_digest, pinned_snapshot, zip_entry
 from sayu_build.worker import worker_files
-from service_reads import declare_service_reads
-from worker_policy import upload_policy
+from sayu_build.service_reads import declare_service_reads
+from sayu_build.worker_policy import upload_policy
 
 
-ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".sayu-local"
 MANIFEST = "packages/sayu_loader/yomihime.manifest.json"
 
@@ -72,7 +73,7 @@ def worker_archive(
         raise ValueError(
             "public resource mode needs a pinned snapshot and cannot be offline"
         )
-    files = worker_files(LOCAL / "reference")
+    files = worker_files()
     if local_ai_tools:
         from sayu_build.ai.trigger import enable_tool_schemas
 
@@ -102,7 +103,7 @@ def worker_archive(
     platform_indexes = {}
     pinned_images = {}
     if public_resources_only:
-        from resource_policy import from_snapshot, published_images
+        from sayu_build.resource_policy import from_snapshot, published_images
 
         pinned_images = published_images(snapshot, lock, policy, ROOT / "profiles")
         stream_objects = []
@@ -116,7 +117,7 @@ def worker_archive(
     elif snapshot is not None:
         # Directory declarations also drive validation and cache layout
         # without a broker. This never enables a network transport.
-        from resource_policy import from_snapshot
+        from sayu_build.resource_policy import from_snapshot
 
         _, directories = from_snapshot(snapshot, lock, directories_only=True)
     frozen_indexes = {
@@ -206,16 +207,9 @@ def prepare(
 
 
 def publish_archive(target, data):
-    target.parent.mkdir(exist_ok=True, parents=True)
     if target.exists() and file_digest(target) == digest(data):
         return
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
-        pending = Path(temp.name)
-    try:
-        pending.write_bytes(data)
-        os.replace(pending, target)
-    finally:
-        pending.unlink(missing_ok=True)
+    publish_bytes(target, data)
 
 
 def build(
@@ -275,21 +269,7 @@ def build(
 
 
 def assemble_payload(workers, definitions, manifest, locks, offline, *, service_reads=None):
-    files = {
-        name: (ROOT / name).read_bytes()
-        for name in (
-            "LICENSE",
-            "__init__.py",
-            "logo.png",
-            "main.py",
-            "metadata.yaml",
-            "ygl-plugin.json",
-        )
-    }
-    package = ROOT / "packages/sayu_loader"
-    for file in package.rglob("*"):
-        if file.suffix in {".json", ".py"}:
-            files[file.relative_to(ROOT).as_posix()] = file.read_bytes()
+    files = source_files("host", ROOT)
     if manifest != json.loads(files[MANIFEST]):
         files[MANIFEST] = json.dumps(manifest, ensure_ascii=False, indent=2).encode()
     player_policies = {

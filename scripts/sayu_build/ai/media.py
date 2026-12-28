@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 DIGESTS = {
     "html_render_tools": "36775945bf23012d6a6b99fc6f78a14da2ac37b7e668052d57ec72ab3b1ebe45",
@@ -36,7 +35,7 @@ except ModuleNotFoundError:
 
 
 def _source(path, digest):
-    return verified_source(REFERENCE, "gsuid_core/" + path, digest, commit=COMMIT).decode("utf8")
+    return verified_source(REFERENCE, "gsuid_core/" + path, digest).decode("utf8")
 
 
 def _function(tree, name):

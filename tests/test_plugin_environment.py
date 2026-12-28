@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-import environments  # noqa: E402
-from plugin_profiles import local_binding, prepare_plugin  # noqa: E402
+from sayu_build import environments  # noqa: E402
+from sayu_build.plugin_profiles import local_binding, prepare_plugin  # noqa: E402
 
 
 class PluginEnvironmentTests(unittest.TestCase):

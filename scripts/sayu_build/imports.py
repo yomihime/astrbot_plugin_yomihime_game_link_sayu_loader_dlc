@@ -4,7 +4,7 @@ import ast
 import hashlib
 from importlib.util import resolve_name
 
-from current_reference import REFERENCE
+from sayu_build.reference import REFERENCE
 
 
 # These modules are assembled in memory during worker startup.

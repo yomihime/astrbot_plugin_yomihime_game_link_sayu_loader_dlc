@@ -12,7 +12,7 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from plugin_profiles import (  # noqa: E402
+from sayu_build.plugin_profiles import (  # noqa: E402
     check_route,
     enable_account_apis,
     enable_local_ai_tools,
@@ -22,10 +22,10 @@ from plugin_profiles import (  # noqa: E402
     registry,
     sample_locks,
     select_profiles,
-    snapshot_local,
 )
-from worker_policy import upload_policy  # noqa: E402
-from service_reads import declare_service_reads  # noqa: E402
+from sayu_build.snapshot import snapshot_local  # noqa: E402
+from sayu_build.worker_policy import upload_policy  # noqa: E402
+from sayu_build.service_reads import declare_service_reads  # noqa: E402
 
 
 class PluginProfiles(unittest.TestCase):

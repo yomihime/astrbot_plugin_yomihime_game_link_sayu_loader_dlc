@@ -9,9 +9,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 import sayu_compat as compat  # noqa: E402
-from adapter_log_contract import observe  # noqa: E402
+from contracts.config.adapter_log_contract import observe  # noqa: E402
 from plugin_adapter_log import GsLogger, WebSocketDisconnect, WebSocketState  # noqa: E402
 
 

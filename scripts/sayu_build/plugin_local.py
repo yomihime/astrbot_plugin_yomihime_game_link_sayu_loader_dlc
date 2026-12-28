@@ -1,11 +1,8 @@
 """Seal the plugin-local address helpers and the Ambr data declarations."""
 
 import ast
-from hashlib import sha256
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.help import _blob
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 
 NOTICE = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt\n".encode()
@@ -14,10 +11,7 @@ AMBR_SHA256 = "8652db654ea71e70b5f30f0c57288382f57cc940474dcaa31c8deab06da86562"
 
 
 def _ambr(reference):
-    base = f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/"
-    data = _blob(reference, AMBR, 160_000, base=base)
-    if sha256(data).hexdigest() != AMBR_SHA256:
-        raise ValueError("native Ambr declarations checksum mismatch")
+    data = verified_source(reference, AMBR, AMBR_SHA256, limit=160_000)
     expected = {"GROW_CURVE_LIST": list, "WEAPON_GROW_CURVE": dict, "PROP_MAP": dict}
     for node in ast.parse(data).body:
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
@@ -38,7 +32,6 @@ def _address_defaults(reference):
         reference,
         "gsuid_core/config.py",
         "8ee7716ef9b16f359f3556c0411fbce667bd4a128ae46474f9ad75e3a23c0762",
-        commit=COMMIT,
     )
     (config,) = (
         node.value
@@ -61,7 +54,6 @@ def _security_manager(reference):
         reference,
         "gsuid_core/security_manager.py",
         "067b87979f0432e2fb1832cc360b45b99d8f874f16461fac1460610cdd0f7a21",
-        commit=COMMIT,
     )
     defaults = _address_defaults(reference)
     source = source.replace(
@@ -77,7 +69,6 @@ def _browser_policy(reference):
     source = verified_source(
         reference, "gsuid_core/utils/playwright_autofix.py",
         "ff8dfe727176d9f92ef6a9134d3f167077499c3879f60eea8a2289a7f3d1e7bd",
-        commit=COMMIT,
     )
     tree = ast.parse(source)
     tree.body = [

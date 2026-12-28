@@ -6,13 +6,11 @@ import io
 import json
 from pathlib import Path
 from textwrap import indent
-from urllib.parse import quote
 from urllib.request import urlopen
 import zipfile
 
-from sayu_build.image import BASE
-from current_reference import COMMIT, REFERENCE
-from snapshot import zip_entry
+from sayu_build.reference import COMMIT, REFERENCE, read_blob, verified_source
+from sayu_build.snapshot import zip_entry
 
 HELP = "gsuid_core/help/"
 MODERN = HELP + "draw_new_plugin_help.py"
@@ -45,18 +43,6 @@ STATUS_IMAGES = {
 }
 
 
-def _blob(reference, name, limit, *, base=BASE):
-    if reference is not None and Path(reference).is_dir():
-        stream = (Path(reference) / name).open("rb")
-    else:
-        stream = urlopen(base + quote(name), timeout=30)
-    with stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("oversized help asset")
-    return data
-
-
 def _tree_files(reference, kind, tree):
     directory = HELP + kind + "/"
     if reference is not None and Path(reference).is_dir():
@@ -70,7 +56,7 @@ def _tree_files(reference, kind, tree):
     for name in sorted(names, key=str.encode):
         if Path(name).name != name or Path(name).suffix not in {".png", ".jpg"}:
             raise ValueError("unexpected help asset")
-        data = _blob(reference, directory + name, 2_000_000)
+        data = read_blob(reference, directory + name, 2_000_000)
         digest = hashlib.sha1(f"blob {len(data)}\0".encode() + data).digest()
         listing.extend(b"100644 " + name.encode() + b"\0" + digest)
         files[kind + "/" + name] = data
@@ -80,11 +66,7 @@ def _tree_files(reference, kind, tree):
 
 
 def _current(name, digest):
-    base = f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/"
-    raw = _blob(REFERENCE, "gsuid_core/" + name, 510_000, base=base)
-    if hashlib.sha256(raw).hexdigest() != digest:
-        raise ValueError(f"native drawing input checksum mismatch: {name}")
-    return raw
+    return verified_source(REFERENCE, "gsuid_core/" + name, digest, limit=510_000)
 
 
 def _bind_help(source, name):
@@ -159,16 +141,11 @@ def _status_renderer():
     ).encode()
 
 
-def verified_help(reference=None):
+def verified_help(reference=REFERENCE):
     inputs = {}
     for name, expected in HASHES.items():
-        if name in (MODERN, CLASSIC, IMAGE_TOOLS):
-            inputs[name] = _current(name.removeprefix("gsuid_core/"), expected)
-            continue
-        data = _blob(reference, name, 21_000_000 if name == FONT else 200_000)
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError(f"native help input checksum mismatch: {name}")
-        inputs[name] = data
+        limit = 21_000_000 if name == FONT else 510_000
+        inputs[name] = verified_source(reference, name, expected, limit=limit)
 
     # Preserve the original rendering bodies, including cache semantics,
     # permission filters, defaults and Pillow draw order. Only their host

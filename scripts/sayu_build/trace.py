@@ -3,8 +3,7 @@
 import ast
 from copy import deepcopy
 
-from current_reference import COMMIT
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, verified_source
 
 
 _SOURCES = {
@@ -242,7 +241,7 @@ def _http_middleware(tree):
 def verified_traces(reference, guarded_store):
     ports = {"_trace_jsonl": _day_store(guarded_store)}
     for name, digest in _SOURCES.items():
-        tree = ast.parse(verified_source(reference, f"gsuid_core/{name}.py", digest, commit=COMMIT))
+        tree = ast.parse(verified_source(reference, f"gsuid_core/{name}.py", digest))
         if name == "logger":
             ports["_trace_collectors"] = _collectors(tree)
         elif name == "http_trace_middleware":

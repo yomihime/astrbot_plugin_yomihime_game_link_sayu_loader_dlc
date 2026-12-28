@@ -2,9 +2,8 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 from sayu_build.ai.http_runs import runtime
-from sayu_build.sign import verified_source
 
 DIGESTS = {
     "config": "64bdef07bce8fd3dc9d74446b9def77e9c46ca2779dfb0835c3d0074f0a86bc9",
@@ -56,7 +55,7 @@ def add_http_api(files, declarations, guarded):
     files[base] = b""
     files[base + "__init__.py"] = b'"""Local HTTP Agent protocol without a server or key store."""\n'
     for name, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, f"gsuid_core/ai_core/http_agent/{name}.py", digest, commit=COMMIT)
+        data = verified_source(REFERENCE, f"gsuid_core/ai_core/http_agent/{name}.py", digest)
         if name == "protocol":
             source = _protocol(data)
         elif name == "capture_bot":

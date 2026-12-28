@@ -15,7 +15,7 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "worker")]
 
 from port_errors import Unsupported  # noqa: E402
 from resource_broker import MAX_INDEX, allowed, fetch  # noqa: E402
-from resource_policy import from_snapshot  # noqa: E402
+from sayu_build.resource_policy import from_snapshot  # noqa: E402
 
 
 class PlatformIndexTests(TestCase):

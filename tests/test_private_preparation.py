@@ -1,4 +1,3 @@
-import importlib
 import hashlib
 import json
 import subprocess
@@ -10,10 +9,24 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
-environments = importlib.import_module("environments")
+from sayu_build import environments  # noqa: E402
 
 
 class PrivatePreparationTest(unittest.TestCase):
+    def test_stale_pointers_need_preparation_and_unsafe_names_are_rejected(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pointer = root / "environment.json"
+        lock = b"fixture==1\n"
+        for data in (b"{", b"\xff", b"null", b"[]", b"{}", b'{"environment":"env-old"}'):
+            pointer.write_bytes(data)
+            with self.subTest(data=data), self.assertRaisesRegex(RuntimeError, "prepare.py"):
+                environments.selected(root, lock)
+            self.assertEqual(pointer.read_bytes(), data)
+        for name in ("../env-test", "env-old/other", "env-old\\other"):
+            pointer.write_text(json.dumps({"environment": name}))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "environment name"):
+                environments.selected(root, lock)
+
     def test_all_private_workers_pin_the_shared_html_parser(self):
         profiles = SCRIPTS.parent / "profiles"
         for game in json.loads((profiles / "lock.json").read_bytes()):
@@ -55,6 +68,10 @@ class PrivatePreparationTest(unittest.TestCase):
                 encoding="ascii",
             )
             self.assertEqual(environments.selected(root, lock)[0], exe)
+            # A damaged immutable binding must never select the newer live pointer.
+            for record in (None, {}, {"environment": "env-missing"}):
+                with self.subTest(record=record), self.assertRaisesRegex(RuntimeError, "prepare.py"):
+                    environments.selected(root, lock, record=record)
             metadata.write_text("Name: fixture\nVersion: 2\n", encoding="ascii")
             with self.assertRaises(subprocess.CalledProcessError):
                 environments.selected(root, lock)
@@ -93,7 +110,7 @@ class PrivatePreparationTest(unittest.TestCase):
 import os, sqlite3, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from audit_package_init import guard_files
+from contracts.inventory.audit_package_init import guard_files
 source = Path.cwd() / "source"
 data = Path.cwd() / "data"
 source.mkdir()
@@ -122,7 +139,7 @@ os.close(outside_fd)
 """
         with tempfile.TemporaryDirectory() as temp:
             subprocess.run(
-                [sys.executable, "-IB", "-c", program, str(SCRIPTS)],
+                [sys.executable, "-IB", "-c", program, str(SCRIPTS.parent / "tests")],
                 cwd=temp,
                 check=True,
             )

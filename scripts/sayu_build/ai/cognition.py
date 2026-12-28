@@ -4,8 +4,7 @@ import ast
 from hashlib import sha256
 from pathlib import Path
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 DIGESTS = {
     "cognition/nodes": "75bc9dfefebee81e95997a0dca8a59cc6e2a5b7a6889b3ad1eb68f74756ba233",
@@ -34,7 +33,7 @@ def _source(name):
         if sha256(data).hexdigest() != DIGESTS[name]:
             raise ValueError(f"native source checksum mismatch: {path}")
         return data
-    return verified_source(REFERENCE, path, DIGESTS[name], commit=COMMIT)
+    return verified_source(REFERENCE, path, DIGESTS[name])
 
 
 def _find(tree, name):

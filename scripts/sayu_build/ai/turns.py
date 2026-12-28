@@ -2,7 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT
+from sayu_build.reference import COMMIT
 from sayu_build.ai.agent import _message_helpers
 from sayu_build.ai.media import _function, _guard, _until
 from sayu_build.ai.planning import _source

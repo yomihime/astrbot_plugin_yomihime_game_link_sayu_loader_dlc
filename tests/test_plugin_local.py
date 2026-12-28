@@ -3,6 +3,7 @@
 from hashlib import sha256
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -41,9 +42,14 @@ class LocalInterfaces(TestCase):
 
     def test_ambr_requires_both_digest_and_exact_literal_tables(self):
         valid = b"GROW_CURVE_LIST = []\nWEAPON_GROW_CURVE = {}\nPROP_MAP = {}\n"
-        with patch.object(assets, "_blob", return_value=valid):
-            with self.assertRaisesRegex(ValueError, "checksum"):
-                assets._ambr(None)
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        source = folder / assets.AMBR
+        source.parent.mkdir(parents=True)
+        source.write_bytes(valid)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            assets._ambr(folder)
+        with patch.object(assets, "AMBR_SHA256", sha256(valid).hexdigest()):
+            self.assertEqual(assets._ambr(folder), assets.NOTICE + valid)
         for data in (
             valid + b"other = 1\n",
             valid + b"fail()\n",
@@ -51,10 +57,10 @@ class LocalInterfaces(TestCase):
             valid.replace(b"PROP_MAP = {}", b""),
             valid.replace(b"[]", b"fail()"),
         ):
+            source.write_bytes(data)
             with (
                 self.subTest(source=data),
-                patch.object(assets, "_blob", return_value=data),
                 patch.object(assets, "AMBR_SHA256", sha256(data).hexdigest()),
                 self.assertRaises(ValueError),
             ):
-                assets._ambr(None)
+                assets._ambr(folder)

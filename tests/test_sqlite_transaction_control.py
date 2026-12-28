@@ -4,8 +4,9 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from sqlite_transaction_contract import driver_control
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
+from contracts.storage.sqlite_transaction_contract import driver_control
 
 
 @unittest.skipUnless(

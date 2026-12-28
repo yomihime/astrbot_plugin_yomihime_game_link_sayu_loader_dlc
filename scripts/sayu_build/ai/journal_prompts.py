@@ -2,8 +2,7 @@
 
 import ast
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import REFERENCE, verified_source
 
 
 _TEMPLATES = {
@@ -29,7 +28,7 @@ _TEMPLATES = {
 def templates(module):
     digest, names = _TEMPLATES[module]
     name = "gsuid_core/ai_core/" + module.replace(".", "/") + ".py"
-    source = verified_source(REFERENCE, name, digest, commit=COMMIT)
+    source = verified_source(REFERENCE, name, digest)
     return {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse(source).body
             if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) in names.split()}
 

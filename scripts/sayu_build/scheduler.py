@@ -3,8 +3,7 @@
 import ast
 from textwrap import indent
 
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import REFERENCE, verified_source
 
 PATH = "gsuid_core/aps.py"
 DIGEST = "7a39c1b4e9db3dc26ba87f22756cb4e778e54ed0984ff82fb0636af6b59f6cd7"
@@ -30,7 +29,7 @@ def bind(scheduler):
 
 
 def verified_scheduler(reference=REFERENCE):
-    src = verified_source(reference, PATH, DIGEST, commit=COMMIT).decode("utf8")
+    src = verified_source(reference, PATH, DIGEST).decode("utf8")
     helpers = {
         n.name: ast.get_source_segment(src, n)
         for n in ast.parse(src).body

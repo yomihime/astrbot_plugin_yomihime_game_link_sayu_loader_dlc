@@ -11,7 +11,7 @@ from gsuid_core.utils.api.mys_api import mys_api
 if __package__:
     from .fixture_role_ids import PRIMARY_ROLE
 else:
-    from fixture_role_ids import PRIMARY_ROLE
+    from contracts.mys.fixture_role_ids import PRIMARY_ROLE
 
 
 service = SV("Web session probe", area="DIRECT")

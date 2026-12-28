@@ -8,10 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import urlopen
 
-from current_reference import COMMIT, REFERENCE
+from sayu_build.reference import BASE, REFERENCE
 
 TREE = "4f0acae6e193092bb2831c1c5fa6e0e7a7d873eb"
-BASE = f"https://raw.githubusercontent.com/Genshin-bots/gsuid_core/{COMMIT}/gsuid_core/"
 LOCALE_DIGEST = "13863f4d74ccfce240883215eb3fd17e6edbe3cd4b2e2775d415ac82f3f587b0"
 I18N_DIGEST = "2312f8bc8813b8edfbd8ab6ae4f6014863247929f337789ecf7574b9e06e420a"
 MEMBER = "plugin_locales.json"
@@ -50,8 +49,8 @@ def verified_locales(reference=REFERENCE, *, offline=False):
         ):
             raise ValueError("unexpected locale path")
         with ThreadPoolExecutor(max_workers=8) as pool:
-            files = dict(zip(names, pool.map(_fetch, [BASE + n for n in names])))
-        source = _fetch(BASE + "i18n.py")
+            files = dict(zip(names, pool.map(_fetch, [BASE + "gsuid_core/" + n for n in names])))
+        source = _fetch(BASE + "gsuid_core/i18n.py")
     digest = hashlib.sha256()
     catalogs = {}
     for name, raw in sorted(files.items()):

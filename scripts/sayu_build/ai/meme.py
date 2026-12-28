@@ -4,8 +4,7 @@ import ast
 
 from sayu_build.ai.media import MEME_CONFIG, OBSERVER
 from sayu_build.ai.meme_store import storage
-from current_reference import COMMIT, REFERENCE
-from sayu_build.sign import verified_source
+from sayu_build.reference import COMMIT, REFERENCE, verified_source
 
 DIGESTS = {
     "config": MEME_CONFIG,
@@ -227,7 +226,7 @@ with _outbound_cache_lock:
 
 def add_meme_api(files, declarations, guarded):
     notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-    sources = {name: verified_source(REFERENCE, f"gsuid_core/ai_core/meme/{name}.py", digest, commit=COMMIT)
+    sources = {name: verified_source(REFERENCE, f"gsuid_core/ai_core/meme/{name}.py", digest)
                for name, digest in DIGESTS.items()}
     tables = storage(sources.pop("pack_model"), sources.pop("database_model"))
     for name, data in (sources | tables).items():

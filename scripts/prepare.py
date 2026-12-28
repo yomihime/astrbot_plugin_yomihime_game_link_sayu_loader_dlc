@@ -3,12 +3,10 @@
 import argparse
 from pathlib import Path
 
-from environments import prepare_environment
-from plugin_profiles import DEFAULT_REQUIREMENTS, prepare_plugin, sample_locks
-from snapshot import fetch, pinned_snapshot, repository_path
-
-
-ROOT = Path(__file__).resolve().parents[1]
+from sayu_build import ROOT
+from sayu_build.environments import prepare_environment
+from sayu_build.plugin_profiles import DEFAULT_REQUIREMENTS, prepare_plugin, sample_locks
+from sayu_build.snapshot import fetch, pinned_snapshot, repository_path
 
 
 def main():
