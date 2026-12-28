@@ -8,24 +8,16 @@ from pathlib import Path
 import sys
 import tempfile
 from time import monotonic
-from types import ModuleType
-
 
 from build_local import LOCAL, ROOT, worker_archive
+from contracts.support.runtime_fixture import install_sample_runtime
 from sayu_build.environments import selected
 
 
 async def exercise(core, serial, observe_seconds=0):
     sys.path[:0] = [str(ROOT / "packages"), str(core.parent)]
-    sys.modules["sayu_loader._api_v2"] = importlib.import_module(
-        core.name + ".yomihime_game_link_sdk"
-    )
-    from contracts.support.runtime_fixture import sample_plugins
-
-    runtime = ModuleType("sayu_loader.sayu.runtime")
-    runtime.PLUGINS = sample_plugins()
-    runtime.WORKERS = {}
-    sys.modules[runtime.__name__] = runtime
+    sdk = importlib.import_module(core.name + ".yomihime_game_link_sdk")
+    runtime = install_sample_runtime(sdk)
     from sayu_loader.sayu.module import Module
 
     with tempfile.TemporaryDirectory(prefix="sayu-cold-resources-") as temporary:

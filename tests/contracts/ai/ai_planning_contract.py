@@ -1,14 +1,13 @@
 """Compare local planning, quota and capability APIs with a disposable GsCore database."""
 
-from contextlib import asynccontextmanager
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from contracts.support.worker_cases import compare_archive, refused
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import in_memory, installed, managed_database, select_side
+from contracts.support.worker_cases import compare_archive, denied_call, refused
 
 
 def probes(script="tests/contracts/ai/ai_planning_contract.py"):
@@ -71,33 +70,21 @@ def probes(script="tests/contracts/ai/ai_planning_contract.py"):
 
 @asynccontextmanager
 async def native_database():
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 
-    from gsuid_core.utils.database import base_models as db
     from gsuid_core.ai_core.planning import kanban, outputs_fts, tool_output_store, workspace
     from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentTaskLog, AIAgentArtifact
     from gsuid_core.ai_core.cognition.nodes import AICogNode, AICogEdge
     from gsuid_core.ai_core.budget.models import AIBudgetRule, AIBudgetUsageRecord, AIBudgetWhitelist
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        # The comparison covers SQLite and cognition writes. Do not schedule
-        # FTS updates or a background knowledge index in the reference process.
-        with (db.core_db.override_for_test(engine), patch.object(db, "engine", engine),
-              patch.object(db, "async_maker", maker), patch.object(kanban, "async_maker", maker),
-              patch.object(outputs_fts, "schedule_artifact_upsert"),
+    # Exercise SQLite and cognition writes without background FTS or vector jobs.
+    async with in_memory(AIAgentTask, AIAgentTaskLog, AIAgentArtifact, AICogNode, AICogEdge,
+                         AIBudgetRule, AIBudgetUsageRecord, AIBudgetWhitelist) as maker:
+        with (patch.object(kanban, "async_maker", maker), patch.object(outputs_fts, "schedule_artifact_upsert"),
               patch.object(tool_output_store, "index_artifact", AsyncMock())):
-            async with engine.begin() as conn:
-                for model in (AIAgentTask, AIAgentTaskLog, AIAgentArtifact, AICogNode, AICogEdge,
-                              AIBudgetRule, AIBudgetUsageRecord, AIBudgetWhitelist):
-                    await conn.run_sync(model.__table__.create, checkfirst=True)
             try:
                 yield
             finally:
                 await workspace.drain_pending_index_tasks()
-    finally:
-        await engine.dispose()
 
 
 def profiles():
@@ -335,8 +322,7 @@ async def boundaries(runtime, root, art):
     from gsuid_core.ai_core.planning import kanban, models, workspace, kanban_tools as tools
     from gsuid_core.ai_core.planning.tool_output_store import load_payload_text
 
-    with refused():
-        ca.save_user_profile(AgentNode("bad", "越权", "数据"))
+    denied_call(lambda: ca.save_user_profile(AgentNode("bad", "越权", "数据")))
     with refused():
         await kanban.get_task_tree(root.id)
     with binding_scope("other", "example", True, writable=True):
@@ -347,8 +333,7 @@ async def boundaries(runtime, root, art):
             await tools.artifact_get(context(), art.id)
         with refused():
             await budget_manager.evaluate("", "fixture", "example")
-        with refused():
-            load_payload_text(payload_inline="", payload_path=art.payload_path)
+        denied_call(lambda: load_payload_text(payload_inline="", payload_path=art.payload_path))
     with binding_scope("fixture", "example", True, writable=False):
         assert (await models.AIAgentTask.get_by_id(root.id)).status == "completed"
         with refused():
@@ -368,17 +353,14 @@ async def boundaries(runtime, root, art):
                                             bot_id="example", persona_name=None, recurring_trigger="daily")
         assert len(await models.AIAgentTask.list_for_owner("fixture")) == 2
     await runtime.stop()
-    with refused():
-        ca.load_user_profiles()
-    with refused():
-        budget_manager.usage_total(0)
+    denied_call(lambda: ca.load_user_profiles())
+    denied_call(lambda: budget_manager.usage_total(0))
     with refused():
         await models.AIAgentTask.get_by_id(root.id)
 
 
 async def observe(kind, archive, sdk):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(archive if kind == "loader" else Path.cwd()))
+    select_side(kind, archive)
     if kind == "native":
         async with native_database():
             profile = profiles()
@@ -386,19 +368,10 @@ async def observe(kind, archive, sdk):
             budget = await budget_checks()
             planning, _, _ = await trees(False)
     else:
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
-        from service_settings import management_scope
         from plugin_bindings import binding_scope
 
-        data = Path.cwd() / "data"
-        install("fixture", "", data)
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), "fixture")
-        try:
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
+        async with installed() as runtime:
+            async with managed_database(runtime):
                 profile = profiles()
                 with refused():
                     from gsuid_core.ai_core.agent_node import AgentNode
@@ -409,8 +382,6 @@ async def observe(kind, archive, sdk):
                     budget = await budget_checks()
                     planning, root, art = await trees(True)
             await boundaries(runtime, root, art)
-        finally:
-            await runtime.stop()
     return dict(profile=profile, run=run, budget=budget, planning=planning)
 
 

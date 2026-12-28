@@ -12,6 +12,19 @@ from contracts.support.native_contract import offline
 PLUGIN = "SdkConfigProbe"
 
 
+def probe_fields(ConfigField):
+    """Fresh mutable defaults for the unit fixture and paired SDK registry."""
+    return {
+        "n": ConfigField("数量", "", 1, options=[1, 2]),
+        "active": ConfigField("启用", "", True),
+        "ratio": ConfigField("比例", "", 1.5),
+        "name": ConfigField("名称", "", "", secret=True),
+        "items": ConfigField("物品", "", [1]),
+        "names": ConfigField("名称列表", "", []),
+        "keys": ConfigField("字典", "", {}),
+    }
+
+
 class RegistryChecks(TestCase):
     def __init__(self, root):
         from gscore_sdk import ConfigField, Plugin, TypedConfig
@@ -23,15 +36,7 @@ class RegistryChecks(TestCase):
         self.owner = Plugin("probe")
         self.kind = TypedConfig
         self.path = gs_config.RES / "probe" / "settings.json"
-        self.fields = {
-            "n": ConfigField("数量", "", 1, options=[1, 2]),
-            "active": ConfigField("启用", "", True),
-            "ratio": ConfigField("比例", "", 1.5),
-            "name": ConfigField("名称", "", "", secret=True),
-            "items": ConfigField("物品", "", [1]),
-            "names": ConfigField("名称列表", "", []),
-            "keys": ConfigField("字典", "", {}),
-        }
+        self.fields = probe_fields(ConfigField)
 
     def config(self, path=None, name="probe"):
         return self.kind("probe", self.fields, path=path, config_name=name)

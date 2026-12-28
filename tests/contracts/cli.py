@@ -18,49 +18,72 @@ _SCENARIOS = {
         "account_enumeration account_intake account_refresh binding binding_snapshot "
         "binding_upsert genshin_compute genshin_role_records owner_poster owner_records "
         "owner_role_policy owner_schema player_json player_read profile_store "
-        "role_form_http sign starrail_profile starrail_roster stored_user upstream_account"
-    ).split(),
-    "ai": "ai command discovery identity journal outbound planning retrieval store timeline".split(),
-    "config": "adapter_log config config_manager core_config_log trace_metadata user_language".split(),
-    "delivery": "catalog_delivery player_delivery public_stats published_dataset_images".split(),
-    "integration": "check_local core_command loader paired_dispatch".split(),
-    "inventory": "audit_package_init contract_inventory".split(),
-    "media": "help image_io image_tools layout long_image media_local published_media".split(),
+        "sign upstream_account"
+    ),
+    "ai": "ai command discovery identity journal outbound planning retrieval store timeline",
+    "config": "adapter_log config config_manager core_config_log trace_metadata user_language",
+    "delivery": "catalog_delivery player_delivery public_stats",
+    "integration": "check_local core_command loader paired_dispatch",
+    "inventory": "audit_package_init contract_inventory",
+    "media": "help image_io image_tools long_image media_local published_media",
     "messaging": (
         "bot_identity command_dialogue command_reply inbound_adapter message notification "
-        "reply_spacing subscribe sv_routing target trigger trigger_dispatch upload"
-    ).split(),
+        "subscribe sv_routing target trigger upload"
+    ),
     "mys": (
-        "account activity api_surface bbs cache cn_note daily_card device device_binding "
-        "domestic_enrollment empty_roles exchange_arguments exchange_regions fixed_get "
-        "game_cookie game_session history initial_fingerprint ledger live_exchange models "
-        "multi_exchange passport read_error reference request_types role_card "
-        "role_card_loader role_cookie"
-    ).split(),
+        "account activity api_surface cache cn_note daily_card device domestic_enrollment "
+        "empty_roles exchange_arguments exchange_regions game_cookie history initial_fingerprint "
+        "ledger live_exchange models multi_exchange passport read_error reference request_types "
+        "role_card role_cookie"
+    ),
     "plugins": (
         "author management management_web native_package package_discovery plugin_local "
         "plugin_surface profile_loading"
-    ).split(),
+    ),
     "runtime": (
-        "app_life approval core_directory lifecycle_registration pool record_tasks "
-        "scheduler scheduler_timing shutdown_event startup_order vault worker_restart"
-    ).split(),
+        "app_life approval lifecycle_registration pool record_tasks scheduler scheduler_timing "
+        "worker_restart"
+    ),
     "services": (
-        "anonymous_ipc gss hakush minigg minigg_catalog mirror_speed public_api "
-        "resource_download resource_startup service service_read traffic"
-    ).split(),
+        "anonymous_ipc gss mirror_speed public_api resource_download resource_startup service "
+        "service_read"
+    ),
     "storage": (
-        "backup_files cache cache_maintenance data_path database_bind database_engine "
-        "history_cache orm orm_lifecycle orm_plugin orm_retention push_model "
-        "sqlite_transaction table_management"
-    ).split(),
-    "support": "native".split(),
+        "backup_files cache cache_maintenance data_path database_bind database_engine orm "
+        "orm_lifecycle push_model sqlite_transaction table_management"
+    ),
+    "support": "native",
     "waves": (
-        "account_lookup binding_cleanup binding_quota credential_renewal "
-        "owner_rows owner_preference refresh_dispatch role_list role_record "
-        "stamina_expiry stamina_handler"
-    ).split(),
+        "account_lookup binding_cleanup credential_renewal owner_preference owner_rows "
+        "refresh_dispatch role_list stamina_expiry stamina_handler"
+    ),
 }
+# One public selector per scenario even when several share setup and assertions.
+# These routes stay explicit so import discovery cannot load optional dependencies.
+_SHARED = (
+    ("accounts", "accounts.binding_snapshot_contract", "stored_user"),
+    ("accounts", "accounts.player_read_contract", "role_form_http"),
+    ("accounts", "accounts.starrail_roster_contract", "starrail_profile starrail_roster"),
+    ("delivery", "delivery.catalog_dataset_cases", "published_dataset_images"),
+    ("media", "plugins.import_layout_contract", "layout"),
+    ("messaging", "messaging.command_reply_contract", "reply_spacing"),
+    ("messaging", "messaging.trigger_contract", "trigger_dispatch"),
+    ("mys", "mys.mys_activity_contract", "fixed_get"),
+    ("mys", "mys.mys_device_contract", "device_binding"),
+    ("mys", "mys.mys_game_cookie_contract", "game_session"),
+    ("mys", "mys.mys_request_types_contract", "bbs"),
+    ("mys", "mys.mys_role_card_contract", "role_card_loader"),
+    ("runtime", "plugins.profile_loading_contract", "vault"),
+    ("runtime", "runtime.lifespan_contract", "shutdown_event startup_order"),
+    ("runtime", "storage.user_directory_contract", "core_directory"),
+    ("services", "services.catalog_sources_contract", "hakush minigg_catalog"),
+    ("services", "services.public_api_contract", "minigg"),
+    ("services", "storage.delivery_state_contract", "traffic"),
+    ("storage", "storage.delivery_state_contract", "history_cache"),
+    ("storage", "storage.orm_reopen_contract", "orm_plugin orm_retention"),
+    ("waves", "waves.waves_account_lookup_contract", "binding_quota"),
+    ("waves", "waves.waves_owner_preference_contract", "role_record"),
+)
 
 _DIRECTORY = Path(__file__).resolve().parent
 _CURRENT = ContextVar("contract_command")
@@ -70,10 +93,15 @@ _TOOLS = {"audit_package_init", "contract_inventory", "check_local"}
 def _catalog():
     cases = {}
     for group, names in _SCENARIOS.items():
-        for name in names:
+        for name in names.split():
             prefix = group + "_" if group in ("ai", "mys", "waves") and name != group else ""
             suffix = "" if name in _TOOLS else "_contract"
-            cases[group, name] = f"contracts.{group}.{prefix}{name}{suffix}"
+            cases[group, name] = f"contracts.{group}.{prefix}{name}{suffix}", "run_case"
+    for group, module, names in _SHARED:
+        for name in names.split():
+            if (group, name) in cases:
+                raise ValueError(f"duplicate scenario {group}/{name}")
+            cases[group, name] = f"contracts.{module}", f"run_{name}"
     return cases
 
 
@@ -81,7 +109,7 @@ SCENARIOS = _catalog()
 PAIRS = {(group, key.removeprefix("ai_")): key for key, group in paired.CASES.items()}
 IPC = ("mys", "_enrollment")
 # The framed stdin peer is private to its parent and is never advertised in list.
-SCENARIOS[IPC] = "contracts.mys.mys_native_enrollment"
+SCENARIOS[IPC] = "contracts.mys.mys_native_enrollment", "run_case"
 
 
 def case_command(group, case, *, directory=_DIRECTORY):
@@ -138,8 +166,9 @@ def run(group, case, options):
         # Some upstream fixtures forward their original arguments to the next
         # generation. Keep suite selectors out of that payload, including on errors.
         sys.argv = [f"{previous[0]} {group} {case}", *options]
-        module = import_module(SCENARIOS[group, case])
-        module.run_case(CaseParser(description=module.__doc__))
+        location, callback = SCENARIOS[group, case]
+        module = import_module(location)
+        getattr(module, callback)(CaseParser(description=module.__doc__))
     finally:
         sys.argv = previous
         _CURRENT.reset(token)

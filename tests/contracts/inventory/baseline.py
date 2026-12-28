@@ -3,7 +3,7 @@
 import ast
 from collections import defaultdict
 
-from contracts.mys.schemas import declared_imports, model_samples, model_sources
+from contracts.mys.mys_models_contract import declared_imports, model_samples, model_sources
 from .sources import ROOT, parse
 
 
@@ -18,7 +18,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             "trigger.Trigger.gap_positions",
             "trigger.dispatch_sort_key",
         ],
-        "tests/contracts/media/layout_contract.py": [
+        "tests/contracts/plugins/import_layout_contract.py::layout": [
             "server.GsServer.load_dir_plugins",
             "server.read_meta_plugin_info",
             "meta_plugins.require",
@@ -88,7 +88,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
                 "prepare_import_rows", "import_fields", "apply_import_rows", "import_table_csv",
             )],
         ],
-        "tests/contracts/accounts/stored_user_contract.py": [
+        "tests/contracts/accounts/binding_snapshot_contract.py::stored_user": [
             "utils.database.base_models.User.get_user_attr_by_uid",
             "utils.database.base_models.User.get_user_cookie_by_uid",
             "utils.database.base_models.User.get_user_stoken_by_uid",
@@ -206,7 +206,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             )
         ],
         "tests/contracts/mys/mys_cache_contract.py": ["utils.cache.gs_cache"],
-        "tests/contracts/services/hakush_contract.py": [
+        "tests/contracts/services/catalog_sources_contract.py::hakush": [
             "utils.api.hakush.models",
             *("utils.api.hakush.request." + name for name in (
                 "get_hakush_char_list", "get_hakush_weapon_list",
@@ -297,7 +297,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             "app_life",
             "utils.cookie_manager.qrlogin.get_qrcode_base64",
         ],
-        "tests/contracts/runtime/shutdown_event_contract.py": ["shutdown.shutdown_event", "app_life.lifespan"],
+        "tests/contracts/runtime/lifespan_contract.py::shutdown_event": ["shutdown.shutdown_event", "app_life.lifespan"],
         "tests/contracts/accounts/sign_contract.py": ["utils.sign.sign.sign_in"],
         "tests/contracts/accounts/player_json_contract.py": [
             "utils.api.mys.request.MysApi." + name for name in (
@@ -310,7 +310,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             "utils.api.mys.base_request.BaseMysApi.get_user_fp",
             "utils.api.mys.account_request.AccountMysApi.get_authkey_by_cookie",
         ],
-        "tests/contracts/mys/mys_device_binding_contract.py": [
+        "tests/contracts/mys/mys_device_contract.py::mys_device_binding": [
             "buildin_plugins.core_command.user_login.send_add_device_msg",
             "utils.cookie_manager.add_fp.deal_fp",
             "utils.database.base_models.BaseIDModel.full_insert_data",
@@ -337,7 +337,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             "utils.api.mys.base_request.BaseMysApi.simple_mys_req",
             "utils.api.mys.base_request.BaseMysApi._mys_request",
         ],
-        "tests/contracts/mys/mys_fixed_get_contract.py": [
+        "tests/contracts/mys/mys_activity_contract.py::mys_fixed_get": [
             "utils.api.mys.request.MysApi.get_hard_challenge_data",
             "utils.api.mys.base_request.BaseMysApi.endpoint_request",
             "utils.api.mys.base_request.BaseMysApi._mys_request",
@@ -354,7 +354,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             "utils.api.mys.base_request.BaseMysApi._mys_request",
             "utils.api.mys.base_request.BaseMysApi.get_ck",
         ],
-        "tests/contracts/mys/mys_game_session_contract.py": [
+        "tests/contracts/mys/mys_game_cookie_contract.py::mys_game_session": [
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token",
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_game_token",
             "utils.api.mys.account_request.AccountMysApi.get_stoken_by_game_token",
@@ -369,7 +369,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token",
             "utils.api.mys.account_request.AccountMysApi.get_cookie_token_by_game_token",
         ],
-        "tests/contracts/accounts/starrail_profile_contract.py": [
+        "tests/contracts/accounts/starrail_roster_contract.py::starrail_profile": [
             *("utils.api.mys.base_request.BaseMysApi." + method for method in (
                 "_mys_request", "simple_mys_req", "endpoint_request", "get_ck",
                 "get_user_device_id", "get_user_fp",
@@ -419,7 +419,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
                 "get_achievement_info", "get_season_post_data", "get_spiral_abyss_info",
             )),
         ],
-        "tests/contracts/mys/mys_bbs_contract.py": [
+        "tests/contracts/mys/mys_request_types_contract.py::mys_bbs": [
             "utils.api.mys.bbs_request.BBSMysApi.get_bbs_post_detail",
             "utils.api.mys.bbs_request.BBSMysApi.get_bbs_collection",
         ],
@@ -443,7 +443,7 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             "utils.database.base_models.Cache.delete_error_cache",
             "utils.database.base_models.Cache.delete_all_cache",
         ],
-        "tests/contracts/runtime/core_directory_contract.py": [
+        "tests/contracts/storage/user_directory_contract.py::core_directory": [
             "utils.database.models.CoreUser." + name
             for name in (
                 "get_all_user", "get_all_user_list", "get_distinct_user_count",
@@ -462,8 +462,8 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             "utils.database.models.CoreUser.get_group_ids_for_user",
             "utils.database.models.CoreUser.get_names_by_ids",
         ],
-        "tests/contracts/services/minigg_contract.py": ["utils.api.minigg.request.minigg_request"],
-        "tests/contracts/services/minigg_catalog_contract.py": [
+        "tests/contracts/services/public_api_contract.py::minigg": ["utils.api.minigg.request.minigg_request"],
+        "tests/contracts/services/catalog_sources_contract.py::minigg_catalog": [
             "utils.api.minigg.request." + name
             for name in (
                 "get_weapon_info", "get_weapon_costs", "get_weapon_stats",
@@ -607,9 +607,9 @@ def probes_by_symbol(mys_dir=ROOT / "worker/plugin_mys_schema"):
             "server.GsServer.send",
             "server.GsServer.broadcast",
         ],
-        "tests/contracts/runtime/startup_order_contract.py": ["server.on_core_start_before", "server.core_start_before_execute"],
+        "tests/contracts/runtime/lifespan_contract.py::startup_order": ["server.on_core_start_before", "server.core_start_before_execute"],
         "tests/contracts/accounts/binding_snapshot_contract.py": ["utils.database.base_models.Bind.get_uid_by_game"],
-        "tests/contracts/mys/mys_role_card_loader_contract.py": [
+        "tests/contracts/mys/mys_role_card_contract.py::mys_role_card_loader": [
             "utils.api.mys_api._MysApi", "utils.api.mys_api.gsconfig",
             "utils.api.mys.base_request.BaseMysApi.simple_mys_req_by_region",
             "utils.api.mys.base_request.BaseMysApi.simple_mys_req",

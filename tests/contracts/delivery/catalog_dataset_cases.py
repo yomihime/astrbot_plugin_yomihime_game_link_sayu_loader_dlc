@@ -1,60 +1,80 @@
-"""Synthetic business rows for two original public-source callbacks on loopback TLS."""
+"""Replay public dataset callbacks with private synthetic rows or a captured ranking.
 
+For a ranking supply publisher JSON, a list under "rows" of {url, status, content_type,
+file, sha256}, and an independent native callback receipt with its PNG beside it.
+"""
+
+import asyncio
 import base64
+import json
+import subprocess
+import sys
 import zlib
+from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
-from itertools import groupby
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import urlsplit
+from zipfile import ZipFile
 
 from aiohttp import web
-from PIL import Image, ImageChops, ImageFilter
+from PIL import Image
 
+from contracts.cli import current_command
 from contracts.delivery.catalog_contract_peer import peer
+from contracts.media.image_contract_fixture import compare_glyphs, compare_pixels
+from contracts.support.reference import LEGACY_BLOBS, verify_source
+from contracts.support.runtime_fixture import worker_bindings
 
 
-def glyph_masks(region):
-    # Isolate consecutive occupied columns; different FreeType builds may
-    # place otherwise identical glyphs a few pixels apart along a line.
-    columns = range(region.width)
-    for occupied, group in groupby(
-        columns,
-        lambda x: region.crop((x, 0, x + 1, region.height)).getbbox() is not None,
-    ):
-        positions = list(group)
-        if occupied:
-            left, right = positions[0], positions[-1] + 1
-            yield left, region.crop((left, 0, right, region.height)).convert("L")
+@dataclass(frozen=True)
+class Dataset:
+    profile: str
+    capability: str
+    command: str
+    handler: str
+    host: str
+    path: str
+    query: tuple
+    header: tuple
+    boxes: dict
 
 
-def compare_glyphs(left, right, expected_count):
-    a, b = list(glyph_masks(left)), list(glyph_masks(right))
-    assert len(a) == len(b) == expected_count
-    scores = []
-    for (x, original), (y, stored) in zip(a, b):
-        assert abs(x - y) <= 3 and abs(original.width - stored.width) <= 1
-        size = (max(original.width, stored.width) + 4, original.height)
-        first = Image.new("L", size)
-        first.paste(original, (2, 0))
-        best = 0.0
-        for shift in (-1, 0, 1):
-            other = Image.new("L", size)
-            other.paste(stored, (2 + shift, 0))
-            if (
-                ImageChops.subtract(
-                    first, other.filter(ImageFilter.MaxFilter(3))
-                ).getbbox()
-                or ImageChops.subtract(
-                    other, first.filter(ImageFilter.MaxFilter(3))
-                ).getbbox()
-            ):
-                continue
-            intersection = ImageChops.darker(first, other).histogram()[255]
-            union = ImageChops.lighter(first, other).histogram()[255]
-            best = max(best, intersection / union)
-        assert best >= 0.95, ("different glyph", len(scores), best)
-        scores.append(best)
-    return min(scores)
+# Only the data cells are stable. The title can include the current time.
+DATASETS = {
+    "matrix": Dataset(
+        "waves",
+        "query",
+        "ww矩阵热门队",
+        "wutheringwaves_query.handle_matrix_appear_rate",
+        "wh.loping151.site",
+        "/api/waves/matrix/appear_rate",
+        (("char_id", "0"),),
+        ("content-type", "application/json"),
+        {
+            "rate_37_50": (355, 611, 492, 662),
+            "score_23456": (355, 998, 492, 1050),
+            "team_ids": (40, 775, 515, 808),
+        },
+    ),
+    "rerun": Dataset(
+        "genshin",
+        "direct",
+        "gs复刻列表",
+        "genshinuid_returnlist.send_abyss_pic",
+        "api.lelaer.com",
+        "/ys/getRerunList.php",
+        (),
+        ("user-agent", "GenshinUID & GsCore"),
+        {
+            "version": (595, 330, 695, 380),
+            "days_137": (101, 950, 241, 1005),
+            "weapon": (110, 835, 222, 900),
+        },
+    ),
+}
 
 
 class DatasetCase:
@@ -62,41 +82,27 @@ class DatasetCase:
         self.evidence = evidence
         self.name, self.status = name, status
         self.images = {}
-        if name == "matrix":
-            self.profile, self.capability = "waves", "query"
-            self.commands = ("ww矩阵热门队",)
-            self.handler = "wutheringwaves_query.handle_matrix_appear_rate"
-            self.host, self.path = "wh.loping151.site", "/api/waves/matrix/appear_rate"
-            self.query = [["char_id", "0"]]
-            self.header = ("content-type", "application/json")
-        else:
-            self.profile, self.capability = "genshin", "direct"
-            self.commands = ("gs复刻列表",)
-            self.handler = "genshinuid_returnlist.send_abyss_pic"
-            self.host, self.path = "api.lelaer.com", "/ys/getRerunList.php"
-            self.query = []
-            self.header = ("user-agent", "GenshinUID & GsCore")
+        self.extra_hosts = ()
+        data = DATASETS[name]
+        self.profile, self.capability = data.profile, data.capability
+        self.commands, self.handler = (data.command,), data.handler
+        self.host, self.path, self.header = data.host, data.path, data.header
+        self.query = [list(pair) for pair in data.query]
 
     def prepare(self, resource_root):
         if self.name == "rerun":
             # Supply the same local test artwork to the two real drawing paths.
             folder = resource_root / "GenshinUID/resource/weapon"
             folder.mkdir(parents=True, exist_ok=True)
-            Image.new("RGBA", (164, 164), (241, 31, 200, 255)).save(
-                folder / "测试武器.png"
-            )
+            Image.new("RGBA", (164, 164), (241, 31, 200, 255)).save(folder / "测试武器.png")
 
     def peer(self, work):
-        return peer(work, host=self.host, dataset_reply=self.reply)
+        return peer(work, host=self.host, extra_hosts=self.extra_hosts, dataset_reply=self.reply)
 
     def reply(self, request, row):
         key, value = self.header
         row["header_matches"] = request.headers.getall(key, []) == [value]
-        if (
-            request.path != self.path
-            or row["query"] != self.query
-            or not row["header_matches"]
-        ):
+        if request.path != self.path or row["query"] != self.query or not row["header_matches"]:
             raise web.HTTPBadRequest()
         row["status"] = self.status
         if self.status == 503:
@@ -120,27 +126,13 @@ class DatasetCase:
     def image(self, raw):
         with Image.open(BytesIO(raw)) as source:
             image = source.convert("RGB")
-        if self.name == "matrix":
-            # Only the cells are stable. The real title includes the wall-clock time.
-            boxes = {
-                "rate_37_50": (355, 611, 492, 662),
-                "score_23456": (355, 998, 492, 1050),
-                "team_ids": (40, 775, 515, 808),
-            }
-        else:
-            boxes = {
-                "version": (595, 330, 695, 380),
-                "days_137": (101, 950, 241, 1005),
-                "weapon": (110, 835, 222, 900),
-            }
+        boxes = DATASETS[self.name].boxes
         regions = {}
         for label, box in boxes.items():
             assert image.width >= box[2] and image.height >= box[3], (image.size, box)
             region = image.crop(box)
             if label == "weapon":
-                assert any(
-                    r > 180 and g < 100 and b > 160 for r, g, b in region.getdata()
-                )
+                assert any(r > 180 and g < 100 and b > 160 for r, g, b in region.getdata())
             else:
                 assert len(set(region.getdata())) > 10, (label, image.size)
             if self.evidence is not None:
@@ -148,15 +140,11 @@ class DatasetCase:
                 region.save(self.evidence / f"{self.name}-{label}.png")
             entry = {"pixels_sha256": sha256(region.tobytes()).hexdigest()}
             if label != "weapon":
-                ink = region.convert("L").point(
-                    lambda v: 255 if v >= 200 else 0, mode="1"
-                )
+                ink = region.convert("L").point(lambda v: 255 if v >= 200 else 0, mode="1")
                 data = ink.tobytes()
                 assert sum(x.bit_count() for x in data) >= 25, (label, "empty text")
                 entry["size"] = list(ink.size)
-                entry["text_mask"] = base64.b64encode(zlib.compress(data)).decode(
-                    "ascii"
-                )
+                entry["text_mask"] = base64.b64encode(zlib.compress(data)).decode("ascii")
             regions[label] = entry
         return {
             "width": image.width,
@@ -167,9 +155,7 @@ class DatasetCase:
     def native_capture(self, original):
         def observe(kind, data):
             if kind == "image" and isinstance(data, str):
-                return self.image(
-                    base64.b64decode(data.removeprefix("base64://"), validate=True)
-                )
+                return self.image(base64.b64decode(data.removeprefix("base64://"), validate=True))
             return original(kind, data)
 
         return observe
@@ -187,9 +173,7 @@ class DatasetCase:
                 self.images[ref.asset_id] = self.image(data)
             return ref
 
-        stack.enter_context(
-            patch.object(ResourceAccessService, "store", verified_store)
-        )
+        stack.enter_context(patch.object(ResourceAccessService, "store", verified_store))
 
     def document_parts(self, document):
         return [
@@ -212,11 +196,7 @@ class DatasetCase:
         ], wire
 
     def compare(self, record, native):
-        from contracts.support.native_contract import REFERENCE_COMMIT
-
-        assert native["reference"] == REFERENCE_COMMIT
-        assert native["verified_blobs"] == native["manifest_blobs"] == 1592
-        assert native["snapshot"] == record["snapshot"]
+        verify_source(native, record["snapshot"], current=False)
         (original,) = native["cases"]
         (actual,) = record["cases"]
         assert actual["input"] == original["input"] == self.commands[0]
@@ -224,18 +204,13 @@ class DatasetCase:
         self.check_wire(actual["wire"])
         if self.status == 200:
             assert actual["status"] == "success" and len(actual["parts"]) == 1, actual
-            assert (
-                len(original["parts"]) == 1
-                and "business_regions" in original["parts"][0]
-            ), original
+            assert len(original["parts"]) == 1 and "business_regions" in original["parts"][0], original
             source, stored = original["parts"][0], actual["parts"][0]
             assert (stored["width"], stored["height"]) == (
                 source["width"],
                 source["height"],
             )
-            assert (
-                stored["business_regions"].keys() == source["business_regions"].keys()
-            )
+            assert stored["business_regions"].keys() == source["business_regions"].keys()
             for label, left in source["business_regions"].items():
                 right = stored["business_regions"][label]
                 if "text_mask" not in left:
@@ -249,19 +224,113 @@ class DatasetCase:
                     Image.frombytes(
                         "1",
                         tuple(r["size"]),
-                        zlib.decompress(
-                            base64.b64decode(r["text_mask"], validate=True)
-                        ),
+                        zlib.decompress(base64.b64decode(r["text_mask"], validate=True)),
                     )
                     for r in (left, right)
                 ]
                 right["native_min_glyph_iou"] = compare_glyphs(*masks, glyphs[label])
             actual["business_result"] = "matches_native_values"
         else:
-            assert not any(
-                "business_regions" in p for p in (*original["parts"], *actual["parts"])
-            )
+            assert not any("business_regions" in p for p in (*original["parts"], *actual["parts"]))
             left = "\n".join(p["text"] for p in original["parts"])
             right = "\n".join(p["text"] for p in actual["parts"])
             assert left and right == left, (left, right)
             actual["business_result"] = "upstream_unavailable"
+
+
+def local_member(root, name):
+    if not isinstance(name, str) or Path(name).name != name:
+        raise ValueError("invalid capture member")
+    path = (root / name).resolve()
+    if path.parent != root.resolve():
+        raise ValueError("capture member outside corpus")
+    return path
+
+
+class Ranking(DatasetCase):
+    def __init__(self, parent, assets, capture, work):
+        super().__init__("rerun", 200, work)
+        self.commands = ("gs深渊队伍",)
+        self.body = parent.read_bytes()
+        self.assets = {}
+        self.received = work / "received.png"
+        original = capture["calls"]
+        (index,) = (c for c in original if c["function"] == "public_dataset")
+        self.url = index["url"]
+        assert self.url == "https://api.lelaer.com/ys/getAbyssRank.php?star=all&role=all"
+        assert index["status"] == 200 and sha256(self.body).hexdigest() == index["sha256"]
+        for row in json.loads(assets.read_bytes())["rows"]:
+            body = local_member(assets.parent, row["file"]).read_bytes()
+            assert row["status"] == 200 and sha256(body).hexdigest() == row["sha256"]
+            assert row["url"] not in self.assets
+            self.assets[row["url"]] = row["content_type"], body
+        self.extra_hosts = tuple({urlsplit(url).hostname for url in self.assets})
+        self.native_urls = [c["url"] for c in original if c["function"] == "public_avatar"]
+        assert self.native_urls and set(self.native_urls) == self.assets.keys()
+        for c in original:
+            if c["function"] == "public_avatar":
+                assert (
+                    c["status"] == 200 and c["sha256"] == sha256(self.assets[c["url"]][1]).hexdigest()
+                )
+
+    def prepare(self, resource_root):
+        assert not resource_root.exists()
+
+    def reply(self, request, row):
+        url = str(request.url)
+        row["status"] = 200
+        if url == self.url:
+            assert request.headers.getall("User-Agent") == ["GenshinUID & GsCore"]
+            return web.Response(body=self.body, headers={"Content-Type": "text/html;charset=utf-8"})
+        mime, image = self.assets[url]
+        return web.Response(body=image, headers={"Content-Type": mime})
+
+    def image(self, raw):
+        self.received.write_bytes(raw)
+        return {"image_sha256": sha256(raw).hexdigest()}
+
+
+def run_published_dataset_images(parser):
+    from contracts.delivery.catalog_delivery_contract import check_core
+
+    if sys.argv[1:2] == ["--pixels"]:
+        return compare_pixels(*sys.argv[2:])
+    parser.paths("package", "core", "native", "parent", "assets", "output")
+    parser.add_argument("--sha256", required=True)
+    args = parser.parse_args()
+    args.scripts = Path(__file__).resolve().parent
+    args.core = args.core.resolve()
+    assert sha256(args.package.read_bytes()).hexdigest() == args.sha256
+    with ZipFile(args.package) as archive:
+        binding = worker_bindings(archive)["genshin"]
+    native = json.loads(args.native.read_bytes())
+    assert (
+        native["snapshot"] == binding[4]
+        and native["verified_blobs"] == native["manifest_blobs"] == LEGACY_BLOBS
+    )
+    source_image = local_member(args.native.parent, native["result"]["file"])
+    assert sha256(source_image.read_bytes()).hexdigest() == native["result"]["sha256"]
+    with TemporaryDirectory(dir=args.output.resolve().parent) as tmp:
+        work = Path(tmp)
+        case = Ranking(args.parent, args.assets, native, work)
+        record = asyncio.run(check_core(args, work, case))
+        (row,) = record["cases"]
+        assert row["status"] == "success" and len(row["parts"]) == 1
+        wire = row["wire"]
+        assert wire[0]["host"] == case.host and len(wire) == len(case.native_urls) + 1
+        assert ["https://" + w["host"] + w["path"] for w in wire[1:]] == case.native_urls
+        assert all(w["status"] == 200 and not w["credential_header"] for w in wire)
+        checked = subprocess.check_output(
+            [
+                binding[0],
+                *current_command(),
+                "--pixels",
+                source_image,
+                case.received,
+            ],
+            text=True,
+            encoding="utf8",
+        )
+    record["native_sha256"] = sha256(args.native.read_bytes()).hexdigest()
+    record["comparison"] = json.loads(checked)
+    args.output.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf8")

@@ -1,35 +1,123 @@
 """Check issuer-private references with both unmodified game packages on loopback."""
 
+import ast
 import asyncio
-from contextlib import closing
 import hashlib
 import json
-from pathlib import Path
 import secrets
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import uuid
+from copy import deepcopy
+from http.cookies import SimpleCookie
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, Optional, Union, cast
 
 from contracts.cli import case_command
+from contracts.delivery.player_delivery_contract import add_core_archive_options, check
+from contracts.support.host_fixture import check_private_image, document_lines, private_text
 from contracts.mys.mys_package_session_fixture import ACCOUNT, UID, account_response
 from contracts.mys.mys_role_card_contract import application_constants
-from contracts.delivery.player_delivery_contract import add_core_archive_options, check, private_text
-from contracts.mys.mys_reference_oracle import NativeExchange, fingerprint
+from contracts.mys.player import digest as sha, restart, saved_roles
+
+GIT_BLOB = "0d2e6bced22d6afa2c4645977043af1d041f0fb9"
+TICKET = "/fixture-native/ticket"
+COOKIE = "/fixture-native/cookie"
+TICKET_CN = "/fixture-native/domestic-ticket"
+COOKIE_CN = "/fixture-native/domestic-cookie"
 
 
-def sha(value):
-    return hashlib.sha256(value.encode("utf8")).hexdigest()
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def private_frame_image(result):
-    """Read the single image directly from a private command reply."""
-    assert result.status.value == "success" and result.privacy.value == "private"
-    assert result.document is None
-    ((part,),) = result.command_reply.frames
-    assert part.kind == "image" and type(part.data) is bytes and part.data
-    return part.data
+class NativeExchange:
+    def __init__(self, source, account):
+        data = (source / "gsuid_core/utils/api/mys/account_request.py").read_bytes()
+        assert hashlib.sha1(b"blob " + str(len(data)).encode() + bytes(1) + data).hexdigest() == GIT_BLOB
+        cls, = [item for item in ast.parse(data).body if isinstance(item, ast.ClassDef) and item.name == "AccountMysApi"]
+        names = {"get_cookie_token_by_stoken", "get_cookie_token_by_stoken_cn",
+                 "get_all_token_by_stoken_os", "get_stoken_by_login_ticket"}
+        methods = [m for m in cls.body if isinstance(m, ast.AsyncFunctionDef) and m.name in names]
+        assert len(methods) == len(names)
+        self.account = account
+        self.proofs = set()
+        self.received = []
+        def proof():
+            value = secrets.token_hex(32)
+            self.controlled_proof_type = type(value).__name__
+            self.proofs.add(value)
+            return value
+        env = dict(
+            deepcopy=deepcopy, Dict=Dict, Optional=Optional, Union=Union, Any=Any, cast=cast,
+            CookieTokenInfo=dict, LoginTicketInfo=dict, SimpleCookie=SimpleCookie, generate_os_ds=proof,
+            GET_ALL_TOKEN_BY_STOKEN=SimpleNamespace(get=lambda overseas: COOKIE if overseas is True else None),
+            GET_COOKIE_TOKEN=SimpleNamespace(get=lambda: COOKIE_CN),
+            GET_STOKEN_BY_LOGIN_TICKET=SimpleNamespace(get=lambda overseas: TICKET if overseas else TICKET_CN),
+        )
+        exec(compile(ast.Module(methods, []), str(source / "gsuid_core/utils/api/mys/account_request.py"), "exec"), env)
+        self.project = type("PinnedAccountMethods", (), {name: env[name] for name in names})()
+        self.project._HEADER_OS = {"x-rpc-language": "zh-cn"}
+        self.project._HEADER = {}
+        self.project.get_overseas_device_id = lambda account_id: str(uuid.uuid3(uuid.NAMESPACE_URL, account_id))
+        self.project.get_overseas_device_fp = lambda account_id: hashlib.md5(
+            self.project.get_overseas_device_id(account_id).encode("ascii"), usedforsecurity=False
+        ).hexdigest()[:13]
+
+    def configure(self, app, peer):
+        from aiohttp import web
+
+        async def receive(request):
+            proof = request.headers.get("DS")
+            if proof not in self.proofs:
+                raise web.HTTPForbidden()
+            self.proofs.remove(proof)
+            if request.path == TICKET:
+                assert request.method == "GET" and not request.cookies
+                assert dict(request.query) == {
+                    "login_ticket": self.account.ticket, "token_types": "3", "uid": ACCOUNT,
+                }
+                result = {"list": [{"name": "stoken", "token": self.account.session}]}
+            else:
+                assert request.method == "POST" and not request.query
+                assert dict(request.cookies) == {"stuid": ACCOUNT, "stoken": self.account.stored_session}
+                assert await request.json() == {"dst_token_types": [1, 2, 4]}
+                assert request.headers["x-rpc-device_id"] == self.project.get_overseas_device_id(ACCOUNT)
+                assert request.headers["x-rpc-device_fp"] == self.project.get_overseas_device_fp(ACCOUNT)
+                result = {"tokens": [{"token_type": 4, "token": self.account.cookie}]}
+            self.received.append(request.path)
+            return web.json_response({"retcode": 0, "data": result})
+
+        app.router.add_get(TICKET, receive)
+        app.router.add_post(COOKIE, receive)
+
+    async def run(self, peer):
+        from aiohttp import ClientSession, DummyCookieJar
+
+        async with ClientSession(trust_env=False, cookie_jar=DummyCookieJar()) as client:
+            async def request(url, method, header, use_proxy, game_name, **kw):
+                assert use_proxy is True and game_name == "account" and url in {TICKET, COOKIE}
+                async with client.request(
+                    method, peer.config.issuer + url, ssl=peer.config.tls, headers=header,
+                    allow_redirects=False, params=kw.get("params"), json=kw.get("data"),
+                ) as response:
+                    assert response.status == 200
+                    return await response.json()
+            self.project._mys_request = request
+            values = {}
+            current = self.account.session_input
+            if self.account.input_kind == "ticket":
+                ticket = await self.project.get_stoken_by_login_ticket(self.account.ticket, ACCOUNT, is_os=True)
+                values["get_stoken_by_login_ticket"] = fingerprint(ticket)
+                current = ticket["list"][0]["token"]
+            cookie = await self.project.get_cookie_token_by_stoken(
+                current, ACCOUNT, f"stuid={ACCOUNT};stoken={current}", is_os=True,
+            )
+            values["get_cookie_token_by_stoken"] = fingerprint(cookie)
+            assert self.received == ([TICKET, COOKIE] if self.account.input_kind == "ticket" else [COOKIE])
+            return values
 
 
 def registered_fixture_device(account, rejected=False):
@@ -111,25 +199,12 @@ class Scenario:
 
     async def check_restart(self, command, enable, login, binding, digest):
         async def reopen():
-            await enable(False)
-            await enable(True)
+            await restart(enable)
         self.reopen = reopen
         return await self.observe(command, self.peer, binding, digest)
 
     def rows(self, who):
-        state = sys.modules["sayu_player_fixture_state"]
-        identity, = [v for k, v in state.identities.items() if k.endswith(":" + who)]
-        owner, adapter = identity["actor_id"], identity["adapter_id"]
-        db = self.profile / "orm" / (sha(json.dumps([adapter, owner], ensure_ascii=True)) + ".sqlite3")
-        if not db.exists():
-            return []
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='gsuser'").fetchone():
-                return []
-            role = "uid" if self.game == "genshin" else "sr_uid"
-            rows = conn.execute(
-                f"SELECT user_id,bot_id,{role},mys_id,cookie,stoken FROM gsuser"
-            ).fetchall()
+        owner, adapter, rows = saved_roles(self.profile, who, self.game)
         for row in rows:
             assert row == (owner, adapter, UID, ACCOUNT, self.serialized,
                            f"stuid={ACCOUNT};stoken={self.stored_session}")
@@ -163,10 +238,7 @@ class Scenario:
                 resource_reads=0, owner_rows=0, other_rows=0,
             )
         assert result.status.value == "success", ("intake", result.status.value, getattr(result.error, "code", None))
-        if hasattr(result, "command_reply"):
-            private_frame_image(result)
-        else:
-            assert [b.kind for b in result.document.ordered_blocks] == ["image"]
+        check_private_image(result)
         assert self.rows("alice") == [True] and not self.rows("bob")
         projections = self.profile / "exchange-projections.jsonl"
         observed = [json.loads(row) for row in projections.read_text().splitlines()]
@@ -181,13 +253,7 @@ class Scenario:
             (native,) = self.original["parts"]
             assert text == native["text"]
         else:
-            pieces = []
-            for block in reply.document.ordered_blocks:
-                if block.kind == "text":
-                    pieces.append(block.text)
-                elif block.kind == "table":
-                    pieces.extend([*block.columns, *(str(cell) for row in block.rows for cell in row)])
-            text = "".join(pieces)
+            text = "".join(document_lines(reply.document))
             native = "".join(part.get("text", "") for part in self.original["parts"]).replace("\n", "").strip()
             assert text.strip() == native
         assert peer.receipts[-1] == ("resource", self.path, (("role_id", UID), ("server", self.region)))

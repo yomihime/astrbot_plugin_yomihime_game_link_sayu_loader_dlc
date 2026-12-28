@@ -2,11 +2,10 @@
 
 import asyncio
 import json
-import sys
 from hashlib import sha256
 from pathlib import Path
 
-from contracts.support.native_contract import offline
+from contracts.support.runtime_fixture import rpc_runtime
 
 
 def probes(script="tests/contracts/runtime/worker_ports_contract.py"):
@@ -309,19 +308,7 @@ async def isolation(state):
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    if side == "native":
-        sys.path.insert(0, str(Path.cwd()))
-    else:
-        sys.path.insert(0, str(worker))
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
-
-        data = Path.cwd() / "data"
-        install("fixture", "", data)
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), "fixture")
-    try:
+    async with rpc_runtime(side, worker):
         state = build_state()
         tools = await catalog(state)
         bot = await messages(state)
@@ -332,9 +319,6 @@ async def exercise(side, worker):
             register = state.sdk_backend.rm.aregister
         result = dict(catalog=tools, media=rpc, messages=state.channel.requests,
                       pushes=state.channel.pushes, logs=state.channel.logs)
-    finally:
-        if side != "native":
-            await runtime.stop()
     if side != "native":
         assert not state.spool_dir.exists()
         payload = b"z" * (2 * 1024 * 1024)

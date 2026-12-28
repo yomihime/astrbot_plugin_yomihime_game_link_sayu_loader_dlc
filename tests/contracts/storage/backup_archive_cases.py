@@ -8,6 +8,9 @@ from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
+from contracts.support.worker_cases import denied_call as denied
+
+
 PROBE = "tests/contracts/storage/backup_files_contract.py"
 PROBES = (
     ("utils.backup.backup_core", PROBE,
@@ -165,16 +168,6 @@ async def common_cases(root):
     assert capped["rejected_count"] == 202 and len(capped["rejected"]) == 200
     return dict(names=names, preview=preview, changed=changed, skipped=skipped, applied=applied,
                 classified=classified, warning=warning, errors=errors)
-
-
-def denied(call):
-    from port_errors import Unsupported
-
-    try:
-        call()
-    except Unsupported:
-        return
-    raise AssertionError("resource archive operation escaped the management boundary")
 
 
 def assert_invalid(path):

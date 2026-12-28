@@ -3,7 +3,6 @@
 import asyncio
 import json
 import runpy
-import shutil
 import sqlite3
 import sys
 import tempfile
@@ -16,10 +15,9 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import urlsplit
 
-ROOT = Path(__file__).resolve().parents[3]
-
 from contracts.accounts.genshin_role_records_contract import COMMANDS, business_body
-from contracts.delivery.player_delivery_contract import private_text
+from contracts.delivery.player_delivery_contract import ROOT
+from contracts.mys.player import SEED as FIXTURE, actor_database, install_probe
 from contracts.mys import mys_package_session_fixture as session
 from contracts.mys.fixture_role_ids import (
     NOTE_DEVICE,
@@ -27,10 +25,9 @@ from contracts.mys.fixture_role_ids import (
     NOTE_PROFILE,
     PRIMARY_ROLE,
 )
-from contracts.mys.mys_multi_exchange_contract import document_lines
+from contracts.support.host_fixture import core_test_root, isolated_loader_imports, result_text
 from contracts.mys.mys_role_card_contract import application_constants
 
-FIXTURE = ROOT / "tests/player_fixture/cn_note_seed.py"
 UID = PRIMARY_ROLE
 HOST = "api-takumi-record.mihoyo.com"
 GAMES = {
@@ -149,12 +146,6 @@ def public_records():
             name, "fixturecnapi " + name, "read_record", path,
             {"retcode": 0, "data": data}, arguments, body,
         )
-
-
-def note_text(result):
-    if hasattr(result, "command_reply"):
-        return private_text(result)
-    return "\n".join(document_lines(result.document, require_text=True))
 
 
 def application(key, custom=False):
@@ -319,15 +310,11 @@ class Scenario:
         source = generation / "fixture-source"
         package = source / self.package
         package.mkdir(parents=True)
-        shutil.copyfile(FIXTURE, package / "__init__.py")
-        shutil.copyfile(Path(__file__).with_name("fixture_role_ids.py"), package / "fixture_role_ids.py")
+        install_probe(FIXTURE, package, role_ids=True)
         return source
 
-    def confirm_stored_row(self, state):
-        identity, = [event for key, event in state.identities.items() if key.endswith(":alice")]
-        user, bot_id = identity["actor_id"], identity["adapter_id"]
-        key = sha256(json.dumps([bot_id, user], ensure_ascii=True).encode()).hexdigest()
-        db = self.profile / "orm" / (key + ".sqlite3")
+    def confirm_stored_row(self):
+        db, user, bot_id = actor_database(self.profile)
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
             rows = conn.execute(
                 "SELECT user_id,bot_id,uid,region,sr_uid,sr_region,mys_id,cookie,device_id,fp,device_info FROM gsuser"
@@ -337,7 +324,7 @@ class Scenario:
             f"account_id={self.account};cookie_token={self.token}",
             NOTE_DEVICE, NOTE_FP, NOTE_PROFILE if self.custom else None,
         )]
-        return key
+        return db.stem
 
     async def compare_records(self, command, peer):
         for record in self.current_records:
@@ -346,7 +333,7 @@ class Scenario:
             before = len(peer.receipts)
             result = await command(record.command)
             assert result.status.value == "success", (record.name, result.status.value)
-            assert note_text(result) == self.expected[record.name], record.name
+            assert result_text(result) == self.expected[record.name], record.name
             assert [r[:2] for r in peer.receipts[before:]] == [
                 (stage, r.role_path)
                 for r in (record, *record.followups) for stage in ("material", "resource")
@@ -361,11 +348,10 @@ class Scenario:
             return {"id": NOTE_DEVICE, "fp": NOTE_FP}
 
         peer.device_for_account = device
-        state = sys.modules["sayu_player_fixture_state"]
         if not self.use_upstream:
             if self.custom:
-                assert "synthetic profile updated" in note_text(await command("fixturemysprofile"))
-                assert self.confirm_stored_row(state) == self.owner
+                assert "synthetic profile updated" in result_text(await command("fixturemysprofile"))
+                assert self.confirm_stored_row() == self.owner
                 # The original host policy still pins the default profile.
                 before = len(peer.receipts)
                 assert (await command("fixturecnnotedefault")).status.value == "error"
@@ -373,16 +359,16 @@ class Scenario:
                 assert calls == ["material"]
                 self.headerless_reads = calls.count("resource")
                 return
-            assert "synthetic record inserted" in note_text(await command("fixturemyswrite"))
+            assert "synthetic record inserted" in result_text(await command("fixturemyswrite"))
             before = len(peer.receipts)
             headerless = await command("fixturecnnotedefault")
             expected = "confirmed stamina 185" if self.key == "starrail" else "confirmed resin 174"
-            assert headerless.status.value == "success" and expected == note_text(headerless)
+            assert headerless.status.value == "success" and expected == result_text(headerless)
             right = peer.receipts[before:]
             assert len(right) == 2 and [r[0] for r in right] == ["material", "resource"]
             self.headerless_reads = sum(r[0] == "resource" for r in right)
             assert all(r[1] == self.role_path and dict(r[2]) == self.query for r in right)
-            self.owner = self.confirm_stored_row(state)
+            self.owner = self.confirm_stored_row()
             await self.compare_records(command, peer)
             assert (await command("fixture-revoke")).status.value == "success"
             before = len(peer.receipts)
@@ -391,7 +377,7 @@ class Scenario:
             return
         if not self.custom:
             assert (await command(self.prefix + "绑定UID " + UID)).status.value == "success"
-        assert self.owner == self.confirm_stored_row(state)
+        assert self.owner == self.confirm_stored_row()
         before = len(peer.receipts)
         query = self.prefix + "当前状态"
         peer.device_for_account = lambda account: {**device(account), "fp": "a" * 13}
@@ -401,18 +387,18 @@ class Scenario:
         peer.device_for_account = device
         before = len(peer.receipts)
         result = await command(query)
-        assert result.status.value == "success" and note_text(result) == self.text
+        assert result.status.value == "success" and result_text(result) == self.text
         assert self.verified == 1 and [r[0] for r in peer.receipts[before:]] == ["material", "resource"]
         await self.compare_records(command, peer)
         before = len(peer.receipts)
-        assert note_text(await command(query, "bob")) == self.unbound
+        assert result_text(await command(query, "bob")) == self.unbound
         for record in self.current_records:
-            assert note_text(await command(record.command, "bob")) == self.unbound, record.name
+            assert result_text(await command(record.command, "bob")) == self.unbound, record.name
         assert (await command("fixture-revoke")).status.value == "success"
         assert (await command(query)).status.value == "error"
         for record in self.current_records:
             assert (await command(record.command)).status.value == "error", record.name
-        assert self.owner == self.confirm_stored_row(state)
+        assert self.owner == self.confirm_stored_row()
         assert len(peer.receipts) == before
         assert self.matched == [r.name for r in self.records]
         return dict(package=digest, worker=binding[2], snapshot=binding[4], custom_profile=self.custom,
@@ -454,7 +440,6 @@ def run_case(parser):
     from contracts.delivery.player_delivery_contract import (
         add_paired_options,
         check,
-        core_test_root,
     )
 
     parser.paths("core")
@@ -480,7 +465,8 @@ def run_case(parser):
                 directory = work / label / phase
                 directory.mkdir(parents=True)
                 scenario.use_upstream = phase == "upstream"
-                result = asyncio.run(check(args, directory, scenario))
+                with isolated_loader_imports():
+                    result = asyncio.run(check(args, directory, scenario))
                 if scenario.use_upstream:
                     report[label] = result
         report.update(core=args.core_commit, core_archive_sha256=core_digest)

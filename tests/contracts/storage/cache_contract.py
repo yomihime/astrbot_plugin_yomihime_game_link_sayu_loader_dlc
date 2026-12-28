@@ -17,6 +17,7 @@ import tempfile
 
 import build_local
 
+from contracts.support.worker_cases import denied
 from contracts.cli import current_command
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
@@ -547,7 +548,6 @@ async def exercise(mode, archive, selection_phase=None):
     else:
         sys.path.insert(0, str(archive))
         from plugin_bindings import binding_scope
-        from port_errors import Unsupported
         from plugin_runtime import PluginRuntime
         from sayu_compat import install
         from service_settings import management_scope
@@ -655,13 +655,6 @@ async def exercise(mode, archive, selection_phase=None):
             "error_cleanup_returns_true_but_retains_invalid": True,
             "global_cleanup_clears_limit30": True,
         }
-
-    async def denied(coro):
-        try:
-            await coro
-        except Unsupported:
-            return
-        raise AssertionError("unexpected cache permission")
 
     from sqlalchemy import text
 

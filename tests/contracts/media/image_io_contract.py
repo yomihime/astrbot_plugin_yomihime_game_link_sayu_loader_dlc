@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[3]
 
-from contracts.cli import observe_child
+from contracts.media.image_contract_fixture import observe_images
 from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
 
 
@@ -216,29 +216,13 @@ def run_case(parser):
         result = dict(reference=REFERENCE_COMMIT, worker=args.worker_sha256)
         with TemporaryDirectory(dir=args.output.resolve().parent) as folder:
             root = Path(folder)
-            for side, exe in (
-                ("native", sys.executable),
-                ("worker", args.worker_python.resolve()),
-            ):
-                wd = root / side
-                wd.mkdir()
-                if side == "native":
-                    result["verified_sources"] = copy_reference(
-                        args.reference.resolve(), wd
-                    )
-                out = root / (side + ".json")
-                result[side] = observe_child(
-                    exe, "--child", side, "--worker", archive,
-                    "--worker-sha256", args.worker_sha256,
-                    output=out, cwd=wd, timeout=90,
-                )
-        expected = result["native"]["observations"]
-        observed = result["worker"]["observations"]
-        result["differences"] = [
-            k
-            for k in expected.keys() | observed.keys()
-            if expected.get(k) != observed.get(k)
-        ]
+            for side in ("native", "worker"):
+                (root / side).mkdir()
+            result["verified_sources"] = copy_reference(args.reference.resolve(), root / "native")
+            result.update(observe_images(
+                root, args.worker_python,
+                ["--worker", archive, "--worker-sha256", args.worker_sha256], name="worker",
+            ))
     args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False), "utf8")
     if result.get("differences"):
         raise SystemExit("image reference differences: " + str(result["differences"]))

@@ -6,12 +6,10 @@ uses an independently authorized loopback issuer and destination.
 """
 
 import asyncio
-import base64
 from contextlib import ExitStack, asynccontextmanager, closing, contextmanager, nullcontext
 import hashlib
 from http.cookies import SimpleCookie
 import json
-import os
 from pathlib import Path
 import secrets
 import sqlite3
@@ -21,14 +19,17 @@ import tempfile
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
+from contracts.mys.player import actor_database, digest as sha, restart, saved_roles
 from contracts.cli import case_command
+from contracts.support.host_fixture import document_lines, private_frame_image, private_text, result_text
 from contracts.support.runtime_fixture import worker_bindings
-from contracts.mys.mys_domestic_enrollment_contract import check_role_index, counts, role_response, run_native, sha
-from contracts.media.image_contract_fixture import pixel_signature, set_image_quality
+from contracts.mys.mys_domestic_enrollment_contract import check_role_index, counts, role_response, run_native
+from contracts.media.image_contract_fixture import (
+    capture_private_images, observe_pixels, pixel_signature, set_image_quality,
+)
 from contracts.mys.mys_native_enrollment import (
     enrolled_rows,
-    read_frame,
-    write_frame,
+    run_native_handler,
     FixtureResponse,
 )
 from contracts.mys.mys_package_session_fixture import ACCOUNT, UID, account_response
@@ -227,25 +228,6 @@ def preference_values(paths, game):
     return dict(thresholds=values, switches=switches)
 
 
-def document_lines(document, *, require_text=False):
-    lines = []
-    for block in getattr(document, "ordered_blocks", ()):
-        if block.kind == "text":
-            lines.append(block.text)
-        elif block.kind == "table":
-            lines.extend([*block.columns, *(str(c) for row in block.rows for c in row)])
-        elif require_text:
-            raise ValueError("unexpected preference response block")
-    return lines
-
-
-def result_text(result, *, separator="\n"):
-    """Keep original text intact for command replies and read historical SDK tables separately."""
-    if hasattr(result, "command_reply"):
-        return delivery.private_text(result)
-    return separator.join(document_lines(result.document, require_text=True))
-
-
 def note_fingerprints(note):
     assert note["parts"] and all("text" in part for part in note["parts"])
     text = "".join(part["text"] for part in note["parts"])
@@ -422,15 +404,7 @@ async def native_handler(libraries, game, kind, values):
             ))
         if values.get("check_intake_image") and not values.get("reopen"):
             set_image_quality(work / "data", 37)
-            original_compact = upstream.compact
-
-            def observe_part(kind, data):
-                part = original_compact(kind, data)
-                if kind == "image":
-                    part["pixels"] = pixel_signature(base64.b64decode(data.removeprefix("base64://"), validate=True))
-                return part
-
-            stack.enter_context(patch.object(upstream, "compact", observe_part))
+            stack.enter_context(patch.object(upstream, "compact", observe_pixels(upstream.compact)))
         stack.enter_context(patch.object(upstream, "native", native))
         stack.enter_context(
             patch.object(upstream.mys_session, "scenarios", lambda *a, **kw: messages)
@@ -546,36 +520,6 @@ async def native_handler(libraries, game, kind, values):
     }
 
 
-def native_main():
-    with os.fdopen(os.dup(1), "wb") as wire, open(os.devnull, "wb") as quiet:
-        os.dup2(quiet.fileno(), 1)
-        os.dup2(quiet.fileno(), 2)
-        try:
-            report = asyncio.run(
-                native_handler(
-                    Path(sys.argv[2]),
-                    sys.argv[3],
-                    sys.argv[4],
-                    read_frame(sys.stdin.buffer),
-                )
-            )
-        except Exception as exc:
-            import traceback
-
-            write_frame(
-                wire,
-                {
-                    "error": type(exc).__name__,
-                    "stage": [
-                        [s.name, s.lineno]
-                        for s in traceback.extract_tb(exc.__traceback__)[-4:]
-                    ],
-                },
-            )
-            return
-        write_frame(wire, report)
-
-
 class Multiple:
     native_reference = REFERENCE_COMMIT
     worker_command = case_command("mys", "multi_exchange")
@@ -603,14 +547,7 @@ class Multiple:
     async def observe_result(self, services, context, result):
         if not self.values.get("check_intake_image") or hasattr(result, "command_reply") or result.document is None:
             return
-        from yomihime_game_link_sdk import CacheVisibility
-
-        for block in result.document.ordered_blocks:
-            if block.kind == "image":
-                assert block.visibility.value == "private"
-                scope = await services.scopes.bind(context)
-                content = await scope.resources.read(block.asset_id, visibility=CacheVisibility.USER)
-                self.intake_images[block.asset_id] = pixel_signature(content)
+        await capture_private_images(services, context, result.document, self.intake_images)
 
     def player_policy(self, owner):
         from ygl_test_subject.services.player_source import (
@@ -729,7 +666,7 @@ class Multiple:
             if path == self.note and self.refuse_note:
                 return REFUSED_NOTE
             if path == self.note and self.change_mapping:
-                with closing(sqlite3.connect(self.owner_database("alice")[0])) as db:
+                with closing(sqlite3.connect(actor_database(self.profile)[0])) as db:
                     count = db.execute(
                         "UPDATE gsuid SET uid_1=NULL WHERE main_uid=? AND uid_1=?",
                         (self.values["main_role"], UID),
@@ -773,32 +710,8 @@ class Multiple:
         )
         return token
 
-    def owner_database(self, actor):
-        state = sys.modules["sayu_player_fixture_state"]
-        (identity,) = [
-            v for k, v in state.identities.items() if k.endswith(":" + actor)
-        ]
-        who, adapter = identity["actor_id"], identity["adapter_id"]
-        db = (
-            self.profile
-            / "orm"
-            / (sha(json.dumps([adapter, who], ensure_ascii=True)) + ".sqlite3")
-        )
-        return db, who, adapter
-
     def rows(self, actor):
-        db, who, adapter = self.owner_database(actor)
-        if not db.exists():
-            return []
-        field = "uid" if self.args.profile == "genshin" else "sr_uid"
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-            if not conn.execute(
-                "select 1 from sqlite_master where name='gsuser'"
-            ).fetchone():
-                return []
-            rows = conn.execute(
-                f"select user_id,bot_id,{field},mys_id,cookie,stoken from gsuser"
-            ).fetchall()
+        who, adapter, rows = saved_roles(self.profile, actor, self.args.profile)
         return [check_row(r, who, adapter, self.values, self.args.kind) for r in rows]
 
     async def refresh_owner(self, command, enable, login, original):
@@ -821,12 +734,11 @@ class Multiple:
                 [] if self.refuse_refresh else [("material", CARD), ("resource", CARD)]
             )
             text = result_text(reply)
-            tables = counts([self.owner_database("alice")[0]])
+            tables = counts([actor_database(self.profile)[0]])
             assert original[step]["text"] == sha(text) and original[step]["tables"] == tables
             assert self.rows("alice") == [original[step]["cookie_fields"]] and not self.rows("bob")
             observed[step] = dict(text=sha(text), tables=tables, card_reads=len(reads) // 2)
-            await enable(False)
-            await enable(True)
+            await restart(enable)
             assert self.rows("alice") == [original[step]["cookie_fields"]]
         return observed
 
@@ -938,8 +850,6 @@ class Multiple:
         )
         assert calls() == [CARD]
         if hasattr(result, "command_reply"):
-            from contracts.mys.mys_reference_contract import private_frame_image
-
             image_bytes = private_frame_image(result)
             if self.values.get("check_intake_image"):
                 intake_image = pixel_signature(image_bytes)
@@ -953,11 +863,10 @@ class Multiple:
         assert self.rows("alice") == [original["cookie_fields"]] and not self.rows(
             "bob"
         )
-        await enable(False)
-        await enable(True)
+        await restart(enable)
         assert self.rows("alice") == [original["cookie_fields"]]
         if "main_role" in self.values:
-            db = self.owner_database("alice")[0]
+            db = actor_database(self.profile)[0]
             check_role_index([db], game, self.values, UID)
             self.initial_digest = sha(serialized(self.fields))
             before = len(self.peer.receipts)
@@ -982,7 +891,7 @@ class Multiple:
         setup = nullcontext()
         if self.values.get("expired_first"):
             setup = earlier_expired_session(
-                [self.owner_database("alice")[0]], serialized(stored(self.values, kind)),
+                [actor_database(self.profile)[0]], serialized(stored(self.values, kind)),
                 game, self.values.get("main_role", UID),
             )
         before_note = len(calls())
@@ -990,7 +899,7 @@ class Multiple:
             note = await command(prefix + "当前状态")
         if hasattr(note, "command_reply"):
             if note.status.value == "success":
-                match = sha(delivery.private_text(note)) == original["note_raw_sha256"]
+                match = sha(private_text(note)) == original["note_raw_sha256"]
             else:
                 assert note.status.value == "error" and note.command_reply is None and note.document is None
                 match = False
@@ -1013,15 +922,14 @@ class Multiple:
             before_preferences = list(calls())
             for name, text, *_ in preference_steps(game):
                 if name in ("update", "disable", "removed", "repeat", "off"):
-                    await enable(False)
-                    await enable(True)
+                    await restart(enable)
                 reply = await command(text)
                 content = result_text(reply)
                 actual = dict(
                     text_sha256=sha(content),
-                    **preference_values([self.owner_database("alice")[0]], game),
+                    **preference_values([actor_database(self.profile)[0]], game),
                 )
-                assert preference_values([self.owner_database("bob")[0]], game) == dict(
+                assert preference_values([actor_database(self.profile, "bob")[0]], game) == dict(
                     thresholds=[], switches=0
                 )
                 expected = original["reopened"]["preferences"][name]
@@ -1067,8 +975,7 @@ class Multiple:
             pending = await command(prefix + "当前状态")
             assert not self.change_mapping and calls()[before:] == [self.note]
             assert pending.status.value == "error"
-            await enable(False)
-            await enable(True)
+            await restart(enable)
             await command(prefix + "当前状态")
             assert len(calls()) == before + 1
         self.issuer.unconfirmed = True
@@ -1079,8 +986,7 @@ class Multiple:
         self.issuer.unconfirmed = False
         assert unknown.status.value == "error" and len(calls()) == before
         assert self.accepted.count(("cookie", sha(self.unknown))) == 1
-        await enable(False)
-        await enable(True)
+        await restart(enable)
         repeated = await command(
             intake("session", dict(self.values, session=self.unknown))
         )
@@ -1158,8 +1064,7 @@ def binding_for(args):
 
 def run_case(parser):
     if sys.argv[1:2] == ["--native-child"]:
-        native_main()
-        return
+        return run_native_handler(native_handler, report_error=True)
     if sys.argv[1:2] == ["--worker-child"]:
         return delivery.offline_worker(*sys.argv[2:])
     parser.paths("package", "reference-source", "native-python", "output")

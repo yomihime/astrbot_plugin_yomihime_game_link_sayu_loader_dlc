@@ -3,14 +3,12 @@
 import asyncio
 import datetime
 import sqlite3
-import sys
 import uuid
 from contextlib import closing
 from decimal import Decimal
-from pathlib import Path
 from unittest import TestCase
 
-from contracts.support.native_contract import offline
+from contracts.support.runtime_fixture import rpc_runtime
 
 raises = TestCase().assertRaises
 
@@ -186,20 +184,8 @@ async def isolation(api, host, channel):
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    if side == "native":
-        sys.path.insert(0, str(Path.cwd()))
-    else:
-        sys.path.insert(0, str(worker))
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
-
-        data = Path.cwd() / "data"
-        install("fixture", "", data)
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), "fixture")
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
-        try:
+        async with rpc_runtime(side, worker):
             from gsuid_core.runtime_bridge import db_rpc_host as host
             from gsuid_core.runtime_bridge import db_rpc_worker as api
 
@@ -222,9 +208,6 @@ async def exercise(side, worker):
                 task = asyncio.create_task(cur.execute("SELECT 2"))
                 await asyncio.wait_for(ready.wait(), 2)
                 frames = len(channel.frames)
-        finally:
-            if side != "native":
-                await runtime.stop()
         if side != "native":
             from port_errors import Unsupported
 

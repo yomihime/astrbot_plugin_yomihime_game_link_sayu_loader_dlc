@@ -1,14 +1,142 @@
 """Compare SDK and legacy AI declarations in one offline plugin registry."""
 
+import asyncio
+import re
 import sys
+from dataclasses import asdict
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
 from unittest import TestCase
 
 from contracts.support.native_contract import offline
+from contracts.support.worker_cases import denied, denied_call
 
 PLUGIN = "LocalTools"
+
+
+async def local_declarations():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests/ai_fixture/plugins"))
+    import fixture
+    from gsuid_core.ai_core import agent_node as nodes
+    from gsuid_core.ai_core import trigger_bridge as bridge
+    from gsuid_core.ai_core.agent_node import registry
+    from gsuid_core.ai_core.mcp import format_mcp_tool_id, parse_mcp_tool_id
+    from gsuid_core.ai_core.memory import ScopeType, make_scope_key, memory_config
+    from gsuid_core.ai_core.memory.scope import (
+        scope_key_for_conversation,
+        self_scope_key,
+    )
+    from gsuid_core.models import Event, Message
+
+    sent = []
+
+    class LocalBot:
+        bot_self_id = "local"
+
+        async def send(self, reply, **kwargs):
+            sent.append(str(reply))
+
+        reply = send_option = receive_resp = send
+
+    bot = LocalBot()
+    assert bridge.ai_return("ordinary") is None
+    await fixture.sample(bot, Event(text="ordinary"))
+    assert len(sent) == 4 and sent[1:] == ["reply", "choices", "prompt"]
+    assert "first ordinary" not in str(sent)
+    ordinary = sent.copy()
+    assert bridge._AI_CALL_CONTEXT.get() is None
+    assert not bridge._MCP_TRIGGER_REGISTRY
+
+    async def replay(word):
+        return await bridge.run_trigger_via_mockbot(bot, Event(text=word), fixture.sample)
+
+    pair = await asyncio.gather(replay("one"), replay("two"))
+    for word, output in zip(("one", "two"), pair):
+        assert output.splitlines() == [
+            "first " + word, "second " + word, f"local {word} [at消息]", "reply", "choices", "prompt",
+        ]
+
+    async def failing(proxy, ev):
+        bridge.ai_return("discard me")
+        raise ValueError("test")
+
+    async def nested(proxy, ev):
+        assert isinstance(proxy, bridge.MockBot)
+        bridge.ai_return("outer")
+        try:
+            await bridge.run_trigger_via_mockbot(proxy, ev, failing)
+        except ValueError as exc:
+            assert str(exc) == "test"
+        else:
+            raise AssertionError("replay swallowed an exception")
+        await proxy.reply("done")
+
+    assert await bridge.run_trigger_via_mockbot(bot, Event(), nested) == "outer\ndone"
+    assert bridge._AI_CALL_CONTEXT.get() is None
+
+    async def media(proxy, ev):
+        await proxy.send([b"local", Message("record", b"sound"), Message("video", b"video"),
+                          Message("file", "fixture.txt|YQ==")])
+
+    hints = await bridge.run_trigger_via_mockbot(bot, Event(), media)
+    ids = re.findall(r"(?:img|aud|vid|fil)_[0-9a-f]{16}", hints)
+    assert len(set(ids)) == 4
+    extra = {"source": "mcp_server"}
+    summary = await bridge.run_trigger_via_mockbot(bot, Event(), media, extra)
+    assert len(extra["mcp_image_ids"]) == 1 and extra["mcp_image_ids"][0].startswith("img_")
+    assert "img_" not in summary and "YQ==" not in summary
+    assert sent == ordinary
+
+    node = nodes.get_node("reports")
+    assert node is fixture.node and node.plugin == "fixture"
+    assert nodes.get_node("absent") is None
+    nodes.register_agent_node(nodes.AgentNode("charts", "图表生成", "First", plugin="fixture"))
+    replacement = nodes.AgentNode("charts", "图表生成", "Final", plugin="fixture", match_keywords=["daily report"],
+                                  prompt_builder=lambda: "custom", boundary_override="local")
+    nodes.register_agent_node(replacement)
+    assert nodes.list_nodes(include_persona=True) == [node, replacement]
+    matches = [nodes.resolve_node(hint, default="charts") for hint in (
+        "REPORTS", "daily report", "code", "unicode", "https://example.invalid/report", "", "missing"
+    )]
+    assert matches == ["reports", "charts", "reports", "", "", "charts", ""]
+    packs = nodes.list_static_packs()
+    packs["reports"].clear()
+    assert nodes.resolve_pack_tool_names(["reports", nodes.DYNAMIC_PACK, "unknown", "reports"]) == ["chart", "summary"]
+    assert nodes.has_dynamic_pack([nodes.DYNAMIC_PACK])
+    policies = []
+    for raw in ([], ["*", "!fixture"], ["fixture"], ["all"]):
+        scope = nodes.ToolScope.from_spec(raw)
+        policies.append([scope.plugin_enabled("fixture"), scope.plugin_enabled("core"), scope.is_open])
+        assert nodes.parse_enabled_tools_spec(raw) == nodes.parse_capability_agent_spec(raw)
+    task_prompt = nodes.compose_task_prompt(replacement)
+    assert task_prompt.startswith("custom\n\nlocal")
+    scope_keys = [make_scope_key(kind, "  local ", " second ") for kind in ScopeType]
+    scope_keys.extend([self_scope_key(" ", " "), scope_key_for_conversation(None, "user"),
+                       scope_key_for_conversation("room", "user")])
+    tool_id = format_mcp_tool_id("local", "one - two")
+    assert parse_mcp_tool_id(tool_id) == ("local", "one - two")
+    try:
+        parse_mcp_tool_id("invalid")
+    except ValueError as exc:
+        invalid_id = str(exc)
+    else:
+        raise AssertionError("malformed tool id accepted")
+    observation = dict(
+        scope_keys=scope_keys, window=memory_config.window_max_messages,
+        tool_id=tool_id, invalid_id=invalid_id,
+        ordinary=ordinary, pair=pair, media=re.sub(r"_[0-9a-f]{16}", "_ID", hints), mcp=summary,
+        node=asdict(node), matches=matches, policies=policies, packs=nodes.list_static_packs(),
+        owners=registry.owning_nodes_of_tools(["summary", "unknown"]),
+        task=task_prompt, default=nodes.compose_plain_session_prompt(node),
+        roster=nodes.format_capability_roster(), catalog=nodes.tool_catalog(),
+        defaults=nodes.get_tool_scope(None).is_open,
+    )
+    assert nodes.unregister_agent_node("reports")
+    assert not nodes.unregister_agent_node("reports")
+    assert nodes.unregister_nodes_of_plugin("fixture") == 1
+    assert not nodes.list_nodes()
+    return observation
 
 
 def registries(source, loader):
@@ -37,10 +165,7 @@ def registries(source, loader):
     register.ai_skill(folder, plugin=PLUGIN)
     assert skills.get_skill_source("sample") == ("plugin", PLUGIN)
     if loader:
-        from port_errors import Unsupported
-
-        with TestCase().assertRaises(Unsupported):
-            skills.unregister_plugin_skill_directories("Shared")
+        denied_call(lambda: skills.unregister_plugin_skill_directories("Shared"))
     assert skills.unregister_plugin_skill_directories(PLUGIN) == 1
     assert "sample" not in skills.skills
     assert skills.unregister_plugin_skill_directories(PLUGIN) == 0
@@ -136,10 +261,8 @@ async def probe(source, loader, retained):
     ]
     assert values == ["reader:6", "sdk:value", "legacy:value", "reader:5"]
     if loader:
-        with TestCase().assertRaises(Unsupported):
-            await approved.tool.function(run)
-        with TestCase().assertRaises(Unsupported):
-            await plugin.dispatch_tool("sdk_approved", {})
+        await denied(lambda: approved.tool.function(run))
+        await denied(lambda: plugin.dispatch_tool("sdk_approved", {}))
 
         async def disable_during_check():
             assert ai_config.set_config("enable", False)
@@ -150,12 +273,11 @@ async def probe(source, loader, retained):
             """Never enter the handler after a hot disable."""
             raise AssertionError("disabled tool ran")
 
-        with TestCase().assertRaises(Unsupported):
-            await checked_payload(run)
-        with TestCase().assertRaises(Unsupported):
-            await add.tool.function(run, a=2)
-        with TestCase().assertRaises(Unsupported):
-            await plugin.dispatch_tool("sdk_payload", {"ctx": "late"})
+        await denied(
+            lambda: checked_payload(run),
+            lambda: add.tool.function(run, a=2),
+            lambda: plugin.dispatch_tool("sdk_payload", {"ctx": "late"}),
+        )
         assert ai_config.set_config("enable", True)
     assert register.unregister_tools_of_plugin(PLUGIN) == 3
     assert register.find_tool_base("legacy_payload") is legacy
@@ -180,7 +302,6 @@ async def exercise(side, worker):
     sys.path.insert(0, str(worker))
     import sayu_compat
     from plugin_runtime import PluginRuntime
-    from port_errors import Unsupported
     from service_settings import management_scope
 
     data = root / "data"
@@ -196,7 +317,9 @@ async def exercise(side, worker):
     if retained:
         register, tool, run, replay = retained
         assert not register._TOOL_REGISTRY and not register._PLUGIN_ALIAS_OWNERSHIP
-        for call in (tool.prepare_tool_def(run), tool.function(run, a=1), replay()):
-            with TestCase().assertRaises(Unsupported):
-                await call
+        await denied(
+            tool.prepare_tool_def(run),
+            tool.function(run, a=1),
+            replay(),
+        )
     return report

@@ -1,14 +1,12 @@
 """Run the original account counters and inventory cards against the same inert, isolated inventory."""
 
 import asyncio
-from contextlib import closing, nullcontext
 import hashlib
-import random
-import sqlite3
 import sys
 import time
 
-from contracts.mys.fixture_role_ids import OTHER_ROLE, PRIMARY_ROLE, SECOND_BINDING_ROLE
+from contracts.mys.fixture_role_ids import OTHER_OWNER_ROLE, OTHER_ROLE, PRIMARY_ROLE
+from contracts.mys.mys_package_session_fixture import ACCOUNT, COOKIE, handler_trace
 
 ADMIN = ("reader", "fixture")
 
@@ -199,12 +197,19 @@ async def exercise(profile, runtime, source):
     return observations
 
 
-def compare(native, loader, reference, spec):
+def check_lifecycle(native, loader, reference, spec, *, finished=True):
     for data, final in ((native, "shutdown"), (loader, "PluginRuntime.stop")):
         assert data["reference"] == reference and data["commit"] == spec["commit"]
         assert data["snapshot"] == spec["snapshot_sha256"]
         life = data["lifecycle"]
-        assert life["finished"][-1] == final and life["scheduler_started"] and life["scheduler_stopped"]
+        assert life["scheduler_stopped"]
+        if finished:
+            assert life["finished"][-1] == final and life["scheduler_started"]
+        yield data
+
+
+def compare(native, loader, reference, spec):
+    for data in check_lifecycle(native, loader, reference, spec):
         assert len(data["counter_cases"]) == 2
     assert native["counter_cases"] == loader["counter_cases"]
     assert loader["lifecycle"]["registry_retired"]
@@ -214,91 +219,176 @@ def compare(native, loader, reference, spec):
                 loader_imports=loader["lifecycle"]["failed_modules"])
 
 
-def inventory_snapshot(data):
-    """Read every row of the disposable profile, including invalid credentials."""
-    tables = {"bindings": "bindings", "binding_extra": "bindings", "gsuser": "users"}
-    result = {"bindings": [], "users": []}
-    for path in data.rglob("*.sqlite3"):
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            db.row_factory = sqlite3.Row
-            found = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            for table, key in tables.items():
-                if table in found:
-                    result[key].extend(map(dict, db.execute(f"SELECT rowid AS id, * FROM {table}")))
-    assert all((row["user_id"], row["bot_id"]) == ADMIN for rows in result.values() for row in rows)
-    return result
+def footers():
+    from PIL import Image
+    from gsuid_core.utils.image.image_tools import add_footer, get_v4_footer
+
+    results = []
+    for width, custom in ((0, None), (97, None), (126, Image.new("RGBA", (63, 11), (10, 20, 30, 90)))):
+        image = Image.new("RGBA", (185, 90), "white")
+        assert add_footer(image, width, custom) is image
+        results.append(hashlib.sha256(image.tobytes()).hexdigest())
+    with get_v4_footer() as footer:
+        results.append(hashlib.sha256(footer.tobytes()).hexdigest())
+    assert len(set(results)) == 4
+    return results
 
 
-async def exercise_inventory(send, source, data, compact):
-    from gsuid_core.utils.database.models import GsBind, GsUser
+def load_models():
+    # Declare the fixture's model dependencies before native startup migration.
+    from gsuid_core.utils.database.models import GsBind, GsUser, GsPush
 
-    runtime = getattr(send, "status_runtime", None)
-    actor, adapter = ADMIN
-    command = "gs原神配置"
-    if runtime is not None:
-        from plugin_bindings import binding_scope
-        from plugin_enumeration import EnumerationUnavailable
-        from sayu_api.dispatch import dispatch
+    return GsBind, GsUser, GsPush
 
-    def scope():
-        if runtime is None:
-            return nullcontext()
-        return binding_scope(actor, adapter, True, writable=True, uid_write=True, account_records=True)
 
-    async def render(seq):
-        # The renderer chooses one bundled background per command.
-        random.seed(17)
-        if runtime is None:
-            parts = await send(actor, command, seq, adapter)
-            return [part for part in parts if not part.get("segment", "").startswith("log_")]
-        parts = await dispatch(
-            command, actor_id=actor, adapter_id=adapter, conversation_kind="direct",
-            conversation_id=actor, bot_self_id="fixture", message_id=str(seq),
+async def exercise_cards(send, scenarios, hits, *, loader):
+    from gsuid_core.sv import SV
+    from gsuid_core.utils.database.base_models import Bind, User, Push
+    GsBind, GsUser, GsPush = load_models()
+
+    role = OTHER_OWNER_ROLE
+    models = {}
+    for base, model in ((Bind, GsBind), (User, GsUser), (Push, GsPush)):
+        assert model in base.__subclasses__()
+        models[model.__name__] = [(k, v.title) for k, v in model.model_fields.items()]
+
+    service = SV("Synthetic binding card fixture", area="DIRECT")
+
+    @service.on_fullmatch("fixturecardbind", prefix=False, block=True)
+    async def bind(bot, ev):
+        from gsuid_core.utils._mihoyo_compat import ensure_legacy_mihoyo_tables
+
+        await ensure_legacy_mihoyo_tables()
+        await ensure_legacy_mihoyo_tables()
+        await GsBind.insert_uid(ev.user_id, ev.bot_id, role)
+        assert await GsBind.get_uid_list_by_game(ev.user_id, ev.bot_id) == [role]
+        await GsBind.insert_uid(ev.user_id, ev.bot_id, role, game_name="pp")
+        assert await GsBind.get_uid_list_by_game(ev.user_id, ev.bot_id, "pp") == [role]
+        assert await GsBind.delete_uid(ev.user_id, ev.bot_id, role, "pp") == 0
+        assert not await GsBind.get_uid_list_by_game(ev.user_id, ev.bot_id, "pp")
+        await bot.send("bound")
+
+    @service.on_fullmatch("fixturecardwrite", prefix=False, block=True)
+    async def store(bot, ev):
+        await GsUser.insert_data(
+            user_id=ev.user_id, bot_id=ev.bot_id, uid=role, pp_uid=role, mys_id=ACCOUNT,
+            cookie=COOKIE, stoken=COOKIE, sign_switch="on",
         )
-        return compact(parts, pixels=True)
+        saved = await GsUser.select_data_by_uid(role, "pp")
+        assert saved and saved.user_id == ev.user_id and saved.pp_uid == role
+        await bot.send("stored")
 
-    cards = []
-    with scope():
-        for number, expected in enumerate(((0, 0, 0), (1, 1, 1), (2, 1, 1)), 1):
-            if number > 1:
-                uid = PRIMARY_ROLE if number == 2 else SECOND_BINDING_ROLE
-                assert await GsBind.insert_uid(actor, adapter, uid) == 0
-                assert await GsUser.full_insert_data(
-                    user_id=actor, bot_id=adapter, uid=uid, cookie="inert", stoken="inert",
-                    status=None if number == 2 else "invalid",
-                ) == 0
-            if runtime is not None:
-                source.update(inventory_snapshot(data))
-                assert len(source["users"]) == number - 1
+    command = "core绑定信息"
+    cards, delivery, denied, errors = {}, {}, {}, {}
+    serial = 0
+
+    async def request(text, actor="A", adapter="fixture", **flags):
+        nonlocal serial
+        serial += 1
+        hits.clear()
+        parts = await send(actor, text, serial, adapter, bot_self_id="fixture", **flags)
+        assert not hits
+        return parts
+
+    async def card(label, actor="A", adapter="fixture"):
+        calls = []
+        # Native dispatch logs callback failures; Worker.handle propagates
+        # them. Inspect the same unmodified coroutine boundary on both sides.
+        def observe(frame, event, arg):
+            if frame.f_code.co_name != "get_user_card":
+                return None
+            frame.f_trace_lines = False
+            if event == "exception" and arg[0] is ValueError:
+                if "GsPush" in str(arg[1]) and "sr_uid" in str(arg[1]):
+                    errors[label] = "ValueError: missing GsPush.sr_uid"
+            return observe
+
+        previous = sys.gettrace()
+        with handler_trace(calls, ("send_bind_card", "get_user_card")):
+            sys.settrace(observe)
+            try:
+                parts = await request(command, actor, adapter)
+            except ValueError as exc:
+                if not loader or label not in errors or type(exc) is not ValueError:
+                    raise
+                parts = []
+            finally:
+                sys.settrace(previous)
+        assert any(name.endswith(".core_user.send_bind_card") for name in calls), label
+        assert any(name.endswith(".draw_user_card.get_user_card") for name in calls), label
+        if label in errors:
+            assert not parts
+            return
+        raw = send.plugin_output if loader else parts
+        assert len(raw) == 1 and raw[0]["image_bytes"] > 0, label
+        assert len(parts) == 1 and parts[0]["image_bytes"] > 0, label
+        cards[label] = raw[0]
+        delivery[label] = parts[0]
+
+    # Re-read the same role under a second owner before and after storing.
+    for label, actor, adapter, prepare in (
+        ("empty", "A", "fixture", None),
+        ("other", "B", "fixture", None),
+        ("adapter", "A", "elsewhere", None),
+        ("bound", "A", "fixture", "bind"),
+        ("shared-before", "D", "fixture", "bind"),
+        ("stored", "A", "fixture", "write"),
+        ("shared-after", "D", "fixture", None),
+        ("other-after", "B", "fixture", None),
+        ("adapter-after", "A", "elsewhere", None),
+    ):
+        if prepare:
+            expected = "bound" if prepare == "bind" else "stored"
+            assert await request("fixturecard" + prepare, actor) == [{"text": expected}]
+        await card(label, actor, adapter)
+    if loader:
+        from port_errors import Unsupported
+
+        for flag, value in (("account", False), ("owner", False), ("private", False), ("group", True)):
+            calls = []
+            with handler_trace(calls, ("send_bind_card",)):
                 try:
-                    await render(number + 10)
-                except EnumerationUnavailable:
-                    pass
+                    await request(command, **{flag: value})
+                except Unsupported:
+                    assert not calls and not hits
+                    denied[flag] = True
                 else:
-                    raise AssertionError("a private binding granted inventory access")
-            with runtime.enumeration.delivery() if runtime is not None else nullcontext():
-                values = (
-                    len(await GsBind.get_all_uid_list_by_game(adapter)),
-                    len(await GsUser.get_all_cookie()),
-                    len(await GsUser.get_all_stoken()),
-                )
-                assert values == expected
-                card, = await render(number)
-                assert card["size"][0] == 850 and card["size"][1] > 850 and card["pixels"]
-                cards.append(dict(counts=values, card=card))
-            if runtime is not None:
-                assert inventory_snapshot(data) == source
-    assert len({item["card"]["pixels"] for item in cards}) == len(cards)
-    return cards
+                    raise AssertionError(flag)
+
+    inputs = {name: text for name, _, text in scenarios}
+    await card("game-empty", "C")
+    for name in ("bind", "second", "switch", "remove", "remove_last"):
+        assert await request(inputs[name], "C")
+        await card(name, "C")
+    return dict(errors=errors, cards=cards, delivery=delivery, denied=denied, models=models, footers=footers())
 
 
-def compare_inventory(native, loader, reference, spec):
-    for row in (native, loader):
-        assert row["reference"] == reference and row["commit"] == spec["commit"]
-        assert row["snapshot"] == spec["snapshot_sha256"]
-        assert row["lifecycle"]["scheduler_stopped"]
-        assert len(row["inventory_cards"]) == 3
-    assert loader["lifecycle"]["registry_retired"]
-    assert native["inventory_cards"] == loader["inventory_cards"]
+def compare_cards(native, loader, reference, spec):
+    for data in check_lifecycle(native, loader, reference, spec):
+        for images in (data["cards"], data["delivery"]):
+            assert images["other"] == images["other-after"]
+            assert images["adapter"] == images["adapter-after"]
+            assert len({images[k]["sha256"] for k in ("empty", "bound", "stored")}) == 3
+            assert images["game-empty"] == images["remove_last"]
+            if spec["package"] == "StarRailUID":
+                assert set(data["errors"]) == {"bind", "second", "switch", "remove"}
+            else:
+                assert not data["errors"]
+                assert len({images[k]["sha256"] for k in ("game-empty", "bind", "second")}) == 3
+        assert data["cards"].keys() == data["delivery"].keys()
+        for name, image in data["cards"].items():
+            for field in ("size", "pixels"):
+                assert image[field] == data["delivery"][name][field], (name, field)
+    assert native["cards"]["shared-before"] != native["cards"]["shared-after"]
+    assert loader["cards"]["shared-before"] == loader["cards"]["shared-after"]
+    assert loader["cards"].keys() == native["cards"].keys()
+    matched = {name: image for name, image in native["cards"].items() if name != "shared-after"}
+    for name, image in matched.items():
+        assert loader["cards"][name] == image, name
+    for key in ("models", "footers", "errors"):
+        assert native[key] == loader[key], key
+    assert all(loader["denied"][name] for name in ("account", "owner", "private", "group"))
+    assert loader["lifecycle"]["textures_retired"]
     return dict(reference=reference, snapshot=spec["snapshot_sha256"], worker_sha256=loader["worker_sha256"],
-                inventory_cards=native["inventory_cards"], status="matched")
+                errors=native["errors"], cards=matched, delivery=loader["delivery"], denied=loader["denied"],
+                owner_difference="shared-after", status="matched-except-owner-isolation")

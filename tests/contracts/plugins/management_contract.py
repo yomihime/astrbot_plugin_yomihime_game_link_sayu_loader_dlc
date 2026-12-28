@@ -2,7 +2,6 @@
 
 import ast
 import asyncio
-from contextlib import contextmanager
 from hashlib import sha256
 import gzip
 from io import BytesIO
@@ -11,6 +10,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
+from contracts.support.worker_cases import refused as denied
 from contracts.support.worker_cases import local_case
 from contracts.support.reference import REFERENCE
 from sayu_build.management import MANAGEMENT_DIGESTS
@@ -35,17 +35,6 @@ def reference_functions(module, *names, **dependencies):
     namespace = {**vars(module), **dependencies}
     exec(compile(ast.Module(selected, []), str(path), "exec"), namespace)
     return namespace
-
-
-@contextmanager
-def denied():
-    from port_errors import Unsupported
-
-    try:
-        yield
-    except Unsupported:
-        return
-    raise AssertionError("operation escaped plugin management authority")
 
 
 def stage(work):

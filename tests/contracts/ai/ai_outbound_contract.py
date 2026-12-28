@@ -2,23 +2,27 @@
 
 import ast
 import asyncio
-import sys
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
 from importlib.util import find_spec
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
-from contracts.ai.ai_journal_contract import PREFIX, reference
-from contracts.support.worker_cases import compare_storage
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import (
+    assert_observations,
+    compile_oracle,
+    installed,
+    journal_reference,
+    migrate,
+    oracle_database,
+    oracle_module,
+    select_side,
+)
+from contracts.support.worker_cases import compare_storage, denied, denied_call, refused
 
 NOW = int(time.time())
 CLOCK = SimpleNamespace(time=lambda: NOW)
@@ -40,39 +44,26 @@ async def oracle(root):
     import jieba
     from gsuid_core.utils.database import base_models as base
 
-    db = create_async_engine("sqlite+aiosqlite:///:memory:")
-    maker = async_sessionmaker(db, expire_on_commit=False)
-    mapping = registry()
-    gate = asyncio.Lock()
+    async with oracle_database(explicit_commit=True) as (db, maker, mapping, transaction):
+        gate = asyncio.Lock()
 
-    class Base(SQLModel, registry=mapping):
-        id: int = Field(default=None, primary_key=True)
+        class Base(SQLModel, registry=mapping):
+            id: int = Field(default=None, primary_key=True)
 
-    def transaction(fn):
-        async def wrapped(cls, *args, **kwargs):
-            async with maker() as session:
-                result = await fn(cls, session, *args, **kwargs)
-                await session.commit()
-                return result
-        return wrapped
+        def load(name):
+            module, path = oracle_module(name)
+            tree = ast.parse(journal_reference(path))
+            if name == "database.models":
+                pos = next(i for i, n in enumerate(tree.body) if getattr(n, "name", "") == "AIAutonomyActivity")
+                tree.body = [n for n in tree.body[:pos] if isinstance(n, (ast.Import, ast.ImportFrom))] + tree.body[pos:]
+            compile_oracle(module, tree, path)
+            module.time = CLOCK
+            return module
 
-    def load(name):
-        path = name.replace(".", "/") + ".py"
-        module = ModuleType(PREFIX + name)
-        module.__package__ = module.__name__.rpartition(".")[0]
-        sys.modules[module.__name__] = module
-        tree = ast.parse(reference(path))
-        if name == "database.models":
-            pos = next(i for i, n in enumerate(tree.body) if getattr(n, "name", "") == "AIAutonomyActivity")
-            tree.body = [n for n in tree.body[:pos] if isinstance(n, (ast.Import, ast.ImportFrom))] + tree.body[pos:]
-        exec(compile(tree, path, "exec"), vars(module))
-        module.time = CLOCK
-        return module
+        tokenizer = jieba.Tokenizer()
+        tokenizer.tmp_dir = str(root)
 
-    tokenizer = jieba.Tokenizer()
-    tokenizer.tmp_dir = str(root)
-    try:
-        with (patch.dict(sys.modules), patch.object(base, "async_maker", maker),
+        with (patch.object(base, "async_maker", maker),
               patch.object(base, "BaseIDModel", Base), patch.object(base, "with_session", transaction),
               patch.object(base, "with_read_session", transaction), patch.object(jieba, "lcut", tokenizer.lcut),
               patch.object(base, "sqlite_gated_write", lambda label: gate, create=True)):
@@ -85,9 +76,6 @@ async def oracle(root):
             relevance = load("memory.retrieval.relevance")
             yield SimpleNamespace(tables=tables, out=load("outbound"), activity=activity,
                                   relevance=relevance, lexical=lexical, dates=dates)
-    finally:
-        await db.dispose()
-        mapping.dispose()
 
 
 def history_cases():
@@ -277,14 +265,13 @@ async def artifact_cases(out):
 async def boundaries(api, store):
     from gsuid_core.message_history import get_history_manager
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
     from sayu_api.delivery import delivery_scope
 
     table, audit_table, out = api.tables.DeliveryLedger, api.tables.OutboundAudit, api.out
     row = dict(session_id=SESSION, group_id="room", text="x", topic="", image_handles="", target_user="",
                target_name="", owner_user_id="102")
     ev = event(reply_id="m")
-    with raises(Unsupported):
+    with refused():
         await out.record_outbound(ev=ev, session_id=SESSION, text="x", image_id="", topic="", target_user="")
     profile = SimpleNamespace(OWNER_WRITES=("account",))
     payload = dict(actor_id="101", adapter_id="a", bot_self_id="bot", message_id="request",
@@ -294,43 +281,33 @@ async def boundaries(api, store):
         get_history_manager().add_message(ev, "assistant", "A message", metadata={"msg_id": "m"})
         assert (await out.resolve_quote(ev)).target == "群内"
         assert not await out.resolve_quote(event(reply="Final report"))
-        with raises(Unsupported):
-            await out.try_claim_image_delivery(ev, "res_picture", session_id=SESSION)
-        with raises(Unsupported):
-            out.inspect_quote_relation(event(reply_id="m", actor="102"))
+        await denied(lambda: out.try_claim_image_delivery(ev, "res_picture", session_id=SESSION))
+        denied_call(lambda: out.inspect_quote_relation(event(reply_id="m", actor="102")))
     private = dict(event=payload | dict(conversation_kind="direct", group_id=None), private_image=True,
                    owner_action=True, ordered_reply=True, capability_id="account")
     direct = event(group="", reply="Private text")
     with delivery_scope(profile, private), store.delivery(direct):
         assert (await out.resolve_quote(direct)).topic == "Private text"
-        with raises(Unsupported):
-            await out.resolve_quote(event(reply="Final report"))
-        with raises(Unsupported):
-            await out.release_image_delivery(ev, "res_picture")
+        await denied(lambda: out.resolve_quote(event(reply="Final report")))
+        await denied(lambda: out.release_image_delivery(ev, "res_picture"))
     with binding_scope("101", "a", True, preferences=True):
-        with raises(Unsupported):
-            await out.resolve_quote(event(actor="102", reply="Final report"))
-        with raises(Unsupported):
-            await out.resolve_quote(event(actor="102", reply_id="command"))
-        with raises(Unsupported):
-            await out.try_claim_image_delivery(event(adapter="b"), "res_picture", session_id=SESSION)
-        with raises(Unsupported):
-            await audit_table.record(**row)
-        with raises(Unsupported):
-            await api.activity.insert_activity(**(activity_fields() | {"bot_id": "b"}))
-        with raises(Unsupported):
-            await asyncio.create_task(out.release_image_delivery(ev, "res_picture"))
+        await denied(
+            lambda: out.resolve_quote(event(actor="102", reply="Final report")),
+            lambda: out.resolve_quote(event(actor="102", reply_id="command")),
+            lambda: out.try_claim_image_delivery(event(adapter="b"), "res_picture", session_id=SESSION),
+            lambda: audit_table.record(**row),
+            lambda: api.activity.insert_activity(**(activity_fields() | {"bot_id": "b"})),
+            lambda: asyncio.create_task(out.release_image_delivery(ev, "res_picture")),
+        )
         if find_spec("jieba") is None:
-            with raises(Unsupported):
-                api.relevance.extract_query_content_tokens(CJK)
+            denied_call(lambda: api.relevance.extract_query_content_tokens(CJK))
     with binding_scope("101", "a", True):
         assert await table.find_existing("room", "res_picture")
-        with raises(Unsupported):
-            await table.release("room", "res_picture")
-        with raises(Unsupported):
-            await api.activity.delete_by_persona("pilot")
-        with raises(Unsupported):
-            await out.record_outbound(ev=ev, session_id=SESSION, text="x", image_id="", topic="", target_user="101")
+        await denied(
+            lambda: table.release("room", "res_picture"),
+            lambda: api.activity.delete_by_persona("pilot"),
+            lambda: out.record_outbound(ev=ev, session_id=SESSION, text="x", image_id="", topic="", target_user="101"),
+        )
     for actor, adapter in (("102", "a"), ("101", "b")):
         with binding_scope(actor, adapter, True, preferences=True):
             assert not await table.find_existing("room", "res_picture")
@@ -348,20 +325,12 @@ async def boundaries(api, store):
 
 
 async def run(worker, root, loader_only):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(worker))
+    select_side("loader", worker)
     from plugin_bindings import binding_scope
-    from plugin_runtime import PluginRuntime
-    from port_errors import Unsupported
-    from sayu_compat import install
-    from service_settings import management_scope
 
-    data, previous = root / "data", None
+    previous = None
     for reopen in (False, True):
-        install("probe", "", data, source_root=root)
-        runtime = PluginRuntime(data)
-        runtime.install(root, "probe")
-        try:
+        async with installed("probe", source=root) as runtime:
             from gsuid_core.ai_core import database, outbound
             from gsuid_core.ai_core.database import outbound as tables
             from gsuid_core.ai_core.memory.retrieval import (
@@ -374,17 +343,15 @@ async def run(worker, root, loader_only):
             assert database.DeliveryLedger is tables.DeliveryLedger and database.OutboundAudit is tables.OutboundAudit
             api = SimpleNamespace(tables=tables, out=outbound, activity=database.AIAutonomyActivity,
                                   relevance=relevance, lexical=lexical_query, dates=event_time)
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
+            await migrate(runtime)
             with binding_scope("101", "a", True, preferences=True):
                 if reopen:
                     assert previous.relevance._segmenter.tokenizer is None
-                    with raises(Unsupported):
+                    with refused():
                         previous.lexical.query_tokens("a retired search")
-                    with raises(Unsupported):
+                    with refused():
                         await previous.out.resolve_quote(event(reply="Final report"))
-                    with raises(Unsupported):
+                    with refused():
                         await previous.tables.DeliveryLedger.check_and_claim("room", "res_reopen")
                     assert await tables.DeliveryLedger.find_existing("room", "res_picture")
                     assert (await outbound.resolve_quote(event(reply="Final report"))).handle == "res_doc"
@@ -397,14 +364,10 @@ async def run(worker, root, loader_only):
                 with patch.object(api.out, "time", CLOCK), patch.object(api.tables, "time", CLOCK):
                     result = await cases(api, records)
                 assert bool(api.relevance._segmenter.tokenizer) == (find_spec("jieba") is not None)
-                if original:
-                    for name, expected in original.items():
-                        assert result[name] == expected, name
+                assert_observations(original, result)
                 await artifact_cases(outbound)
             await boundaries(api, runtime.orm.history)
             previous = api
-        finally:
-            await runtime.stop()
 
 
 def run_case(parser):

@@ -1,16 +1,20 @@
 """Mount a sealed local plugin through Core discovery, activation and command ingress."""
 
+import asyncio
+from base64 import b64decode, b64encode
+from hashlib import sha256
 from contextlib import asynccontextmanager
+import subprocess
+from tempfile import TemporaryDirectory
 import json
 from pathlib import Path
 import secrets
 import sys
-import time
 from types import SimpleNamespace
 from zipfile import ZipFile
 
 from build_local import MANIFEST, build
-from contracts.integration.paired_dispatch_contract import sha
+from contracts.support.host_fixture import module_switch, sha
 
 
 def packaged_fixture(root, local, route, source, entry, *, public=False, check=None,
@@ -71,7 +75,6 @@ async def mounted(root, checkout, route, setup, *, components=None, dependencies
     from ygl_test_subject.adapters.astrbot.command_bridge import AstrBotCommandBridge
     from ygl_test_subject.adapters.astrbot.message_port import AstrBotMessagePort
     from ygl_test_subject.adapters.astrbot.runtime import AstrBotRuntime
-    from ygl_test_subject.core.contracts.administration import AdminOperation
     from ygl_test_subject.extensions.discovery import discover_packages
     from ygl_test_subject.extensions.hot_update_protocol import b05_manifest_bytes, parse_package_manifest
     from ygl_test_subject.infrastructure.secret_codec import AESGCMSecretCodec
@@ -137,26 +140,11 @@ async def mounted(root, checkout, route, setup, *, components=None, dependencies
     start = await core.start()
     try:
         assert not start.extension_failures, start.extension_failures
-        admin = core.admin_authorization.register_source(
-            "command-fixture", resources=core.admin_operations.module_resources(),
-            operations={AdminOperation.SET_ENABLED},
-        )
+        change = module_switch(core, "command-fixture")
 
         async def enable(on, target=owner):
-            request = object()
-            proof = admin.issue(
-                subject="fixture", request=request, expiry=time.time() + 60,
-                operations=admin.operations, resources=admin.resources,
-                live=lambda actual: actual is request,
-            )
-            try:
-                status = await core.admin_operations.set_enabled(
-                    None, target, on, expected_registry_revision=core.registry.snapshot().revision,
-                    authorization=proof,
-                )
-                assert status.lifecycle.value == ("active" if on else "stopped"), status.lifecycle
-            finally:
-                admin.end(proof)
+            status = await change(target, on)
+            assert status.lifecycle.value == ("active" if on else "stopped"), status.lifecycle
 
         for key in selected:
             await enable(True, f"sayu_loader/{key}")
@@ -168,3 +156,126 @@ async def mounted(root, checkout, route, setup, *, components=None, dependencies
         )
     finally:
         assert await core.close(timeout=10)
+
+
+def native_reference(python, entries, *, environment=None, timeout=90):
+    """Stage the unchanged plugin files, preserving package and single-file layouts."""
+    from contracts.cli import current_command
+    from contracts.support.reference import REFERENCE, copy_reference
+
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        proof = copy_reference(REFERENCE, root)
+        for entry, body in entries.items():
+            target = root / "gsuid_core/plugins" / entry
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(body)
+        subprocess.run(
+            [python.resolve(), *current_command(), "--native-child"],
+            cwd=root, env=environment(root) if environment else None, check=True, timeout=timeout,
+        )
+        return proof, json.loads((root / "results.json").read_bytes())
+
+
+def command_arguments(parser, native, *, dialogue=False, output=False):
+    from contracts.integration.paired_dispatch_contract import loopback
+
+    if sys.argv[1:] == ["--native-child"]:
+        Path("results.json").write_text(json.dumps(asyncio.run(native())), encoding="utf8")
+        return None
+    parser.paths("core", "native")
+    if dialogue:
+        fixture = parser.add_mutually_exclusive_group(required=True)
+        fixture.add_argument("--python", type=Path)
+        fixture.add_argument("--local", type=Path, help="private root with the prepared dialogue fixture")
+    else:
+        parser.paths("local")
+    if output:
+        parser.paths("output")
+    args = parser.parse_args()
+    sys.addaudithook(loopback)
+    return args
+
+
+@asynccontextmanager
+async def process_messages(bot, *, connected=False):
+    """Cancel and join both native bot tasks even when a comparison times out."""
+    if not connected:
+        bot.start_send_worker()
+    processing = asyncio.create_task(bot._process())
+    try:
+        yield
+    finally:
+        processing.cancel()
+        bot._send_task.cancel()
+        await asyncio.gather(processing, bot._send_task, return_exceptions=True)
+
+
+async def drain(bot):
+    await bot.queue.join()
+    await bot._send_queue.join()
+
+
+INPUT = b64encode(bytes(range(256)) * 130).decode()
+
+
+IMAGE = (
+    "base64://iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC"
+    "0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def component(kind, value):
+    if kind == "node":
+        return [kind, [component(entry["type"], entry["data"]) for entry in value]]
+    if kind == "file":
+        name, payload = value.split("|", 1)
+        return [kind, name, sha256(b64decode(payload.removeprefix("base64://"), validate=True)).hexdigest()]
+    if kind in ("image", "record", "video"):
+        assert value.startswith("base64://")
+        return [kind, sha256(b64decode(value[9:], validate=True)).hexdigest()]
+    assert kind in ("text", "reply", "at")
+    return [kind, value]
+
+
+class Image:
+    path = ""
+    file = IMAGE
+
+
+class Video:
+    path = ""
+    file = "base64://" + INPUT
+
+
+class File:
+    name = "sample.bin"
+    file_ = "base64://" + INPUT
+
+    @property
+    def file(self):
+        raise AssertionError("file getter may initiate a download")
+
+
+class Group:
+    group_id = "room"
+    group_owner = "other"
+    group_admins = ["alice"]
+
+
+class At:
+    def __init__(self, actor):
+        self.qq = actor
+
+
+class Reply:
+    id = "older"
+
+
+class Plain:
+    def __init__(self, text):
+        self.text = text
+
+
+def image_frame(data):
+    return "image", "base64://" + b64encode(data).decode()

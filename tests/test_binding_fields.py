@@ -8,12 +8,15 @@ import unittest
 from contextlib import closing
 from contextvars import copy_context
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
 from plugin_bindings import GsBind, binding_scope
+from plugin_enumeration import EnumerationUnavailable, install_enumeration
+from plugin_mys import GsUser, account_scope
 
 
-class BindingFieldsTests(unittest.IsolatedAsyncioTestCase):
+class BindingDatabase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
 
@@ -21,7 +24,12 @@ class BindingFieldsTests(unittest.IsolatedAsyncioTestCase):
             path = Path(folder) / "bindings.sqlite3"
 
         self.model = Profile
-        with closing(sqlite3.connect(Profile.path)) as db, db:
+
+
+class BindingFieldsTests(BindingDatabase):
+    def setUp(self):
+        super().setUp()
+        with closing(sqlite3.connect(self.model.path)) as db, db:
             db.execute(
                 "CREATE TABLE bindings (user_id TEXT, bot_id TEXT, group_id TEXT, "
                 "uid TEXT, sr_uid TEXT, bb_uid TEXT, bbb_uid TEXT, zzz_uid TEXT, wd_uid TEXT, "
@@ -216,14 +224,53 @@ class BindingFieldsTests(unittest.IsolatedAsyncioTestCase):
                          {("a" if i % 2 else "new-owner", str(i)) for i in range(6)})
 
 
-class BindingSnapshotTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        folder = self.enterContext(tempfile.TemporaryDirectory())
+class BindingSnapshotTests(BindingDatabase):
+    async def test_list_operations_preserve_existing_owner_and_profile(self):
+        # Create a pre-existing record with the original binding port.
+        with binding_scope("a", "bot", True, writable=True):
+            await self.model.insert_uid("a", "bot", "000000731", lenth_limit=9)
+        with binding_scope("a", "bot", True, uid_write=True):
+            self.assertEqual(await self.model.insert_uid("a", "bot", "000000731"), -2)
+            self.assertEqual(await self.model.insert_uid("a", "bot", "000000732"), 0)
+            self.assertEqual(await self.model.switch_uid_by_game("a", "bot"), 0)
+            self.assertEqual(await self.model.delete_uid("a", "bot", "000000731"), 0)
+            self.assertEqual(await self.model.update_data("a", "bot", group_id=""), 0)
+        with binding_scope("a", "bot", True):
+            self.assertEqual(await self.model.get_uid_by_game("a", "bot"), "000000732")
+        with binding_scope("b", "bot", True, uid_write=True):
+            self.assertIsNone(await self.model.get_uid_by_game("b", "bot"))
+            with self.assertRaises(NotImplementedError):
+                await self.model.get_uid_by_game("a", "bot")
 
-        class Bind(GsBind):
-            path = Path(folder) / "bindings.sqlite3"
-
-        self.model = Bind
+    async def test_uid_action_cannot_supply_credentials_enumerate_or_set_group(self):
+        models = SimpleNamespace(GsBind=self.model, GsUser=GsUser)
+        authority = install_enumeration(
+            models, admins={("a", "bot")}, read_rows=lambda _: ()
+        )
+        with binding_scope("a", "bot", True, uid_write=True):
+            for uid in ("x", "０１２３４５", "0" * 33):
+                self.assertEqual(
+                    await self.model.insert_uid("a", "bot", uid, is_digit=False), -3
+                )
+            for call, args in ((self.model.insert_uid, ("000000731",)), (self.model.update_data, ())):
+                with self.subTest(operation=call.__name__), self.assertRaises(NotImplementedError):
+                    await call("a", "bot", *args, group_id="room")
+            with self.assertRaises(PermissionError), account_scope("gs", object()):
+                self.fail("unexpected credential capability")
+            with self.assertRaises(EnumerationUnavailable), authority.delivery():
+                self.fail("unexpected inventory capability")
+            with self.assertRaises(NotImplementedError):
+                await asyncio.create_task(
+                    self.model.insert_uid("a", "bot", "000000731")
+                )
+            copied = copy_context()
+        with self.assertRaises(NotImplementedError):
+            await asyncio.create_task(
+                self.model.insert_uid("a", "bot", "000000731"), context=copied
+            )
+        with binding_scope("a", "bot", True, uid_read=False):
+            with self.assertRaises(NotImplementedError):
+                await self.model.get_uid_by_game("a", "bot")
 
     async def test_read_during_first_schema_creation(self):
         with (

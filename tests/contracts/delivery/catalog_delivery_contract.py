@@ -4,8 +4,10 @@ Use the locked reference interpreter for `native` and the supplied Core checkout
 environment for `core`. Optional --scripts identifies the delivery probe directory
 when running this file from a separate verification checkout. Both modes accept
 `--dataset matrix|rerun` and `--source-status 200|503`. Start each comparison
-in a fresh profile to avoid the original response cache. With no dataset selected,
-the original MiniGG weapon and local fallback checks run. All peers use ephemeral
+in a fresh profile to avoid the original response cache. Build online dataset
+cases with --public-resources-only to send requests through the loopback peer.
+With no dataset selected, the original MiniGG weapon and local fallback checks
+run. All peers use ephemeral
 certificates, synthetic public data and a server bound to loopback.
 """
 
@@ -16,20 +18,48 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import secrets
 import subprocess
 import sys
 import tempfile
-import time
-from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from contracts.cli import case_command, current_command
+from contracts.delivery.catalog_contract_peer import CASES, HOST, LOCAL_COMMAND, peer
+from contracts.support.runtime_fixture import private_env
+from contracts.support.host_fixture import (
+    check_command_frames, command_port, delivery_core, module_switch, single_route,
+)
 
 HERE = Path(__file__).resolve().parent
 
-from contracts.cli import case_command, current_command
-from contracts.delivery.catalog_contract_peer import CASES, HOST, LOCAL_COMMAND, peer
+
+def received_parts(outcome, dataset, deliveries, event, kind):
+    result = outcome.result
+    if deliveries is None:
+        if result.document is None:
+            return []
+        if dataset:
+            return dataset.document_parts(result.document)
+        return [
+            dict(text=b.text) if b.kind == "text" else dict(kind=b.kind)
+            for b in result.document.ordered_blocks
+        ]
+    if result.status.value != "success":
+        # Core may deliver its own diagnostic, never a successful business frame.
+        assert result.command_reply is None and result.document is None
+        for target, message in deliveries:
+            assert target == f"{event.platform}:{kind}:{event.conversation}"
+            assert message.chain and all(isinstance(p, str) and p for p in message.chain)
+        return []
+    parts = check_command_frames(
+        outcome, deliveries, event.conversation,
+        adapter=event.platform, message_kind=kind,
+        privacy="public" if kind == "GroupMessage" else "private",
+    )
+    if dataset is None:
+        assert all(isinstance(part, str) for part in parts)
+    return [dataset.image(p) if isinstance(p, bytes) else {"text": p} for p in parts]
 
 
 async def check_core(args, work, dataset=None):
@@ -37,60 +67,18 @@ async def check_core(args, work, dataset=None):
     import tests
     import yomihime_game_link_sdk as sdk
     from tests.host.test_astrbot_runtime import _Event
-    from tests.services.test_admin_operations import _MessagePort, _Renderer
+    from tests.services.test_admin_operations import _Renderer
     from ygl_test_subject.adapters.astrbot.runtime import (
         _AstrBotMessageIngress,
         _MessageReceipts,
     )
-    from ygl_test_subject.core.contracts.administration import AdminOperation
-    from ygl_test_subject.extensions.hot_update_protocol import (
-        b05_manifest_bytes,
-        parse_package_manifest,
-        parse_release,
-    )
-    from ygl_test_subject.extensions.disk_manifest import parse_manifest
-    from ygl_test_subject.infrastructure.http_transport import AioHttpTransport
-    from ygl_test_subject.infrastructure.secret_codec import AESGCMSecretCodec
-    from ygl_test_subject.services.core_runtime import CoreRuntime
 
     assert Path(tests.__file__).resolve().is_relative_to(args.core)
-    assert sha256(args.package.read_bytes()).hexdigest() == args.sha256
-    with ZipFile(args.package) as z:
-        members = parse_release(z.read("release.json"))["files"]
-        assert all(
-            sha256(z.read(m["path"])).hexdigest() == m["sha256"] for m in members
-        )
-        manifest = json.loads(
-            b05_manifest_bytes(
-                parse_package_manifest(
-                    z.read("packages/sayu_loader/yomihime.manifest.json"),
-                    host_install=True,
-                )
-            )
-        )
-        z.extractall(work / "package")
-    sys.path.insert(0, str(work / "package/packages"))
-    sys.modules["sayu_loader._api_v2"] = sdk
-    from sayu_loader.sayu import module as loader
-
     key = dataset.profile if dataset else "genshin"
-    route_name = {"genshin": "sayugs", "waves": "sayuww"}[key]
-    binding = loader.WORKERS[key]
-    for filename, digest in (binding[1:3], binding[3:5]):
-        assert sha256(Path(filename).read_bytes()).hexdigest() == digest
-    loader.WORKERS[key] = (*binding[:-1], str(work / "profile"))
+    binding, route_name, extension, member_count = single_route(args, work, sdk, key, "catalog_module")
     if dataset:
         dataset.prepare(work / "profile/resources")
     owner = "sayu_loader/" + route_name
-    extension = work / "extensions/sayu_loader"
-    extension.mkdir(parents=True)
-    (spec,) = (m for m in manifest["modules"] if m["route"] == route_name)
-    manifest["modules"] = [spec]
-    manifest["module_order"] = [spec["module_id"]]
-    spec["factory_entry"] = "catalog_module:Factory"
-    manifest_raw = json.dumps(manifest).encode()
-    parse_manifest(manifest_raw)
-    (extension / "yomihime.manifest.json").write_bytes(manifest_raw)
     (extension / "catalog_module.py").write_text(
         f"from sayu_loader.sayu.module import {key.title()}Factory as Factory\n",
         encoding="utf8",
@@ -117,56 +105,17 @@ async def check_core(args, work, dataset=None):
         journal, _, _ = await stack.enter_async_context(
             dataset.peer(work) if dataset else peer(work)
         )
-        transport = AioHttpTransport()
-        stack.push_async_callback(transport.close)
-        key = secrets.token_bytes(32)
-        core = CoreRuntime(
-            database=work / "db.sqlite",
-            extension_root=work / "extensions",
-            file_root=work / "files",
-            secret_root=work / "secrets",
-            secret_codec=AESGCMSecretCodec(SimpleNamespace(get_key=lambda: key)),
-            http_transport=transport,
-            renderer=_Renderer(),
-            message_port=_MessagePort(),
-            display_limits=sdk.DisplayLimits(2, 4096),
-            admin_context_validator=lambda *_: False,
-            host_ingress_validator=ingress.validate,
-            host_message_current_validator=ingress.current,
-            config_principal_id="fixture",
-            identity_namespace="fixture",
-            pump_interval=3600,
-            cleanup_timeout=10,
-            managed_module_owners={owner},
+        context, port, cards = command_port(ingress, lambda: core.accepting)
+        core = delivery_core(
+            stack, work, ingress, owner,
+            renderer=_Renderer(), message_port=port, command_card_renderer=cards,
         )
         await core.start()
         stack.push_async_callback(core.close, timeout=15)
-        admin = core.admin_authorization.register_source(
-            "catalog-fixture",
-            resources=core.admin_operations.module_resources(),
-            operations={AdminOperation.SET_ENABLED},
-        )
-        request = object()
-        proof = admin.issue(
-            subject="catalog-fixture",
-            request=request,
-            expiry=time.time() + 60,
-            operations=admin.operations,
-            resources=admin.resources,
-            live=lambda actual: actual is request,
-        )
-        try:
-            await core.admin_operations.set_enabled(
-                None,
-                owner,
-                True,
-                expected_registry_revision=core.registry.snapshot().revision,
-                authorization=proof,
-            )
-        finally:
-            admin.end(proof)
+        change = module_switch(core, "catalog-fixture", subject="catalog-fixture")
+        await change(owner, True)
         rows = []
-        if dataset:
+        if dataset and context is None:
             dataset.observe_cache(stack)
         for text in (
             dataset.commands
@@ -183,10 +132,9 @@ async def check_core(args, work, dataset=None):
                 if dataset
                 else ("query" if text == CASES[1] else "direct")
             )
+            kind = "GroupMessage" if not dataset and route == "query" else "FriendMessage"
             event = _Event(
-                "GroupMessage"
-                if (not dataset and route == "query")
-                else "FriendMessage",
+                kind, context=context,
                 message="/ygl " + route_name + " " + route + " " + text,
             )
             event.sender = "catalog-public-fixture"
@@ -194,20 +142,13 @@ async def check_core(args, work, dataset=None):
                 "catalog-public-group" if route == "query" else event.sender
             )
             start = len(journal)
+            before = len(context.calls) if context is not None else 0
             outcome = await core.invoke_command(
                 owner, route, {"text": text}, ingress=ingress.make(event)
             )
             result = outcome.result
-            blocks = (
-                []
-                if result.document is None
-                else [
-                    dict(text=b.text) if b.kind == "text" else dict(kind=b.kind)
-                    for b in result.document.ordered_blocks
-                ]
-            )
-            if dataset and result.document:
-                blocks = dataset.document_parts(result.document)
+            delivered = context.calls[before:] if context is not None else None
+            blocks = received_parts(outcome, dataset, delivered, event, kind)
             rows.append(
                 dict(
                     input=text,
@@ -220,7 +161,7 @@ async def check_core(args, work, dataset=None):
             )
     return dict(
         package=args.sha256,
-        members_verified=len(members),
+        members_verified=member_count,
         worker=binding[2],
         snapshot=binding[4],
         cases=rows,
@@ -317,12 +258,10 @@ async def run_native(args, work, dataset=None):
 
 
 def compare(record, native, args):
-    from contracts.support.native_contract import REFERENCE_COMMIT
+    from contracts.support.reference import verify_source
 
-    assert native["reference"] == REFERENCE_COMMIT
-    assert native["verified_blobs"] == native["manifest_blobs"] == 1592
+    verify_source(native, record["snapshot"], current=False)
     assert [row["input"] for row in native["cases"]] == [*CASES, LOCAL_COMMAND]
-    assert record["snapshot"] == native["snapshot"]
     first, second, _ = native["cases"]
     assert first["parts"] == [
         {"text": "天空之刃\n等级: 1（突破0）\n攻击力: 46\n元素充能效率: 12.0%"}
@@ -445,28 +384,8 @@ def run_case(parser):
         home = work / "home"
         home.mkdir()
         sys.dont_write_bytecode = True
-        allowed = {
-            "WINDIR",
-            "SYSTEMROOT",
-            "PATH",
-            "LANG",
-            "PROCESSOR_ARCHITECTURE",
-            "PROCESSOR_ARCHITEW6432",
-        }
-        env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
-        env.update(
-            {
-                key: str(home)
-                for key in (
-                    "TEMP",
-                    "TMP",
-                    "HOME",
-                    "APPDATA",
-                    "LOCALAPPDATA",
-                    "USERPROFILE",
-                    "XDG_CACHE_HOME",
-                )
-            }
+        env = private_env(
+            home, inherit=("PATH", "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"),
         )
         os.environ.clear()
         os.environ.update(env, NO_PROXY="*")

@@ -489,7 +489,7 @@ CURRENT_LIMITS = {
         "plugin across process generations. --builtin-only checks model identities and owner isolation. "
         "--config-switch uses the original Star Rail Push model. No scheduled delivery."
     ),
-    "tests/contracts/mys/mys_role_card_loader_contract.py": (
+    "tests/contracts/mys/mys_role_card_contract.py::mys_role_card_loader": (
         "Private account requests, argument-sensitive cache identity, custom overrides, headers and "
         "enrolled game devices against a loopback issuer. An unissued device is rejected."
     ),

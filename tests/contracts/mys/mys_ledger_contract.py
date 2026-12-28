@@ -4,25 +4,20 @@ Native --mys-stored selects the mainland row, --mys-session the overseas row.
 The packaged run reads the selected territory from the native receipt.
 """
 
-from datetime import datetime
-from functools import partial
-from http.cookies import SimpleCookie
-import json
-from pathlib import Path
 import re
-import runpy
-import shutil
+import sys
+from datetime import datetime
+from http.cookies import SimpleCookie
 from urllib.parse import urlsplit
 
-from contracts.mys.player import compare_player
-from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
-from contracts.support.reference import COMMIT, verified_cases
+from contracts.delivery.player_delivery_contract import ROOT
 from contracts.mys import mys_package_session_fixture as session
+from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
+from contracts.support.host_fixture import document_lines, private_text
 from contracts.mys.mys_role_card_contract import application_constants
-from contracts.mys.mys_multi_exchange_contract import document_lines
-from contracts.delivery.player_delivery_contract import ROOT, private_text
+from contracts.mys.player import SEED, check_role_read, compare_player, install_probe, native_probe
+from contracts.support.reference import COMMIT, verified_receipt
 
-SEED = ROOT / "tests/player_fixture/cn_note_seed.py"
 OWNER_CASES = ("first", "repeat", "refused", "recovered")
 REFUSAL = -777
 GAMES = {
@@ -36,7 +31,7 @@ class Ledger:
     forward_role = forward_proof = True
     device = True
 
-    def __init__(self, key, overseas):
+    def __init__(self, key, overseas, *, current=True):
         self.key, self.overseas = key, overseas
         self.prefix, self.package, domestic, international = GAMES[key]
         self.test_uid = session.UID if overseas else PRIMARY_ROLE
@@ -45,7 +40,7 @@ class Ledger:
         self.bind = self.prefix + "绑定UID " + self.test_uid
         self.command = self.prefix + "每月统计"
         self.request_id = key == "genshin" and not overseas
-        self.constants = application_constants(overseas)
+        self.constants = application_constants(overseas, current=current)
         self.role_keys = ("uid", "region")
         if key == "starrail":
             self.source = "sayu_sr_ledger"
@@ -192,10 +187,7 @@ class Ledger:
             assert (root / self.package / self.package / "__init__.py").is_file()
             return root
         folder = generation / "fixture" / self.package
-        folder.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(SEED, folder / "__init__.py")
-        shutil.copyfile(Path(__file__).with_name("fixture_role_ids.py"), folder / "fixture_role_ids.py")
-        return folder.parent
+        return install_probe(SEED, folder, role_ids=True)
 
     def configure_app(self, app, peer):
         from aiohttp import web
@@ -264,27 +256,21 @@ class Ledger:
 
 
 def native_main():
-    from contracts.accounts import upstream_account_contract as contract
-
     def scenarios(key, stored):
-        runpy.run_path(str(SEED))
-        case = Ledger(key, not stored)
-        session.reply = case.native
-        session.handler_trace = partial(session.handler_trace, extra=("send_monthly_data",))
-        return [
+        case = Ledger(key, not stored, current="--current" in sys.argv)
+        return case.native, [
             ("bind", "A", case.bind), ("seed", "A", case.seed),
             *((name, "A", case.command) for name in OWNER_CASES),
             ("other", "B", case.command),
         ]
 
-    session.scenarios = scenarios
-    contract.run_upstream()
+    native_probe(scenarios, ("send_monthly_data",), isolated=False)
 
 
 def prepare_player(args, raw, folder):
-    cases = verified_cases(raw, args.profile) if args.current else json.loads(raw)["cases"]
-    rows = {r["case"]: r for r in cases}
-    case = Ledger(args.profile, rows["first"]["http_details"][0]["overseas"])
+    native = verified_receipt(raw, args.profile, current=args.current)
+    rows = {r["case"]: r for r in native["cases"]}
+    case = Ledger(args.profile, rows["first"]["http_details"][0]["overseas"], current=args.current)
     if args.current:
         case.native_reference = COMMIT
     case.texts = {}
@@ -294,12 +280,7 @@ def prepare_player(args, raw, folder):
         assert row["executed_handlers"] == [
             f"plugins.{case.package}.{case.package}.{case.package.lower()}_note.send_monthly_data"
         ]
-        if name != "other":
-            (request,) = row["http_details"]
-            assert request["checked_application"] and request["sequence"] == index
-            assert request["path"] == case.role_path and request["query"] == case.query
-        else:
-            assert not row["http_details"]
+        check_role_read(row, case, index if name != "other" else None)
         if name == "other" and case.key == "genshin":
             assert row["parts"] == []
             case.texts[name] = ""

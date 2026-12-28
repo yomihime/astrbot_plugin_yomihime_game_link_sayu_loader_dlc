@@ -1,4 +1,4 @@
-"""Exercise publication and storage guards in fresh Python processes."""
+"""Private SDK settings and the isolated guards for configuration publication."""
 
 import ctypes
 import errno
@@ -9,21 +9,17 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from contextvars import copy_context
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import Mock, patch
-
-
-def run_guard(case):
-    with tempfile.TemporaryDirectory() as directory:
-        subprocess.run(
-            [sys.executable, "-IB", __file__, case, directory], check=True, cwd=directory
-        )
 
 
 WORKER = Path(__file__).resolve().parents[1] / "worker"
 
 
-def exercise_publication(directory):
+def exercise_guard(directory, case):
     sys.path.insert(0, str(WORKER))
     import worker_storage as storage
 
@@ -35,11 +31,17 @@ def exercise_publication(directory):
     outside = directory / "outside"
     outside.write_bytes(b"private")
     storage.install_write_guard(generation, profile)
+    if case == "storage":
+        exercise_storage(directory, generation, profile, worker, outside)
+    else:
+        exercise_publication(directory, generation, profile, worker, outside, storage)
 
-    def rejected(action):
+
+def exercise_publication(directory, generation, profile, worker, outside, storage):
+    def rejected(action, error=PermissionError):
         try:
             action()
-        except PermissionError:
+        except error:
             return
         raise AssertionError("write guard accepted an unauthorized operation")
 
@@ -49,12 +51,7 @@ def exercise_publication(directory):
     rejected(lambda: os.link(outside, profile / "foreign-alias"))
     rejected(lambda: storage.publish_new_config(outside, directory / "new"))
     rejected(lambda: storage.publish_new_config(worker, generation / "mutated"))
-    try:
-        storage.publish_new_config(source, directory / "escaped")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("cross-directory publication succeeded")
+    rejected(lambda: storage.publish_new_config(source, directory / "escaped"), ValueError)
     destination = profile / "competing.json"
     files = [profile / str(n) for n in range(24)]
     for n, path in enumerate(files):
@@ -145,26 +142,9 @@ def exercise_publication(directory):
     )
 
 
-class PublicationTests(unittest.TestCase):
-    def test_guarded_exclusive_publication(self):
-        run_guard("publication")
-
-
-def exercise_storage(root):
+def exercise_storage(root, generation, profile, installed, external):
     import sqlite3
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
-    from worker_storage import install_write_guard
-
-    generation = root / "generation"
-    profile = root / "profile"
-    for path in (generation, profile):
-        path.mkdir()
-    installed = generation / "worker.pyz"
-    external = root / "original-dependency"
-    installed.write_bytes(b"worker")
-    external.write_bytes(b"old")
-    install_write_guard(generation, profile)
     for action in (
         lambda: external.write_bytes(b"new"),
         lambda: installed.write_bytes(b"new"),
@@ -175,36 +155,159 @@ def exercise_storage(root):
         except PermissionError:
             continue
         raise AssertionError("mutation outside private storage succeeded")
-    assert external.read_bytes() == b"old" and installed.read_bytes() == b"worker"
+    assert external.read_bytes() == b"private" and installed.read_bytes() == b"read only"
     assert not (root / "shared.db").exists()
     db = profile / "private.db"
-    connection = sqlite3.connect(db.as_uri(), uri=True)
-    try:
+    with closing(sqlite3.connect(db.as_uri(), uri=True)) as connection, connection:
         connection.execute("CREATE TABLE observations (value TEXT)")
         connection.execute("INSERT INTO observations VALUES ('persisted')")
-        connection.commit()
-    finally:
-        connection.close()
-    connection = sqlite3.connect(db)
-    try:
-        assert connection.execute("SELECT value FROM observations").fetchone() == (
-            "persisted",
-        )
-    finally:
-        connection.close()
+    with closing(sqlite3.connect(db)) as connection:
+        assert connection.execute("SELECT value FROM observations").fetchone() == ("persisted",)
     scratch = generation / "copy"
     scratch.mkdir()
     scratch.rmdir()
 
 
-class StorageTest(unittest.TestCase):
-    def test_generation_and_private_database(self):
-        run_guard("storage")
+class WriteGuardTests(unittest.TestCase):
+    def test_private_storage_guards_in_fresh_interpreter(self):
+        for case in ("publication", "storage"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                subprocess.run(
+                    [sys.executable, "-IB", __file__, case, directory], check=True, cwd=directory
+                )
+
+
+def package(name, directory=None):
+    mod = sys.modules[name] = ModuleType(name)
+    mod.__path__ = [str(directory)] if directory else []
+    parent, _, attr = name.rpartition(".")
+    if parent:
+        setattr(sys.modules[parent], attr, mod)
+    return mod
+
+
+class SdkConfigTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(sys, "path", [str(WORKER), *sys.path]))
+        import plugin_sdk_config
+        from plugin_data_store import install_data_store
+        from plugin_settings import install_settings
+        from port_errors import Unsupported
+        from service_settings import management_scope
+
+        self.scope = management_scope
+        self.unsupported = Unsupported
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "data"
+        self.enterContext(patch.dict(sys.modules))
+        for name in list(sys.modules):
+            if name.split(".")[0] in {"gsuid_core", "gscore_sdk"}:
+                del sys.modules[name]
+        package("gsuid_core")
+        package("gsuid_core.utils")
+        self.life = package("gsuid_core.app_life")
+        self.life.retired = False
+        package("gsuid_core.i18n").t = str
+        package("gsuid_core.logger").logger = None
+        install_data_store(package("gsuid_core.data_store"), self.root)
+        install_settings(package, self.root, "probe")
+        self.addAsyncCleanup(plugin_sdk_config.install(self.root, "probe"))
+
+        from gsuid_core.utils.plugins_config import gs_config
+        from gscore_sdk import ConfigField, TypedConfig, config, plugin
+
+        self.assertIs(TypedConfig, config.TypedConfig)
+        self.assertIs(TypedConfig, plugin.TypedConfig)
+        self.settings = gs_config
+        self.kind = TypedConfig
+        self.path = gs_config.RES / "probe" / "settings.json"
+        with patch.object(sys, "path", [str(WORKER.parent / "tests"), *sys.path]):
+            from contracts.config.sdk_config_contract import probe_fields
+
+        self.fields = probe_fields(ConfigField)
+
+    def config(self, path=None, name="probe"):
+        return self.kind("probe", self.fields, path=path, config_name=name)
+
+    def test_sdk_merge_reload_and_catalog(self):
+        self.path.parent.mkdir()
+        self.path.write_text('{"n":{"title":"n","data":"4"},"old":42}', encoding="utf8")
+        with self.scope(writable=True):
+            cfg = self.config(self.path)
+            self.assertEqual(cfg.get("n"), 4)
+            cfg.apply_patch("n", '"42"')
+            cfg.apply_patch("active", '"false"')
+            cfg.apply_patch("unknown", "2")
+            cfg.apply_patch("n", "{")
+            cfg.set("items", ["7", False, "bad", 3.5], persist=False)
+            self.assertEqual(json.loads(self.path.read_bytes())["n"]["data"], "4")
+            cfg.set("names", [True, 2])
+            data = json.loads(self.path.read_bytes())
+            self.assertEqual(data["n"], {"title": "n", "data": 42})
+            self.assertEqual(data["old"], 42)
+            self.assertIs(data["active"], False)
+            self.assertEqual(data["items"], [7, 3])
+            self.assertEqual(data["names"], ["True", "2"])
+            cfg.set("n", True, persist=False)
+            self.assertEqual(cfg.get("n"), 1)
+            cfg.reload()
+            self.assertEqual(cfg.get("n"), 42)
+            with self.assertRaises(KeyError):
+                cfg.set("invalid", 1)
+            spec = cfg.to_catalog_spec()
+            self.assertEqual(spec.fields[4].field_type, "GsList")
+            self.assertTrue(spec.fields[3].secret)
+            self.assertNotIn("gsuid_core.runtime_bridge.web_proxy", sys.modules)
+
+    def test_fields_do_not_escape_writable_scope(self):
+        with self.scope(writable=True):
+            cfg = self.config()
+            captured = copy_context()
+            values = cfg.get("items")
+            fields = cfg.fields
+            values.append(3)
+            fields["items"].default.append(4)
+        values.append(5)
+        fields["items"].default.clear()
+        cfg.get("items").append(2)
+        cfg.fields["items"].default.append(2)
+        self.assertEqual(cfg.get("items"), [1, 3])
+        self.assertEqual(cfg.fields["items"].default, [1, 4])
+        with self.assertRaises(self.unsupported):
+            captured.run(cfg.set, "n", 9)
+        self.life.retired = True
+        with self.assertRaises(self.unsupported):
+            cfg.get("n")
+
+    def outside_config(self):
+        other = self.root.parent / "other.json"
+        other.write_text("{}", encoding="utf8")
+        self.enterContext(self.scope(writable=True))
+        return other
+
+    def test_private_paths(self):
+        other = self.outside_config()
+        for path in [other, Path("../other.json"), self.root, Path("C:relative")]:
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.config(path)
+        cfg = self.config(Path("relative.json"))
+        cfg.set("n", 7)
+        self.assertEqual(self.config(Path("relative.json")).get("n"), 7)
+        self.assertTrue(cfg.path.is_relative_to(self.root))
+
+    def test_hard_link_alias(self):
+        other = self.outside_config()
+        alias = self.root / "alias.json"
+        try:
+            os.link(other, alias)
+        except PermissionError:
+            self.skipTest("cannot create hard link fixture")
+        with self.assertRaises(ValueError):
+            self.config(alias)
+        self.assertEqual(other.read_bytes(), b"{}")
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] in ("publication", "storage"):
-        check = exercise_publication if sys.argv[1] == "publication" else exercise_storage
-        check(Path(sys.argv[2]))
+        exercise_guard(Path(sys.argv[2]), sys.argv[1])
     else:
         unittest.main()

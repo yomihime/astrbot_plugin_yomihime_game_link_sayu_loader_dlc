@@ -7,8 +7,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import TestCase
 
-from contracts.plugins.sdk_plugin_contract import PLUGIN, identity, normalize
-from contracts.support.native_contract import offline
+from contextlib import asynccontextmanager
+from contracts.messaging.command_fixture import drain, process_messages
+from contracts.support.runtime_fixture import select_side, started_plugin
+
+
+PLUGIN = "SdkProbe"
+
+
+def identity(i, user, *, group=False):
+    return dict(actor_id=user, adapter_id="probe", bot_self_id="receiver", group_id="room" if group else "",
+                conversation_kind="group" if group else "direct", message_id=f"message-{i}")
+
+
+def normalize(segment):
+    kind, value = segment["type"], segment["data"]
+    if kind == "reply":
+        return {"quote_command": value}
+    if kind == "image":
+        value = value.removeprefix("base64://")
+    return {kind: value}
 
 
 def probes(script="tests/contracts/messaging/sdk_triggers_contract.py"):
@@ -84,7 +102,20 @@ def inputs():
         )
 
 
-async def native_messages():
+def text_inputs(inputs, group_last):
+    from gsuid_core.models import Message, MessageReceive
+
+    for i, (user, command) in enumerate(inputs):
+        event = identity(i, user, group=group_last and i == len(inputs) - 1)
+        yield event, MessageReceive(
+            bot_id=event["adapter_id"], bot_self_id=event["bot_self_id"], user_id=user,
+            user_type=event["conversation_kind"], group_id=event["group_id"] or None,
+            user_pm=6, msg_id=event["message_id"], content=[Message("text", command)],
+        )
+
+
+async def native_messages(messages, *, grouped=False):
+    """Drain each input separately so a no-match or a late extra frame stays observable."""
     from gsuid_core.bot import _Bot
     from gsuid_core.handler import handle_event
     from starlette.websockets import WebSocketState
@@ -96,26 +127,59 @@ async def native_messages():
 
         async def send_bytes(self, data):
             packet = json.loads(data)
-            assert (packet["target_type"], packet["target_id"]) == ("group", event["group_id"])
-            *parts, target = packet["content"]
-            assert (target["type"], target["data"]) == ("group", event["group_id"])
-            frames[-1].append([normalize(part) for part in parts])
+            if grouped:
+                assert event["conversation_kind"] == "group"
+            assert (packet["target_type"], packet["target_id"]) == (
+                event["conversation_kind"], event["group_id"] or event["actor_id"],
+            )
+            content = packet["content"]
+            if event["group_id"]:
+                *content, target = content
+                assert (target["type"], target["data"]) == ("group", event["group_id"])
+            frames[-1].append([normalize(item) for item in content])
 
     bot = _Bot("probe", Socket())
-    bot.start_send_worker()
-    process = asyncio.create_task(bot._process())
+    async with process_messages(bot), asyncio.timeout(30 if grouped else 20):
+        for event, message in messages:
+            frames.append([])
+            await handle_event(bot, message)
+            await drain(bot)
+    return frames if grouped else [frame for turn in frames for frame in turn]
+
+
+@asynccontextmanager
+async def native_plugins(names, *, databases=()):
+    """Use the native database and hook runner, leaving no live scheduler callbacks."""
+    from gsuid_core import server, shutdown
+    from gsuid_core.gss import gss
+    from gsuid_core.utils.database import base_models
+
+    await base_models.init_database()
     try:
-        async with asyncio.timeout(30):
-            for _, event, _, message in inputs():
-                frames.append([])
-                await handle_event(bot, message)
-                await bot.queue.join()
-                await bot._send_queue.join()
+        from gsuid_core.utils.database.startup import ensure_core_database_tables
+        await ensure_core_database_tables()
+        for name in names:
+            entry, = gss.load_plugin(name)
+            assert gss.cached_import(*entry) is not None
+        try:
+            await server.core_start_before_execute()
+            await server.core_start_execute()
+            yield
+        finally:
+            shutdown.shutdown_event.set()
+            await server.core_shutdown_execute()
+            for name in databases:
+                await sys.modules["plugins." + name].db.dispose()
     finally:
-        process.cancel()
-        bot._send_task.cancel()
-        await asyncio.gather(process, bot._send_task, return_exceptions=True)
-    return frames
+        await base_models.engine.dispose()
+
+
+def sdk_fixture(side, worker, filename):
+    source = select_side(side, worker) / "gsuid_core/plugins"
+    entry = source / PLUGIN / "__init__.py"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_bytes((Path(__file__).resolve().parents[3] / "tests" / filename).read_bytes())
+    return source
 
 
 async def loader_messages():
@@ -165,54 +229,18 @@ def report(unit, frames):
                 events=unit.events, frames=frames)
 
 
-async def native():
-    from gsuid_core import server, shutdown
-    from gsuid_core.gss import gss
-    from gsuid_core.utils.database import base_models
+async def exercise(side, worker):
+    source = sdk_fixture(side, worker, "sdk_triggers_fixture.py")
+    if side == "native":
+        async with native_plugins((PLUGIN,)):
+            messages = ((event, message) for _, event, _, message in inputs())
+            return report(sys.modules["plugins." + PLUGIN], await native_messages(messages, grouped=True))
 
-    await base_models.init_database()
-    from gsuid_core.utils.database.startup import ensure_core_database_tables
-
-    await ensure_core_database_tables()
-    entry, = gss.load_plugin(PLUGIN)
-    assert gss.cached_import(*entry) is not None
-    await server.core_start_before_execute()
-    await server.core_start_execute()
-    try:
-        return report(sys.modules["plugins." + PLUGIN], await native_messages())
-    finally:
-        shutdown.shutdown_event.set()
-        await server.core_shutdown_execute()
-        await base_models.engine.dispose()
-
-
-async def loader(source):
-    import sayu_compat
-    from plugin_runtime import PluginRuntime
     from port_errors import Unsupported
-    from service_settings import management_scope
-
-    data = source.parent / "data"
-    sayu_compat.install(PLUGIN, "", data, source_root=source, runtime_mode="package")
-    runtime = PluginRuntime(data)
-    with management_scope(writable=True):
-        await runtime.start(source, PLUGIN)
-    try:
+    async with started_plugin(source, PLUGIN, source.parent / "data", runtime_mode="package") as runtime:
         assert not runtime.hook_errors, runtime.hook_errors
         unit = sys.modules["plugins." + PLUGIN]
         result = report(unit, await loader_messages())
-    finally:
-        await runtime.stop()
     with TestCase().assertRaises(Unsupported):
         await unit.app.dispatch_trigger(unit.replayed[0][0], None, None)
     return result
-
-
-async def exercise(side, worker):
-    sys.addaudithook(offline)
-    source = Path.cwd() / "gsuid_core/plugins"
-    entry = source / PLUGIN / "__init__.py"
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    entry.write_bytes((Path(__file__).resolve().parents[3] / "tests/sdk_triggers_fixture.py").read_bytes())
-    sys.path.insert(0, str(worker if side == "loader" else Path.cwd()))
-    return await (loader(source) if side == "loader" else native())

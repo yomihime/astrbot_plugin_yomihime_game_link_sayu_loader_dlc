@@ -1,7 +1,7 @@
 """Run native chat handlers in an empty offline process against the parent test issuer."""
 
 import asyncio
-from contextlib import asynccontextmanager, closing, ExitStack
+from contextlib import asynccontextmanager, closing, contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -14,6 +14,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 from zipfile import ZipFile
 
+from contracts.support.runtime_fixture import private_env, profile_libraries
 from contracts.cli import case_command
 from contracts.mys.mys_package_session_fixture import ACCOUNT, UID
 from contracts.accounts import upstream_account_contract as upstream
@@ -29,6 +30,31 @@ def read_frame(stream):
 def write_frame(stream, value):
     stream.write(json.dumps(value, ensure_ascii=True).encode("ascii") + b"\n")
     stream.flush()
+
+
+@contextmanager
+def private_wire():
+    """Reserve the child's original stdout for frames and silence library output."""
+    with os.fdopen(os.dup(1), "wb") as wire, open(os.devnull, "wb") as quiet:
+        os.dup2(quiet.fileno(), 1)
+        os.dup2(quiet.fileno(), 2)
+        yield wire
+
+
+def run_native_handler(handler, *, report_error=False):
+    with private_wire() as wire:
+        try:
+            report = asyncio.run(handler(
+                Path(sys.argv[2]), sys.argv[3], sys.argv[4], read_frame(sys.stdin.buffer),
+            ))
+        except Exception as exc:
+            if not report_error:
+                raise
+            import traceback
+
+            frames = traceback.extract_tb(exc.__traceback__)[-4:]
+            report = {"error": type(exc).__name__, "stage": [[s.name, s.lineno] for s in frames]}
+        write_frame(wire, report)
 
 
 class FixtureResponse:
@@ -177,12 +203,7 @@ async def run_native(scenario, reference_python, reference_root, binding):
     source = Path(binding[3])
     with source.open("rb") as stream:
         assert hashlib.file_digest(stream, "sha256").hexdigest() == binding[4]
-    exe = Path(binding[0])
-    libraries = (
-        exe.parent.parent / "Lib/site-packages"
-        if os.name == "nt"
-        else next((exe.parent.parent / "lib").glob("python*/site-packages"))
-    )
+    libraries = profile_libraries(binding[0])
     with tempfile.TemporaryDirectory(dir=scenario.profile.parent) as temp:
         work = Path(temp).resolve()
         await asyncio.to_thread(copy_reference, Path(reference_root), work)
@@ -190,26 +211,7 @@ async def run_native(scenario, reference_python, reference_root, binding):
             archive.extractall(work / "gsuid_core/plugins")
         home = work / "private-home"
         home.mkdir()
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k.upper()
-            in {"SYSTEMROOT", "WINDIR", "LANG", "PATH", "PROCESSOR_ARCHITECTURE"}
-        }
-        env.update(
-            {
-                k: str(home)
-                for k in (
-                    "HOME",
-                    "USERPROFILE",
-                    "APPDATA",
-                    "LOCALAPPDATA",
-                    "TEMP",
-                    "TMP",
-                    "XDG_CACHE_HOME",
-                )
-            }
-        )
+        env = private_env(home, inherit=("PATH", "PROCESSOR_ARCHITECTURE"))
         with subprocess.Popen(
             [
                 str(reference_python),
@@ -268,9 +270,7 @@ def run_case(parser):
     parser.add_argument("game")
     parser.add_argument("libraries", type=Path)
     args = parser.parse_args()
-    with os.fdopen(os.dup(1), "wb") as wire, open(os.devnull, "wb") as quiet:
-        os.dup2(quiet.fileno(), 1)
-        os.dup2(quiet.fileno(), 2)
+    with private_wire() as wire:
         try:
             result = asyncio.run(
                 child(

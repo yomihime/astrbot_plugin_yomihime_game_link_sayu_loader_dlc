@@ -1,19 +1,16 @@
 """Exercise the pinned and packaged configuration managers in separate private processes."""
 
-import argparse
 import asyncio
-import hashlib
 import json
-import os
-import subprocess
 import sys
-import tempfile
 from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 from typing import get_args
 
-from contracts.cli import current_command
+from contracts.support.native_contract import offline
+from contracts.support.worker_cases import settings_arguments, observe_settings
+from contracts.support.worker_cases import denied as refused
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -116,13 +113,6 @@ async def storage_isolation(work, runtime):
             except Unsupported:
                 continue
             raise AssertionError("ungranted storage operation")
-
-    async def refused(operation):
-        try:
-            await operation
-        except Unsupported:
-            return
-        raise AssertionError("retired cache operation succeeded")
 
     root = data_store.get_res_path(["probe", "records"])
     outside = work / "outside"
@@ -411,15 +401,6 @@ def framework_store(*, isolated):
 
 
 def child(work, archive):
-    def offline(event, args):
-        if event in {
-            "socket.connect",
-            "socket.getaddrinfo",
-            "socket.bind",
-            "subprocess.Popen",
-        }:
-            raise PermissionError("offline configuration fixture")
-
     runner = asyncio.Runner()
     runner.get_loop()
     sys.addaudithook(offline)
@@ -445,50 +426,16 @@ def child(work, archive):
 
 
 def run_case(parser):
-    parser.paths("reference", "worker", required=False)
-    parser.add_argument("--sha256")
-    parser.paths("output")
-    parser.add_argument("--compare", type=Path)
-    parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--archive", type=Path, help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = settings_arguments(parser)
     if args.child:
         args.output.write_text(
             json.dumps(child(args.child, args.archive), ensure_ascii=False, indent=2),
             encoding="utf8",
         )
         return
-    from contracts.support.reference import COMMIT, copy_reference
+    from contracts.support.reference import COMMIT
 
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        command = [
-            sys.executable,
-            *current_command(),
-            "--child",
-            tmp,
-            "--output",
-            str(args.output.resolve()),
-        ]
-        if args.reference:
-            provenance = {
-                "reference": COMMIT,
-                **copy_reference(args.reference, work),
-            }
-        else:
-            from build_local import worker_archive
-
-            spec = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
-            blob = args.worker.read_bytes() if args.worker else worker_archive(spec)
-            if args.worker and hashlib.sha256(blob).hexdigest() != args.sha256:
-                parser.error("worker digest mismatch")
-            archive = work / "worker.pyz"
-            archive.write_bytes(blob)
-            provenance = {"worker_sha256": hashlib.sha256(blob).hexdigest()}
-            command += ["--archive", str(archive)]
-        env = {**os.environ, "HOME": tmp, "USERPROFILE": tmp}
-        subprocess.run(command, cwd=work, env=env, check=True)
-    receipt = json.loads(args.output.read_bytes())
+    provenance, receipt = observe_settings(parser, args)
     receipt["runtime"] = {**provenance, "python": sys.version.split()[0]}
     args.output.write_text(
         json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf8"

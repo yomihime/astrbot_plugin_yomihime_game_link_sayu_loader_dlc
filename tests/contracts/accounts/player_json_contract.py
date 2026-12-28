@@ -1,24 +1,26 @@
 """Run a common record caller on GsCore SQLite and the packaged, authorized Core channel."""
 
 import asyncio
-from datetime import date, timedelta
-from hashlib import sha256
-from importlib.util import module_from_spec, spec_from_file_location
 import json
-from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import date, timedelta
+from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from contracts.cli import current_command
-from contracts.mys.mys_package_session_fixture import UID
+from contracts.delivery.player_delivery_contract import ROOT, add_paired_options, check
 from contracts.mys.fixture_role_ids import PRIMARY_ROLE
+from contracts.mys.mys_package_session_fixture import UID
 from contracts.mys.mys_role_card_contract import account_test_device, application_constants
-from contracts.support.native_contract import copy_reference, offline, REFERENCE_COMMIT
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check
+from contracts.mys.player import install_probe
+from contracts.support.host_fixture import private_text
+from contracts.support.native_contract import offline
+from contracts.support.reference import COMMIT, select_reference
 
 PLUGIN = ROOT / "tests/player_fixture/game_records.py"
 ACCOUNT = "700000007"
@@ -99,7 +101,7 @@ def check_native_value(case, value):
         )
 
 
-async def native():
+async def native(current):
     sys.addaudithook(offline)
     sys.path.insert(0, str(Path.cwd()))
     import aiohttp
@@ -108,10 +110,11 @@ async def native():
     await base_models.init_database()
     from gsuid_core.utils.database.startup import create_core_tables
 
-    await create_core_tables()
     spec = spec_from_file_location("fixture", PLUGIN)
     plugin = module_from_spec(spec)
     spec.loader.exec_module(plugin)
+    # Register the fixture's GsUser model before Core creates its tables.
+    await create_core_tables()
     calls = []
 
     class Response:
@@ -151,7 +154,7 @@ async def native():
             and headers["x-rpc-device_fp"] == device["fp"]
         )
         assert all(
-            headers[key] == value for key, value in application_constants(overseas).items()
+            headers[key] == value for key, value in application_constants(overseas, current=current).items()
         )
         calls.append({"method": method, "path": location.path, "extra": extra})
         return Response()
@@ -176,7 +179,7 @@ async def native():
     finally:
         await base_models.engine.dispose()
     return {
-        "reference": REFERENCE_COMMIT,
+        "reference": select_reference(current)[0],
         "plugin": sha256(PLUGIN.read_bytes()).hexdigest(),
         "records": results,
     }
@@ -189,6 +192,7 @@ class Scenario:
 
     def __init__(self, case, oracle):
         self.case = case
+        self.current = oracle["reference"] == COMMIT
         self.overseas = not case.endswith("-cn")
         self.test_uid = UID if self.overseas else PRIMARY_ROLE
         self.expected = oracle["records"][case]
@@ -201,16 +205,14 @@ class Scenario:
     def test_plugin(self, root):
         source = root / "game-record-source"
         package = source / "GenshinUID"
-        package.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(PLUGIN, package / "__init__.py")
-        return str(source)
+        return str(install_probe(PLUGIN, package))
 
     def delivery_options(self):
         from ygl_test_subject.services.player_delivery import PlayerApplicationHeaders
 
         return {
             "role_headers": PlayerApplicationHeaders(
-                constants=tuple(application_constants(self.overseas).items()),
+                constants=tuple(application_constants(self.overseas, current=self.current).items()),
                 issuer_device=True,
             )
         }
@@ -245,8 +247,12 @@ class Scenario:
                 result.status.value,
                 getattr(result.error, "code", None),
             )
-            texts = [b.text for b in result.document.ordered_blocks if b.kind == "text"]
-            (record,) = [s for s in texts if "record-result=" in s]
+            if hasattr(result, "command_reply"):
+                record = private_text(result)
+                assert record.startswith("record-result=")
+            else:
+                texts = [b.text for b in result.document.ordered_blocks if b.kind == "text"]
+                (record,) = [s for s in texts if "record-result=" in s]
             return json.loads(record.split("record-result=", 1)[1])
 
         assert await invoke("seed") == 0
@@ -314,15 +320,15 @@ def run_case(parser):
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--child", action="store_true")
     parser.paths("native", "oracle", "core", required=False)
-    parser.add_argument("--core-commit")
-    add_core_archive_options(parser)
+    add_paired_options(parser)
     parser.add_argument("--package", type=Path)
     parser.add_argument("--sha256")
     parser.add_argument("--case", choices=PATHS)
     parser.paths("output")
     args = parser.parse_args()
+    commit, _, copy_reference = select_reference(args.current)
     if args.child:
-        report = asyncio.run(native())
+        report = asyncio.run(native(args.current))
     elif args.reference:
         with tempfile.TemporaryDirectory() as directory:
             copy_reference(args.reference.resolve(), Path(directory))
@@ -331,6 +337,7 @@ def run_case(parser):
                     sys.executable,
                     *current_command(),
                     "--child",
+                    *(["--current"] if args.current else []),
                     "--output",
                     args.output.resolve(),
                 ],
@@ -342,7 +349,7 @@ def run_case(parser):
     else:
         oracle = json.loads(args.oracle.read_bytes())
         assert (
-            oracle["reference"] == REFERENCE_COMMIT
+            oracle["reference"] == commit
             and oracle["plugin"] == sha256(PLUGIN.read_bytes()).hexdigest()
         )
         args.profile, args.source = "genshin", "sayu_player_os"

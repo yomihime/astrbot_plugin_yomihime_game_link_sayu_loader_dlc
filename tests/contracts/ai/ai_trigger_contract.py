@@ -10,6 +10,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from contracts.support.native_contract import offline
+from contracts.support.worker_cases import denied, denied_call, refused
 
 PLUGIN = "LocalTools"
 
@@ -61,7 +62,6 @@ async def tool_search(catalogue, *, loader, plugin):
 
     if loader:
         from plugin_bindings import binding_scope
-        from port_errors import Unsupported
         owner = binding_scope("reader", "local", True, writable=True)
     else:
         owner = nullcontext()
@@ -94,11 +94,9 @@ async def tool_search(catalogue, *, loader, plugin):
                 assert "replace_label" not in result["reader"] and "replace_label" in result["master"]
                 if loader:
                     with binding_scope("stranger", "local", True, writable=True):
-                        with TestCase().assertRaises(Unsupported):
-                            await tools.search_tools("show")
-                        with TestCase().assertRaises(Unsupported):
-                            embedding_migration.load_embedding_state()
-                    with patch.object(base, "embedding_model", object()), TestCase().assertRaises(Unsupported):
+                        await denied(lambda: tools.search_tools("show"))
+                        denied_call(lambda: embedding_migration.load_embedding_state())
+                    with patch.object(base, "embedding_model", object()), refused():
                         await tools.sync_tools(items)
                 images = await image_index(plugin, loader)
 
@@ -133,18 +131,13 @@ async def image_index(plugin, loader):
     assert migration.load_payload_backup(backup, "demo") == payloads
     if loader:
         from plugin_bindings import binding_scope
-        from port_errors import Unsupported
 
-        with TestCase().assertRaises(Unsupported):
-            image_rag.load_image_from_path(str(folder / "../other/a.png"))
+        denied_call(lambda: image_rag.load_image_from_path(str(folder / "../other/a.png")))
         with binding_scope("another", "local", True, writable=True):
             assert migration.find_latest_payload_backup("demo") is None
-            with TestCase().assertRaises(Unsupported):
-                migration.load_payload_backup(backup, "demo")
-            with TestCase().assertRaises(Unsupported):
-                migration.remove_payload_backup(backup, "demo")
-        with TestCase().assertRaises(Unsupported):
-            await migration.save_payload_backup("../../outside", payloads)
+            denied_call(lambda: migration.load_payload_backup(backup, "demo"))
+            denied_call(lambda: migration.remove_payload_backup(backup, "demo"))
+        await denied(lambda: migration.save_payload_backup("../../outside", payloads))
     migration.remove_payload_backup(backup, "demo")
     assert not backup.exists()
     return {"found": len(found), "message": message.data, "removed": await image_rag.delete_image_from_db("example")}
@@ -210,23 +203,22 @@ async def check_knowledge(loader):
         await kb.reconcile_manual_knowledge()
         if loader:
             from plugin_bindings import binding_scope
-            from port_errors import Unsupported
 
             stream = kb.iter_export_manual_knowledge()
             await anext(stream)
             with binding_scope("stranger", "local", True, writable=True):
                 assert not await AIKnowledgeChunk.id_set()
-                for call in (anext(stream), rag.query_knowledge("show"), kb.delete_knowledge_document("local-doc")):
-                    with TestCase().assertRaises(Unsupported):
-                        await call
-            with binding_scope("reader", "local", True), TestCase().assertRaises(Unsupported):
+                await denied(
+                    anext(stream),
+                    rag.query_knowledge("show"),
+                    kb.delete_knowledge_document("local-doc"),
+                )
+            with binding_scope("reader", "local", True), refused():
                 await kb.delete_knowledge_document("local-doc")
-            with TestCase().assertRaises(Unsupported):
-                await kb.delete_knowledge_document("local-a")
-            with TestCase().assertRaises(Unsupported):
-                await kb.add_manual_knowledge_to_db(dict(manual, id="local-a"))
+            await denied(lambda: kb.delete_knowledge_document("local-a"))
+            await denied(lambda: kb.add_manual_knowledge_to_db(dict(manual, id="local-a")))
             assert (await kb.get_manual_knowledge_detail("local-a"))["source"] == "plugin"
-            with TestCase().assertRaises(Unsupported):
+            with refused():
                 await kb.add_knowledge_document(doc_id="invalid", title="KnownEntity", tags=["KnownEntity"],
                                                 full_text="should remain private")
             assert not await AIKnowledgeChunk.list_by_doc("invalid")
@@ -274,11 +266,9 @@ async def observe(plugin, loader):
     assert plugin.calls[-1] == ["reader", "show all", "blue", "friend", 6]
     assert event.text == "original"
     if loader:
-        from port_errors import Unsupported
         from target_transport import UnsupportedMessage, command_reply
 
-        with TestCase().assertRaises(Unsupported):
-            gate.require_ai_enabled("llm_model")
+        denied_call(lambda: gate.require_ai_enabled("llm_model"))
         command = command_reply(dict(
             adapter_id="local", bot_self_id="receiver", actor_id="reader",
             message_id="one", conversation_kind="direct",
@@ -296,8 +286,7 @@ async def observe(plugin, loader):
         if loader:
             forged = deepcopy(event)
             forged.user_pm = 0
-            with TestCase().assertRaises(Unsupported):
-                await edit.tool.function(context(forged))
+            await denied(lambda: edit.tool.function(context(forged)))
             forged.user_pm = 6
             forged.user_id = "another"
             with TestCase().assertRaises(UnsupportedMessage):
@@ -339,7 +328,6 @@ async def exercise(side, archive):
     sys.path.insert(0, str(archive))
     import game_profile
     from plugin_runtime import PluginRuntime
-    from port_errors import Unsupported
     from sayu_compat import install
     from service_settings import management_scope
 
@@ -360,8 +348,6 @@ async def exercise(side, archive):
     finally:
         await runtime.stop()
     assert not trigger_bridge._MCP_TRIGGER_REGISTRY and not register._TOOL_REGISTRY
-    with TestCase().assertRaises(Unsupported):
-        old.effective_pm()
-    with TestCase().assertRaises(Unsupported):
-        await old.tool.function(None, text="retired")
+    denied_call(lambda: old.effective_pm())
+    await denied(lambda: old.tool.function(None, text="retired"))
     return result

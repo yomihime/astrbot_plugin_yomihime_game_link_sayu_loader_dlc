@@ -2,18 +2,13 @@
 
 from contextlib import nullcontext
 from functools import partial
-import argparse
-import hashlib
 import json
-import os
-from pathlib import Path
 import runpy
-import subprocess
 import sys
-import tempfile
 from unittest.mock import patch
 
-from contracts.cli import current_command
+from contracts.support.native_contract import offline
+from contracts.support.worker_cases import settings_arguments, observe_settings
 
 
 def builtin(value):
@@ -27,15 +22,6 @@ def builtin(value):
 
 
 def observe(work, archive, existing):
-    def offline(event, _args):
-        if event in {
-            "socket.connect",
-            "socket.getaddrinfo",
-            "socket.bind",
-            "subprocess.Popen",
-        }:
-            raise PermissionError("offline configuration store")
-
     sys.addaudithook(offline)
     sys.path.insert(0, str(archive or work))
     data = work / "data"
@@ -247,14 +233,7 @@ def observe(work, archive, existing):
 
 
 def run_case(parser):
-    parser.paths("reference", "worker", required=False)
-    parser.add_argument("--sha256")
-    parser.paths("output")
-    parser.add_argument("--compare", type=Path)
-    parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--archive", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--existing", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = settings_arguments(parser, existing=True)
     path = args.output.resolve()
     if args.child:
         path.write_text(
@@ -264,49 +243,11 @@ def run_case(parser):
             encoding="utf8",
         )
         return
-    from contracts.support.reference import COMMIT, copy_reference
-    from build_local import ROOT, worker_archive
+    from contracts.support.reference import COMMIT
 
     report = {"python": sys.version.split()[0]}
     for label, existing in (("legacy_only", False), ("existing_file", True)):
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            output = work / "observed.json"
-            args_child = [
-                sys.executable,
-                *current_command(),
-                "--child",
-                tmp,
-                "--output",
-                str(output),
-            ]
-            if existing:
-                args_child.append("--existing")
-            if args.reference:
-                report["runtime"] = {
-                    "reference": COMMIT,
-                    **copy_reference(args.reference.resolve(), work),
-                }
-            else:
-                lock = json.loads(
-                    (ROOT / "profiles/lock.json").read_bytes()
-                )["starrail"]
-                worker = args.worker.read_bytes() if args.worker else worker_archive(lock)
-                if args.worker and hashlib.sha256(worker).hexdigest() != args.sha256:
-                    parser.error("worker digest mismatch")
-                archive = work / "worker.pyz"
-                archive.write_bytes(worker)
-                args_child += ["--archive", str(archive)]
-                report["runtime"] = {
-                    "worker_sha256": hashlib.sha256(worker).hexdigest()
-                }
-            subprocess.run(
-                args_child,
-                cwd=work,
-                check=True,
-                env={**os.environ, "HOME": tmp, "USERPROFILE": tmp},
-            )
-            report[label] = json.loads(output.read_bytes())
+        report["runtime"], report[label] = observe_settings(parser, args, existing=existing)
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
     if args.compare:
         oracle = json.loads(args.compare.read_bytes())

@@ -2,21 +2,84 @@
 
 import asyncio
 import base64
-import sys
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args
 
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import in_memory, migrate, plugin_probe
+from contracts.support.worker_cases import denied, denied_call
+
+
+def multimodal_formats():
+    from PIL import Image
+    from gsuid_core.ai_core import multimodal as media
+    from gsuid_core.ai_core.multimodal import gemini_files, openai_files as video
+    from gsuid_core.utils.image import image_io
+
+    # Both import paths must use the same bounded codec and path policy.
+    assert media.decode_local_or_inline_image_bytes is image_io.decode_local_or_inline_image_bytes
+    with Image.new("RGBA", (3, 2), (80, 130, 200, 112)) as image:
+        data, mime = media.encode_pil_image(image)
+    assert mime == media.sniff_image_mime(data) == "image/png"
+    assert media.normalize_inline_image(data) == (data, mime)
+    uri, decoded, kind = media.bytes_to_data_uri(data)
+    assert kind == mime and decoded == data and media.bytes_from_inline_image_ref(uri) == data
+    assert media.decode_data_or_base64_uri("base64://" + uri.split(",", 1)[1]) == (data, None)
+    assert media.decode_local_or_inline_image_bytes(BytesIO(data)) == (data, None)
+    assert media.decode_local_or_inline_image_bytes(uri) == (data, None)
+    link = media.unwrap_image_url(" link://https://example.invalid/PIC.WeBP?size=2 ")
+    assert media.guess_image_mime_from_name(link) == "image/webp"
+    assert media.bytes_from_inline_image_ref(link) is None
+    assert media.is_gemini_file_uri(gemini_files.GEMINI_FILE_URI_PREFIX + "v1beta/files/fixture")
+    assert not media.is_gemini_file_uri(link)
+    modes = [
+        media.video_delivery_mode(supports_video=v, supports_image=i, provider=p, openai_format=f)
+        for v, i, p, f in (
+            (True, True, "gemini", "file"), (True, False, "openai", "file"),
+            (True, False, "openai", "video_url"), (False, True, "other", "file"),
+            (True, False, "other", "file"), (True, False, "vertex", "file"),
+        )
+    ]
+    assert set(modes) == set(get_args(video.VideoDeliveryMode))
+    extra = video.parse_video_part_extra('{"video_url":{"detail":"low"},"hint":1}')
+    part = video.openai_chat_video_url_part("fixture", fps=2.5, extra=extra)
+    expected = video.OpenAIChatVideoUrlPart(
+        type="video_url", video_url={"url": "fixture", "detail": "low"}, fps=2.5,
+    )
+    assert part == {**expected, "hint": 1}
+    assert video.parse_video_part_extra("[]") == {}
+    return dict(
+        mime=mime, link=link, malformed=media.decode_data_or_base64_uri("data:image/png"),
+        modes=modes, formats=get_args(video.OpenAIVideoInputFormat), part=part,
+        filenames=[video.video_filename(m, "fixture") for m in ("video/quicktime", "video/webm", "invalid")],
+    )
 
 
 class FixedDate(datetime):
     @classmethod
     def now(cls, tz=None):
         return cls(2024, 3, 17, 10, 23, tzinfo=tz)
+
+
+@asynccontextmanager
+async def artifact_workspace(runtime):
+    if runtime:
+        from plugin_ai.planning import workspace
+        from plugin_bindings import binding_scope
+
+        await migrate(runtime)
+        with binding_scope("123", "test", True, writable=True):
+            yield workspace("root", "task")
+        return
+
+    from gsuid_core.ai_core.planning.models import AIAgentArtifact
+
+    async with in_memory(AIAgentArtifact, checkfirst=False):
+        yield Path.cwd() / "workspace"
 
 
 def image_receipt(data):
@@ -67,16 +130,6 @@ def command(ev, sink, loader, *, expect_output=None):
             return
         expected = [["text"], ["image"], ["image"]] if expect_output else []
         assert [[list(part)[0] for part in frame] for frame in route.frames] == expected
-
-
-async def denied(awaitable):
-    from port_errors import Unsupported
-
-    try:
-        await awaitable
-    except Unsupported:
-        return
-    raise AssertionError("an unsupported operation appeared to succeed")
 
 
 async def check_media(runtime):
@@ -247,13 +300,8 @@ def check_history():
     from gsuid_core.ai_core.agent_run.support import prune_stale_chat_images as prune
 
     if find_spec("pydantic_ai") is None:
-        from port_errors import Unsupported
-
-        try:
-            prune([])
-        except Unsupported:
-            return
-        raise AssertionError("missing history SDK was not reported")
+        denied_call(lambda: prune([]))
+        return
 
     from pydantic_ai.messages import (
         BinaryContent,
@@ -278,21 +326,6 @@ def check_history():
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-
-    if side == "native":
-        sys.path.insert(0, str(Path.cwd()))
+    async with plugin_probe(side, worker, "MediaProbe") as runtime:
         check_history()
-        return await check_media(None)
-    sys.path.insert(0, str(worker))
-    import sayu_compat
-    from plugin_runtime import PluginRuntime
-
-    data, source = Path.cwd() / "data", Path.cwd() / "plugins"
-    (source / "MediaProbe").mkdir(parents=True)
-    (source / "MediaProbe/__init__.py").touch()
-    sayu_compat.install("MediaProbe", "", data, source_root=source)
-    runtime = PluginRuntime(data)
-    runtime.install(source, "MediaProbe")
-    check_history()
-    return await check_media(runtime)
+        return await check_media(runtime)

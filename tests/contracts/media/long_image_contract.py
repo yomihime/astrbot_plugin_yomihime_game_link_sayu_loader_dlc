@@ -11,14 +11,14 @@ import random
 import subprocess
 import sys
 import tempfile
-from types import ModuleType
 from unittest.mock import patch
 from zipfile import ZipFile
-from io import BytesIO
 
-from PIL import Image, ImageChops, ImageDraw, ImageStat
+from PIL import Image, ImageDraw
 
 from contracts.cli import current_command
+from contracts.media.image_contract_fixture import check_poster_pages, check_poster_tiles
+from contracts.support.runtime_fixture import install_sample_runtime, private_env
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -92,13 +92,7 @@ async def render_case(core, work, name):
         return importlib.import_module(core.name + "." + module)
 
     sdk = load("yomihime_game_link_sdk")
-    sys.modules["sayu_loader._api_v2"] = sdk
-    from contracts.support.runtime_fixture import sample_plugins
-
-    runtime = ModuleType("sayu_loader.sayu.runtime")
-    runtime.PLUGINS = sample_plugins()
-    runtime.WORKERS = {}
-    sys.modules[runtime.__name__] = runtime
+    install_sample_runtime(sdk)
     adapter = importlib.import_module("sayu_loader.sayu.module")
     handler = adapter.Module("genshin", None).handlers().capabilities["query"]
     parts = json.loads((work / (name + ".json")).read_bytes())
@@ -111,19 +105,7 @@ async def render_case(core, work, name):
     title = "gs帮助" if name == "help" else "行序图"
     doc = await handler.document(None, title, parts, sdk.Privacy.PUBLIC)
     (page_node,) = doc.card.blocks
-    grid = Image.new("RGB", expected.size)
-    for index, item in enumerate(page_node.items):
-        with Image.open(BytesIO(item.image.content)) as tile:
-            grid.paste(
-                tile,
-                (
-                    (index % page_node.columns) * page_node.cell_width,
-                    (index // page_node.columns) * page_node.cell_height,
-                ),
-            )
-    assert grid.tobytes() == expected.tobytes(), (
-        "source pixels were omitted or reordered"
-    )
+    check_poster_tiles(page_node, expected)
 
     for partial in (
         [{"poster": dict(poster, tiles=poster["tiles"][:-1])}],
@@ -147,53 +129,21 @@ async def render_case(core, work, name):
     )
     layout = load("presentation.layout_renderer")
     pages = load("presentation.layout_dense").plan_dense(page_node)
-    assert len(pages) == len(output.bitmaps) >= 2
-    selected = layout.apply_theme_selection(doc.card, "warm_paper")
-    cursor = 0
+    frames = [bitmap.content for bitmap in output.bitmaps]
+    # This renderer supersamples each tile 2x. Exclude only the 3px antialias boundary.
+    measured = check_poster_pages(
+        layout, font_provider, doc.card, pages, frames, expected,
+        limit=6, border=3, check_rows=name == "rows",
+    )
     results = []
-    for planned, bitmap in zip(pages, output.bitmaps, strict=True):
-        _, measured = layout._prepare(
-            selected,
-            layout.BitmapBounds(
-                max_bytes=4 * 1024**2, max_chars=160_000, max_input_lines=6000
-            ),
-            font_provider(),
-            planned,
-        )
-        y = int(
-            next(box.bounds[1] for box in measured.boxes if box.kind == "collage_tile")
-        )
-        page = Image.open(BytesIO(bitmap.content)).convert("RGB")
-        height = min(planned.height, expected.height - cursor)
-        body = page.crop((0, y, expected.width, y + height))
-        target = expected.crop((0, cursor, expected.width, cursor + height))
-        # The Core rasterizer supersamples every tile 2x and downsamples the finished
-        # page. Compare all content rows, excluding only the 3px antialias boundary.
-        inner = (3, 3, expected.width - 3, height - 3)
-        diff = ImageChops.difference(body.crop(inner), target.crop(inner))
-        error = max(ImageStat.Stat(diff).mean)
-        assert error < 6, (name, cursor, error)
-        if name == "rows":
-            # The low-frequency channel identifies every 251-row band across pages.
-            x = expected.width // 2
-            for row in range(3, height - 3):
-                assert (
-                    abs(body.getpixel((x, row))[1] - target.getpixel((x, row))[1]) < 4
-                )
-        cursor += height
-        dest = work / f"{name}-page-{planned.index}.png"
-        dest.write_bytes(bitmap.content)
-        results.append(
-            {
-                "sha256": digest(bitmap.content),
-                "width": page.width,
-                "height": page.height,
-                "source_rows": height,
-                "max_channel_mean_error": round(error, 3),
-                "bytes": len(bitmap.content),
-            }
-        )
-    assert cursor == expected.height
+    for page, frame in zip(measured, frames, strict=True):
+        (work / f"{name}-page-{page['page']}.png").write_bytes(frame)
+        width, height = page["size"]
+        results.append({
+            "sha256": page["sha256"], "width": width, "height": height,
+            "source_rows": page["rows"], "max_channel_mean_error": page["max_channel_mean_error"],
+            "bytes": page["bytes"],
+        })
     return {
         "input_sha256": digest(source_file.read_bytes()),
         "source": source.size,
@@ -293,22 +243,7 @@ async def main(args):
         (work / "worker.pyz").write_bytes(worker_archive(profile, offline=True))
         with ZipFile(source) as archive:
             archive.extractall(work / "plugins")
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k.upper() in {"SYSTEMROOT", "WINDIR", "LANG"}
-        }
-        for k in (
-            "TMP",
-            "TEMP",
-            "TMPDIR",
-            "HOME",
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "XDG_CACHE_HOME",
-        ):
-            env[k] = str(work)
+        env = private_env(work, tmpdir=True)
         subprocess.run(
             [exe, *current_command(), "--worker", str(work)],
             cwd=work,

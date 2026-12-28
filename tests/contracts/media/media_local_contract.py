@@ -11,15 +11,13 @@ from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from contracts.support.worker_cases import denied_call as must_reject
+from contracts.media.image_contract_fixture import pixels
 from contracts.support.worker_cases import compare_worker
 from contracts.support.native_contract import offline
 
 
 ORIGIN = "https://fixture.invalid"
-
-
-def pixels(image):
-    return [image.mode, image.size, sha256(image.tobytes()).hexdigest()]
 
 
 async def current_image_behavior(sample):
@@ -223,16 +221,6 @@ async def sessions(folder, raw, port):
     assert results == [[200, 404, None]] * 3
     assert len(calls) == 6
     return dict(results=results, calls=calls)
-
-
-def must_reject(callback):
-    from port_errors import Unsupported
-
-    try:
-        callback()
-    except Unsupported:
-        return
-    raise AssertionError("worker exceeded its image grant")
 
 
 def check_bounds(sample, root):

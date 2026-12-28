@@ -1,15 +1,14 @@
 """Compare native scope filtering, isolated journal migration and federated SQL recall."""
 
 import asyncio
-import sys
 import time
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import create_tables, installed, native_database, select_side
+from contracts.support.worker_cases import denied, refused
 
 
 def probes(script="tests/contracts/ai/ai_federation_contract.py"):
@@ -235,14 +234,11 @@ async def boundaries():
     from gsuid_core.ai_core.migrations import cross_group_isolation_v1 as migration
     from gsuid_core.ai_core.state_store import state_get_value
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
 
-    with raises(Unsupported):
-        await privacy.resolve_user_group_scopes("102")
-    with raises(Unsupported):
-        await privacy.resolve_user_entity_ids("101", ["group:other"])
+    await denied(lambda: privacy.resolve_user_group_scopes("102"))
+    await denied(lambda: privacy.resolve_user_entity_ids("101", ["group:other"]))
     for scope in (CogScope("102"), CogScope("101", group_id="room"), CogScope("101", bot_id="other")):
-        with raises(Unsupported):
+        with refused():
             await search_cognition("maple", scope=scope, kinds=frozenset({CogKind.JOURNAL}))
     with binding_scope("102", "example", True, preferences=True):
         before = time.time()
@@ -258,32 +254,21 @@ async def boundaries():
 
         assert not get_legacy_owner_persona()
         assert not await retrieve_self_episodes("bot", "Reader")
-        with raises(Unsupported):
-            await load_speaker_preference_tail("bot", "Reader", "101")
+        await denied(lambda: load_speaker_preference_tail("bot", "Reader", "101"))
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    native = side == "native"
-    sys.path.insert(0, str(Path.cwd() if native else worker))
+    native = select_side(side, worker)
     if native:
-        from gsuid_core.utils.database import base_models as db
-
-        assert db._db_type == "sqlite" and Path(db.db_url).resolve().is_relative_to(Path.cwd())
-        await db.init_database()
+        context = native_database()
     else:
         import game_profile
         from plugin_bindings import binding_scope
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
         from service_settings import management_scope
 
-        data = Path.cwd() / "data"
         assert game_profile.OFFLINE and game_profile.LOCAL_AI_TOOLS
-        install(game_profile.PACKAGE, "", data, source_root=Path.cwd(), runtime_mode="package")
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), game_profile.PACKAGE)
-    try:
+        context = installed(game_profile.PACKAGE, source=Path.cwd(), package=True)
+    async with context as backend:
         from gsuid_core.ai_core.database.models import UserFavorability
         from gsuid_core.ai_core.database.outbound import OutboundAudit
         from gsuid_core.ai_core.memory.database.models import (
@@ -298,21 +283,14 @@ async def exercise(side, worker):
 
         with nullcontext() if native else management_scope(writable=True):
             if native:
-                async with db.engine.begin() as connection:
-                    for model in (CoreUser, AIPersistentState, UserFavorability, OutboundAudit, AIMemEpisode, AIMemEntity,
-                                  AIMemThread, AIMemEdge, AIMemPreference):
-                        await connection.run_sync(model.__table__.create, checkfirst=True)
+                await create_tables(backend.engine, CoreUser, AIPersistentState, UserFavorability, OutboundAudit,
+                                    AIMemEpisode, AIMemEntity, AIMemThread, AIMemEdge, AIMemPreference)
             else:
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
+                async with backend.orm.startup():
+                    await backend.orm.migrate()
             with nullcontext() if native else binding_scope("101", "example", True, preferences=True):
                 result = {"migration": await journal(), "recall": await recall()}
                 result["self"] = await self_memory()
                 if not native:
                     await boundaries()
                 return result
-    finally:
-        if native:
-            await db.engine.dispose()
-        else:
-            await runtime.stop()

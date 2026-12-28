@@ -62,6 +62,50 @@ class ChecksumTransport(TestCase):
                     "Accept-Encoding"
                 ]
 
+    def test_reuse_requires_same_host_current_public_peer_and_complete_response(self):
+        from http.client import IncompleteRead
+
+        host = self.host
+        url = self.base + "/manifest.json"
+
+        def read():
+            return public.read_public_https(url, 16, accept="*/*", reuse_connection=True)[2]
+
+        def response(body, missing=0):
+            reply = Mock(status=200, length=missing, will_close=False)
+            reply.getheader.return_value = "identity"
+            reply.getheaders.return_value = []
+            reply.read1.side_effect = [body, b""]
+            return reply
+
+        conn = Mock(host=host)
+        conn.sock.getpeername.return_value = ("8.8.8.8", 443)
+        conn.getresponse.side_effect = [
+            response(b"a"),
+            response(b"b"),
+            response(b"", missing=1),
+        ]
+        pool = public._IdleConnections()
+        dns = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 443))]
+        with (
+            patch.object(public, "_mirror_connections", pool),
+            patch.object(public.socket, "getaddrinfo", return_value=dns) as resolve,
+            patch.object(public, "_open_checked", return_value=conn) as opening,
+        ):
+            self.assertEqual(read(), b"a")
+            self.assertIsNone(pool.take("other.example.org", []))
+            resolve.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))]
+            with self.assertRaises(Unsupported):
+                read()
+            resolve.return_value = dns
+            self.assertEqual(read(), b"b")
+            with self.assertRaises(IncompleteRead):
+                read()
+            self.assertEqual(opening.call_count, 1)
+            self.assertEqual(resolve.call_count, 4)
+            self.assertEqual(pool.idle, [])
+            conn.close.assert_called_once()
+
     def test_supported_metadata_encoding_yields_original_bytes(self):
         path = "/Fixture/hash/published.json"
         body = b'{"entries":"' + b"a" * 8192 + b'"}'
@@ -145,10 +189,21 @@ class ChecksumTransport(TestCase):
 
 
 class ChecksumWaitTest(DemandFixture, IsolatedAsyncioTestCase):
-    async def configure(self, *, collection=False, valid=True):
+    def hold_manifest(self, manifest):
         self.reads.hash_route = "hash"
+        self.checks = self.base + "/Fixture/hash/"
         self.entered, self.release = Event(), Event()
-        self.addCleanup(self.release.set)
+        self.mirror_stack.callback(self.release.set)
+
+        def delayed():
+            self.entered.set()
+            if not self.release.wait(4):
+                raise AssertionError("fixture checksum barrier not released")
+            return manifest
+
+        return delayed
+
+    async def configure(self, *, collection=False, valid=True):
         self.target = self.local / "table.json"
         name = "table.json"
         if collection:
@@ -158,14 +213,7 @@ class ChecksumWaitTest(DemandFixture, IsolatedAsyncioTestCase):
         manifest = json.dumps(
             {key: sha256(b"{}" if valid else b"[]").hexdigest()}
         ).encode()
-        self.checks = self.base + "/Fixture/hash/"
-
-        def delayed():
-            self.entered.set()
-            if not self.release.wait(4):
-                raise AssertionError("fixture checksum barrier not released")
-            return manifest
-
+        delayed = self.hold_manifest(manifest)
         self.wire = {
             self.index: listing(
                 [("models/", "-")] if collection else [(name, 2)]
@@ -206,24 +254,25 @@ class ChecksumWaitTest(DemandFixture, IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[self.checks], 1)
         self.assertEqual(self.calls[self.checks + "part.json"], 1)
 
-    async def test_single_file_joins_once(self):
-        await self.first_read(collection=False)
+    async def test_first_read_joins_one_checksum_job(self):
+        for collection in (False, True):
+            with self.subTest(collection=collection), self.mirror():
+                await self.first_read(collection=collection)
 
-    async def test_collection_joins_once(self):
-        await self.first_read(collection=True)
+    def assert_pending(self):
+        with self.reads.scope(), self.assertRaisesRegex(TimeoutError, "still loading"):
+            self.target.read_bytes()
+        self.assertFalse(Path(self.target).exists())
 
     async def test_demand_started_job_has_only_foreground_budget(self):
+        self.enterContext(self.mirror())
         await self.configure()
         with patch.object(resource_demand, "_foreground_seconds", 0.1):
-            with (
-                self.reads.scope(),
-                self.assertRaisesRegex(TimeoutError, "still loading"),
-            ):
-                self.target.read_bytes()
-        self.assertFalse(Path(self.target).exists())
+            self.assert_pending()
         self.assertEqual(self.calls[self.checks], 1)
 
     async def test_warmed_job_never_gets_a_new_deadline(self):
+        self.enterContext(self.mirror())
         await self.configure()
         now = [100.0]
         with patch.object(
@@ -235,11 +284,7 @@ class ChecksumWaitTest(DemandFixture, IsolatedAsyncioTestCase):
             # A timed wait returning on Windows does not establish that the
             # worker's monotonic clock has passed its original deadline.
             now[0] = original_deadline + 1
-            with (
-                self.reads.scope(),
-                self.assertRaisesRegex(TimeoutError, "still loading"),
-            ):
-                self.target.read_bytes()
+            self.assert_pending()
             self.release.set()
             with self.assertRaisesRegex(TimeoutError, "did not complete in time"):
                 await asyncio.to_thread(self.reads.metadata_jobs[self.checks].result, 2)
@@ -247,6 +292,7 @@ class ChecksumWaitTest(DemandFixture, IsolatedAsyncioTestCase):
             self.assertFalse(self.reads.checksums)
 
     async def test_partial_wait_cannot_publish_unverified_data(self):
+        self.enterContext(self.mirror())
         await self.configure(valid=False)
         await self.startup()
         self.release.set()
@@ -258,6 +304,7 @@ class ChecksumWaitTest(DemandFixture, IsolatedAsyncioTestCase):
         self.assertFalse(Path(self.target).exists())
 
     def test_second_origin_only_gets_unused_wait_time(self):
+        self.enterContext(self.mirror())
         demand = resource_demand
         first, second = Future(), Future()
         lease = demand._Lease(self.reads, end=112, checksum_wait_remaining=24)
@@ -309,8 +356,57 @@ class ChecksumWaitTest(DemandFixture, IsolatedAsyncioTestCase):
                 self.assertEqual(self.target.read_bytes(), b"{}")
             self.assertEqual(self.calls[self.checks], 1)
 
-    async def test_ended_invocation_cannot_publish(self):
-        await self.cancelled(retire=False)
+    async def test_expired_readers_cannot_publish(self):
+        for retire in (False, True):
+            with self.subTest(retire_generation=retire), self.mirror():
+                await self.cancelled(retire=retire)
 
-    async def test_retired_generation_wakes_blocked_reader(self):
-        await self.cancelled(retire=True)
+    async def test_declared_background_set_is_shared_and_outlives_a_slow_read(self):
+        self.enterContext(self.mirror())
+        doc = json.dumps({"wiki/art/first.json": sha256(b"{}").hexdigest()}).encode()
+        delayed = self.hold_manifest(doc)
+        checks = self.checks
+        self.wire = {
+            checks: listing([("one.json", len(doc))]),
+            checks + "one.json": delayed,
+            self.index: listing([("first.json", 2)]),
+            self.index + "first.json": b"{}",
+        }
+        await self.declare({"wiki/art": self.local, "hash": self.local.parent / "hash"})
+        self.assertFalse(self.calls)  # Actual declaration alone cannot delay ready.
+        await self.startup()
+        try:
+            self.reads.start()
+            with self.reads.scope():
+                resource_demand._scope.get().end = monotonic() + 0.05
+                with self.assertRaisesRegex(TimeoutError, "still loading"):
+                    (self.local / "first.json").read_bytes()
+            self.assertFalse(Path(self.local / "first.json").is_file())
+            self.assertEqual(
+                self.reads.diagnostics()["checksum_sets"][0]["state"], "loading"
+            )
+        finally:
+            self.release.set()
+        await asyncio.to_thread(self.reads.metadata_jobs[checks].result, 2)
+        with self.reads.scope():
+            self.assertEqual((self.local / "first.json").read_bytes(), b"{}")
+        self.assertEqual(self.calls[checks + "one.json"], 1)
+        self.assertEqual(self.calls[checks], 1)
+        self.assertEqual(self.reads.counts["checksum_set_joined"], 1)
+
+    async def test_retire_discards_inflight_checksum_result(self):
+        self.enterContext(self.mirror())
+        delayed = self.hold_manifest(b"{}")
+        checks = self.checks
+        self.wire = {checks: listing([("one.json", 2)]), checks + "one.json": delayed}
+        await self.declare({"hash": self.local.parent / "hash"})
+        await self.startup()
+        try:
+            self.reads.close()
+        finally:
+            self.release.set()
+        await asyncio.to_thread(self.reads.join)
+        self.assertFalse(self.reads.checksums)
+        self.assertEqual(
+            self.reads.diagnostics()["checksum_sets"][0]["state"], "retired"
+        )

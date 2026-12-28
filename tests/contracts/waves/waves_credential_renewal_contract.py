@@ -20,11 +20,9 @@ import sys
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[3]
-
 from contracts.accounts import upstream_account_contract as contract
 from contracts.mys.fixture_role_ids import PRIMARY_ROLE, OTHER_ROLE, RAIL_ROLE, SECOND_BINDING_ROLE
-from contracts.waves.waves_binding_cleanup_contract import databases
+from contracts.waves.waves_owner_rows_contract import databases
 
 original_child = contract.child
 OLD = "synthetic-renewal-before"

@@ -10,19 +10,8 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 
-def pixels(image):
-    with image:
-        return [image.mode, image.size, sha256(image.tobytes()).hexdigest()]
-
-
-async def denied(call):
-    from port_errors import Unsupported
-
-    try:
-        await call
-    except Unsupported:
-        return
-    raise AssertionError("status read without a grant")
+from contracts.media.image_contract_fixture import consume_pixels as pixels
+from contracts.support.worker_cases import denied
 
 
 async def observe_status(runtime, work):

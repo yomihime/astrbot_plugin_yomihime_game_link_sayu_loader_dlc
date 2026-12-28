@@ -4,25 +4,18 @@ Use --mode native --profile genshin (or starrail) --mys-stored to capture
 the isolated baseline. Pass it as --native with the two frozen archives.
 """
 
-from contextlib import asynccontextmanager, closing
-from functools import partial
-from hashlib import sha256
 import json
-import runpy
 import sqlite3
 import sys
+from contextlib import asynccontextmanager, closing
 from uuid import UUID
 
-from contracts.mys.player import compare_player
-from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP
-from contracts.mys import mys_package_session_fixture as session
-from contracts.mys.mys_ledger_contract import GAMES, Ledger, SEED
-from contracts.mys.mys_role_card_contract import application_constants
 from contracts.delivery.player_delivery_contract import ROOT
-
-
-def digest(value):
-    return sha256(value.encode("utf8")).hexdigest()
+from contracts.mys import mys_package_session_fixture as session
+from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP
+from contracts.mys.mys_ledger_contract import GAMES, Ledger
+from contracts.mys.mys_role_card_contract import application_constants
+from contracts.mys.player import actor_database, compare_player, digest, native_probe, native_text, restart
 
 
 ENDPOINT = "https://public-data-api.mihoyo.com/device-fp/api/getFp"
@@ -60,11 +53,8 @@ def message(stage, game):
 
 
 def native_main():
-    from contracts.accounts import upstream_account_contract as runner
-
     def scenarios(key, stored):
         assert stored
-        runpy.run_path(str(SEED))
         devices = set()
 
         def reply(method, url, headers, key, calls, *, params=None, body=None):
@@ -79,12 +69,9 @@ def native_main():
             calls.append("initialization")
             return {"retcode": 0, "data": {"code": 200, "device_fp": NOTE_FP}}
 
-        session.reply = reply
-        session.handler_trace = partial(session.handler_trace, extra=("initial_fingerprint",))
-        return [(stage, "A", message(stage, GAMES[key][0])) for stage in expectations("--current" in sys.argv)]
+        return reply, [(stage, "A", message(stage, GAMES[key][0])) for stage in expectations("--current" in sys.argv)]
 
-    session.scenarios = scenarios
-    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1")
+    native_probe(scenarios, ("initial_fingerprint",))
 
 
 class Initial(Ledger):
@@ -129,10 +116,7 @@ class Initial(Ledger):
         async def concurrent_change():
             if self.mode != "race":
                 return
-            identities = sys.modules["sayu_player_fixture_state"].identities
-            (identity,) = [v for k, v in identities.items() if k.endswith(":alice")]
-            key = digest(json.dumps([identity["adapter_id"], identity["actor_id"]], ensure_ascii=True))
-            path = self.root / "profile" / "orm" / (key + ".sqlite3")
+            path, _, _ = actor_database(self.root / "profile")
             with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
                 changed = db.execute("UPDATE gsuser SET device_info=? WHERE fp IS NULL", ("changed",))
                 assert changed.rowcount == 1
@@ -180,8 +164,7 @@ class Initial(Ledger):
         await authorize("fresh")
         await compare("fresh")
         assert (await command("fixture-revoke")).status.value == "success"
-        await enable(False)
-        await enable(True)
+        await restart(enable)
         await compare("stored")
         assert (await command(cold, "bob")).status.value == "error"
         calls = ["absent", "authorize", "refuse", "race", "fresh"]
@@ -210,13 +193,12 @@ def prepare_player(args, raw, folder):
     case = Initial(args.profile, folder)
     case.texts = {}
     for stage, expected in expectations(args.current).items():
-        row = rows[stage]
-        assert row["input"] == message(stage, case.prefix) and row["adapter"] == "test-platform-1"
-        assert not row["external_http"] and row["executed_handlers"] == ["<run_path>.initial_fingerprint"]
-        assert row["http_details"] == (["initialization"] if stage in EXTERNAL else [])
-        (part,) = row["parts"]
-        assert part["text"] == (expected if isinstance(expected, str) else json.dumps(expected)), stage
-        case.texts[stage] = part["text"]
+        received = native_text(
+            rows[stage], message(stage, case.prefix), "<run_path>.initial_fingerprint",
+            ["initialization"] if stage in EXTERNAL else [],
+        )
+        assert received == (expected if isinstance(expected, str) else json.dumps(expected)), stage
+        case.texts[stage] = received
     return case, case.source
 
 

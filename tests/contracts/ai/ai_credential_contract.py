@@ -2,14 +2,13 @@
 
 import asyncio
 import json
-import sys
 import weakref
-from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import in_memory, managed_database, select_side
+from contracts.support.worker_cases import denied, denied_call, refused
 
 USER, OTHER, BOT = "owner-1", "owner-2", "probe"
 FIRST = {"SAMPLE": "临时测试值-one", "SHORT": "ab"}
@@ -92,8 +91,8 @@ async def commands(c):
     assert (await provider.current("second", BOT, USER)).value == "unbound"
     assert "Local Notes" in await invoke(binding.mcp_bind_cmd)
     guide = binding.bind_guide_for_tool("second", f"用户ID:{USER}")
-    assert guide == await invoke(binding.mcp_bind_cmd, "local notes")
-    assert guide == await invoke(binding.mcp_bind_cmd, "Local Notes a b")
+    for text in ("local notes", "Local Notes a b"):
+        assert guide == await invoke(binding.mcp_bind_cmd, text)
     await invoke(binding.mcp_bind_cmd, "Local Notes", group=True)
     # No backend is enabled. The native gate rejects verification and no
     # binding is persisted until a real record is written through the API.
@@ -102,10 +101,9 @@ async def commands(c):
     await save(c.MCPUserCredential, "second", SECOND)
     assert (await provider.current("second", BOT, USER)).value == "bound"
     assert "****-two" in await invoke(binding.mcp_bind_list_cmd)
-    await invoke(binding.mcp_unbind_cmd, "local notes", group=True)
-    assert (await provider.current("second", BOT, USER)).value == "bound"
-    await invoke(binding.mcp_unbind_cmd, "local notes")
-    assert (await provider.current("second", BOT, USER)).value == "unbound"
+    for group, expected in ((True, "bound"), (False, "unbound")):
+        await invoke(binding.mcp_unbind_cmd, "local notes", group=group)
+        assert (await provider.current("second", BOT, USER)).value == expected
     await invoke(binding.mcp_bind_list_cmd)
     return replies
 
@@ -159,35 +157,16 @@ async def bindings(c, cipher):
 async def native():
     from cryptography.fernet import Fernet
     from gsuid_core.ai_core.mcp import credential_store as c
-    from gsuid_core.utils.database import base_models as db
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    maker = async_sessionmaker(engine, expire_on_commit=False)
     # Only this isolated reference process sees the ephemeral registration
     # secret. No setting or key is written to the working tree.
     code = Fernet.generate_key().decode("ascii")
-    try:
-        configure_services(c)
-        with (db.core_db.override_for_test(engine), patch.object(db, "engine", engine),
-              patch.object(db, "async_maker", maker), patch.object(c.core_config, "get_config",
-              side_effect=lambda key: code if key == "REGISTER_CODE" else None)):
+    configure_services(c)
+    async with in_memory():
+        with patch.object(c.core_config, "get_config", side_effect=lambda key: code if key == "REGISTER_CODE" else None):
             result = await metadata(c)
             result["bindings"] = await bindings(c, c._fernet())
             return result
-    finally:
-        await engine.dispose()
-
-
-@contextmanager
-def denied():
-    from port_errors import Unsupported
-
-    try:
-        yield
-    except Unsupported:
-        return
-    raise AssertionError("operation without a private MCP grant succeeded")
 
 
 class Grants:
@@ -206,45 +185,31 @@ async def boundaries(c, grants):
     from plugin_bindings import binding_scope
 
     model = c.MCPUserCredential
-    with denied():
-        c._fernet().retire()
-    with denied():
-        await model.list_rows_for_config("private")
+    denied_call(lambda: c._fernet().retire())
+    await denied(lambda: model.list_rows_for_config("private"))
     with binding_scope(USER, BOT, True, writable=True, account_records=True):
-        with denied():
-            await model.list_rows_for_config("private")
-        with denied():
-            c._encrypt(FIRST)
+        await denied(lambda: model.list_rows_for_config("private"))
+        denied_call(lambda: c._encrypt(FIRST))
     with binding_scope(USER, BOT, False, writable=True, mcp_credentials=True):
-        with denied():
-            await model.list_rows_for_config("private")
+        await denied(lambda: model.list_rows_for_config("private"))
     with binding_scope(USER, BOT, True, writable=True, subscription_target=object(), mcp_credentials=True):
-        with denied():
-            c._encrypt(FIRST)
+        denied_call(lambda: c._encrypt(FIRST))
     with binding_scope(USER, BOT, True, preferences=True, uid_write=True, mcp_credentials=True):
         row = await save(model, "private", FIRST)
-        with denied():
-            await model.list_rows_for_user(BOT, OTHER)
-        with denied():
-            await model.delete_row("private", "other-bot", USER)
-        with denied():
-            await save(model, "private", FIRST, actor=OTHER)
-        with denied():
-            await asyncio.create_task(model.get_row("private", BOT, USER))
-        with denied():
-            await model.ensure_table(object())
-        with denied():
-            await model.batch_insert_data([model(bot_id=BOT, user_id=USER, group_id=None, creds_json="plaintext")])
-        with denied():
-            await model.update_data_by_data({"id": row.id}, {"creds_json": "plaintext"})
+        await denied(
+            lambda: model.list_rows_for_user(BOT, OTHER),
+            lambda: model.delete_row("private", "other-bot", USER),
+            lambda: save(model, "private", FIRST, actor=OTHER),
+            lambda: asyncio.create_task(model.get_row("private", BOT, USER)),
+            lambda: model.ensure_table(object()),
+            lambda: model.batch_insert_data([model(bot_id=BOT, user_id=USER, group_id=None, creds_json="plaintext")]),
+            lambda: model.update_data_by_data({"id": row.id}, {"creds_json": "plaintext"}),
+        )
         grants.enabled = False
-        with denied():
-            await c.resolve_user_creds("private", BOT, USER)
-        with denied():
-            await save(model, "private", SECOND)
+        await denied(lambda: c.resolve_user_creds("private", BOT, USER))
+        await denied(lambda: save(model, "private", SECOND))
         grants.enabled = "unavailable"
-        with denied():
-            c.masked_summary(row)
+        denied_call(lambda: c.masked_summary(row))
         grants.enabled = True
         grants.ciphers[OTHER], grants.ciphers[USER] = grants.ciphers[USER], grants.ciphers[OTHER]
         values, unreadable = await c.resolve_user_creds("private", BOT, USER)
@@ -253,19 +218,14 @@ async def boundaries(c, grants):
         assert (await c.resolve_user_creds("private", BOT, USER))[0] == FIRST
     with binding_scope(USER, BOT, True, mcp_credentials=True):
         assert (await c.resolve_user_creds("private", BOT, USER))[0] == FIRST
-        with denied():
-            await model.delete_rows_for_config("private")
-        with denied():
-            await model.mark_expired("private", BOT, USER)
-        with denied():
-            c._encrypt(SECOND)
+        await denied(lambda: model.delete_rows_for_config("private"))
+        await denied(lambda: model.mark_expired("private", BOT, USER))
+        denied_call(lambda: c._encrypt(SECOND))
     with binding_scope(OTHER, BOT, True, writable=True, mcp_credentials=True):
         assert await model.list_rows_for_config("private") == []
         assert c._decrypt(row.creds_json) is None
-        with denied():
-            c.get_creds(row)
-        with denied():
-            c.masked_summary(row)
+        denied_call(lambda: c.get_creds(row))
+        denied_call(lambda: c.masked_summary(row))
         await save(model, "private", SECOND, actor=OTHER)
         assert await model.delete_rows_for_config("private") == 1
     with binding_scope(USER, BOT, True, mcp_credentials=True):
@@ -297,7 +257,7 @@ async def retire_during_write(runtime, c):
                 await runtime.stop()
         finally:
             release.set()
-            with denied():
+            with refused():
                 await pending
     for path in runtime.orm.root.glob("ai-mcp-*.sqlite3"):
         data = path.read_bytes()
@@ -308,7 +268,6 @@ async def loader():
     import sayu_compat
     from plugin_bindings import binding_scope
     from plugin_runtime import PluginRuntime
-    from service_settings import management_scope
 
     data, source = Path.cwd() / "data", Path.cwd() / "plugins"
     (source / "CredentialProbe").mkdir(parents=True)
@@ -329,9 +288,7 @@ async def loader():
         from gsuid_core.ai_core.mcp import credential_store as c
 
         try:
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
+            async with managed_database(runtime):
                 if sdk and provider:
                     configure_services(c)
             with binding_scope(USER, BOT, True, writable=True, mcp_credentials=True):
@@ -340,19 +297,15 @@ async def loader():
                 if sdk and provider:
                     result["bindings"] = await bindings(c, grants.ciphers[USER])
                 else:
-                    with denied():
-                        c._encrypt(FIRST)
-                    with denied():
-                        c._decrypt("not-a-credential")
-                    with denied():
-                        await save(c.MCPUserCredential, "blocked", FIRST)
+                    denied_call(lambda: c._encrypt(FIRST))
+                    denied_call(lambda: c._decrypt("not-a-credential"))
+                    await denied(lambda: save(c.MCPUserCredential, "blocked", FIRST))
                     assert await c.MCPUserCredential.get_row("blocked", BOT, USER) is None
                     if provider is grants:
                         result["bindings"] = "cryptography unavailable"
                     elif sdk:
                         assert await c.MCPUserCredential.get_row("late", BOT, USER) is None
-                        with denied():
-                            await c.resolve_user_creds("private", BOT, USER)
+                        await denied(lambda: c.resolve_user_creds("private", BOT, USER))
                         assert await c.MCPUserCredential.delete_row("private", BOT, USER)
             if sdk and provider:
                 await boundaries(c, grants)
@@ -365,10 +318,8 @@ async def loader():
         if lease:
             assert lease() is None
         with binding_scope(USER, BOT, True, writable=True, mcp_credentials=True):
-            with denied():
-                c._encrypt(FIRST)
-            with denied():
-                await c.MCPUserCredential.ensure_table()
+            denied_call(lambda: c._encrypt(FIRST))
+            await denied(lambda: c.MCPUserCredential.ensure_table())
     return result
 
 
@@ -378,10 +329,4 @@ OPTIONAL_DEPENDENCIES = {
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-
-    if side == "native":
-        sys.path.insert(0, str(Path.cwd()))
-        return await native()
-    sys.path.insert(0, str(worker))
-    return await loader()
+    return await native() if select_side(side, worker) else await loader()

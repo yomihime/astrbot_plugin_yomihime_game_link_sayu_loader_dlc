@@ -1,12 +1,12 @@
 """Compare local AI catalog buffering, argument validation and tool wire data."""
 
 import json
-import sys
 from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
 
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import installed, select_side
+from contracts.support.worker_cases import denied_call
 
 
 def probes(script="tests/contracts/ai/ai_bridge_contract.py"):
@@ -271,32 +271,16 @@ async def check(loader):
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    if side == "native":
-        sys.path.insert(0, str(Path.cwd()))
+    if select_side(side, worker):
         return await check(False)
-    sys.path.insert(0, str(worker))
-    from plugin_runtime import PluginRuntime
-    from port_errors import Unsupported
-    from sayu_compat import install
     from service_settings import management_scope
 
-    data = Path.cwd() / "data"
-    install("fixture", "", data, source_root=Path.cwd(), runtime_mode="package")
-    runtime = PluginRuntime(data)
-    runtime.install(Path.cwd(), "fixture")
-    try:
+    async with installed(source=Path.cwd(), package=True):
         with management_scope(writable=True):
             report = await check(True)
         from gsuid_core.runtime_bridge import ai_bridge as bridge
         from gsuid_core.runtime_bridge import worker_proxies, worker_shim
-    finally:
-        await runtime.stop()
     for call in (bridge.pending_ai_catalog_store.list_plugins, lambda: bridge.serialize_tool_context(None),
                  worker_proxies.get_current_trace_id, worker_shim.get_worker_plan_ctx):
-        try:
-            call()
-        except Unsupported:
-            continue
-        raise AssertionError("retired AI bridge remained callable")
+        denied_call(call)
     return report

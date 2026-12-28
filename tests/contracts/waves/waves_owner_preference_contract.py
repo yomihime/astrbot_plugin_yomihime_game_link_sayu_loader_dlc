@@ -4,35 +4,37 @@ Use the upstream_account_contract native/loader CLI, then compare the two JSON
 receipts with "compare NATIVE LOADER". No login credentials or live services.
 """
 
-from contextlib import closing
+import importlib
+import json
 import os
-import sqlite3
 import sys
-from unittest.mock import patch
 
-from contracts.waves.owners import OWNERS, offline_backend, owner_case, read_pair
+from contracts.waves.waves_owner_rows_contract import (
+    OWNERS,
+    databases,
+    models,
+    offline_backend,
+    owner_case,
+    paired_phases,
+    reject_http,
+)
 
 UID = "100000098"
 MASK = "10****98"
+
+
 def committed(work):
     result = {}
-    for path in (work / "data").rglob("*"):
-        if path.suffix not in (".sqlite3", ".db"):
-            continue
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-            if not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE lower(name)='wavesuser'"
-            ).fetchone():
-                continue
-            for user, bot, pref, login, cookie in db.execute(
-                "SELECT user_id,bot_id,hide_uid_self_value,is_login,cookie FROM wavesuser "
-                "WHERE uid=? AND game_id=3",
-                (UID,),
-            ):
-                assert (user, bot) in OWNERS and not login and not cookie
-                key = user + "/" + bot
-                assert key not in result
-                result[key] = pref
+    for _, db in databases(work, "wavesuser"):
+        for user, bot, pref, login, cookie in db.execute(
+            "SELECT user_id,bot_id,hide_uid_self_value,is_login,cookie FROM wavesuser "
+            "WHERE uid=? AND game_id=3",
+            (UID,),
+        ):
+            assert (user, bot) in OWNERS and not login and not cookie
+            key = user + "/" + bot
+            assert key not in result
+            result[key] = pref
     return result
 
 
@@ -42,9 +44,6 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
     before = committed(work)
     cases, attempts = [], []
     async with runtime as (send, handlers):
-        import aiohttp
-        import httpx
-        import httpx2
         from gsuid_core.sv import SV
         from gsuid_core.utils.database.base_models import with_session
 
@@ -52,25 +51,12 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
             any(h.endswith(name) for h in handlers)
             for name in (".send_config_ev", ".send_waves_bind_uid_msg")
         )
-        model = next(
-            m.WavesUser
-            for k, m in sys.modules.items()
-            if k.endswith(".utils.database.models") and hasattr(m, "WavesUser")
-        )
+        model = models().WavesUser
         setup = SV("Synthetic empty Waves profile row", area="DIRECT")
 
         @with_session
         async def insert(cls, session, actor, adapter):
-            session.add(
-                cls(
-                    user_id=actor,
-                    bot_id=adapter,
-                    uid=UID,
-                    game_id=3,
-                    cookie="",
-                    is_login=False,
-                )
-            )
+            session.add(cls(user_id=actor, bot_id=adapter, uid=UID, game_id=3, cookie="", is_login=False))
 
         @setup.on_fullmatch("seedlocalpref", prefix=False, block=True)
         async def seed(bot, ev):
@@ -78,18 +64,7 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
             await insert(model, ev.user_id, ev.bot_id)
             await bot.send("seeded")
 
-        def unexpected(*args, **kwargs):
-            attempts.append("HTTP")
-            raise AssertionError("unexpected HTTP during personal preference scenario")
-
-        for target, name in (
-            (aiohttp.ClientSession, "_request"),
-            (httpx.Client, "send"),
-            (httpx.AsyncClient, "send"),
-            (httpx2.Client, "send"),
-            (httpx2.AsyncClient, "send"),
-        ):
-            stack.enter_context(patch.object(target, name, unexpected))
+        reject_http(stack, attempts)
 
         async def call(owner, text):
             actor, adapter = owner
@@ -133,14 +108,7 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
 
 
 def compare(native, loader, *, known_projection=False):
-    assert (
-        native["snapshot"] == loader["snapshot"]
-        and native["commit"] == loader["commit"]
-    )
-    assert loader["worker_origin"] == "frozen"
-    for receipt in (native, loader):
-        phases = receipt["phases"]
-        assert len(phases) == len({p["pid"] for p in phases}) == 3
+    for phases in paired_phases(native, loader, 3):
         states = {"A/onebot": "on", "B/onebot": "", "A/other": ""}
         assert (
             phases[0]["before"] == {}
@@ -149,9 +117,7 @@ def compare(native, loader, *, known_projection=False):
         states["A/onebot"] = "off"
         assert phases[1]["after"] == phases[2]["before"] == phases[2]["after"] == states
         for phase in phases:
-            assert (
-                phase["http_attempts"] == [] and phase["lifecycle"]["scheduler_stopped"]
-            )
+            assert phase["http_attempts"] == []
             for case in phase["cases"]:
                 body = case["parts"][0]["text"]
                 if case["input"] == "ww查看":
@@ -166,41 +132,131 @@ def compare(native, loader, *, known_projection=False):
                         assert body == f"已开启隐藏UID!\n特征码[{MASK}]"
                 elif case["input"] == "ww设置取消隐藏UID":
                     assert body == f"已关闭隐藏UID!\n特征码[{UID}]"
-    comparison = []
     for first, second in zip(native["phases"], loader["phases"], strict=True):
         for original, actual in zip(first["cases"], second["cases"], strict=True):
-            original_state = {k: v for k, v in original.items() if k != "parts"}
-            actual_state = {k: v for k, v in actual.items() if k != "parts"}
-            assert original_state == actual_state
-            if original["parts"] == actual["parts"]:
-                continue
-            assert original["input"] == "ww查看" and len(original["parts"]) == 1
-            assert actual["parts"] == [*original["parts"], {"text": "ww切换" + UID}]
-            comparison.append(
-                (
-                    first["phase"],
-                    actual["state"][actual["actor"] + "/" + actual["adapter"]],
-                )
-            )
-    if known_projection:
-        assert (
-            len(comparison) == 12 and sum(pref == "on" for _, pref in comparison) == 2
-        )
-        print(
-            "Reproduced all 12 frozen-30 view differences, including two hidden UID disclosures "
-            "to the same private requester. All committed rows and primary texts matched."
-        )
-    else:
-        assert not comparison, (
-            "Unexpected raw switch button/action text appended to a UID list"
-        )
-        print(
-            "Three fresh processes per side matched for committed settings and all response parts."
-        )
+            # Check every part. Appending an action label can expose a hidden UID.
+            assert original["parts"] == actual["parts"], "mismatched UID display or switch action"
+            assert original == actual, "mismatched preference state"
+    print("Three fresh processes per side matched for committed settings and all response parts.")
 
 
 def run_case(parser):
-    if sys.argv[1:2] == ["diagnose-frozen-30"]:
-        compare(*read_pair(parser, sys.argv[2:]), known_projection=True)
-    else:
-        owner_case(parser, child, compare, phase="WAVES_PREF_FIXTURE_PHASE", count=3)
+    owner_case(parser, child, compare, phase="WAVES_PREF_FIXTURE_PHASE", count=3)
+
+
+ROLE_UID = "200000097"
+
+
+A, B, OTHER = OWNERS
+ROLE_STEPS = (
+    (A, "read", None),
+    (A, "put EU", True),
+    (A, "set clock", None),
+    (A, "read", ["EU", 1987654321]),
+    (A, "display", "EU"),
+    (B, "read", None),
+    (OTHER, "read", None),
+    (B, "put SEA", True),
+    (OTHER, "put HMT", True),
+    (A, "put ASIA", False),
+    (A, "display", "ASIA"),
+    (A, "read", ["ASIA", 1987654321]),
+    (B, "read", ["SEA", None]),
+    (OTHER, "read", ["HMT", None]),
+    (A, "clear clock", None),
+    (A, "read", ["ASIA", None]),
+    (A, "delete", 1),
+    (A, "delete", 0),
+    (A, "read", None),
+    (B, "read", ["SEA", None]),
+    (OTHER, "read", ["HMT", None]),
+)
+
+
+async def record_child(key, mode, work, libraries, stack, lifecycle, *_):
+    backend = offline_backend(key, mode, work, libraries, stack, lifecycle)
+    cases, attempts = [], []
+    async with backend as (send, handlers):
+        from gsuid_core.sv import SV
+
+        name = next(
+            key
+            for key in sys.modules
+            if key.endswith(".wutheringwaves_user.login_succ")
+        )
+        module = importlib.import_module(name)
+        model = module.WavesUserSdk
+        service = SV("Synthetic local role metadata", area="DIRECT")
+
+        reject_http(stack, attempts)
+
+        @service.on_prefix("rolefixture", prefix=False, block=True)
+        async def command(bot, ev):
+            action = ev.text.strip()
+            user, adapter = ev.user_id, ev.bot_id
+            try:
+                if action.startswith("put "):
+                    value = await model.upsert(user, adapter, ROLE_UID, action.split()[1])
+                elif action == "set clock":
+                    value = await model.update_bat_expires_at(
+                        user, adapter, ROLE_UID, 1987654321
+                    )
+                elif action == "clear clock":
+                    value = await model.update_bat_expires_at(user, adapter, ROLE_UID, None)
+                elif action == "read":
+                    row = await model.select_record(user, adapter, ROLE_UID)
+                    value = [row.region, row.bat_expires_at] if row else None
+                elif action == "delete":
+                    value = await model.delete_record(user, adapter, ROLE_UID)
+                elif action == "display":
+                    record = module.WavesUser(user_id=user, bot_id=adapter, uid=ROLE_UID)
+                    await module.login_success_msg(bot, ev, record, role_name="Fixture")
+                    return
+                else:
+                    raise AssertionError(action)
+            except Exception as exc:
+                await bot.send("error:" + type(exc).__name__)
+            else:
+                await bot.send(json.dumps(value))
+
+        for i, ((actor, adapter), action, _) in enumerate(ROLE_STEPS):
+            parts = await send(actor, "rolefixture " + action, i, adapter)
+            cases.append(dict(actor=actor, adapter=adapter, action=action, parts=parts))
+        ordinary = None
+        if mode == "loader":
+            ordinary = await send(
+                "B", "rolefixture read", 1001, "onebot", account=False
+            )
+    return dict(
+        status="observed",
+        cases=cases,
+        ordinary=ordinary,
+        http_attempts=attempts,
+        lifecycle=lifecycle,
+    )
+
+
+def compare_record(native, loader):
+    assert (
+        native["snapshot"] == loader["snapshot"]
+        and native["commit"] == loader["commit"]
+    )
+    for i, (case, (owner, action, value)) in enumerate(zip(native["cases"], ROLE_STEPS, strict=True)):
+        assert (case["actor"], case["adapter"]) == owner and case["action"] == action
+        text = case["parts"][0]["text"]
+        if case["action"] == "display":
+            assert f"（{value} 服）" in text and ROLE_UID in text
+        else:
+            assert json.loads(text) == value, i
+    assert (
+        native["cases"] == loader["cases"]
+        and native["http_attempts"] == loader["http_attempts"] == []
+    )
+    assert loader["ordinary"] == [{"text": "error:Unsupported"}]
+    print(
+        "21 pinned role metadata calls matched including the two original success messages and three identities."
+    )
+
+
+def run_role_record(parser):
+    owner_case(parser, record_child, compare_record)

@@ -1,12 +1,12 @@
 """Exercise the pinned catalog, RPC frames and private reverse calls without a model."""
 
 import json
-import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
 from unittest import TestCase
 
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import installed, select_side, vector_index
+from contracts.support.worker_cases import denied_call, refused
 
 PLUGIN = "LocalTools"
 
@@ -136,12 +136,10 @@ async def catalog(loader):
     bridge.unmount_remote_ai_catalog(PLUGIN)
     assert register.find_tool_base(tool.name) is None and register.find_tool_base(trigger.name) is None
     if loader:
-        from port_errors import Unsupported
-        with TestCase().assertRaises(Unsupported):
+        with refused():
             await tool.tool.function(ctx, 5)
         actual.plugin_name = "other"
-        with TestCase().assertRaises(Unsupported):
-            bridge.mount_remote_ai_catalog(actual, rpc_call=endpoint)
+        denied_call(lambda: bridge.mount_remote_ai_catalog(actual, rpc_call=endpoint))
         await loader_boundaries(ctx)
     return dict(disabled=[closed.error, sync.error], denied=denied, label=label, failure=failure,
                 image=image, answer=answer, calls=endpoint.calls)
@@ -153,14 +151,12 @@ async def loader_boundaries(ctx):
     from gsuid_core.ai_core import register
     from gsuid_core.runtime_bridge import ai_bridge as bridge
     from gsuid_core.runtime_bridge import spool
-    from port_errors import Unsupported
     from service_settings import management_scope
 
     pending = bridge.pending_ai_catalog_store
     foreign = sample()
     foreign.plugin_name = "other"
-    with TestCase().assertRaises(Unsupported):
-        pending.save_catalog(foreign)
+    denied_call(lambda: pending.save_catalog(foreign))
     actual = sample()
     schema = '{"type":"object","properties":{}}'
     actual.tools.append(c.ToolSpec(name="manager", plugin=PLUGIN, description="Restricted", pm=0,
@@ -168,8 +164,7 @@ async def loader_boundaries(ctx):
     pending.save_catalog(actual)
     with management_scope():
         for change in (lambda: pending.save_catalog(actual), lambda: pending.remove_plugin(PLUGIN), pending.pop_all):
-            with TestCase().assertRaises(Unsupported):
-                change()
+            denied_call(change)
         local = bridge.PendingAiCatalogStore()
         local.save_catalog(foreign)
         assert local.pop_all()[0].plugin_name == "other"
@@ -177,7 +172,7 @@ async def loader_boundaries(ctx):
     endpoint = Endpoint()
     assert bridge.replay_pending_ai_catalogs(lambda _: endpoint) == 1
     try:
-        with TestCase().assertRaises(Unsupported):
+        with refused():
             await register.find_tool_base("manager").tool.function(ctx)
         trigger = register.find_tool_base("lookup_name")
         with TestCase().assertRaises(TypeError):
@@ -204,7 +199,7 @@ async def loader_boundaries(ctx):
     tool = register.find_tool_base("late")
     ctx.deps.extra["direct_user_sent"] = True
     for revoke in (False, True):
-        with TestCase().assertRaises(Unsupported):
+        with refused():
             await tool.tool.function(ctx)
         assert ctx.deps.extra["direct_user_sent"] and not list(spool.get_ipc_spool_dir().rglob("*.bin"))
 
@@ -230,37 +225,14 @@ async def artifacts():
 
 
 async def knowledge():
-    from gsuid_core.ai_core.rag import base
     from gsuid_core.ai_core.rag.knowledge import sync_knowledge
 
     assert sync_knowledge.__module__ == "gsuid_core.ai_core.rag.knowledge"
     from gscore_sdk.wire.catalog import EntitySpec
     from gscore_sdk.wire.rpc_frames import HostAiServiceReq, SyncKnowledgeReq
-    from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
-    from gsuid_core.ai_core.rag.embedding_registry import (
-        EmbeddingProviderEntry,
-        register_embedding_provider,
-    )
-    from gsuid_core.ai_core.rag.qlocal import LocalQdrant
     from gsuid_core.runtime_bridge import ai_bridge as bridge
 
-    class Count(EmbeddingProvider):
-        @property
-        def dimension(self):
-            return 3
-
-        @property
-        def max_input_tokens(self):
-            return 8192
-
-        def embed_sync(self, texts):
-            return [[float(text.count(c)) for c in "甲乙丙"] for text in texts]
-
-    register_embedding_provider(EmbeddingProviderEntry("count", Count, plugin=PLUGIN))
-    base.embedding_provider = Count()
-    base.embedding_model = base._EmbeddingModelWrapper(base.embedding_provider)
-    base.client = LocalQdrant(Path(":memory:"))
-    try:
+    async with vector_index(plugin=PLUGIN, with_model=True):
         entry = EntitySpec(id="title", title="甲", plugin="foreign", content="甲甲")
         sync = await bridge.handle_sync_knowledge_rpc(
             SyncKnowledgeReq(plugin_name="foreign", entities=[entry]), authenticated_plugin=PLUGIN,
@@ -274,28 +246,16 @@ async def knowledge():
         points = json.loads(query.result_json)
         assert points and points[0]["payload"]["plugin"] == PLUGIN
         return [points[0]["payload"][key] for key in ("title", "content", "plugin")]
-    finally:
-        await base.client.close()
-        base.client = None
-        base.embedding_provider = base.embedding_model = None
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    loader = side == "loader"
-    sys.path.insert(0, str(worker if loader else Path.cwd()))
+    loader = not select_side(side, worker)
     async with AsyncExitStack() as stack:
         if loader:
             from plugin_bindings import binding_scope
-            from plugin_runtime import PluginRuntime
-            from sayu_compat import install
             from service_settings import management_scope
 
-            data = Path.cwd() / "data"
-            install(PLUGIN, "", data, source_root=Path.cwd(), runtime_mode="package")
-            runtime = PluginRuntime(data)
-            runtime.install(Path.cwd(), PLUGIN)
-            stack.push_async_callback(runtime.stop)
+            runtime = await stack.enter_async_context(installed(PLUGIN, source=Path.cwd(), package=True))
             stack.enter_context(management_scope(writable=True))
             async with runtime.orm.startup():
                 await runtime.orm.migrate()

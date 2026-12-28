@@ -18,61 +18,56 @@ if not __package__:
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 # Only import the selected case. Some cases inspect which optional SDKs are loaded.
-CASES = {
-    "ai_binding": "ai",
-    "ai_bridge": "ai",
-    "ai_bulk": "ai",
-    "ai_channel": "ai",
-    "ai_cognition": "ai",
-    "ai_content": "ai",
-    "ai_conversation": "ai",
-    "ai_credential": "ai",
-    "ai_curation": "ai",
-    "ai_favorability": "ai",
-    "ai_federation": "ai",
-    "ai_fts": "ai",
-    "ai_http": "ai",
-    "ai_http_runs": "ai",
-    "ai_ingestion": "ai",
-    "ai_kit": "ai",
-    "ai_lexical": "ai",
-    "ai_library": "ai",
-    "ai_media": "ai",
-    "ai_meme_store": "ai",
-    "ai_memory_writes": "ai",
-    "ai_migrations": "ai",
-    "ai_multimodal": "ai",
-    "ai_nodes": "ai",
-    "ai_output": "ai",
-    "ai_persona": "ai",
-    "ai_proactive": "ai",
-    "ai_provider": "ai",
-    "ai_search": "ai",
-    "ai_task_state": "ai",
-    "ai_thread_handles": "ai",
-    "ai_trigger": "ai",
-    "ai_turns": "ai",
-    "ai_web": "ai",
-    "ai_wire": "ai",
-    "database_group": "storage",
-    "db_ports": "storage",
-    "inbound_profile": "messaging",
-    "orm_retry": "storage",
-    "private_settings": "config",
-    "registry_retirement": "plugins",
-    "resource_manager": "services",
-    "runtime_views": "runtime",
-    "scheduler_api": "runtime",
-    "sdk_ai": "ai",
-    "sdk_config": "config",
-    "sdk_plugin": "plugins",
-    "sdk_proxy": "integration",
-    "sdk_triggers": "messaging",
-    "service_discovery": "services",
-    "task_models": "runtime",
-    "worker_ports": "runtime",
+_STANDALONE = {
+    "ai": (
+        "ai_bridge ai_channel ai_content ai_conversation ai_credential ai_curation ai_federation "
+        "ai_ingestion ai_media ai_memory_writes ai_multimodal ai_output ai_proactive "
+        "ai_thread_handles ai_trigger sdk_ai"
+    ),
+    "config": "private_settings sdk_config",
+    "integration": "sdk_proxy",
+    "messaging": "sdk_triggers",
+    "plugins": "sdk_plugin",
+    "runtime": "runtime_views worker_ports",
+    "services": "resource_manager",
+    "storage": "db_ports",
 }
+_SHARED = (
+    ("ai", "ai.ai_binding_contract", "ai_binding ai_favorability"),
+    ("ai", "ai.ai_bulk_contract", "ai_bulk ai_migrations"),
+    ("ai", "ai.ai_cognition_contract", "ai_cognition ai_nodes"),
+    ("ai", "ai.ai_fts_contract", "ai_fts ai_lexical"),
+    ("ai", "ai.ai_http_contract", "ai_http ai_http_runs"),
+    ("ai", "ai.ai_meme_store_contract", "ai_library ai_meme_store"),
+    ("ai", "ai.ai_persona_contract", "ai_kit ai_persona"),
+    ("ai", "ai.ai_provider_contract", "ai_provider ai_wire"),
+    ("ai", "ai.ai_task_state_contract", "ai_task_state ai_turns"),
+    ("ai", "ai.ai_web_contract", "ai_search ai_web"),
+    ("messaging", "storage.user_directory_contract", "inbound_profile"),
+    ("plugins", "runtime.lifecycle_registration_contract", "registry_retirement"),
+    ("runtime", "runtime.webconsole_contract", "scheduler_api task_models"),
+    ("services", "plugins.import_layout_contract", "service_discovery"),
+    ("storage", "storage.sqlite_writes_contract", "database_group orm_retry"),
+)
 
+
+def _catalog():
+    groups = {}
+    targets = {}
+    for group, names in _STANDALONE.items():
+        for name in names.split():
+            groups[name] = group
+            targets[name] = f"contracts.{group}.{name}_contract", "exercise"
+    for group, module, names in _SHARED:
+        for name in names.split():
+            if name in groups:
+                raise ValueError(f"duplicate comparison {name}")
+            groups[name] = group
+            targets[name] = f"contracts.{module}", "exercise_" + name.removeprefix("ai_")
+    return groups, targets
+
+
+CASES, TARGETS = _catalog()
 SDK_PLUGIN = {"private_settings", "scheduler_api"}
 OFFLINE_SAMPLE = {"ai_favorability"}
 LOCAL_TOOLS = {
@@ -143,8 +138,12 @@ def run_pair(parser, args):
     worker = args.worker.resolve()
     if sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
         parser.error("worker fingerprint mismatch")
-    case = import_module(f"contracts.{CASES[args.case]}.{args.case}_contract")
-    optional = getattr(case, "OPTIONAL_DEPENDENCIES", None)
+    location, callback = TARGETS[args.case]
+    case = import_module(location)
+    if hasattr(case, "OPTIONAL_BY_CASE"):
+        optional = case.OPTIONAL_BY_CASE.get(args.case)
+    else:
+        optional = getattr(case, "OPTIONAL_DEPENDENCIES", None)
     sides = ("native", "loader_sdk", "loader") if optional else ("native", "loader")
     if args.side and args.side not in sides:
         parser.error("this case has no separate SDK comparison")
@@ -152,7 +151,7 @@ def run_pair(parser, args):
         if args.side == "loader" and optional:
             missing = [key for key, (name, _) in optional.items() if find_spec(name) is None]
             args.output.with_suffix(".missing").write_text(json.dumps(missing), encoding="utf8")
-        report = asyncio.run(case.exercise(args.side, worker))
+        report = asyncio.run(getattr(case, callback)(args.side, worker))
     else:
         report = {"reference": COMMIT, "worker_sha256": args.worker_sha256}
         timestamp = str(time.time())

@@ -280,12 +280,16 @@ class PackageRouteComparisonTests(unittest.TestCase):
         self.assertEqual(observed["lifecycle_registrations"]["jobs"], 1)
         self.assertEqual(observed["lifecycle_registrations"]["start"], 1)
 
-    def compare(self):
+    def compare(self, left=None, right=None):
+        native = self.native | (left or {})
+        loader = self.loader | (right or {})
+        if native.get("package_manifest") is None:
+            del native["package_manifest"]
         with tempfile.TemporaryDirectory() as tmp:
-            left, right = Path(tmp) / "first", Path(tmp) / "second"
-            left.write_text(json.dumps({"plugin": self.native}), encoding="utf8")
-            right.write_text(json.dumps({"plugin": self.loader}), encoding="utf8")
-            return compare_receipts(left, right)["plugin"]
+            first, second = Path(tmp) / "first", Path(tmp) / "second"
+            for path, data in ((first, native), (second, loader)):
+                path.write_text(json.dumps({"plugin": data}), encoding="utf8")
+            return compare_receipts(first, second)["plugin"]
 
     def test_prefixes_and_private_services_are_counted_separately(self):
         result = self.compare()
@@ -294,16 +298,11 @@ class PackageRouteComparisonTests(unittest.TestCase):
         self.assertTrue(result["same_package_manifest"])
 
     def test_same_totals_do_not_hide_a_changed_permission_or_duplicate(self):
-        rows = self.loader["package_manifest"]
-        rows[0]["permission"] = 1
-        self.assertFalse(self.compare()["same_package_manifest"])
-        rows[0] = rows[1].copy()
-        self.assertFalse(self.compare()["same_package_manifest"])
-
-    def test_inconsistent_total_rejected(self):
-        self.loader["registered"]["triggers"] -= 1
-        with self.assertRaisesRegex(ValueError, "inconsistent trigger counts"):
-            self.compare()
+        first, second = self.loader["package_manifest"]
+        for changed in (dict(first, permission=1), second.copy()):
+            with self.subTest(first=changed):
+                result = self.compare(right={"package_manifest": [changed, second]})
+                self.assertFalse(result["same_package_manifest"])
 
     def test_same_import_failure_is_not_a_successful_import(self):
         error = dict(name="game", type="ImportError", detail="missing export")
@@ -313,24 +312,16 @@ class PackageRouteComparisonTests(unittest.TestCase):
         self.assertTrue(report["same_import_outcomes"])
         self.assertFalse(report["all_modules_imported"])
 
-    def test_platform_specific_resource_roots_require_matching_architecture(self):
-        for native, loader in (("", ""), ("AMD64", "ARM64"), ("AMD64", None)):
-            with self.subTest(native=native, loader=loader):
-                self.native["machine"] = native
-                self.loader["machine"] = loader
-                with self.assertRaisesRegex(ValueError, "architecture"):
-                    self.compare()
-
-    def test_stale_or_partial_native_comparison_rejected(self):
-        self.native["reference"] = "older"
-        with self.assertRaisesRegex(ValueError, "native revision"):
-            self.compare()
-        self.native["reference"] = REFERENCE_COMMIT
-        self.native["source_verification"]["verified_blobs"] -= 1
-        with self.assertRaisesRegex(ValueError, "verification"):
-            self.compare()
-
-    def test_no_manifest_cannot_establish_parity(self):
-        del self.native["package_manifest"]
-        with self.assertRaisesRegex(ValueError, "re-record"):
-            self.compare()
+    def test_invalid_package_receipts_are_rejected(self):
+        for left, right, reason in (
+            ({"machine": ""}, {"machine": ""}, "architecture"),
+            ({"machine": "AMD64"}, {"machine": "ARM64"}, "architecture"),
+            ({"machine": "AMD64"}, {"machine": None}, "architecture"),
+            ({"reference": "older"}, {}, "native revision"),
+            ({"source_verification": dict(self.native["source_verification"], verified_blobs=MANIFEST_BLOBS - 1)},
+             {}, "verification"),
+            ({}, {"registered": dict(self.loader["registered"], triggers=2)}, "inconsistent trigger counts"),
+            ({"package_manifest": None}, {}, "re-record"),
+        ):
+            with self.subTest(native=left, loader=right), self.assertRaisesRegex(ValueError, reason):
+                self.compare(left, right)

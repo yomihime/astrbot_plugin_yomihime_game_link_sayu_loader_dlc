@@ -7,7 +7,6 @@ chat context. The worker, commands, renderer and message port run normally.
 
 import asyncio
 from dataclasses import replace
-import hashlib
 from io import BytesIO
 import ipaddress
 import json
@@ -18,14 +17,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
 from contracts.cli import case_command
+from contracts.support.host_fixture import core_test_root, module_switch, mount_release, relocate_profile, sha
 
 ROOT = Path(__file__).resolve().parents[3]
+
 
 def local_host(host):
     if host is None or host in ("localhost", ""):
@@ -49,10 +49,6 @@ def loopback(event, args):
         raise PermissionError("no external name resolution in the integration fixture")
     if event == "socket.sendmsg":
         raise PermissionError("datagram outside this fixture")
-
-
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 PROFILES = {"sayusr": "starrail", "sayugs": "genshin", "sayuww": "waves"}
@@ -95,7 +91,6 @@ def fixture_source(checkout, commit, root):
 
 
 async def exercise(args, root):
-    from contracts.delivery.player_delivery_contract import core_test_root
     from contracts.integration.check_local import managed_card_renderer, verify_damage_chart_pages
 
     checkout = ["git", "-C", str(args.core)]
@@ -115,12 +110,6 @@ async def exercise(args, root):
     from ygl_test_subject.adapters.astrbot.message_port import AstrBotMessagePort
     from ygl_test_subject.yomihime_game_link_sdk.contexts import InvocationOrigin
     from ygl_test_subject.adapters.astrbot.runtime import _AstrBotMessageIngress, _MessageReceipts
-    from ygl_test_subject.core.contracts.administration import AdminOperation
-    from ygl_test_subject.extensions.hot_update_protocol import (
-        b05_manifest_bytes,
-        parse_package_manifest,
-        parse_release,
-    )
     from ygl_test_subject.infrastructure.secret_codec import AESGCMSecretCodec
     from ygl_test_subject.presentation.rendering import GenericDisplayRenderer, RenderingBounds
     from ygl_test_subject.presentation.command_card import CommandCardRenderer
@@ -132,25 +121,7 @@ async def exercise(args, root):
         and Path(sdk.__file__).resolve().is_relative_to(core_root)
         and Path(sys.modules[CoreRuntime.__module__].__file__).resolve().is_relative_to(core_root)
     )
-    frozen = args.package.read_bytes()
-    assert sha(frozen) == args.sha256
-    with ZipFile(BytesIO(frozen)) as z:
-        members = parse_release(z.read("release.json"))["files"]
-        for item in members:
-            assert sha(z.read(item["path"])) == item["sha256"]
-        manifest = json.loads(
-            b05_manifest_bytes(
-                parse_package_manifest(
-                    z.read("packages/sayu_loader/yomihime.manifest.json"), host_install=True
-                )
-            )
-        )
-        z.extractall(root / "sealed")
-    sys.path.insert(0, str(root / "sealed/packages"))
-    sys.modules["sayu_loader._api_v2"] = sdk
-    from sayu_loader.sayu import module as loader
-
-    assert Path(loader.__file__).resolve().is_relative_to(root / "sealed/packages")
+    loader, manifest, member_count = mount_release(args, root / "sealed", sdk)
 
     ext = root / "extensions"
     dlc = ext / "sayu_loader"
@@ -163,14 +134,9 @@ async def exercise(args, root):
     for spec in manifest["modules"]:
         route = spec["route"]
         key = PROFILES[route]
-        binding = loader.WORKERS[key]
-        for path, digest in (binding[1:3], binding[3:5]):
-            assert sha(Path(path).read_bytes()) == digest
+        binding = relocate_profile(loader, key, root / "test-data" / key)
         assert snapshots[key]["snapshot_sha256"] == binding[4]
         lock[key] = binding[2]
-        profile = root / "test-data" / key
-        assert profile.resolve() != Path(binding[-1]).resolve()
-        loader.WORKERS[key] = (*binding[:-1], str(profile))
         entry = spec["factory_entry"]
         module, symbol = entry.split(":")
         assert module == "sayu.module" and symbol.isidentifier()
@@ -215,7 +181,7 @@ async def exercise(args, root):
         "core": args.core_commit,
         "package": args.sha256,
         "workers": lock,
-        "release_members": len(members),
+        "release_members": member_count,
         "phases": [],
     }
     assembly = selected_assembly(principal_id="fixture-config")
@@ -278,36 +244,11 @@ async def exercise(args, root):
         )
         start = await core.start()
         assert not start.extension_failures, str(start.extension_failures)
-        admin = core.admin_authorization.register_source(
-            "four-game-fixture",
-            resources=core.admin_operations.module_resources(),
-            operations={AdminOperation.SET_ENABLED},
-        )
+        change = module_switch(core, "four-game-fixture")
 
         async def enable(route, on):
-            request = object()
-            proof = admin.issue(
-                subject="fixture",
-                request=request,
-                expiry=time.time() + 60,
-                operations=admin.operations,
-                resources=admin.resources,
-                live=lambda actual: actual is request,
-            )
-            try:
-                status = await core.admin_operations.set_enabled(
-                    None,
-                    owners[route],
-                    on,
-                    expected_registry_revision=core.registry.snapshot().revision,
-                    authorization=proof,
-                )
-                if not on:
-                    assert status.lifecycle.value == "stopped"
-                if on:
-                    assert status.lifecycle.value == "active", (route, status.lifecycle.value)
-            finally:
-                admin.end(proof)
+            status = await change(owners[route], on)
+            assert status.lifecycle.value == ("active" if on else "stopped"), (route, status.lifecycle)
 
         return core, context, enable
 

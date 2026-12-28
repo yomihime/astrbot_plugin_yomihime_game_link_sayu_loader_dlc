@@ -4,25 +4,19 @@ Collect --mode native --mys-stored --profile genshin, then pass --native and
 the frozen Core/DLC archive options to the loopback runner.
 """
 
-from contextlib import asynccontextmanager, closing
-from functools import partial
-from hashlib import sha256
 import json
 import re
-import runpy
 import sqlite3
 import sys
+from contextlib import asynccontextmanager, closing
 
-from contracts.mys.player import compare_player
-from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE
+from contracts.support.host_fixture import private_text
 from contracts.mys import mys_package_session_fixture as session
-from contracts.mys.mys_cookie_application_fixture import account_cookie_application, account_device
-from contracts.mys.mys_ledger_contract import Ledger, SEED
+from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, NOTE_PROFILE
+from contracts.mys.mys_exchange_arguments_contract import account_cookie_application, account_device
+from contracts.mys.mys_ledger_contract import Ledger
+from contracts.mys.player import actor_database, compare_player, digest, native_probe, native_text, restart
 from contracts.support.reference import COMMIT, verified_cases
-
-
-def digest(value):
-    return sha256(value.encode("utf8")).hexdigest()
 
 
 ACCOUNT = session.ACCOUNT
@@ -56,11 +50,8 @@ def message(stage):
 
 
 def native_main(*, cases=None, callbacks=()):
-    from contracts.accounts import upstream_account_contract as runner
-
     def scenarios(key, stored):
         assert key in ("genshin", "starrail") and stored
-        runpy.run_path(str(SEED))
         pairs = []
         grants = []
 
@@ -95,19 +86,16 @@ def native_main(*, cases=None, callbacks=()):
             calls.append(["device_save" if index else "device_login", code])
             return {"retcode": code}
 
-        session.reply = reply
-        session.handler_trace = partial(session.handler_trace, extra=("direct_device", *callbacks))
         if cases is not None:
-            return cases
-        return [
+            return reply, cases
+        return reply, [
             ("seed", "A", "fixtureledgerrole " + ACCOUNT),
             *((stage, "A", message(stage)) for stage in STAGES),
         ]
 
     if "--current" not in sys.argv:
         raise ValueError("device comparisons require --current")
-    session.scenarios = scenarios
-    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1")
+    native_probe(scenarios, ("direct_device", *callbacks))
 
 
 class Device(Ledger):
@@ -172,10 +160,7 @@ class Device(Ledger):
         async def interleave():
             if self.mode != "race" or self.calls[-1] != ["device_login", 0]:
                 return
-            state = sys.modules["sayu_player_fixture_state"]
-            (owner,) = [v for k, v in state.identities.items() if k.endswith(":alice")]
-            key = digest(json.dumps([owner["adapter_id"], owner["actor_id"]], ensure_ascii=True))
-            db = self.root / "profile" / "orm" / (key + ".sqlite3")
+            db, _, _ = actor_database(self.root / "profile")
             with closing(sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)) as conn, conn:
                 changed = conn.execute(
                     "UPDATE gsuser SET device_info=? WHERE mys_id=? AND device_info IS NULL",
@@ -218,8 +203,7 @@ class Device(Ledger):
         assert await self.command_text(command, message("accepted"), "bob") == "no private row"
         assert self.calls == ["cookie"]
         await compare("accepted")
-        await enable(False)
-        await enable(True)
+        await restart(enable)
         await compare("reopened")
         self.mode = "refused"
         await renew()
@@ -246,24 +230,188 @@ class Device(Ledger):
                     calls=self.calls)
 
 
+def device_requests(stage, *, binding=False):
+    if stage in ("prepare", "renew", "again"):
+        return ["cookie"]
+    if stage in ("accepted", "shared") or (stage == "reopened" and not binding):
+        return [["device_login", 0], ["device_save", 0]]
+    if stage == "refused":
+        return [["device_login", -777]]
+    return []
+
+
 def prepare_player(args, raw, folder):
     rows = {row["case"]: row for row in verified_cases(raw, args.profile)}
     for stage in STAGES:
-        row = rows[stage]
-        assert row["input"] == message(stage) and row["adapter"] == "test-platform-1"
-        assert not row["external_http"] and row["executed_handlers"] == ["<run_path>.direct_device"]
-        code = -777 if stage == "refused" else 0
-        calls = [["device_login", code]] if code else [["device_login", 0], ["device_save", 0]]
-        if stage in ("prepare", "renew"):
-            calls = ["cookie"]
-        if stage == "malformed":
-            calls = []
-        assert row["http_details"] == calls
-        (part,) = row["parts"]
-        assert part["text"] == EXPECTED[stage]
+        text = native_text(rows[stage], message(stage), "<run_path>.direct_device", device_requests(stage))
+        assert text == EXPECTED[stage], stage
     case = Device(folder)
     return case, case.source
 
 
 def run_case(parser):
     compare_player(parser, native_main, prepare_player, profiles=("genshin",), reference=COMMIT)
+
+
+def device_command(prefix, camel=False):
+    data = {"fp": NOTE_FP, "deviceId" if camel else "device_id": NOTE_DEVICE,
+            "deviceInfo" if camel else "device_info": NOTE_PROFILE}
+    return prefix + " " + json.dumps(data, separators=(",", ":"))
+
+
+CASES = [
+    ("profile_empty", "A", "fixtureprofile read"),
+    ("profile_create", "A", "fixtureprofile First"),
+    ("profile_update", "A", "fixtureprofile Second"),
+    ("profile_check", "A", "fixtureprofile read"),
+    ("profile_other", "B", "fixtureprofile read"),
+    ("aliases", "A", message("aliases")),
+    ("invalid", "A", "core设备登录 {"),
+    ("empty", "B", device_command("mys设备登陆", True)),
+    ("empty_read", "B", message("stored")),
+    ("seed", "A", "fixtureledgerrole " + ACCOUNT),
+    ("prepare", "A", message("prepare")),
+    ("rotate", "A", message("rotate")),
+    ("accepted", "A", device_command("core绑定设备")),
+    ("saved", "A", message("stored")),
+    ("renew", "A", message("renew")),
+    ("replace", "A", message("rotate")),
+    ("refused", "A", device_command("mys绑定设备", True)),
+    ("reopened", "A", message("stored")),
+    ("other", "B", message("stored")),
+    ("share", "A", message("share")),
+    ("again", "A", message("renew")),
+    ("old", "A", message("rotate")),
+    ("shared", "A", device_command("core设备登录", True)),
+    ("both", "A", message("both")),
+    ("isolated", "B", message("both")),
+]
+HANDLER = "gsuid_core.buildin_plugins.core_command.user_login.send_add_device_msg"
+
+
+def baseline(raw, profile):
+    rows = verified_cases(raw, profile)
+    expected = {}
+    for (label, actor, text), row in zip(CASES, rows, strict=True):
+        assert row["case"] == label and row["actor"] == actor
+        assert row["input"] == text and row["adapter"] == "test-platform-1"
+        assert not row["external_http"]
+        if label in ("share", "again", "old", "shared", "both", "isolated"):
+            credentials = row["state"]["credential_rows"]
+            assert len(credentials) == 2 and all(r[0] == "A" for r in credentials)
+            assert sum(r[1] is None for r in credentials) == int(profile == "starrail")
+        if label in ("accepted", "refused", "invalid", "empty", "shared"):
+            assert row["executed_handlers"] == [HANDLER], label
+        elif label.startswith("profile_"):
+            assert row["executed_handlers"] == ["<run_path>.profile_settings"], label
+        elif label != "seed":
+            assert row["executed_handlers"] == ["<run_path>.direct_device"], label
+        requests = device_requests(label, binding=True)
+        # Native submits one pair per row. Core reuses confirmed receipts
+        # for the second identical operation within a single grant.
+        assert row["http_details"] == requests * (2 if label == "shared" else 1), label
+        (part,) = row["parts"]
+        expected[label] = (part["text"], requests)
+    assert expected["invalid"][0] == "绑定格式错误..."
+    assert all(expected[k][0] == "设备绑定成功!" for k in ("accepted", "shared"))
+    assert "还没有绑定Cookie/Stoken" in expected["empty"][0]
+    assert "retcode=-777" in expected["refused"][0]
+    assert expected["saved"][0] == expected["reopened"][0] == "stored device matched"
+    assert expected["empty_read"][0] == expected["other"][0] == "no private row"
+    assert expected["aliases"][0] == "device fields matched"
+    assert expected["share"][0] == "second role added"
+    assert expected["both"][0] == "two roles matched"
+    assert expected["isolated"][0] == "no private row"
+    assert expected["profile_empty"][0] == expected["profile_other"][0] == "no profile"
+    assert expected["profile_create"][0] == "profile First ja"
+    assert expected["profile_update"][0] == expected["profile_check"][0] == "profile Second ja"
+    return expected
+
+
+class Binding(Device):
+    def __init__(self, root, profile, expected):
+        super().__init__(root, profile, credential=f"stuid={ACCOUNT};stoken={TOKEN}")
+        self.mode = "accepted"
+        self.expected = expected
+
+    async def check_restart(self, command, enable, login, binding, package):
+        async def authorize(mode):
+            self.mode = mode
+            assert (await command("fixture-revoke")).status.value == "success"
+            await login()
+
+        for label, actor, text in CASES:
+            if label == "renew":
+                await authorize("refused")
+            if label == "again":
+                await authorize("shared")
+            if label in ("saved", "reopened", "both", "profile_check"):
+                await restart(enable)
+            before = len(self.calls)
+            count = len(getattr(self, "deliveries", self.messages))
+            result = await command(text, "alice" if actor == "A" else "bob")
+            assert self.route.status.value == "sent" and self.route.receipt is not None
+            reply, requests = self.expected[label]
+            if hasattr(result, "command_reply"):
+                assert len(self.deliveries) == count + 1
+                assert private_text(result) == reply, label
+            else:
+                assert result.status.value == "success" and result.document.privacy.value == "private", label
+                (rendered,) = self.messages[count:]
+                assert rendered.text == f"Sayu Loader\n{self.key}\n" + reply, label
+            assert self.calls[before:] == requests, label
+
+        # Prove this exact session can reuse the confirmed result before
+        # changing any sibling. A denied Cookie selector proves nothing here.
+        before = len(self.calls)
+        assert private_text(await command(message("session"))).endswith(json.dumps([{"retcode": 0}, True]))
+        assert len(self.calls) == before
+        for action in ("subject", "different", "missing"):
+            assert (await command(message(action))).status.value == "success", action
+            assert (await command(message("session"))).status.value == "error", action
+            assert (await command(message("restore"))).status.value == "success"
+        assert len(self.calls) == before
+
+        # Race the other role, never the one used for the direct API call.
+        await authorize("race")
+        assert (await command(message("prepare"))).status.value == "success"
+        assert (await command(message("secondary"))).status.value == "success"
+        before = len(self.calls)
+        assert (await command(message("session"))).status.value == "error"
+        assert self.calls[before:] == [["device_login", 0]]
+        assert private_text(await command(message("both"))) == "two roles matched"
+
+        # A lost confirmation must not become an upstream success message.
+        # The upstream implementation has already written the local row by then.
+        await authorize("unknown")
+        assert (await command(message("prepare"))).status.value == "success"
+        assert (await command(message("rotate"))).status.value == "success"
+        start = len(self.calls)
+        for attempt in range(2):
+            if attempt:
+                await restart(enable)
+            reply = await command(device_command("core设备登陆"))
+            assert reply.status.value == "error"
+            assert len(self.calls) == start + 1 and self.calls[-1] == ["device_login", 0]
+            assert private_text(await command(message("both"))) == "two roles matched"
+        return dict(
+            package=package, worker=binding[2], snapshot=binding[4],
+            matched=[step[0] for step in CASES], profile=self.key,
+            empty_and_refused_match=True, owner_isolated=True,
+            confirmed_pairs=2, refused_before_save=True, unknown_login_attempts=1, unknown_saves=0,
+            shared_native_pairs=2, shared_issuer_pairs=1, denied_conflicts=3,
+            secondary_change_stopped_save=True,
+            written_before_exchange=True,
+        )
+
+
+def prepare_binding(args, raw, folder):
+    case = Binding(folder, args.profile, baseline(raw, args.profile))
+    return case, case.source
+
+
+def run_device_binding(parser):
+    def collect():
+        return native_main(cases=CASES, callbacks=("send_add_device_msg", "profile_settings"))
+
+    compare_player(parser, collect, prepare_binding, reference=COMMIT)

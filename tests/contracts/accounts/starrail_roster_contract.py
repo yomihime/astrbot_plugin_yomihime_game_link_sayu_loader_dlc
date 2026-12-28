@@ -1,19 +1,20 @@
-"""Run the original Star Rail roster with an isolated adapter and controlled services.
+"""Run the original Star Rail roster and profile with an isolated adapter and controlled services.
 
 Pass --mode native --profile starrail with --mys-stored for mainland or
 --mys-session for overseas. Use each native report with the paired archive flags.
 """
 
-from hashlib import sha256
 import json
-from pathlib import Path
 import sys
+from hashlib import sha256
+from pathlib import Path
 from zipfile import ZipFile
 
 from contracts.cli import case_command
 from contracts.media.image_contract_fixture import set_image_quality
-from contracts.mys.mys_daily_card_contract import PrivateCard, run_case as compare_card
-from contracts.mys.mys_ledger_contract import Ledger, ROOT
+from contracts.mys.mys_daily_card_contract import PrivateCard
+from contracts.mys.mys_daily_card_contract import run_case as compare_card
+from contracts.mys.mys_ledger_contract import ROOT, Ledger
 from contracts.mys.mys_role_card_contract import application_constants
 
 
@@ -62,10 +63,14 @@ class Detail(Ledger):
         )}
 
 
-class Roster(PrivateCard):
-    callback = "send_detail_info"
+class RoleCard(PrivateCard):
     handler = "starrailuid_roleinfo"
     text_stages = ("refused",)
+    stages = ("first", "changed", "refused")
+
+
+class Roster(RoleCard):
+    callback = "send_detail_info"
     worker_command = case_command("accounts", "starrail_roster")
 
     def __init__(self, key, stored):
@@ -74,7 +79,6 @@ class Roster(PrivateCard):
         self.command = "sr角色列表"
         self.routes = (self, Detail()) if stored else (self,)
         self.size = [1050, 725 if stored else 663]
-        self.stages = ("first", "changed", "refused") if stored else ("empty", "missing_url", "refused")
         self.error_stages = () if stored else ("missing_url",)
         self.initial_login_source = self.source = "sayu_player_cn" if stored else "sayu_player_os"
         self.host = "api-takumi-record.mihoyo.com" if stored else "bbs-api-os.hoyolab.com"
@@ -84,6 +88,7 @@ class Roster(PrivateCard):
         self.role_arguments = (("need_wiki", "false"),)
         self.query = dict(need_wiki="false", role_id=self.test_uid, server=self.region)
         if not stored:
+            self.stages = ("empty", "missing_url", "refused")
             self.constants = application_constants(True)
 
     async def check_restart(self, *args):
@@ -108,7 +113,7 @@ class Roster(PrivateCard):
         return {"retcode": 0, "data": {"avatar_list": rows}}
 
 
-def run_case(parser):
+def run_starrail_roster(parser):
     # Observe the exact exception before either host translates it. Keep the
     # original handler, endpoint and error handling in both runtimes.
     worker = sys.argv[1:2] == ["--worker-child"]
@@ -143,3 +148,55 @@ def run_case(parser):
         monitor.set_events(tool, 0)
         monitor.register_callback(tool, monitor.events.RAISE, None)
         monitor.free_tool_id(tool)
+
+
+def avatar():
+    return dict(id=1001, level=68, name="Sample", element="ice", is_chosen=True,
+                icon="https://images.example.test/sample.png", rarity=4, rank=2)
+
+
+class Record(RoleCard):
+    def __init__(self, suffix):
+        super().__init__("starrail", False)
+        self.initial_login_source = self.source = "sayu_player_cn"
+        self.host = "api-takumi-record.mihoyo.com"
+        self.role_path = "/game_record/app/hkrpg/api/" + suffix
+        self.role_keys = ("role_id", "server")
+        self.role_arguments = (("need_wiki", "false"),) if suffix == "avatar/info" else ()
+        self.query = dict(self.role_arguments, role_id=self.test_uid, server=self.region)
+
+
+class Basic(Record):
+    def response(self):
+        self.reads += 1
+        return {"retcode": 0, "data": dict(avatar="sample", nickname="Fixture",
+                                          region=self.region, level=60 + self.reads)}
+
+
+class Equipment(Record):
+    def response(self):
+        self.reads += 1
+        if self.reads == 3:
+            return {"retcode": 10102, "data": None}
+        return {"retcode": 0, "data": {"avatar_list": [avatar()]}}
+
+
+class Profile(Record):
+    callback = "send_role_info"
+    size = [800, 1080]
+
+    def __init__(self, key, stored):
+        assert key == "starrail" and stored
+        super().__init__("index")
+        self.command = "sr查询"
+        self.routes = (self, Basic("role/basicInfo"), Equipment("avatar/info"))
+
+    def response(self):
+        self.reads += 1
+        stats = dict(active_days=31, avatar_num=1, achievement_num=12,
+                     chest_num=25, abyss_process="1")
+        return {"retcode": 0, "data": {"stats": stats, "avatar_list": [avatar()]}}
+
+
+def run_starrail_profile(parser):
+    compare_card(parser, Profile, prepare, "test-platform-1")

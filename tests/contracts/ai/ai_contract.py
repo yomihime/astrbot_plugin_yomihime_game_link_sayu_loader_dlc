@@ -3,29 +3,23 @@
 import asyncio
 import json
 import random
-import re
 import sys
 from contextlib import nullcontext
 from dataclasses import asdict, fields
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-
 from build_local import worker_archive
 from contracts.ai.ai_agent_checks import agent_checks
-from contracts.ai.ai_extension_checks import extension_checks
-from contracts.ai.ai_local_checks import (
+from contracts.ai.ai_extension_checks import embedding_scores, extension_checks
+from contracts.ai.ai_local_checks import local_profiles, local_scope, mcp_declarations
+from contracts.ai.ai_media_contract import multimodal_formats
+from contracts.ai.ai_message_checks import (
     control_directives,
     display_times,
-    embedding_scores,
     local_content,
-    local_profiles,
-    local_scope,
-    mcp_declarations,
-    multimodal_formats,
+    message_checks,
     protocol_content,
 )
-from contracts.ai.ai_message_checks import message_checks
 from contracts.ai.ai_registry_checks import (
     gate_checks,
     guide_exports,
@@ -34,8 +28,11 @@ from contracts.ai.ai_registry_checks import (
     skill_checks,
 )
 from contracts.ai.ai_tool_checks import tool_checks, verify_tool_shutdown
-from contracts.support.worker_cases import compare_archive
+from contracts.ai.sdk_ai_contract import local_declarations
 from contracts.support.native_contract import offline
+from contracts.support.worker_cases import compare_archive, denied, denied_call, refused
+
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def model_settings():
@@ -186,130 +183,6 @@ async def provider_routing(sdk_tools):
     return [signals, lanes, notifications, errors]
 
 
-async def local_declarations():
-    sys.path.insert(0, str(ROOT / "tests/ai_fixture/plugins"))
-    import fixture
-    from gsuid_core.ai_core import agent_node as nodes
-    from gsuid_core.ai_core import trigger_bridge as bridge
-    from gsuid_core.ai_core.agent_node import registry
-    from gsuid_core.ai_core.mcp import format_mcp_tool_id, parse_mcp_tool_id
-    from gsuid_core.ai_core.memory import ScopeType, make_scope_key, memory_config
-    from gsuid_core.ai_core.memory.scope import (
-        scope_key_for_conversation,
-        self_scope_key,
-    )
-    from gsuid_core.models import Event, Message
-
-    sent = []
-
-    class LocalBot:
-        bot_self_id = "local"
-
-        async def send(self, reply, **kwargs):
-            sent.append(str(reply))
-
-        reply = send_option = receive_resp = send
-
-    bot = LocalBot()
-    assert bridge.ai_return("ordinary") is None
-    await fixture.sample(bot, Event(text="ordinary"))
-    assert len(sent) == 4 and sent[1:] == ["reply", "choices", "prompt"]
-    assert "first ordinary" not in str(sent)
-    ordinary = sent.copy()
-    assert bridge._AI_CALL_CONTEXT.get() is None
-    assert not bridge._MCP_TRIGGER_REGISTRY
-
-    async def replay(word):
-        return await bridge.run_trigger_via_mockbot(bot, Event(text=word), fixture.sample)
-
-    pair = await asyncio.gather(replay("one"), replay("two"))
-    for word, output in zip(("one", "two"), pair):
-        assert output.splitlines() == [
-            "first " + word, "second " + word, f"local {word} [at消息]", "reply", "choices", "prompt",
-        ]
-
-    async def failing(proxy, ev):
-        bridge.ai_return("discard me")
-        raise ValueError("test")
-
-    async def nested(proxy, ev):
-        assert isinstance(proxy, bridge.MockBot)
-        bridge.ai_return("outer")
-        try:
-            await bridge.run_trigger_via_mockbot(proxy, ev, failing)
-        except ValueError as exc:
-            assert str(exc) == "test"
-        else:
-            raise AssertionError("replay swallowed an exception")
-        await proxy.reply("done")
-
-    assert await bridge.run_trigger_via_mockbot(bot, Event(), nested) == "outer\ndone"
-    assert bridge._AI_CALL_CONTEXT.get() is None
-
-    async def media(proxy, ev):
-        await proxy.send([b"local", Message("record", b"sound"), Message("video", b"video"),
-                          Message("file", "fixture.txt|YQ==")])
-
-    hints = await bridge.run_trigger_via_mockbot(bot, Event(), media)
-    ids = re.findall(r"(?:img|aud|vid|fil)_[0-9a-f]{16}", hints)
-    assert len(set(ids)) == 4
-    extra = {"source": "mcp_server"}
-    summary = await bridge.run_trigger_via_mockbot(bot, Event(), media, extra)
-    assert len(extra["mcp_image_ids"]) == 1 and extra["mcp_image_ids"][0].startswith("img_")
-    assert "img_" not in summary and "YQ==" not in summary
-    assert sent == ordinary
-
-    node = nodes.get_node("reports")
-    assert node is fixture.node and node.plugin == "fixture"
-    assert nodes.get_node("absent") is None
-    nodes.register_agent_node(nodes.AgentNode("charts", "图表生成", "First", plugin="fixture"))
-    replacement = nodes.AgentNode("charts", "图表生成", "Final", plugin="fixture", match_keywords=["daily report"],
-                                  prompt_builder=lambda: "custom", boundary_override="local")
-    nodes.register_agent_node(replacement)
-    assert nodes.list_nodes(include_persona=True) == [node, replacement]
-    matches = [nodes.resolve_node(hint, default="charts") for hint in (
-        "REPORTS", "daily report", "code", "unicode", "https://example.invalid/report", "", "missing"
-    )]
-    assert matches == ["reports", "charts", "reports", "", "", "charts", ""]
-    packs = nodes.list_static_packs()
-    packs["reports"].clear()
-    assert nodes.resolve_pack_tool_names(["reports", nodes.DYNAMIC_PACK, "unknown", "reports"]) == ["chart", "summary"]
-    assert nodes.has_dynamic_pack([nodes.DYNAMIC_PACK])
-    policies = []
-    for raw in ([], ["*", "!fixture"], ["fixture"], ["all"]):
-        scope = nodes.ToolScope.from_spec(raw)
-        policies.append([scope.plugin_enabled("fixture"), scope.plugin_enabled("core"), scope.is_open])
-        assert nodes.parse_enabled_tools_spec(raw) == nodes.parse_capability_agent_spec(raw)
-    task_prompt = nodes.compose_task_prompt(replacement)
-    assert task_prompt.startswith("custom\n\nlocal")
-    scope_keys = [make_scope_key(kind, "  local ", " second ") for kind in ScopeType]
-    scope_keys.extend([self_scope_key(" ", " "), scope_key_for_conversation(None, "user"),
-                       scope_key_for_conversation("room", "user")])
-    tool_id = format_mcp_tool_id("local", "one - two")
-    assert parse_mcp_tool_id(tool_id) == ("local", "one - two")
-    try:
-        parse_mcp_tool_id("invalid")
-    except ValueError as exc:
-        invalid_id = str(exc)
-    else:
-        raise AssertionError("malformed tool id accepted")
-    observation = dict(
-        scope_keys=scope_keys, window=memory_config.window_max_messages,
-        tool_id=tool_id, invalid_id=invalid_id,
-        ordinary=ordinary, pair=pair, media=re.sub(r"_[0-9a-f]{16}", "_ID", hints), mcp=summary,
-        node=asdict(node), matches=matches, policies=policies, packs=nodes.list_static_packs(),
-        owners=registry.owning_nodes_of_tools(["summary", "unknown"]),
-        task=task_prompt, default=nodes.compose_plain_session_prompt(node),
-        roster=nodes.format_capability_roster(), catalog=nodes.tool_catalog(),
-        defaults=nodes.get_tool_scope(None).is_open,
-    )
-    assert nodes.unregister_agent_node("reports")
-    assert not nodes.unregister_agent_node("reports")
-    assert nodes.unregister_nodes_of_plugin("fixture") == 1
-    assert not nodes.list_nodes()
-    return observation
-
-
 async def observe(kind, archive, sdk_tools=False):
     sys.addaudithook(offline)
     if kind == "native":
@@ -446,89 +319,46 @@ async def observe(kind, archive, sdk_tools=False):
             LocalEmbeddingProvider,
             resolve_fastembed_model_spec,
         )
-        from port_errors import Unsupported
 
         for attempt in (
             lambda: LocalEmbeddingProvider("minishlab/blink-multilingual-64M-int8", "."),
             lambda: resolve_fastembed_model_spec("unlisted-model"),
         ):
-            try:
-                attempt()
-            except Unsupported:
-                continue
-            raise AssertionError("host embedding access was not denied")
+            denied_call(attempt)
 
-        try:
-            models.save_task_model_overrides({})
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("configuration write outside management scope")
+        denied_call(lambda: models.save_task_model_overrides({}))
         for register_node in (nodes.register_agent_node, agents.register_capability_agent):
             for invalid in ({"source": "builtin"}, {"plugin": "foreign"}, {"source": "mcp"}):
-                try:
+                with refused():
                     register_node(nodes.AgentNode("other", "Foreign", "", **invalid))
-                except Unsupported:
-                    continue
-                raise AssertionError("cross-plugin AI node registered")
         assert not nodes.list_nodes()
-        try:
-            mcp_tools_config.set_config("websearch_mcp_tool_id", "other - tool")
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("tool configuration writable outside management scope")
+        denied_call(lambda: mcp_tools_config.set_config("websearch_mcp_tool_id", "other - tool"))
         assert mcp.get_mcp_tool_id_optional("websearch_mcp_tool_id") == "local - find_book"
         assert mcp.get_mcp_server() is None and not mcp.get_mcp_server_status()["running"]
         assert isinstance(mcp.mcp_config_manager, mcp.MCPConfigManager)
         catalogue = mcp.mcp_config_manager
-        from unittest import TestCase
 
         from gsuid_core.ai_core.capability_agents.persistence import (
             delete_mcp_overlay,
             save_mcp_overlay,
         )
 
-        with TestCase().assertRaises(Unsupported):
-            save_mcp_overlay("mcp_books", {"display_name": "fixture"})
-        with TestCase().assertRaises(Unsupported):
-            delete_mcp_overlay("mcp_books")
-        try:
-            catalogue.create_config("foreign", mcp.MCPConfig("denied"))
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("catalogue writable outside management scope")
+        denied_call(lambda: save_mcp_overlay("mcp_books", {"display_name": "fixture"}))
+        denied_call(lambda: delete_mcp_overlay("mcp_books"))
+        denied_call(lambda: catalogue.create_config("foreign", mcp.MCPConfig("denied")))
         with management_scope(writable=True):
             for key in ("../escape", "nested/name", "path:stream"):
-                with TestCase().assertRaises(Unsupported):
+                with refused():
                     save_mcp_overlay(key, {})
-                try:
+                with refused():
                     catalogue.create_config(key, mcp.MCPConfig("denied"))
-                except Unsupported:
-                    continue
-                raise AssertionError("unsafe catalogue name accepted")
-        try:
-            await mcp.MCPClient(name="fixture").list_tools()
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("MCP transport without host authority")
+        await denied(lambda: mcp.MCPClient(name="fixture").list_tools())
         for key in ("upload_media_for_task", "extract_frames_ffmpeg", "transcribe_audio",
                     "video_bytes_to_openai_content", "image_bytes_to_provider_part"):
             assert key in multimodal.__all__ and callable(getattr(multimodal, key))
-        try:
-            multimodal.decode_local_or_inline_image_bytes(Path.cwd().parent / "outside.png")
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("multimodal image access escaped the plugin boundary")
+        denied_call(lambda: multimodal.decode_local_or_inline_image_bytes(Path.cwd().parent / "outside.png"))
         for resolve in (nodes.get_tool_scope, nodes.persona_capability_spec):
-            try:
-                resolve("host")
-            except Unsupported:
-                continue
-            raise AssertionError("named persona acquired a fallback scope")
+            denied_call(resolve, "host")
         nodes.register_agent_node(nodes.AgentNode("retire", "Fixture", "private"))
         scope = nodes.ToolScope.from_spec(["fixture"])
         entered, resume = asyncio.Event(), asyncio.Event()
@@ -544,12 +374,8 @@ async def observe(kind, archive, sdk_tools=False):
             await verify_tool_shutdown(runtime, sdk_tools)
         finally:
             resume.set()
-        try:
+        with refused():
             await pending
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("retired AI replay returned a result")
         assert not nodes.registry._NODES
         for action in (
             task_kinds.list_ai_task_kinds, models.get_task_model_graph, nodes.list_nodes, catalogue.list_configs,
@@ -562,11 +388,7 @@ async def observe(kind, archive, sdk_tools=False):
             lambda: nodes.register_tool_pack("old", []), lambda: bridge.ai_return("old"),
             lambda: scope.tool_enabled("old"),
         ):
-            try:
-                action()
-            except Unsupported:
-                continue
-            raise AssertionError("retired AI registry accessible")
+            denied_call(action)
         next_data = Path.cwd() / "next-data"
         install("fixture", "", next_data)
         fresh = import_module("gsuid_core.ai_core.agent_node")
@@ -574,12 +396,7 @@ async def observe(kind, archive, sdk_tools=False):
         fresh_mcp = import_module("gsuid_core.ai_core.mcp")
         assert fresh_mcp.get_mcp_tool_id_optional("websearch_mcp_tool_id") == ""
         assert "MCP_HTTP_TRANSPORTS" not in vars(mcp)
-        try:
-            getattr(mcp, "MCP_HTTP_TRANSPORTS")
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("retired MCP package resolved a new generation's lazy export")
+        denied_call(lambda: getattr(mcp, "MCP_HTTP_TRANSPORTS"))
         next_resources = import_module("gsuid_core.ai_core.resource")
         assert next_resources is not resource
         for name in paths:

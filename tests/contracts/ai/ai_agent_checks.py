@@ -1,10 +1,12 @@
 """Offline plugin calls against the pinned AI-off entrypoints."""
 
+import hashlib
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import hashlib
 from pathlib import Path
+
+from contracts.support.worker_cases import denied, denied_call, refused
 
 
 @dataclass
@@ -332,29 +334,20 @@ async def first_save(runtime):
             await engine.dispose()
     from plugin_bindings import binding_scope
     from plugin_ai.store import state_session
-    from port_errors import Unsupported
     from gsuid_core.ai_core.self_cognition import add_self_note, get_self_model
 
     async with runtime.orm.startup():
         await runtime.orm.migrate()
     with binding_scope("fixture", "example", True, writable=False):
-        try:
-            await persona.save_persona(name, "越权")
-        except Unsupported:
-            assert not persona.Persona(name).exists()
-        else:
-            raise AssertionError("unauthorized first write")
+        await denied(lambda: persona.save_persona(name, "越权"))
+        assert not persona.Persona(name).exists()
     with binding_scope("fixture", "example", True, writable=True):
         await persona.save_persona(name, "初次写入")
         async with state_session(AiPersonaMemeBind, partition="ai-persona") as session:
             result = await verify(session)
         result.append(await self_notes())
-        try:
-            await add_self_note("example", "report", "越权", owner_user_id="other")
-        except Unsupported:
-            assert "越权" not in (await get_self_model("example", "report"))["self_notes"]
-        else:
-            raise AssertionError("self note accepted a foreign owner")
+        await denied(lambda: add_self_note("example", "report", "越权", owner_user_id="other"))
+        assert "越权" not in (await get_self_model("example", "report"))["self_notes"]
     with binding_scope("other", "example", True):
         assert not (await get_self_model("example", "report"))["self_notes"]
         async with state_session(AiPersonaMemeBind, partition="ai-persona") as session:
@@ -382,25 +375,18 @@ async def verify_agent_boundaries():
     from plugin_bindings import binding_scope
     from port_errors import Unsupported
 
-    async def refused(call):
-        try:
-            await call()
-        except Unsupported:
-            return
-        raise AssertionError("unavailable AI operation accepted")
-
     role = persona.Persona("fixture-report")
     ev = Event(user_type="direct", user_id="other", bot_id="example")
     ctx = LocalContext(ToolContext(ev=ev))
     node = agent_node.AgentNode("fixture.queue", "汇总", "汇总")
     agent_node.register_agent_node(node)
     try:
-        await refused(lambda: create_subagent(ctx, "汇总", node.node_id))
+        await denied(lambda: create_subagent(ctx, "汇总", node.node_id))
     finally:
         agent_node.unregister_agent_node(node.node_id)
-    await refused(lambda: add_self_note("example", "report", "unbound"))
+    await denied(lambda: add_self_note("example", "report", "unbound"))
     agent = local_agent(LocalModel())
-    await refused(lambda: role.save_content("越权"))
+    await denied(lambda: role.save_content("越权"))
     assert await role.load_content() == "初次写入"
     for name in ("../escape", ".", "nested/file", "nested\\file", "x:other"):
         try:
@@ -408,41 +394,29 @@ async def verify_agent_boundaries():
         except (ValueError, Unsupported):
             continue
         raise AssertionError("persona path escaped")
-    await refused(lambda: memory.dual_route_retrieve("仓库", "fixture", enable_system2=False, group_id="room"))
-    try:
+    await denied(lambda: memory.dual_route_retrieve("仓库", "fixture", enable_system2=False, group_id="room"))
+    with refused():
         persona.persona_name_from_event(SimpleNamespace(session_id="HTTP_AGENT:bot:self:private:fixture"))
-    except Unsupported:
-        pass
-    else:
-        raise AssertionError("unknown HTTP identity received a fallback persona")
     with binding_scope("fixture", "example", True):
-        await refused(lambda: get_self_info(ctx))
+        await denied(lambda: get_self_info(ctx))
         owned = memory.get_observation_queue()
         await memory.observe("私有数据", "fixture", None, "self", [], timestamp=datetime(2025, 9, 1))
         assert owned.qsize() == 1
     with binding_scope("other", "example", True):
         assert memory.get_observation_queue().empty()
         for method in (owned.get_nowait, owned.task_done, lambda: owned.queue):
-            try:
-                method()
-            except Unsupported:
-                continue
-            raise AssertionError("queue crossed delivery partition")
+            denied_call(method)
     assert memory.get_observation_queue().empty()
     agent.close_session_logger()
 
     async def retired():
         for method in (owned.qsize, lambda: owned.queue, role.exists, memory.get_observation_queue, create_agent,
                        persona.persona_config_manager.get_all_configs):
-            try:
-                method()
-            except Unsupported:
-                continue
-            raise AssertionError("retired agent access")
-        await refused(lambda: agent.run("旧代"))
-        await refused(lambda: understand_image(""))
-        await refused(lambda: create_subagent(ctx, "旧代"))
-        await refused(lambda: get_self_info(ctx))
-        await refused(role.load_content)
+            denied_call(method)
+        await denied(lambda: agent.run("旧代"))
+        await denied(lambda: understand_image(""))
+        await denied(lambda: create_subagent(ctx, "旧代"))
+        await denied(lambda: get_self_info(ctx))
+        await denied(lambda: role.load_content())
 
     return retired

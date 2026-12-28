@@ -12,6 +12,8 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+from contracts.support.runtime_fixture import RevocableAccess
+
 
 async def check(package, digest, core, temp):
     from PIL import Image
@@ -93,15 +95,7 @@ async def check(package, digest, core, temp):
         status, mime, body = responses[req.path]
         return sdk.HttpResponse(status, {"Content-Type": mime}, body)
 
-    active = True
-
-    def verify():
-        if not active:
-            raise sdk.AccessDenied()
-
-    async def allowed():
-        verify()
-
+    access = RevocableAccess(sdk)
     module = manifest.global_module_id(media.route)
     ctx = sdk.InvocationView(
         "fixture",
@@ -119,7 +113,7 @@ async def check(package, digest, core, temp):
             route.sources, origin, module_id=module
         )
         bound = load("services.module_services")._BoundHttp(
-            http, verify, allowed, read_only=True
+            http, access.check, access.check_async, read_only=True
         )
         return AnonymousReads(media.route, nonce, bound, ctx)
 
@@ -151,13 +145,13 @@ async def check(package, digest, core, temp):
         result = await ask(a, media.media_source, ticket)
         assert base64.b64decode(result["body"], validate=True) == png
     assert len(sent) == 4
-    active = False
+    access.active = False
     # The module scope is retired by exchange.finally; no completed invocation retains its bytes.
     assert "error" in await ask(a, media.media_source, ticket)
     a.close()
     assert "error" in await ask(a, media.media_source, ticket)
     assert len(sent) == 4
-    active = True
+    access.active = True
     key = attachment_key(b.nonce, psha, url)
     path = url.removeprefix("https://" + media.media_host)
     responses[path] = (503, "text/html", b"busy")
@@ -176,10 +170,10 @@ async def check(package, digest, core, temp):
     jpg_ticket = attachment_key(port.nonce, psha, jpg_url)
     valid = await ask(port, media.media_source, jpg_ticket)
     assert base64.b64decode(valid["body"], validate=True) == jpeg
-    active = False
+    access.active = False
     assert "error" in await ask(port, media.media_source, jpg_ticket)
     assert len(sent) == 8
-    active = True
+    access.active = True
     responses[image_path] = (200, "image/png", jpeg)
     assert "error" in await ask(port, media.media_source, jpg_ticket)
     assert len(sent) == 9

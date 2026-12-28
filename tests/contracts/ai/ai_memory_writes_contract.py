@@ -1,17 +1,14 @@
 """Compare scoped memory SQL, relationships, private timestamps and FTS rollback offline."""
 
 import asyncio
-import sys
-from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from itertools import count
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import memory_database, memory_scope
+from contracts.support.worker_cases import denied, raises, refused
 
 SCOPE = "user_global:101"
 START = datetime(2025, 1, 1, 12)
@@ -261,18 +258,19 @@ async def boundaries():
     from gsuid_core.ai_core.memory.database import AIMemThread, fts, models
     from plugin_ai.identity import identity_session
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
     from target_transport import command_reply
 
     with binding_scope("101", "a", True):
         assert (await Entity.find_existing(SCOPE, "Violet")).id == "violet"
-        for call in (Episode.assign_thread("next", "thread"), Episode.purge_episodes_by_ids(["next"]),
-                     Edge.touch_accessed(["two"]), Edge.apply_decay(), Edge.purge_by_ids(["vector-two"])):
-            with raises(Unsupported):
-                await call
+        await denied(
+            Episode.assign_thread("next", "thread"),
+            Episode.purge_episodes_by_ids(["next"]),
+            Edge.touch_accessed(["two"]),
+            Edge.apply_decay(),
+            Edge.purge_by_ids(["vector-two"]),
+        )
         async with identity_session() as sql:
-            with raises(Unsupported):
-                await Entity.extract_and_upsert(sql, SCOPE, [], "next", [])
+            await denied(lambda: Entity.extract_and_upsert(sql, SCOPE, [], "next", []))
     with binding_scope("101", "a", True, preferences=True):
         with command_reply(route("room2"), ordered=True):
             room = "group:room2"
@@ -306,7 +304,7 @@ async def boundaries():
             sql.add(edge("legacy", thread_id="other-thread"))
             await sql.commit()
         async with identity_session(write=True) as sql:
-            with raises(Unsupported):
+            with refused():
                 await Entity.extract_and_upsert(sql, SCOPE, [dict(name="New"), dict(name="Guest")],
                                                 "next", [], hybrid_name_ids={})
             await sql.commit()
@@ -314,34 +312,35 @@ async def boundaries():
         for key, fields in read_cases(ep, room).items():
             if {"scope_key", "scope_keys", "ep"}.intersection(fields):
                 model, method = key.split(".")
-                with raises(Unsupported):
+                with refused():
                     await getattr(getattr(models, model), method)(**fields)
         for call in (Episode.get_session(ep.session_id), Episode.get_one(ep.id), Entity.get_group_scopes_for_user("102"),
                      Episode.create_episode(SCOPE, "bad", [], START, thread_id="other-thread"),
                      Episode.create_episodes_bulk(SCOPE, [dict(content="bad", speaker_ids=[], valid_at=START)],
                                                   thread_id="other-thread")):
-            with raises(Unsupported):
+            with refused():
                 await call
-        for call in (Episode.assign_thread("next", "other-thread"), Episode.assign_thread(ep.id, "thread"),
-                     Episode.purge_episodes_by_ids(["next", ep.id]), Entity.find_existing(room, "local"),
-                     Entity.purge_orphans_by_ids(["local"]), Entity.purge_orphans_by_ids(["violet"]),
-                     Edge.touch_accessed(["legacy", "other"]), Edge.purge_by_ids(["vector-two", "vector-other"]),
-                     Edge.purge_by_ids(["vector-legacy"]),
-                     Edge.apply_decay(scope_prefix="group:room2")):
-            with raises(Unsupported):
-                await call
-        with raises(Unsupported):
-            await asyncio.create_task(Episode.purge_episodes_by_ids(["next"]))
-        with raises(Unsupported):
-            await Entity.extract_and_upsert(object(), SCOPE, [], "next", [])
+        await denied(
+            Episode.assign_thread("next", "other-thread"),
+            Episode.assign_thread(ep.id, "thread"),
+            Episode.purge_episodes_by_ids(["next", ep.id]),
+            Entity.find_existing(room, "local"),
+            Entity.purge_orphans_by_ids(["local"]),
+            Entity.purge_orphans_by_ids(["violet"]),
+            Edge.touch_accessed(["legacy", "other"]),
+            Edge.purge_by_ids(["vector-two", "vector-other"]),
+            Edge.purge_by_ids(["vector-legacy"]),
+            Edge.apply_decay(scope_prefix="group:room2"),
+        )
+        await denied(lambda: asyncio.create_task(Episode.purge_episodes_by_ids(["next"])))
+        await denied(lambda: Entity.extract_and_upsert(object(), SCOPE, [], "next", []))
         async with identity_session(write=True) as sql:
-            for call in (Entity.extract_and_upsert(sql, SCOPE, [], ep.id, []),
-                         Entity.extract_and_upsert(sql, SCOPE, [dict(name="x", user_id="102")], "next", []),
-                         Entity.extract_and_upsert(sql, SCOPE, [], "next", [], hybrid_name_ids={"x": "local"})):
-                with raises(Unsupported):
-                    await call
-        with raises(Unsupported):
-            await Entity.extract_and_upsert(sql, SCOPE, [], "next", [])
+            await denied(
+                Entity.extract_and_upsert(sql, SCOPE, [], ep.id, []),
+                Entity.extract_and_upsert(sql, SCOPE, [dict(name="x", user_id="102")], "next", []),
+                Entity.extract_and_upsert(sql, SCOPE, [], "next", [], hybrid_name_ids={"x": "local"}),
+            )
+        await denied(lambda: Entity.extract_and_upsert(sql, SCOPE, [], "next", []))
         assert not await Edge.expire_due_edges(now=NOW)
         await Edge.apply_decay()
         async with identity_session() as sql:
@@ -356,66 +355,21 @@ async def boundaries():
         with binding_scope(actor, adapter, True, preferences=True):
             assert not await Episode.get_speaker_map_by_ids(["next"])
             assert not await Entity.get_created_ts_map(["violet"])
-            with raises(Unsupported):
-                await Episode.purge_episodes_by_ids(["next"])
+            await denied(lambda: Episode.purge_episodes_by_ids(["next"]))
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    native = side == "native"
-    sys.path.insert(0, str(Path.cwd() if native else worker))
-    if native:
-        from gsuid_core.utils.database import base_models as db
+    async with memory_database(side, worker) as (maker, runtime):
+        native = runtime is None
+        from gsuid_core.ai_core.memory.database import AIMemEdge
 
-        assert db._db_type == "sqlite" and Path(db.db_url).resolve().is_relative_to(Path.cwd())
-        await db.init_database()
-        maker = db.async_maker
-    else:
-        from plugin_ai.identity import identity_session
-        from plugin_bindings import binding_scope
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
-        from service_settings import management_scope
-
-        data = Path.cwd() / "data"
-        install("fixture", "", data, source_root=Path.cwd())
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), "fixture")
-
-        def maker():
-            return identity_session(write=True)
-
-    try:
-        from gsuid_core.ai_core.memory.database import (
-            AIMemEdge,
-            bulk_ops,
-            mem_episode_entity_mentions,
-        )
-
-        if native:
-            async with db.engine.begin() as conn:
-                for model in bulk_ops.MEMORY_MODELS:
-                    await conn.run_sync(model.__table__.create, checkfirst=True)
-                await conn.run_sync(mem_episode_entity_mentions.create, checkfirst=True)
-        else:
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
-        with nullcontext() if native else binding_scope("101", "a", True, preferences=True):
+        with memory_scope(runtime):
             await seed(maker)
             report = await entities(maker)
             report["reads"] = await reads()
             report.update(await graph(maker))
         if not native:
             await boundaries()
-    finally:
-        if native:
-            await db.engine.dispose()
-        else:
-            await runtime.stop()
     if not native:
-        from port_errors import Unsupported
-
-        with raises(Unsupported):
-            await AIMemEdge.touch_accessed([])
+        await denied(lambda: AIMemEdge.touch_accessed([]))
     return report

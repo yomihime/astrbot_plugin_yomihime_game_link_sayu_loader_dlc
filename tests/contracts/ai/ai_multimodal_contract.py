@@ -3,14 +3,15 @@
 import asyncio
 import base64
 import importlib.util
-import sys
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import nullcontext
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
-from contracts.support.native_contract import offline
+from contracts.ai.ai_media_contract import artifact_workspace
+from contracts.ai.fixtures import plugin_probe
+from contracts.support.worker_cases import denied_call, refused
 
 
 async def failure(op, expected):
@@ -62,11 +63,7 @@ async def messages(m, video, png, blob, runtime):
                    lambda: m.to_provider_image_content(png, "gemini"),
                    lambda: m.adapt_messages_images_for_model([], "vertex"),
                    lambda: m.image_bytes_to_provider_part(png, "image/png", "google")):
-            try:
-                op()
-            except Unsupported:
-                continue
-            raise AssertionError("missing optional message SDK was silently ignored")
+            denied_call(op)
         return "sdk unavailable"
 
     from pydantic_ai.messages import (
@@ -213,35 +210,6 @@ async def files(mcp, png, blob, frames):
     return report
 
 
-@asynccontextmanager
-async def artifact_workspace(runtime):
-    if runtime:
-        from plugin_ai.planning import workspace
-        from plugin_bindings import binding_scope
-        from service_settings import management_scope
-
-        with management_scope(writable=True):
-            async with runtime.orm.startup():
-                await runtime.orm.migrate()
-        with binding_scope("123", "test", True, writable=True):
-            yield workspace("root", "task")
-        return
-
-    from gsuid_core.ai_core.planning.models import AIAgentArtifact
-    from gsuid_core.utils.database import base_models as db
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    try:
-        maker = async_sessionmaker(engine, expire_on_commit=False)
-        with db.core_db.override_for_test(engine), patch.object(db, "engine", engine), patch.object(db, "async_maker", maker):
-            async with engine.begin() as conn:
-                await conn.run_sync(AIAgentArtifact.__table__.create)
-            yield Path.cwd() / "workspace"
-    finally:
-        await engine.dispose()
-
-
 async def artifact(runtime, mcp, png):
     from gsuid_core.ai_core.planning.models import AIAgentArtifact
 
@@ -380,11 +348,8 @@ async def loader_checks(runtime, mcp, m, video, web):
             await failure(mcp.parse_binary_result(value), Unsupported)
             await failure(mcp.prepare_source_for_mcp(value), Unsupported)
         for value in (managed, str(foreign), str(plugin)):
-            try:
+            with refused():
                 mcp.cleanup_tempfile(value)
-            except Unsupported:
-                continue
-            raise AssertionError("cross-owner or foreign deletion succeeded")
     assert foreign.read_bytes() == b"foreign" and plugin.read_bytes() == b"source"
     assert Path(managed).read_bytes() == b"private"
     replaced = Path(await mcp.save_binary_to_tempfile(b"owned", ".bin"))
@@ -459,22 +424,5 @@ OPTIONAL_DEPENDENCIES = {
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-
-    if side == "native":
-        sys.path.insert(0, str(Path.cwd()))
-        return await check_multimodal(None)
-    sys.path.insert(0, str(worker))
-    import sayu_compat
-    from plugin_runtime import PluginRuntime
-
-    data, source = Path.cwd() / "data", Path.cwd() / "plugins"
-    (source / "MultimodalProbe").mkdir(parents=True)
-    (source / "MultimodalProbe/__init__.py").touch()
-    sayu_compat.install("MultimodalProbe", "", data, source_root=source)
-    runtime = PluginRuntime(data)
-    runtime.install(source, "MultimodalProbe")
-    try:
+    async with plugin_probe(side, worker, "MultimodalProbe") as runtime:
         return await check_multimodal(runtime)
-    finally:
-        await runtime.stop()

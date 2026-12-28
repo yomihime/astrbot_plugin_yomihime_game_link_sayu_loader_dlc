@@ -4,28 +4,17 @@ from __future__ import annotations
 
 import ast
 import asyncio
-from hashlib import sha256
-import sys
 from types import ModuleType
 from unittest.mock import patch
 
 from sqlalchemy import Column, Integer, Table, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from contracts.support.worker_cases import local_case
-from contracts.support.reference import REFERENCE
-from contracts.support.native_contract import offline
-from contracts.storage.orm_retention_contract import raises
+from contracts.support.worker_cases import local_case, raises
+from contracts.support.reference import database_declarations
+from contracts.support.runtime_fixture import installed_runtime, select_side
 
 MEMORY = "sqlite+aiosqlite:///:memory:"
-
-
-def original(name, checksum):
-    path = REFERENCE / "gsuid_core/utils/database" / (name + ".py")
-    data = path.read_bytes()
-    if sha256(data).hexdigest() != checksum:
-        raise ValueError(f"unexpected native database source: {name}")
-    return ast.parse(data).body
 
 
 def declare(bind):
@@ -81,11 +70,11 @@ async def transactions(bind, table, engine, factory, path):
 async def reference(base, path):
     import plugin_db_budget as budget
 
-    source = original("bind", "10ee31f56ce6e070d66b798468e956cf81b08add37c53b89cb1b305be177dc59")
+    source = database_declarations("bind")
     stop = next(i for i, node in enumerate(source) if getattr(node, "name", "") == "DatabaseBind")
     native = ModuleType("native_bind")
     exec(compile(ast.Module(source[:stop + 1], []), "bind.py", "exec"), vars(native))
-    source = original("base_models", "91bf12e21616c91395ec7394e01c3f095dbc845e09b7972476d2f33c0ca018f8")
+    source = database_declarations("base_models")
     helpers = [n for n in source if getattr(n, "name", "") in {
         "_retry_db", "_is_pool_timeout", "_is_transient_db_error",
     }]
@@ -102,19 +91,13 @@ async def reference(base, path):
 
 
 async def run(worker, work):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(worker))
-    import sayu_compat
+    select_side("loader", worker)
     from plugin_bindings import binding_scope
-    from plugin_runtime import PluginRuntime
     from port_errors import Unsupported
     from service_settings import management_scope
 
     data = work / "data"
-    sayu_compat.install("Probe", "probe", data, source_root=work, runtime_mode="package")
-    runtime = PluginRuntime(data)
-    runtime.install(work, "Probe")
-    try:
+    async with installed_runtime(work, "Probe", data, "probe", source_root=work, runtime_mode="package") as runtime:
         from gsuid_core.utils.database import base_models as base, bind as api, startup
 
         path = data / "resources" / "test.db"
@@ -204,8 +187,6 @@ async def run(worker, work):
         with raises(Unsupported):
             async with maker():
                 pass
-    finally:
-        await runtime.stop()
     with raises(Unsupported):
         async with maker():
             pass

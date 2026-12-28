@@ -9,14 +9,13 @@ from importlib import import_module
 from importlib.util import find_spec
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from unittest import TestCase
 import zipfile
 
-from contracts.cli import current_command
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+from contracts.support.worker_cases import observe_sides
+from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE
 from contracts.support.native_contract import ROOT, offline
 
 
@@ -1166,46 +1165,28 @@ def run_case(parser):
                 )
             result["worker_sha256"] = hashlib.sha256(worker.read_bytes()).hexdigest()
             source = Path(tmp) / "native/gsuid_core/plugins"
-            for side in ("native", "loader"):
-                work = Path(tmp) / side
-                work.mkdir()
-                if side == "native":
-                    copy_reference(args.reference.resolve(), work)
-                    if args.variant:
-                        stage_variant(source, args.variant)
-                    elif args.imports:
-                        stage_import_probe(source)
-                    elif args.meta:
-                        stage_meta_probe(source)
-                    else:
-                        stage_layouts(source, locks)
-                output = work / "result.json"
-                cmd = [
-                    sys.executable
-                    if side == "native"
-                    else str(args.loader_python.resolve()),
-                    *current_command(),
-                    "--side",
-                    side,
-                    "--worker",
-                    str(worker),
-                    "--output",
-                    str(output),
-                    "--source",
-                    str(source),
-                    "--worker-sha256",
-                    result["worker_sha256"],
-                ]
-                if args.game:
-                    cmd.extend(["--game", args.game])
+
+            def prepare():
                 if args.variant:
-                    cmd.extend(["--variant", args.variant])
+                    stage_variant(source, args.variant)
                 elif args.imports:
-                    cmd.append("--imports")
+                    stage_import_probe(source)
                 elif args.meta:
-                    cmd.append("--meta")
-                subprocess.run(cmd, cwd=work, check=True, timeout=120)
-                result[side] = json.loads(output.read_bytes())
+                    stage_meta_probe(source)
+                else:
+                    stage_layouts(source, locks)
+
+            flags = ["--worker", worker, "--worker-sha256", result["worker_sha256"], "--source", source]
+            if args.game:
+                flags.extend(["--game", args.game])
+            if args.variant:
+                flags.extend(["--variant", args.variant])
+            elif args.imports:
+                flags.append("--imports")
+            elif args.meta:
+                flags.append("--meta")
+            _, reports = observe_sides(args, Path(tmp), "--side", flags, prepare=prepare)
+            result.update(reports)
         if result["native"] != result["loader"]:
             raise AssertionError("ordered package declarations differ")
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf8")

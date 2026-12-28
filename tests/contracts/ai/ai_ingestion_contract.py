@@ -1,15 +1,14 @@
 """Compare private knowledge mounts and disabled-AI observation windows on disposable SQLite."""
 
 import asyncio
-import sys
-from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import installed, memory_scope, migrate, native_database, select_side
+from contracts.support.worker_cases import denied_call, refused
 
 SCOPE = "user_global:101"
 START = datetime(2025, 2, 1, 12, tzinfo=timezone.utc)
@@ -172,7 +171,6 @@ async def windows():
 
 
 async def denied():
-    from contracts.storage.orm_retention_contract import raises
     from gsuid_core.ai_core import cognition
     from gsuid_core.ai_core.cognition.nodes import (
         AICogAttachment,
@@ -183,39 +181,36 @@ async def denied():
     from gsuid_core.ai_core.memory import ingestion as api
     from gsuid_core.ai_core.memory.database import AIMemEpisode
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
     from sayu_api.delivery import delivery_scope
 
     event = dict(actor_id="101", adapter_id="a", message_id="test", bot_self_id="bot", group_id="room",
                  group_role="member", conversation_kind="group")
     public = dict(event=event, private_image=False, public_command=True, ordered_reply=True, capability_id="query")
     with delivery_scope(SimpleNamespace(OWNER_WRITES=("account",)), public):
-        with raises(Unsupported):
+        with refused():
             await cognition.run_cognition_mount()
-        with raises(Unsupported):
+        with refused():
             await api.ingest_window([replace(observation(0), group_id="room", scope_key="group:room")], "group:room")
 
     with binding_scope("101", "a", True):
-        with raises(Unsupported):
+        with refused():
             await api.ingest_window([observation(1)], SCOPE)
-        with raises(Unsupported):
+        with refused():
             await cognition.rebuild_cognition_mount()
-        with raises(Unsupported):
+        with refused():
             await cognition.run_cognition_mount()
     with binding_scope("101", "a", True, preferences=True):
-        with raises(Unsupported):
-            api.IngestionWorker().start()
-        with raises(Unsupported):
-            cognition.hub.spawn_cognition_mount()
-        with raises(Unsupported):
+        denied_call(lambda: api.IngestionWorker().start())
+        denied_call(lambda: cognition.hub.spawn_cognition_mount())
+        with refused():
             await AICogAttachment.delete_all()
-        with raises(Unsupported):
+        with refused():
             await api.ingest_window([observation(1)], "user_global:102")
-        with raises(Unsupported):
+        with refused():
             await api.ingest_window([replace(observation(1), speaker_id="102")], SCOPE)
-        with raises(Unsupported):
+        with refused():
             await asyncio.create_task(api.ingest_window([observation(2)], SCOPE))
-        with raises(Unsupported):
+        with refused():
             await cognition.expand_hub("Violet", [], scope=cognition.CogScope("102", "a"))
         from gsuid_core.ai_core.database.models import AIKnowledgeChunk
 
@@ -225,12 +220,12 @@ async def denied():
         row = AIKnowledgeChunk(id="draft#0", doc_id="draft", title="Violet", content="owner only",
                                source="agent", tags='["hub:Violet"]')
         assert await AIKnowledgeChunk.upsert_many([row]) == 1
-        with raises(Unsupported):
+        with refused():
             await cognition.hub.mount_one_manual_document("draft")
-        with raises(Unsupported):
+        with refused():
             await cognition.hub.maybe_attach_web_record(title="Violet", summary="no source",
                                                          record_id="missing", as_of="")
-        with raises(Unsupported):
+        with refused():
             await cognition.hub.attach_article_to_hub(node_query="Violet", title="private", content="unpublished")
         # An unrelated link must survive a denied rebuild, along with the index itself.
         plant, = await AICogNode.list_world_hubs_by_title("Violet")
@@ -239,7 +234,7 @@ async def denied():
         note = await AICogNode.upsert(kind=cognition.CogKind.SELF_NOTE, ref="note", title="keep",
                                      scope_key=SCOPE, owner_user_id="101", source="self_action")
         assert await AICogEdge.link(note, plant.id, CogEdgeKind.SUPPORTS)
-        with raises(Unsupported):
+        with refused():
             await cognition.rebuild_cognition_mount()
         assert await AICogEdge.neighbors(note)
         assert len(await AICogAttachment.list_plugin_refs()) == 1
@@ -251,40 +246,20 @@ async def denied():
         await AICogNode.upsert(kind=cognition.CogKind.SELF_NOTE, ref="world:shadow", title="keep",
                                scope_key="user_global:102", owner_user_id="102", source="self_action")
         await cognition.run_cognition_mount()
-        with raises(Unsupported):
+        with refused():
             await cognition.rebuild_cognition_mount()
         assert await AICogNode.get(cognition.CogKind.SELF_NOTE, "world:shadow")
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    native = side == "native"
-    if native:
-        sys.path.insert(0, str(Path.cwd()))
-        from gsuid_core.utils.database import base_models as base
-
-        assert base._db_type == "sqlite" and Path(base.db_url).resolve().is_relative_to(Path.cwd())
-        await base.init_database()
-    else:
-        sys.path.insert(0, str(worker))
-        from plugin_bindings import binding_scope
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
-        from service_settings import management_scope
-
-        data = Path.cwd() / "data"
-        install("fixture", "", data, source_root=Path.cwd())
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), "fixture")
-    try:
+    native = select_side(side, worker)
+    async with native_database() if native else installed(source=Path.cwd()) as backend:
         from gsuid_core.ai_core.gate import is_ai_enabled
 
         assert not is_ai_enabled()
         if not native:
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
-        with nullcontext() if native else binding_scope("101", "a", True, preferences=True):
+            await migrate(backend)
+        with memory_scope(None if native else backend):
             await seed(native)
             report = await knowledge()
             report.update(await windows())
@@ -294,17 +269,8 @@ async def exercise(side, worker):
             from gsuid_core.ai_core.memory.ingestion import IngestionWorker
 
             old = IngestionWorker()
-    finally:
-        if native:
-            await base.engine.dispose()
-        else:
-            await runtime.stop()
     if not native:
-        from contracts.storage.orm_retention_contract import raises
-        from port_errors import Unsupported
-
-        with raises(Unsupported):
-            old.peek_buffers([SCOPE])
-        with raises(Unsupported):
+        denied_call(lambda: old.peek_buffers([SCOPE]))
+        with refused():
             await cognition.run_cognition_mount()
     return report

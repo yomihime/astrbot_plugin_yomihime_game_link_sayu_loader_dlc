@@ -6,7 +6,6 @@ import importlib
 import inspect
 import json
 import logging
-import os
 from pathlib import Path
 import platform
 import subprocess
@@ -19,6 +18,7 @@ from contracts.cli import current_command
 from contracts.inventory.audit_package_init import guard_files, route_manifest
 from sayu_build.environments import selected
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference
+from contracts.support.runtime_fixture import private_env, profile_libraries
 from contracts.support.native_contract import ROOT, offline
 
 
@@ -220,11 +220,7 @@ def run_one(key, spec, args):
     requirements = (ROOT / "profiles" / f"{key}-requirements.txt").read_bytes()
     local = args.local.resolve(strict=True)
     exe, env_info = selected(local / key, requirements)
-    libraries = (
-        exe.parent.parent / "Lib" / "site-packages"
-        if os.name == "nt"
-        else next((exe.parent.parent / "lib").glob("python*/site-packages"))
-    )
+    libraries = profile_libraries(exe)
     digest = spec["snapshot_sha256"]
     archive = local / "runtime" / f"{spec['package']}-{digest}.zip"
     with tempfile.TemporaryDirectory(prefix=f"sayu-native-{key}-") as tmp:
@@ -240,25 +236,8 @@ def run_one(key, spec, args):
                 zipped.extractall(source)
         home = work / "private-home"
         home.mkdir()
-        environment = {
-            k: v
-            for k, v in os.environ.items()
-            if k.upper() in {"SYSTEMROOT", "WINDIR", "LANG", "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"}
-        }
-        environment.update(
-            {
-                k: str(home)
-                for k in (
-                    "HOME",
-                    "USERPROFILE",
-                    "APPDATA",
-                    "LOCALAPPDATA",
-                    "TEMP",
-                    "TMP",
-                    "TMPDIR",
-                    "XDG_CACHE_HOME",
-                )
-            }
+        environment = private_env(
+            home, inherit=("PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"), tmpdir=True,
         )
         with (work / "process.log").open("wb") as log:
             try:

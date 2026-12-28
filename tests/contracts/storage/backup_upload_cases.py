@@ -10,6 +10,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from contracts.support.worker_cases import denied as denied_async
 from contracts.storage.backup_archive_cases import denied
 
 
@@ -160,16 +161,6 @@ def retention():
     assert files.clean_log() is None
     assert all(not path.exists() for path in expired) and all(path.exists() for path in retained)
     return dict(counts=counts, removed=len(expired), retained=len(retained))
-
-
-async def denied_async(task):
-    from port_errors import Unsupported
-
-    try:
-        await task
-    except Unsupported:
-        return
-    raise AssertionError("upload bypassed management or generation checks")
 
 
 async def guards():

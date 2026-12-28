@@ -1,31 +1,39 @@
-"""A failed preparation must not publish a new interpreter."""
+"""Private worker interpreter selection, dependencies and architecture."""
 
+import asyncio
+import ctypes
 import hashlib
 import json
 import subprocess
 import sys
-import tempfile
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+sys.path[:0] = [str(SCRIPTS), str(ROOT / "worker"), str(ROOT / "tests")]
+import worker_architecture as architecture
+from contracts.support.runtime_fixture import adapter
 from sayu_build import environments
 from sayu_build.plugin_profiles import local_binding, prepare_plugin
 
 
 class PluginEnvironmentTests(unittest.TestCase):
-    def test_bundled_environments_include_app_life_dependencies(self):
+    def test_profile_dependency_pins(self):
         profiles = ROOT / "profiles"
         for name in ("worker", *json.loads((profiles / "lock.json").read_bytes())):
             with self.subTest(profile=name):
-                lines = (profiles / f"{name}-requirements.txt").read_text().splitlines()
-                pins = {row.partition("==")[0] for row in lines}
+                lock = (profiles / f"{name}-requirements.txt").read_bytes()
+                pins = {line.split("==", 1)[0] for line in lock.decode().splitlines()}
                 self.assertLessEqual({"fastapi", "starlette"}, pins)
-                environments.require_plugin_sdk((profiles / f"{name}-requirements.txt").read_bytes())
+                if name != "worker":
+                    self.assertLessEqual({"beautifulsoup4", "lxml", "soupsieve"}, pins)
+                environments.require_plugin_sdk(lock)
 
     def test_stale_or_conflicting_sdk_is_rejected_before_environment_selection(self):
         sdk_pin = f"gscore-sdk=={environments.SDK_VERSION}"
@@ -103,10 +111,8 @@ class PluginEnvironmentTests(unittest.TestCase):
             self.assertNotIn("pydantic_ai", command[3])
             self.assertEqual(Path(command[4]), ROOT / "worker")
 
-
-class PrivatePreparationTest(unittest.TestCase):
     def test_stale_pointers_need_preparation_and_unsafe_names_are_rejected(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(self.enterContext(TemporaryDirectory()))
         pointer = root / "environment.json"
         lock = b"fixture==1\n"
         for data in (b"{", b"\xff", b"null", b"[]", b"{}", b'{"environment":"env-old"}'):
@@ -119,19 +125,8 @@ class PrivatePreparationTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "environment name"):
                 environments.selected(root, lock)
 
-    def test_all_private_workers_pin_the_shared_html_parser(self):
-        profiles = SCRIPTS.parent / "profiles"
-        for game in json.loads((profiles / "lock.json").read_bytes()):
-            pins = dict(
-                line.split("==", 1)
-                for line in (profiles / f"{game}-requirements.txt").read_text("utf8").splitlines()
-                if line and not line.startswith("#")
-            )
-            with self.subTest(game=game):
-                self.assertTrue({"beautifulsoup4", "lxml", "soupsieve"} <= pins.keys())
-
     def test_reused_environment_checks_installed_distribution(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with TemporaryDirectory() as temp:
             root = Path(temp)
             env = root / "env-fixture"
             environments.venv.EnvBuilder(with_pip=False).create(env)
@@ -169,7 +164,7 @@ class PrivatePreparationTest(unittest.TestCase):
                 environments.selected(root, lock)
 
     def test_unhealthy_install_keeps_previous_selection(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with TemporaryDirectory() as temp:
             root = Path(temp)
             pointer = root / "environment.json"
             previous = {
@@ -229,9 +224,100 @@ else:
     raise AssertionError("outside descriptor allowed")
 os.close(outside_fd)
 """
-        with tempfile.TemporaryDirectory() as temp:
+        with TemporaryDirectory() as temp:
             subprocess.run(
                 [sys.executable, "-IB", "-c", program, str(SCRIPTS.parent / "tests")],
                 cwd=temp,
                 check=True,
             )
+
+
+class WindowsArchitectureTests(unittest.TestCase):
+    def test_native_and_emulated_environments(self):
+        cases = [
+            (0, 0x014C, "x86", None),
+            (0, 0x8664, "AMD64", None),
+            (0, 0xAA64, "ARM64", None),
+            (0x014C, 0x8664, "x86", "AMD64"),
+            (0x014C, 0xAA64, "x86", "ARM64"),
+            (0x8664, 0xAA64, "AMD64", "ARM64"),
+            (0x01C4, 0xAA64, "ARM", "ARM64"),
+        ]
+        cases.extend((process, native, None, None) for process, native in (
+            (0, 0), (0xFFFF, 0x8664), (0x014C, 0xFFFF),
+        ))
+        for process, native, expected_process, expected_native in cases:
+            env = {"PROCESSOR_ARCHITEW6432": "stale"} if expected_process else {}
+            with (
+                self.subTest(process=process, native=native),
+                patch.object(architecture, "os", SimpleNamespace(name="nt", environ=env)),
+                patch.object(architecture, "_windows_machines", return_value=(process, native)),
+            ):
+                if expected_process is None:
+                    with self.assertRaises(architecture.UnsupportedWindowsArchitecture):
+                        architecture.configure_worker_architecture()
+                    self.assertEqual(env, {})
+                else:
+                    architecture.configure_worker_architecture()
+                    self.assertEqual(env["PROCESSOR_ARCHITECTURE"], expected_process)
+                    self.assertEqual(env.get("PROCESSOR_ARCHITEW6432"), expected_native)
+
+    def test_nonwindows_never_queries_windows(self):
+        query = Mock(side_effect=AssertionError("unexpected Windows query"))
+        with (
+            patch.object(architecture, "os", SimpleNamespace(name="posix", environ={})),
+            patch.object(architecture, "_windows_machines", query),
+        ):
+            architecture.configure_worker_architecture()
+
+    @unittest.skipUnless(os.name == "nt", "Windows system information ABI")
+    def test_legacy_api_and_failed_modern_query(self):
+        legacy = SimpleNamespace(
+            GetSystemInfo=lambda ptr: setattr(ptr._obj, "architecture", 0),
+            GetNativeSystemInfo=lambda ptr: setattr(ptr._obj, "architecture", 9),
+        )
+        with patch.object(ctypes, "WinDLL", return_value=legacy):
+            self.assertEqual(architecture._windows_machines(), (0x014C, 0x8664))
+        modern = SimpleNamespace(IsWow64Process2=Mock(return_value=0))
+        with (
+            patch.object(ctypes, "WinDLL", return_value=modern),
+            patch.object(ctypes, "get_last_error", return_value=5),
+            self.assertRaises(OSError) as failed,
+        ):
+            architecture._windows_machines()
+        self.assertEqual(failed.exception.winerror, 5)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows worker subprocess")
+class WorkerSpawnArchitectureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scrubbed_subprocess_reports_its_own_architecture(self):
+        probe = """import json, os, platform
+from worker_architecture import configure_worker_architecture
+platform.machine()  # Exercise a cache primed before worker startup.
+configure_worker_architecture()
+print(json.dumps([platform.machine(), os.environ["PROCESSOR_ARCHITECTURE"],
+                  os.environ.get("PROCESSOR_ARCHITEW6432"),
+                  "SAYU_TEST_PRIVATE" in os.environ, "HTTPS_PROXY" in os.environ]))
+"""
+        process, native = architecture._machine_names(*architecture._windows_machines())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            with ZipFile(root / "worker.pyz", "w") as archive:
+                archive.write(
+                    ROOT / "worker/worker_architecture.py", "worker_architecture.py"
+                )
+                archive.writestr("__main__.py", probe)
+            poison = {
+                "PROCESSOR_ARCHITECTURE": "invented",
+                "PROCESSOR_ARCHITEW6432": "invented",
+                "SAYU_TEST_PRIVATE": "synthetic",
+                "HTTPS_PROXY": "synthetic",
+            }
+            with patch.dict(os.environ, poison):
+                child = await adapter(()).spawn(sys.executable, root, root / "data")
+            stdout, _ = await asyncio.wait_for(child.communicate(), timeout=20)
+        self.assertEqual(child.returncode, 0)
+        self.assertEqual(
+            json.loads(stdout),
+            [native, process, None if process == native else native, False, False],
+        )

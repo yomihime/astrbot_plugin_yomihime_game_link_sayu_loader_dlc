@@ -2,14 +2,14 @@
 
 import asyncio
 import os
-import sys
 import time
 from contextlib import nullcontext
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import memory_scope, installed, native_database, select_side
+from contracts.support.worker_cases import denied, denied_call
 
 
 def autonomy_probes(script):
@@ -24,7 +24,6 @@ async def check_autonomy(loader: bool, sdk: bool):
 
     if loader:
         from plugin_bindings import binding_scope
-        from port_errors import Unsupported
 
     observations = []
 
@@ -58,12 +57,8 @@ async def check_autonomy(loader: bool, sdk: bool):
             bot_self_id="fixture", ws_bot_id="offline"))
         if loader:
             args["whitelist"] = frozenset({"foreign"})
-            try:
-                await command("mint", "foreign")
-            except Unsupported:
-                assert len(observations) == 2
-            else:
-                raise AssertionError("caller whitelist granted a foreign identity")
+            await denied(lambda: command("mint", "foreign"))
+            assert len(observations) == 2
 
     data["notes"] = [
         tools.safe_filename("../笔记-1?"), tools.safe_filename("..."),
@@ -91,11 +86,7 @@ async def check_autonomy(loader: bool, sdk: bool):
             state.allowed_users["reader"].allow_private_push = True
             for operation in (lambda: tools.artifact_put(None, "note", "text"),
                               lambda: tools.send_message_by_ai(None, "test", user_id="reader")):
-                try:
-                    await operation()
-                except Unsupported:
-                    continue
-                raise AssertionError("unauthorized autonomy operation")
+                await denied(operation)
     finally:
         tools.reset_guard(token)
     assert tools.get_active_guard() is None
@@ -107,12 +98,7 @@ async def check_autonomy(loader: bool, sdk: bool):
         assert mounted[3].function is tools.send_message_by_ai
         data["tools"] = [item.name for item in mounted[:4]]
     elif loader:
-        try:
-            tools.build_autonomy_tools()
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("tool assembly without SDK")
+        denied_call(lambda: tools.build_autonomy_tools())
     return data
 
 
@@ -287,13 +273,6 @@ async def observe(runtime):
     from gsuid_core.ai_core.session_registry import get_ai_session_registry
     from gsuid_core.message_history import get_history_manager
 
-    def caller(actor):
-        if runtime is None:
-            return nullcontext()
-        from plugin_bindings import binding_scope
-
-        return binding_scope(actor, "test", True, preferences=True)
-
     ev = event()
     sid, uid = ev.session_id, ev.user_id
     decisions = await check_autonomy(runtime is not None, find_spec("pydantic_ai") is not None)
@@ -302,7 +281,7 @@ async def observe(runtime):
     from gsuid_core.ai_core.meme import selector
     from gsuid_core.ai_core.persona import mood
 
-    with caller(uid):
+    with memory_scope(runtime, uid, "test"):
         selector.commit_pick(sid, "sample")
         assert selector._is_on_cooldown(sid, 60)
         assert selector._get_recent_sent(sid, 3) == ["sample"]
@@ -310,10 +289,10 @@ async def observe(runtime):
         assert initial.mood == mood.MoodType.HAPPY and mood.count_mood_states("fixture") == 1
         result["mood"] = [initial.mood.value, initial.trigger]
     if runtime:
-        with caller("another"):
+        with memory_scope(runtime, "another", "test"):
             assert await mood.get_mood_state("fixture", "group") is None
             assert not selector._get_recent_sent(sid, 3)
-    with caller(uid):
+    with memory_scope(runtime, uid, "test"):
         assert await mood.get_mood_state("fixture", "group") is initial
         assert mood.clear_mood_states("fixture") == 1
         matches = scan_plugin_commands()
@@ -362,7 +341,7 @@ async def observe(runtime):
         assert delegator_persona_name(ev) == "Parent"
         assert delegator_persona_name(ev, "Explicit") == "Explicit"
         if runtime is not None:
-            with caller("other"):
+            with memory_scope(runtime, "other", "test"):
                 assert delegator_persona_name(ev) != "Parent"
         if find_spec("pydantic_ai") is not None:
             result["background"] = await check_background(ev, session, loader=runtime is not None)
@@ -399,20 +378,14 @@ async def observe(runtime):
                                            ("group", False, "Garden?", False), ("group", False, "more", True))
         ]
     if runtime is not None:
-        from port_errors import Unsupported
-
-        with caller("other"):
+        with memory_scope(runtime, "other", "test"):
             assert not window.in_followup_window(*params)
             assert not get_ai_session_registry().has_ai_session(sid)
             assert get_evidence_store(sid).find("ob_one") is None
             for action in (registry.get_all_ai_sessions, lambda: stores.find("ob_one"),
                            lambda: stores.observations, lambda: stores.append(obs)):
-                try:
-                    action()
-                except Unsupported:
-                    continue
-                raise AssertionError("conversation state escaped its owner")
-    with caller(uid):
+                denied_call(action)
+    with memory_scope(runtime, uid, "test"):
         assert registry.get_ai_session(sid) is session
         assert await registry.aremove_ai_session(sid)
         assert not registry.has_ai_session(sid) and inbox.backfill_due_for(sid)
@@ -427,48 +400,25 @@ OPTIONAL_DEPENDENCIES = {
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    work = Path.cwd()
-    if side == "native":
-        sys.path.insert(0, str(work))
-        from gsuid_core.utils.database import base_models
-
-        await base_models.init_database()
-        try:
+    if select_side(side, worker):
+        async with native_database():
             register_commands()
             return await observe(None)
-        finally:
-            await base_models.engine.dispose()
-
-    sys.path.insert(0, str(worker))
-    from plugin_runtime import PluginRuntime
-    from sayu_compat import install
     from service_settings import management_scope
 
-    data = work / "data"
-    name = Path(__file__).stem
-    install(name, "", data, runtime_mode="package")
-    runtime = PluginRuntime(data)
-    runtime.install(work, name)
-    try:
+    async with installed(Path(__file__).stem, package=True) as runtime:
         with management_scope(writable=True):
             register_commands()
             result = await observe(runtime)
             from gsuid_core.ai_core.inbox import get_inbox_scheduler
             from gsuid_core.ai_core.session_registry import get_ai_session_registry
             from plugin_bindings import binding_scope
-            from port_errors import Unsupported
 
             with binding_scope("reader", "test", True, preferences=True):
                 registry = get_ai_session_registry()
                 await registry.start_cleanup_loop()
                 cleanup = registry._cleanup_task
                 await asyncio.sleep(0)
-    finally:
-        await runtime.stop()
     assert cleanup.cancelled() or (cleanup.done() and cleanup.exception() is None)
-    try:
-        get_inbox_scheduler()
-    except Unsupported:
-        return result
-    raise AssertionError("inactive generation exposed its scheduler")
+    denied_call(get_inbox_scheduler)
+    return result

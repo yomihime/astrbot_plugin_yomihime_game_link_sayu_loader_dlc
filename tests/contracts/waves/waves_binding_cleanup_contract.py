@@ -6,7 +6,6 @@ Both sides create their own rows. Add --exercise-updates to verify writes and
 reads around cleanup and reopening. The external transport is offline.
 """
 
-from contextlib import closing
 from hashlib import sha256
 import json
 import os
@@ -18,8 +17,8 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from contracts.cli import current_command
-from contracts.waves.owners import OWNERS, offline_backend
-from contracts.support.runtime_fixture import worker_bindings
+from contracts.waves.waves_owner_rows_contract import databases, OWNERS, offline_backend
+from contracts.support.runtime_fixture import private_env, profile_libraries, worker_bindings
 from contracts.accounts import upstream_account_contract as contract
 from contracts.mys.fixture_role_ids import PRIMARY_ROLE, SECOND_BINDING_ROLE
 from contracts.support import reference as current_reference
@@ -33,15 +32,6 @@ EXERCISE_UPDATES = "SAYU_STAMINA_UPDATES"
 
 def read(path):
     return json.loads(path.read_bytes())
-
-
-def databases(work):
-    for p in sorted((work / "data").rglob("*")):
-        if p.suffix not in (".sqlite3", ".db"):
-            continue
-        with closing(sqlite3.connect(p.as_uri() + "?mode=ro", uri=True)) as db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE lower(name)='wavesbind'").fetchone():
-                yield p, db
 
 
 def snapshot(work):
@@ -182,8 +172,7 @@ def run(args, root):
         exe, worker, digest, source, source_sha, _ = worker_bindings(archive)["waves"]
     assert sha256(Path(worker).read_bytes()).hexdigest() == digest
     assert sha256(Path(source).read_bytes()).hexdigest() == source_sha == contract.LOCK["waves"]["snapshot_sha256"]
-    libs = (Path(exe).parent.parent / "Lib/site-packages" if os.name == "nt"
-            else next((Path(exe).parent.parent / "lib").glob("python*/site-packages")))
+    libs = profile_libraries(exe)
     results = {key: [] for key in ("native", "loader")}
     for phase in (1, 2, 3):
         for side in results:
@@ -200,10 +189,9 @@ def run(args, root):
                 with ZipFile(source) as archive:
                     archive.extractall(work / ("gsuid_core/plugins" if side == "native" else "plugins"))
                 (work / "home").mkdir()
-            env = {k: v for k, v in os.environ.items() if k.upper() in
-                   {"SYSTEMROOT", "WINDIR", "LANG", "PATH", "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"}}
-            env.update({k: str(work / "home") for k in
-                        ("HOME", "USERPROFILE", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME")})
+            env = private_env(
+                work / "home", inherit=("PATH", "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"),
+            )
             env[PHASE] = str(phase)
             if args.exercise_updates:
                 env[EXERCISE_UPDATES] = "1"

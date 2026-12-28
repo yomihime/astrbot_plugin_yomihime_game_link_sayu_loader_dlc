@@ -3,18 +3,21 @@
 import ast
 import asyncio
 import json
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from weakref import ref
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import registry
 from sqlmodel import SQLModel
 
-from contracts.support.worker_cases import compare_storage
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import (
+    compile_oracle,
+    installed,
+    migrate,
+    oracle_database,
+    oracle_module,
+    select_side,
+)
+from contracts.support.worker_cases import compare_storage, denied, denied_call, raises, refused
 from sayu_build.ai.store import source
 
 
@@ -105,49 +108,33 @@ async def oracle():
     """Run upstream algorithms against isolated, disposable in-memory tables."""
     from gsuid_core.utils.database import base_models as base
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    tables = registry()
+    async with oracle_database() as (engine, maker, tables, transaction):
+        def load(name, parent=None):
+            module, path = oracle_module(name, prefix="_oracle.")
+            tree = ast.parse(source(path))
+            if parent:
+                class Model(parent, registry=tables):
+                    pass
 
-    def transaction(fn):
-        async def call(cls, *args, **kwargs):
-            async with maker.begin() as session:
-                return await fn(cls, session, *args, **kwargs)
-        return call
+                if parent is base.BaseIDModel:
+                    # The native manager also uses the inherited batch UPSERT.
+                    Model._upsert_chunk = classmethod(transaction(parent._upsert_chunk.__wrapped__))
+                module.Model = Model
+                module.with_session = module.with_read_session = transaction
+            for node in tuple(tree.body):
+                if getattr(node, "name", "") == "flush_ai_statistics_and_budget":
+                    tree.body = tree.body[:tree.body.index(node)]
+                    break
+                if isinstance(node, ast.ImportFrom):
+                    if node.module == "gsuid_core.utils.database.base_models":
+                        tree.body.remove(node)
+                    if node.module == "gsuid_core.ai_core.statistics.models":
+                        node.module = "_oracle.statistics.models"
+                if isinstance(node, ast.ClassDef) and parent and node.keywords:
+                    node.bases = [ast.Name("Model", ast.Load())]
+            return compile_oracle(module, ast.fix_missing_locations(tree), path, tools=name.endswith("tools"))
 
-    def load(name, parent=None):
-        path = name.replace(".", "/") + ".py"
-        module = ModuleType("_oracle." + name)
-        module.__package__ = module.__name__.rpartition(".")[0]
-        sys.modules[module.__name__] = module
-        tree = ast.parse(source(path))
-        if parent:
-            class Model(parent, registry=tables):
-                pass
-
-            if parent is base.BaseIDModel:
-                # The native manager also uses the inherited batch UPSERT.
-                Model._upsert_chunk = classmethod(transaction(parent._upsert_chunk.__wrapped__))
-            module.Model = Model
-            module.with_session = module.with_read_session = transaction
-        for node in tuple(tree.body):
-            if getattr(node, "name", "") == "flush_ai_statistics_and_budget":
-                tree.body = tree.body[:tree.body.index(node)]
-                break
-            if isinstance(node, ast.ImportFrom):
-                if node.module == "gsuid_core.utils.database.base_models":
-                    tree.body.remove(node)
-                if node.module == "gsuid_core.ai_core.statistics.models":
-                    node.module = "_oracle.statistics.models"
-            if isinstance(node, ast.ClassDef) and parent and node.keywords:
-                node.bases = [ast.Name("Model", ast.Load())]
-            if isinstance(node, ast.AsyncFunctionDef) and name.endswith("tools"):
-                node.decorator_list.clear()
-        exec(compile(ast.fix_missing_locations(tree), path, "exec"), vars(module))
-        return module
-
-    try:
-        with patch.dict(sys.modules), patch.object(base, "engine", engine), patch.object(base, "async_maker", maker):
+        with patch.object(base, "engine", engine), patch.object(base, "async_maker", maker):
             load("state_store.models", SQLModel)
             store = load("state_store.store")
             tools = load("state_store.tools")
@@ -162,59 +149,43 @@ async def oracle():
                 await conn.run_sync(tables.metadata.create_all)
             return (await state_cases(store, tools, records), await task_cases(task, maker),
                     await statistics_cases(manager))
-    finally:
-        await engine.dispose()
 
 
 async def run(worker, root, loader_only):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(worker))
+    select_side("loader", worker)
     from plugin_bindings import binding_scope
-    from plugin_runtime import PluginRuntime
-    from port_errors import Unsupported
     from sayu_api.delivery import delivery_scope
-    from sayu_compat import install
-    from service_settings import management_scope
 
-    data = root / "data"
     stale = None
     for reopen in (False, True):
-        install("probe", "", data, source_root=root)
-        runtime = PluginRuntime(data)
-        runtime.install(root, "probe")
-        try:
+        async with installed("probe", source=root) as runtime:
             from gsuid_core.ai_core import buildin_tools, state_store
             from gsuid_core.ai_core.scheduled_task import AIScheduledTask as task
             from gsuid_core.ai_core.statistics import statistics_manager as manager
             from gsuid_core.ai_core.statistics.manager import _private_counters
 
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
+            await migrate(runtime)
             manager.record_memory_observation(3)
             anonymous = ref(manager._bot_state)
-            with raises(Unsupported):
-                _private_counters.clear()
+            denied_call(lambda: _private_counters.clear())
             assert manager.get_summary()["memory"]["observations"] == 3
-            with raises(Unsupported):
-                await manager.persist_all_stats()
-            with raises(Unsupported):
-                await state_store.state_set_value("global", "v", 1)
+            await denied(lambda: manager.persist_all_stats())
+            await denied(lambda: state_store.state_set_value("global", "v", 1))
             request = {
                 "event": {"actor_id": "101", "adapter_id": "a", "conversation_kind": "direct"},
                 "capability_id": "account", "private_image": True, "owner_action": True,
             }
             profile = SimpleNamespace(OWNER_WRITES=("account",))
-            with delivery_scope(profile, dict(request, owner_action=False)), raises(Unsupported):
+            with delivery_scope(profile, dict(request, owner_action=False)), refused():
                 await state_store.state_get_value("global", "v")
             with delivery_scope(profile, request):
                 if reopen:
                     stale_read, stale_task, stale_manager = stale
-                    with raises(Unsupported):
+                    with refused():
                         await stale_read("global", "v")
-                    with raises(Unsupported):
+                    with refused():
                         await stale_task.get_by_task_id("one")
-                    with raises(Unsupported):
+                    with refused():
                         stale_manager.get_summary()
                     assert await state_store.state_get_value("global", "v") == 3
                     assert (await task.get_by_task_id("one")).status == "paused"
@@ -229,14 +200,12 @@ async def run(worker, root, loader_only):
                 if expected is not None:
                     for result, native in zip(actual, expected, strict=True):
                         assert result == native, (result, native)
-                with raises(Unsupported):
-                    await buildin_tools.state_get(context("202"), "items")
-                with raises(Unsupported):
-                    await asyncio.create_task(state_store.state_get_value("global", "v"))
-                with raises(Unsupported):
-                    await task.batch_insert_data([task(task_id="bad", user_id="202", bot_id="a", task_prompt="x")])
-                with raises(Unsupported):
-                    await task.update_data_by_data({"task_id": "one"}, {"bot_id": "b"})
+                await denied(
+                    lambda: buildin_tools.state_get(context("202"), "items"),
+                    lambda: asyncio.create_task(state_store.state_get_value("global", "v")),
+                    lambda: task.batch_insert_data([task(task_id="bad", user_id="202", bot_id="a", task_prompt="x")]),
+                    lambda: task.update_data_by_data({"task_id": "one"}, {"bot_id": "b"}),
+                )
                 await state_store.state_set_value("global", "late", 1, ttl_days=-1)
                 stale = state_store.state_get_value, task, manager
             for actor, adapter in (("101", "b"), ("202", "a")):
@@ -249,27 +218,23 @@ async def run(worker, root, loader_only):
             with binding_scope("101", "a", True):
                 assert await state_store.state_get_value("global", "v") == 3
                 assert await state_store.state_get_value("global", "late") is None
-                with raises(Unsupported):
-                    await state_store.state_set_value("global", "v", -1)
-                with raises(Unsupported):
-                    await manager.persist_all_stats()
-                with raises(Unsupported):
-                    await task.set_status("one", "cancelled")
+                await denied(
+                    lambda: state_store.state_set_value("global", "v", -1),
+                    lambda: manager.persist_all_stats(),
+                    lambda: task.set_status("one", "cancelled"),
+                )
             with binding_scope("101", "a", True, subscription_target=object()):
-                with raises(Unsupported):
-                    await state_store.state_get_value("global", "v")
-                with raises(Unsupported):
-                    await manager.load_today_data_from_db()
-                with raises(Unsupported):
-                    await task.get_by_task_id("one")
+                await denied(
+                    lambda: state_store.state_get_value("global", "v"),
+                    lambda: manager.load_today_data_from_db(),
+                    lambda: task.get_by_task_id("one"),
+                )
 
             async def increment():
                 with binding_scope("101", "a", True, writable=True):
                     return await state_store.state_mutate("global", "count", lambda n: (n or 0) + 1)
 
             assert sorted(await asyncio.gather(*(increment() for _ in range(4)))) == [1, 2, 3, 4]
-        finally:
-            await runtime.stop()
         assert anonymous() is None and not runtime.ai._private_models
 
 

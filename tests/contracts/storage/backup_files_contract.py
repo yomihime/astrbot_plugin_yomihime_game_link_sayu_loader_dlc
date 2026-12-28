@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from contracts.support.worker_cases import denied_call as forbidden
 from contracts.support.worker_cases import compare_worker
 from contracts.storage.backup_archive_cases import (
     assert_invalid,
@@ -247,13 +248,6 @@ async def exercise(worker, *, links=False):
         await denied(source, here)
         await denied(source, directory / ".." / "copies")
         await denied(root / "credentials:stream", directory)
-
-        def forbidden(operation):
-            try:
-                operation()
-            except Unsupported:
-                return
-            raise AssertionError("unexpected directory statistics access")
 
         for path in (here, root.parent, root / ".." / "Example", root / "name:stream"):
             forbidden(lambda: stats.dir_stats(path))

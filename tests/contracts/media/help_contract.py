@@ -16,7 +16,7 @@ from build_local import worker_archive
 from contracts.cli import observe_child
 from sayu_build.help import HASHES
 
-from contracts.media.image_contract_fixture import set_image_quality
+from contracts.media.image_contract_fixture import consume_pixels as pixels, set_image_quality
 from contracts.support import reference as current_reference
 from contracts.support.native_contract import (
     REFERENCE_COMMIT,
@@ -39,10 +39,6 @@ def observe_icons(work, mode):
         register_help,
     )
     from PIL import Image
-
-    def pixels(image):
-        with image:
-            return [image.mode, image.size, sha256(image.tobytes()).hexdigest()]
 
     directories = (modern.ICON_PATH, modern.TEXT_PATH, classic.MICON_PATH)
     assert all(d.is_relative_to(work) and d.is_dir() for d in directories)

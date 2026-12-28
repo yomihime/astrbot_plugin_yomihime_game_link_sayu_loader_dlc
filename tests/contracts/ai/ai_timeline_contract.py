@@ -10,8 +10,17 @@ from itertools import count
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-from contracts.support.worker_cases import compare_storage
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import (
+    assert_observations,
+    bind_memory_model,
+    compile_oracle,
+    installed,
+    migrate,
+    oracle_database,
+    oracle_module,
+    select_side,
+)
+from contracts.support.worker_cases import compare_storage, denied
 
 SCOPE = "user_global:101"
 START = datetime(2025, 1, 1, 12)
@@ -53,54 +62,31 @@ async def oracle():
     from plugin_ai.cognition import resolve_user_group_scopes
     from sayu_build.ai.identity import source as identity_source
     from sayu_build.ai.timeline import source
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    from sqlalchemy.orm import registry
     from sqlmodel import SQLModel
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    tables = registry()
+    async with oracle_database() as (engine, maker, tables, transaction):
+        class Model(SQLModel, registry=tables):
+            pass
 
-    class Model(SQLModel, registry=tables):
-        pass
+        def load(name):
+            module, path = oracle_module(name)
+            tree = ast.parse((identity_source if name == "memory.database.models" else source)(path))
+            if name in ("memory.database.models", "memory.database.preference"):
+                bind_memory_model(module, tree, Model)
+            if name == "turn_pipeline":
+                tree.body = [n for n in tree.body if getattr(n, "name", "") in ("parse_clock_at", "turn_clock_naive_utc")
+                             or isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "_CLOCK_AT_RE"]
+                tree.body[:0] = ast.parse("import re\nfrom datetime import datetime, timezone\nfrom typing import Mapping").body
+            return compile_oracle(module, tree, path, tools=name.startswith("buildin_tools."))
 
-    def transaction(fn):
-        async def wrapped(cls, *args, **kwargs):
-            async with maker.begin() as session:
-                return await fn(cls, session, *args, **kwargs)
-        return wrapped
+        calls = []
 
-    def load(name):
-        path = name.replace(".", "/") + ".py"
-        module = ModuleType("gsuid_core.ai_core." + name)
-        module.__package__ = module.__name__.rpartition(".")[0]
-        sys.modules[module.__name__] = module
-        tree = ast.parse((identity_source if name == "memory.database.models" else source)(path))
-        if name in ("memory.database.models", "memory.database.preference"):
-            for node in tree.body:
-                if isinstance(node, ast.ImportFrom) and node.module == "sqlmodel":
-                    node.names = [a for a in node.names if a.name != "SQLModel"]
-            module.SQLModel = Model
-        if name == "turn_pipeline":
-            tree.body = [n for n in tree.body if getattr(n, "name", "") in ("parse_clock_at", "turn_clock_naive_utc")
-                         or isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "_CLOCK_AT_RE"]
-            tree.body[:0] = ast.parse("import re\nfrom datetime import datetime, timezone\nfrom typing import Mapping").body
-        if name.startswith("buildin_tools."):
-            for node in tree.body:
-                if isinstance(node, ast.AsyncFunctionDef):
-                    node.decorator_list.clear()
-        exec(compile(tree, path, "exec"), vars(module))
-        return module
+        def observe(method):
+            async def record(*args, **kwargs):
+                calls.append(method)
+            return record
 
-    calls = []
-
-    def observe(method):
-        async def record(*args, **kwargs):
-            calls.append(method)
-        return record
-
-    try:
-        with (patch.dict(sys.modules), patch.object(base, "async_maker", maker),
+        with (patch.object(base, "async_maker", maker),
               patch.object(base, "with_session", transaction), patch.object(base, "with_read_session", transaction),
               patch.object(base, "_db_type", "sqlite", create=True), patch.object(pool, "to_thread", storage.to_thread),
               patch.object(privacy, "resolve_user_group_scopes", resolve_user_group_scopes, create=True)):
@@ -127,8 +113,6 @@ async def oracle():
                                   journal=load("buildin_tools.life_journal"))
             assert {"index_episode", "index_episodes", "delete_episode_ids", "upsert_episode_vector",
                     "upsert_episode_vectors_batch", "external_delete"}.issubset(calls)
-    finally:
-        await engine.dispose()
 
 
 def route(group="room"):
@@ -147,7 +131,7 @@ def context(actor="101"):
 async def cases(api):
     from dataclasses import astuple
 
-    from contracts.storage.orm_retention_contract import raises
+    from contracts.support.worker_cases import raises
     from target_transport import command_reply
 
     pref, episode = api.preference, api.models.AIMemEpisode
@@ -226,7 +210,7 @@ async def cases(api):
 
 async def legacy(api, runtime):
     """Only the first granted write may add new AI tables to an existing owner file."""
-    from contracts.storage.orm_retention_contract import raises
+    from contracts.support.worker_cases import raises
     from plugin_bindings import binding_scope
     from sqlalchemy import create_engine
     from sqlalchemy.engine import URL
@@ -268,9 +252,7 @@ async def legacy(api, runtime):
 
 
 async def boundaries(api):
-    from contracts.storage.orm_retention_contract import raises
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
     from sayu_api.delivery import delivery_scope
     from target_transport import command_reply
 
@@ -278,34 +260,25 @@ async def boundaries(api):
     profile = SimpleNamespace(OWNER_WRITES=("account",))
     public = dict(event=route(), private_image=False, public_command=True, ordered_reply=True, capability_id="query")
     with delivery_scope(profile, public):
-        with raises(Unsupported):
-            await memory.clear_group_memories("room")
-        with raises(Unsupported):
-            await pref.count_active()
+        await denied(lambda: memory.clear_group_memories("room"))
+        await denied(lambda: pref.count_active())
     private = dict(event=route(None), private_image=True, owner_action=True, ordered_reply=True, capability_id="account")
     with delivery_scope(profile, private):
         await pref.upsert(SCOPE, "101", "general", "Retain", "do", False)
         assert await pref.count_active() == 1
-        with raises(Unsupported):
-            await asyncio.create_task(memory.clear_user_global_memories("101"))
-        with raises(Unsupported):
-            await memory.clear_user_global_memories("102")
-        with raises(Unsupported):
-            await memory.clear_memories_for_scope_async(scope_pattern="user_global:")
-        with raises(Unsupported):
-            await pref.upsert(SCOPE, "102", "general", "other", "do", False)
-        with raises(Unsupported):
-            await api.models.AIMemEpisode.create_episode("user_global:102", "bad", [], START)
-        with raises(Unsupported):
-            await api.journal.read_life_journal(context("102"))
-        with raises(Unsupported):
-            await api.tools.search_turns(context("102"), ["Item"])
+        await denied(
+            lambda: asyncio.create_task(memory.clear_user_global_memories("101")),
+            lambda: memory.clear_user_global_memories("102"),
+            lambda: memory.clear_memories_for_scope_async(scope_pattern="user_global:"),
+            lambda: pref.upsert(SCOPE, "102", "general", "other", "do", False),
+            lambda: api.models.AIMemEpisode.create_episode("user_global:102", "bad", [], START),
+            lambda: api.journal.read_life_journal(context("102")),
+            lambda: api.tools.search_turns(context("102"), ["Item"]),
+        )
     with binding_scope("101", "a", True):
         assert (await memory.clear_user_global_memories("101", dry_run=True))["status"] == 0
-        with raises(Unsupported):
-            await memory.clear_user_global_memories("101")
-        with raises(Unsupported):
-            await pref.delete_by_scope_keys([SCOPE])
+        await denied(lambda: memory.clear_user_global_memories("101"))
+        await denied(lambda: pref.delete_by_scope_keys([SCOPE]))
     for actor, adapter in (("102", "a"), ("101", "b")):
         with binding_scope(actor, adapter, True, preferences=True):
             assert not await pref.count_active()
@@ -315,8 +288,7 @@ async def boundaries(api):
         with command_reply(route("room2"), ordered=True):
             item = await api.models.AIMemEpisode.create_episode("group:room2", "keep", ["101"], START)
         with command_reply(route(), ordered=True):
-            with raises(Unsupported):
-                await memory.clear_group_memories("room2")
+            await denied(lambda: memory.clear_group_memories("room2"))
             assert (await memory.clear_group_memories("room"))["data"]["affected_scope_keys"] == []
         with command_reply(route("room2"), ordered=True):
             assert await api.models.AIMemEpisode.get_session(item.session_id)
@@ -324,23 +296,13 @@ async def boundaries(api):
 
 
 async def run(worker, root, loader_only):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(worker))
-    from contracts.storage.orm_retention_contract import raises
+    select_side("loader", worker)
     from plugin_bindings import binding_scope
-    from plugin_runtime import PluginRuntime
-    from port_errors import Unsupported
-    from sayu_compat import install
-    from service_settings import management_scope
     from sqlmodel import SQLModel
 
-    data = root / "data"
     previous = None
     for reopen in (False, True):
-        install("probe", "", data, source_root=root)
-        runtime = PluginRuntime(data)
-        runtime.install(root, "probe")
-        try:
+        async with installed("probe", source=root) as runtime:
             from gsuid_core.ai_core import buildin_tools, journal, memory, turn_pipeline
             from gsuid_core.ai_core.memory.database import (
                 AIMemPreference,
@@ -350,19 +312,16 @@ async def run(worker, root, loader_only):
             )
 
             assert "aimempreference" not in SQLModel.metadata.tables
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
+            await migrate(runtime)
             api = SimpleNamespace(models=models, split=session_split, preference=AIMemPreference, memory=memory, clear=clear_ops,
                                   journal=buildin_tools, tools=buildin_tools, clock=turn_pipeline)
             with binding_scope("101", "a", True, preferences=True):
                 if reopen:
-                    with raises(Unsupported):
-                        await previous.preference.count_active()
-                    with raises(Unsupported):
-                        await previous.clear.clear_user_global_memories("101")
-                    with raises(Unsupported):
-                        await previous.memory.clear_user_global_memories("101")
+                    await denied(
+                        lambda api=previous: api.preference.count_active(),
+                        lambda api=previous: api.clear.clear_user_global_memories("101"),
+                        lambda api=previous: api.memory.clear_user_global_memories("101"),
+                    )
                     assert (await AIMemPreference.get_active([SCOPE]))[0].preference_rule == "Retain"
                     continue
                 entry = journal.JournalEntry(1735740000, "2025-01-01", "12:00", "Note", "Private note")
@@ -372,14 +331,10 @@ async def run(worker, root, loader_only):
                     async with oracle() as original:
                         expected = await cases(original)
                 actual = await cases(api)
-                if expected is not None:
-                    for key, value in expected.items():
-                        assert actual[key] == value, (key, actual[key], value)
+                assert_observations(expected, actual)
             await boundaries(api)
             await legacy(api, runtime)
             previous = api
-        finally:
-            await runtime.stop()
 
 
 def run_case(parser):

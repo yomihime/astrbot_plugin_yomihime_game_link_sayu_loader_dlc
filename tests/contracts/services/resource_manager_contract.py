@@ -8,7 +8,7 @@ from threading import get_ident
 from unittest import TestCase
 from unittest.mock import patch
 
-from contracts.support.native_contract import offline
+from contracts.support.runtime_fixture import rpc_runtime
 
 
 def probes(script="tests/contracts/services/resource_manager_contract.py"):
@@ -116,19 +116,9 @@ async def isolation(runtime, event):
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    if side == "native":
-        sys.path.insert(0, str(Path.cwd()))
-        return await check_manager()
-    sys.path.insert(0, str(worker))
-    from plugin_runtime import PluginRuntime
-    from sayu_compat import install
-
-    data = Path.cwd() / "data"
-    install("fixture", "", data)
-    runtime = PluginRuntime(data)
-    runtime.install(Path.cwd(), "fixture")
-    try:
+    async with rpc_runtime(side, worker) as runtime:
+        if side == "native":
+            return await check_manager()
         from gsuid_core.models import Event
         from gsuid_core.utils.resource_manager import RM
 
@@ -137,8 +127,6 @@ async def exercise(side, worker):
         with runtime.orm.history.delivery(event):
             result = await check_manager()
         await isolation(runtime, event)
-    finally:
-        await runtime.stop()
     from port_errors import Unsupported
 
     try:

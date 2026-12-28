@@ -13,6 +13,9 @@ from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 
 
+from contracts.support.worker_cases import denied_call as blocked
+
+
 def _apply(processor, **fields):
     assert processor(None, "info", fields) is fields
     return fields
@@ -280,13 +283,6 @@ async def history_cases(log, native):
 async def private_history_cases(log, i18n, ctx):
     import sayu_compat
     from port_errors import Unsupported
-
-    def blocked(call):
-        try:
-            call()
-        except Unsupported:
-            return
-        raise AssertionError("private file or retired reader was accessible")
 
     blocked(log.get_all_log_path)
     sample = log.LOG_PATH / "fixture.log"

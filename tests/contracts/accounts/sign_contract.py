@@ -10,16 +10,14 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
-from types import SimpleNamespace
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[3]
-
 from contracts.cli import observe_child
+from contracts.support.runtime_fixture import player_channel
 from contracts.accounts.account_refresh_contract import ACTOR, OTHER, BOT, VALID, consent_for_request
 from contracts.support.reference import COMMIT, REFERENCE, copy_reference
 from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP, PRIMARY_ROLE
-from contracts.support.native_contract import offline
+from contracts.support.native_contract import ROOT, offline
 
 
 def digest(value):
@@ -155,42 +153,17 @@ async def service(mode, peer, *, allow_post=True):
         return
 
     from httpx2 import MockTransport
-    from player_http import player_scope
     from plugin_sign import sign_scope
-    from sayu_loader.sayu.player_http import PlayerReads
 
-    nonce = os.urandom(16).hex()
-    module = "sayu" + peer.game
-    host = PlayerReads(module, nonce, peer)
-    read, write = os.pipe()
-    tasks = []
-    with os.fdopen(read, "rb") as incoming, os.fdopen(write, "wb", buffering=0) as outgoing:
-        async def respond(frame):
-            try:
-                reply = await host.reply(frame)
-                outgoing.write(json.dumps(reply).encode("ascii") + b"\n")
-            except BaseException:
-                outgoing.close()
-                raise
+    def approve(method, url, kind):
+        assert method == "POST" and url.endswith("/sign")
+        assert kind == ("os" if peer.case == "overseas" else "web")
+        return "fixture-only"
 
-        def send(frame):
-            tasks.append(asyncio.create_task(respond(frame)))
-
-        def approve(method, url, kind):
-            assert method == "POST" and url.endswith("/sign")
-            assert kind == ("os" if peer.case == "overseas" else "web")
-            return "fixture-only"
-
-        post = sign_scope(peer.uid, peer.game, MockTransport(peer.post), authorize=approve)
-        with (
-            patch.object(sys, "stdin", SimpleNamespace(buffer=incoming)),
-            player_scope(module, nonce, send, ACTOR, BOT),
-            post if allow_post else nullcontext(),
-        ):
-            try:
-                yield
-            finally:
-                await asyncio.gather(*tasks)
+    post = sign_scope(peer.uid, peer.game, MockTransport(peer.post), authorize=approve)
+    async with player_channel("sayu" + peer.game, peer, ACTOR, BOT):
+        with post if allow_post else nullcontext():
+            yield
 
 
 @asynccontextmanager

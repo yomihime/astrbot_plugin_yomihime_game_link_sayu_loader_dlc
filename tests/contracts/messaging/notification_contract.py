@@ -5,7 +5,6 @@ from base64 import b64encode
 import json
 from pathlib import Path
 import re
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -14,12 +13,11 @@ from unittest.mock import patch
 
 from build_local import ROOT
 
-from contracts.cli import current_command
-from contracts.messaging.command_fixture import mounted, packaged_fixture
-from contracts.messaging.command_reply_contract import component
-from contracts.support.reference import REFERENCE, copy_reference
+from contracts.messaging.command_fixture import (
+    command_arguments, native_reference, mounted, packaged_fixture, drain, process_messages,
+)
+from contracts.messaging.command_fixture import Group as Room, component, image_frame
 from contracts.support.native_contract import offline
-from contracts.integration.paired_dispatch_contract import loopback
 
 SOURCE = ROOT / "tests/notification_fixture.py"
 ENTRY = "NotificationFixture.py"
@@ -123,9 +121,6 @@ async def native():
 
     client = _Bot(PLATFORM, Socket())
     gss.active_bot[PLATFORM] = client
-    client.start_send_worker()
-    processing = asyncio.create_task(client._process())
-    await start_scheduler()
 
     async def command(text, kind):
         nonlocal serial
@@ -136,8 +131,7 @@ async def native():
             msg_id=str(serial), group_id="room" if group else None, user_pm=3 if group else 6,
             content=[Message("text", text)],
         ))
-        await client.queue.join()
-        await client._send_queue.join()
+        await drain(client)
         if errors:
             raise errors[0]
         result = output[:]
@@ -145,20 +139,19 @@ async def native():
         return result
 
     try:
-        async with asyncio.timeout(45):
-            return await exercise(command)
+        async with process_messages(client):
+            await start_scheduler()
+            try:
+                async with asyncio.timeout(45):
+                    return await exercise(command)
+            finally:
+                await shutdown_scheduler()
     finally:
-        await shutdown_scheduler()
-        processing.cancel()
-        client._send_task.cancel()
-        await asyncio.gather(processing, client._send_task, return_exceptions=True)
         await base_models.engine.dispose()
 
 
-class Group:
-    group_id = "room"
+class Group(Room):
     group_owner = "owner"
-    group_admins = ["alice"]
 
 
 async def paired(root, checkout, local):
@@ -169,7 +162,7 @@ async def paired(root, checkout, local):
 
     modules = {"astrbot.core.platform.astrbot_message": SimpleNamespace(Group=Group)}
     components = {
-        "image_factory": lambda data: ("image", "base64://" + b64encode(data).decode()),
+        "image_factory": image_frame,
         "file_factory": lambda name, path: ("file", name + "|" + b64encode(Path(path).read_bytes()).decode()),
         "audio_factory": lambda data: ("record", "base64://" + data),
     }
@@ -298,25 +291,12 @@ async def paired(root, checkout, local):
 
 
 def run_case(parser):
-    if sys.argv[1:] == ["--native-child"]:
-        result = asyncio.run(native())
-        Path("output.json").write_text(json.dumps(result), encoding="utf8")
+    args = command_arguments(parser, native)
+    if args is None:
         return
-    parser.paths("core", "local", "native")
-    args = parser.parse_args()
-    sys.addaudithook(loopback)
     with TemporaryDirectory() as temp:
         root = Path(temp)
         output = asyncio.run(paired(root, args.core.resolve(), args.local.resolve()))
-    with TemporaryDirectory() as temp:
-        root = Path(temp)
-        copy_reference(REFERENCE, root)
-        target = root / "gsuid_core/plugins" / ENTRY
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(SOURCE.read_bytes())
-        subprocess.run(
-            [args.native.resolve(), *current_command(), "--native-child"],
-            cwd=root, check=True, timeout=100,
-        )
-        assert json.loads((root / "output.json").read_bytes()) == [list(item) for item in output]
-        print(f"{len(output)} matching messages and consent, isolation and reload checks passed")
+    _, expected = native_reference(args.native, {ENTRY: SOURCE.read_bytes()}, timeout=100)
+    assert expected == [list(item) for item in output]
+    print(f"{len(output)} matching messages and consent, isolation and reload checks passed")

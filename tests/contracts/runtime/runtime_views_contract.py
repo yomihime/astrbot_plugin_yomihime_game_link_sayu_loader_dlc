@@ -3,20 +3,11 @@
 import sys
 from pathlib import Path
 
+from contracts.support.worker_cases import denied_call as _denied
 from contracts.support.native_contract import offline
 
 PLUGIN = "RuntimeProbe"
 SINGLE = "StandaloneProbe"
-
-
-def _denied(func, *args, **kwargs):
-    from port_errors import Unsupported
-
-    try:
-        func(*args, **kwargs)
-    except Unsupported:
-        return
-    raise AssertionError(f"unexpected authority for {func.__name__}")
 
 
 async def probe(plugin_name):

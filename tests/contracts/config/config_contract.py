@@ -1,20 +1,19 @@
 """Compare the same plugin settings transaction in isolated native and Loader processes."""
 
-import argparse
 import asyncio
 from contextlib import nullcontext
 import datetime
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
 from typing import get_args
 
-from contracts.cli import current_command
+from contracts.support.native_contract import offline
+from contracts.support.worker_cases import settings_arguments, observe_settings
 
 ROOT = Path(__file__).resolve().parents[3]
+
 
 def schema_cases():
     import msgspec
@@ -256,30 +255,8 @@ async def button_probe():
 
 
 def run_case(parser):
-    parser.add_argument("--reference", type=Path)
-    parser.add_argument("--worker", type=Path, help="Compare the exact packaged Loader worker")
-    parser.paths("output")
-    parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--archive", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument(
-        "--compare",
-        type=Path,
-        help="Compare the resulting JSON to another backend receipt",
-    )
-    args = parser.parse_args()
-    if args.worker and args.reference:
-        parser.error("--worker and --reference select different backends")
+    args = settings_arguments(parser, require_digest=False)
     if args.child is not None:
-
-        def offline(event, _args):
-            if event in {
-                "socket.connect",
-                "socket.getaddrinfo",
-                "socket.bind",
-                "subprocess.Popen",
-            }:
-                raise PermissionError("offline settings fixture")
-
         # Windows creates its loopback wakeup pair when initializing the event
         # loop. Install the audit hook before either backend is imported.
         runner = asyncio.Runner()
@@ -322,30 +299,8 @@ def run_case(parser):
             json.dumps(report, indent=2, ensure_ascii=False), encoding="utf8"
         )
         return
-    with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp)
-        command = [
-            sys.executable,
-            *current_command(),
-            "--child",
-            temp,
-            "--output",
-            str(args.output.resolve()),
-        ]
-        if args.reference:
-            from contracts.support.reference import copy_reference
-
-            copy_reference(args.reference, root)
-            command += ["--reference", temp]
-        else:
-            from build_local import worker_archive
-
-            archive = args.worker.resolve() if args.worker else root / "worker.pyz"
-            if not args.worker:
-                lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
-                archive.write_bytes(worker_archive(lock))
-            command += ["--archive", str(archive)]
-        subprocess.run(command, cwd=root, check=True)
+    _, report = observe_settings(parser, args, pass_reference=True)
+    args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf8")
     if args.compare and json.loads(args.compare.read_bytes()) != json.loads(
         args.output.read_bytes()
     ):

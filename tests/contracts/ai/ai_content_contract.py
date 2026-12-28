@@ -2,17 +2,15 @@
 
 import base64
 import re
-import sys
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
-from pathlib import Path
 
-from contracts.ai.ai_media_contract import ReplySink, command, denied, image_receipt
-from contracts.ai.ai_multimodal_contract import artifact_workspace
-from contracts.support.native_contract import offline
+from contracts.ai.ai_media_contract import ReplySink, artifact_workspace, command, image_receipt
+from contracts.ai.fixtures import plugin_probe
+from contracts.support.worker_cases import denied
 
 
 @dataclass
@@ -348,22 +346,5 @@ OPTIONAL_DEPENDENCIES = {
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-
-    if side == "native":
-        sys.path.insert(0, str(Path.cwd()))
-        return await check_content(None)
-    sys.path.insert(0, str(worker))
-    import sayu_compat
-    from plugin_runtime import PluginRuntime
-
-    data, source = Path.cwd() / "data", Path.cwd() / "plugins"
-    (source / "ContentProbe").mkdir(parents=True)
-    (source / "ContentProbe/__init__.py").touch()
-    sayu_compat.install("ContentProbe", "", data, source_root=source)
-    runtime = PluginRuntime(data)
-    runtime.install(source, "ContentProbe")
-    try:
+    async with plugin_probe(side, worker, "ContentProbe") as runtime:
         return await check_content(runtime)
-    finally:
-        await runtime.stop()

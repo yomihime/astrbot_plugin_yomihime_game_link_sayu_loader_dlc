@@ -1,11 +1,11 @@
-"""Compare framework and plugin catalog lifecycles without booting either server."""
+"""Pinned offline assets and their plugin-facing lifetime."""
 
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import sys
-import tempfile
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -14,6 +14,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
 sys.path.insert(0, str(ROOT / "scripts"))
+from sayu_build import plugin_local as local_assets
+from plugin_address_defaults import AddressDefaults
+from port_errors import Unsupported
 from sayu_build.reference import COMMIT, REFERENCE  # noqa: E402
 from sayu_build import locale as locale_assets  # noqa: E402
 from sayu_build.locale import I18N_DIGEST, MEMBER, verified_locales  # noqa: E402
@@ -109,7 +112,7 @@ class LocaleTest(unittest.TestCase):
             "emoji": {"misc": "!"},
             "leading": r"^📦\s*",
         }
-        with tempfile.TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp:
             plugin = Path(tmp) / "Game"
             locales = plugin / "locales"
             locales.mkdir(parents=True)
@@ -139,7 +142,7 @@ class LocaleTest(unittest.TestCase):
         spec.loader.exec_module(native)
         assets = json.loads(verified_locales()[MEMBER])
         self.assertEqual(assets["catalogs"], native._catalogs)
-        with tempfile.TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp:
             config = {"LANGUAGE": "zh-cn"}
             core = ModuleType("gsuid_core.config")
             core.core_config = SimpleNamespace(get_config=config.get)
@@ -151,3 +154,53 @@ class LocaleTest(unittest.TestCase):
                 self.assertEqual(api.strip_leading_emoji(value), native.strip_leading_emoji(value))
             actual = exercise(api, Path(tmp) / "port", config)
             self.assertEqual(actual, expected)
+
+
+class LocalInterfaces(unittest.TestCase):
+    def test_read_only_address_defaults_expire_with_profile(self):
+        generation = SimpleNamespace(retired=False)
+        with patch.dict(sys.modules, {"gsuid_core.app_life": generation}):
+            defaults = AddressDefaults(("192.0.2.1", "::1"))
+            defaults.get_config("TRUSTED_IPS").clear()
+            self.assertEqual(defaults.get_config("TRUSTED_IPS"), ["192.0.2.1", "::1"])
+            with self.assertRaises(Unsupported):
+                defaults.get_config("WS_TOKEN")
+            generation.retired = True
+            with self.assertRaises(Unsupported):
+                defaults.get_config("TRUSTED_IPS")
+
+    def test_only_declared_literal_is_extracted(self):
+        source = b'CORE_CONFIG: dict = {"other": fail(), "TRUSTED_IPS": ["192.0.2.20"]}'
+        for value in (b'["192.0.2.20"]', b'["x", 1]', b'"bad"', b"fail()"):
+            data = source.replace(b'["192.0.2.20"]', value)
+            with self.subTest(value=value), patch.object(local_assets, "verified_source", return_value=data):
+                if data == source:
+                    self.assertEqual(local_assets._address_defaults(None), ("192.0.2.20",))
+                else:
+                    with self.assertRaises(ValueError):
+                        local_assets._address_defaults(None)
+
+    def test_ambr_requires_both_digest_and_exact_literal_tables(self):
+        valid = b"GROW_CURVE_LIST = []\nWEAPON_GROW_CURVE = {}\nPROP_MAP = {}\n"
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        source = folder / local_assets.AMBR
+        source.parent.mkdir(parents=True)
+        source.write_bytes(valid)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            local_assets._ambr(folder)
+        with patch.object(local_assets, "AMBR_SHA256", hashlib.sha256(valid).hexdigest()):
+            self.assertEqual(local_assets._ambr(folder), local_assets.NOTICE + valid)
+        for data in (
+            valid + b"other = 1\n",
+            valid + b"fail()\n",
+            valid.replace(b"[]", b"{}"),
+            valid.replace(b"PROP_MAP = {}", b""),
+            valid.replace(b"[]", b"fail()"),
+        ):
+            source.write_bytes(data)
+            with (
+                self.subTest(source=data),
+                patch.object(local_assets, "AMBR_SHA256", hashlib.sha256(data).hexdigest()),
+                self.assertRaises(ValueError),
+            ):
+                local_assets._ambr(folder)

@@ -15,13 +15,14 @@ import json
 import os
 import sys
 from dataclasses import replace
-from io import BytesIO
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
-from PIL import Image, ImageChops, ImageStat, ImageFont, ImageDraw
+from contracts.media.image_contract_fixture import check_poster_pages, check_poster_tiles
+from contracts.support.runtime_fixture import install_sample_runtime
 
 ROOT = Path(__file__).resolve().parents[3]
+
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
@@ -69,6 +70,8 @@ async def check_delivery_failures(fixture_type, output_status):
 
 
 async def core_case(core, jpeg, target, out, record, font):
+    from PIL import Image, ImageFont, ImageDraw
+
     sys.path.insert(0, str(core))
     from tests.services.test_collage_output import (
         PrivateCollageOutputTests,
@@ -81,13 +84,7 @@ async def core_case(core, jpeg, target, out, record, font):
     import yomihime_game_link_sdk as sdk
 
     sys.path.insert(0, str(ROOT / "packages"))
-    sys.modules["sayu_loader._api_v2"] = sdk
-    from contracts.support.runtime_fixture import sample_plugins
-
-    runtime = ModuleType("sayu_loader.sayu.runtime")
-    runtime.PLUGINS = sample_plugins()
-    runtime.WORKERS = {}
-    sys.modules[runtime.__name__] = runtime
+    install_sample_runtime(sdk)
     adapter = importlib.import_module("sayu_loader.sayu.module")
     await check_delivery_failures(PrivateCollageOutputTests, OutputStatus)
     fixture = PrivateCollageOutputTests()
@@ -195,61 +192,15 @@ async def core_case(core, jpeg, target, out, record, font):
             parts[0]["poster"]["height"],
         )
         node = doc.card.blocks[0]
-        checked = Image.new("RGB", expected.size)
-        for rank, item in enumerate(node.items):
-            with Image.open(BytesIO(item.image.content)) as tile:
-                checked.paste(
-                    tile,
-                    (
-                        rank % node.columns * node.cell_width,
-                        rank // node.columns * node.cell_height,
-                    ),
-                )
-        assert ImageChops.difference(checked, expected).getbbox() is None
+        check_poster_tiles(node, expected)
         pages = layout_dense.plan_dense(node)
-        assert len(frames) == len(pages)
-        cursor = 0
-        results = []
-        out.mkdir(parents=True, exist_ok=True)
-        selected = layout_renderer.apply_theme_selection(doc.card, "warm_paper")
-        for f, pageinfo in zip(frames, pages, strict=True):
-            _, measured = layout_renderer._prepare(
-                selected,
-                layout_renderer.BitmapBounds(
-                    max_bytes=4 * 1024**2, max_chars=160000, max_input_lines=6000
-                ),
-                BundledFontProvider(),
-                pageinfo,
-            )
-            top = next(
-                box.bounds[1] for box in measured.boxes if box.kind == "collage_tile"
-            )
-            rows = min(pageinfo.height, expected.height - cursor)
-            with Image.open(BytesIO(f)) as page:
-                assert (
-                    len(f) <= 4 * 1024 * 1024
-                    and page.width * page.height <= (128 * 2**20) // 36
-                )
-                body = page.convert("RGB").crop((0, top, expected.width, top + rows))
-                ref = expected.crop((0, cursor, expected.width, cursor + rows))
-                err = max(ImageStat.Stat(ImageChops.difference(body, ref)).mean)
-                assert err < 12, (pageinfo.index, err)
-                results.append(
-                    {
-                        "page": pageinfo.index,
-                        "rows": rows,
-                        "sha256": sha(f),
-                        "bytes": len(f),
-                        "size": page.size,
-                        "max_channel_mean_error": round(err, 3),
-                    }
-                )
-            (out / f"page-{pageinfo.index}.png").write_bytes(f)
-            cursor += rows
-        assert (
-            cursor == expected.height
-            and min(raster_size[0] / size[0], raster_size[1] / size[1]) >= 0.5
+        results = check_poster_pages(
+            layout_renderer, BundledFontProvider, doc.card, pages, frames, expected, limit=12,
         )
+        assert min(raster_size[0] / size[0], raster_size[1] / size[1]) >= 0.5
+        out.mkdir(parents=True, exist_ok=True)
+        for frame, page in zip(frames, pages, strict=True):
+            (out / f"page-{page.index}.png").write_bytes(frame)
         (out / "page-digests.json").write_text(
             json.dumps([sha(frame) for frame in frames]), encoding="utf8"
         )

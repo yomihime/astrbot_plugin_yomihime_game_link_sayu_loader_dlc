@@ -8,13 +8,19 @@ from datetime import datetime, timedelta
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import registry
 from sqlmodel import SQLModel
 
-from contracts.support.worker_cases import compare_storage
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import (
+    assert_observations,
+    bind_memory_model,
+    compile_oracle,
+    installed,
+    migrate,
+    oracle_database,
+    oracle_module,
+    select_side,
+)
+from contracts.support.worker_cases import compare_storage, denied, refused
 from sayu_build.ai.identity import source
 from sayu_build.ai.store import source as store_source
 
@@ -39,54 +45,34 @@ async def oracle():
     from gsuid_core.utils.database import base_models as base
     from gsuid_core.utils.database.models import CoreUser
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    tables = registry()
+    async with oracle_database() as (engine, maker, tables, transaction):
+        class Model(SQLModel, registry=tables):
+            pass
 
-    class Model(SQLModel, registry=tables):
-        pass
+        def load(name):
+            module, path = oracle_module(name)
+            tree = ast.parse((store_source if name == "state_store.store" else source)(path))
+            if name == "memory.database.models":
+                # Only the declared types and normal SQL lookups are used.
+                # Keep native methods intact. Do not boot indexers or vector stores.
+                bind_memory_model(module, tree, Model)
+                for node in tuple(tree.body):
+                    if (isinstance(node, ast.ImportFrom) and node.module.startswith(
+                            ("gsuid_core.ai_core.memory.", "gsuid_core.utils.database."))):
+                        tree.body.remove(node)
+                    elif getattr(node, "name", "") == "_cursor_in_tx":
+                        tree.body.remove(node)
+                module._db_type = "sqlite"
+                module.with_session = module.with_read_session = transaction
+                module.async_maker = maker
+            return compile_oracle(module, tree, path, tools=name.startswith("buildin_tools."))
 
-    def transaction(fn):
-        async def wrapped(cls, *args, **kwargs):
-            async with maker.begin() as session:
-                return await fn(cls, session, *args, **kwargs)
-        return wrapped
+        payloads = []
 
-    def load(name):
-        path = name.replace(".", "/") + ".py"
-        module = ModuleType("gsuid_core.ai_core." + name)
-        module.__package__ = module.__name__.rpartition(".")[0]
-        sys.modules[module.__name__] = module
-        tree = ast.parse((store_source if name == "state_store.store" else source)(path))
-        if name == "memory.database.models":
-            # Only the declared types and normal SQL lookups are used.
-            # Keep native methods intact. Do not boot indexers or vector stores.
-            for node in tuple(tree.body):
-                if isinstance(node, ast.ImportFrom) and node.module == "sqlmodel":
-                    node.names = [a for a in node.names if a.name != "SQLModel"]
-                elif (isinstance(node, ast.ImportFrom) and node.module.startswith(
-                        ("gsuid_core.ai_core.memory.", "gsuid_core.utils.database."))):
-                    tree.body.remove(node)
-                elif getattr(node, "name", "") == "_cursor_in_tx":
-                    tree.body.remove(node)
-            module.SQLModel = Model
-            module._db_type = "sqlite"
-            module.with_session = module.with_read_session = transaction
-            module.async_maker = maker
-        if name.startswith("buildin_tools."):
-            for node in tree.body:
-                if isinstance(node, ast.AsyncFunctionDef):
-                    node.decorator_list.clear()
-        exec(compile(tree, path, "exec"), vars(module))
-        return module
+        async def capture_payload(point_id, fields):
+            payloads.append((point_id, fields))
 
-    payloads = []
-
-    async def capture_payload(point_id, fields):
-        payloads.append((point_id, fields))
-
-    try:
-        with patch.dict(sys.modules), patch.object(base, "engine", engine), patch.object(base, "async_maker", maker):
+        with patch.object(base, "engine", engine), patch.object(base, "async_maker", maker):
             # Observe the handoff in the native reference without contacting a vector service.
             ops = ModuleType("gsuid_core.ai_core.memory.vector.ops")
             ops.set_entity_payload = capture_payload
@@ -102,8 +88,6 @@ async def oracle():
                                   mentions=load("mention_resolver"), tools=load("buildin_tools.identity_tools"),
                                   favor=load("buildin_tools.favorability_manager"), maker=maker)
             assert payloads
-    finally:
-        await engine.dispose()
 
 
 async def cases(api):
@@ -208,10 +192,11 @@ async def boundaries(api):
     profile = SimpleNamespace(OWNER_WRITES=("account",))
     public = dict(event=message(), private_image=False, public_command=True, ordered_reply=True, capability_id="query")
     with delivery_scope(profile, public):
-        for call in (api.tools.list_group_members(event()), api.tools.remember_user_alias(event(), "Iris"),
-                     api.tools.forget_user_alias(event(), "Garden", "101")):
-            with raises(Unsupported):
-                await call
+        await denied(
+            api.tools.list_group_members(event()),
+            api.tools.remember_user_alias(event(), "Iris"),
+            api.tools.forget_user_alias(event(), "Garden", "101"),
+        )
     private = dict(event=message(group=None), private_image=True, owner_action=True, ordered_reply=True,
                    capability_id="account")
     with delivery_scope(profile, private):
@@ -221,29 +206,25 @@ async def boundaries(api):
         assert await api.identity.batch_lookup_core_users(["101", "202"]) == {
             "101": ("Local", "/api/fixture"), "202": ("", ""),
         }
-        with raises(Unsupported):
-            await api.tools.list_group_members(event())
-        with raises(Unsupported):
-            await api.identity.ensure_speaker_entity(GROUP, "405", sync_vector=True)
-        with raises(Unsupported):
-            await api.models.AIMemEntity.find_by_user_id(GROUP, "405")
+        await denied(
+            lambda: api.tools.list_group_members(event()),
+            lambda: api.identity.ensure_speaker_entity(GROUP, "405", sync_vector=True),
+            lambda: api.models.AIMemEntity.find_by_user_id(GROUP, "405"),
+        )
         assert await api.profile.get_member_aliases(GROUP) == {"Garden": ["201"]}
-        with raises(Unsupported):
-            await asyncio.create_task(api.profile.get_member_aliases(GROUP))
+        await denied(lambda: asyncio.create_task(api.profile.get_member_aliases(GROUP)))
         ev = event(pm=0, group=None)
         allowed, reason = api.favor._set_favor_master_only(ev.deps.ev)
         assert not allowed and await api.favor.set_user_favorability(ev, 42) == reason
     with binding_scope("101", "a", True, preferences=True), command_reply(message(), ordered=True):
         assert await api.models.AIMemEntity.find_by_user_id(GROUP, "405") is None
-        with raises(Unsupported):
-            await api.tools.remember_user_alias(event(pm=0), "admin")
-        with raises(Unsupported):
-            await api.tools.list_group_members(event("303"))
-        with raises(Unsupported):
-            await api.tools.list_group_members(event(group="other"))
+        await denied(
+            lambda: api.tools.remember_user_alias(event(pm=0), "admin"),
+            lambda: api.tools.list_group_members(event("303")),
+            lambda: api.tools.list_group_members(event(group="other")),
+        )
         with patch.object(api.identity, "sync_group_profile_alias_to_entity", side_effect=Unsupported):
-            with raises(Unsupported):
-                await api.tools.remember_user_alias(event(), "rollback")
+            await denied(lambda: api.tools.remember_user_alias(event(), "rollback"))
         assert await api.profile.get_member_aliases(GROUP) == {"Garden": ["201"]}
     for actor, adapter in (("303", "a"), ("101", "b")):
         with (binding_scope(actor, adapter, True, preferences=True),
@@ -253,43 +234,31 @@ async def boundaries(api):
             assert not await api.profile.get_member_aliases(GROUP)
             assert not await api.mentions.resolve_mentioned_users("Garden", group_id="room")
     with binding_scope("101", "a", True):
-        with raises(Unsupported):
-            await api.profile.record_member_alias(GROUP, "Wrong", "303")
+        await denied(lambda: api.profile.record_member_alias(GROUP, "Wrong", "303"))
 
 
 async def run(worker, root, loader_only):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(worker))
+    select_side("loader", worker)
     from plugin_bindings import binding_scope
-    from plugin_runtime import PluginRuntime
-    from port_errors import Unsupported
-    from sayu_compat import install
-    from service_settings import management_scope
     from target_transport import command_reply
 
-    data = root / "data"
     previous = None
     for reopen in (False, True):
-        install("probe", "", data, source_root=root)
-        runtime = PluginRuntime(data)
-        runtime.install(root, "probe")
-        try:
+        async with installed("probe", source=root) as runtime:
             from gsuid_core.ai_core import buildin_tools, mention_resolver
             from gsuid_core.ai_core.buildin_tools import favorability_manager
             from gsuid_core.ai_core.memory import group_profile, identity
             from gsuid_core.ai_core.memory.database import models
 
             assert {"aimementity", "mem_episode_entity_mentions"}.isdisjoint(SQLModel.metadata.tables)
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
+            await migrate(runtime)
             api = SimpleNamespace(profile=group_profile, identity=identity, models=models,
                                   tools=buildin_tools, favor=favorability_manager, mentions=mention_resolver)
             with binding_scope("101", "a", True, preferences=True):
                 if reopen:
-                    with raises(Unsupported):
+                    with refused():
                         await previous.profile.get_member_aliases(GROUP)
-                    with raises(Unsupported):
+                    with refused():
                         await previous.models.AIMemEntity.list_speakers_by_scope(GROUP)
                     assert await group_profile.get_member_aliases(GROUP) == {"Garden": ["201"]}
                     with command_reply(message(), ordered=True):
@@ -302,15 +271,11 @@ async def run(worker, root, loader_only):
                         with command_reply(message(), ordered=True):
                             await memory_rows(original.models, original.maker)
                 actual = await cases(api)
-                if expected is not None:
-                    for key, value in expected.items():
-                        assert actual[key] == value, (key, actual[key], value)
+                assert_observations(expected, actual)
                 with command_reply(message(), ordered=True):
                     await memory_rows(models)
             await boundaries(api)
             previous = api
-        finally:
-            await runtime.stop()
 
 
 def run_case(parser):

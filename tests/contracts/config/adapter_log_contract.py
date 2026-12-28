@@ -5,12 +5,11 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 
-from contracts.cli import current_command
+from contracts.support.worker_cases import observe_sides
 
 
 async def observe(Bot, Event, GsLogger, connected, disconnect_error):
@@ -97,7 +96,7 @@ async def observe(Bot, Event, GsLogger, connected, disconnect_error):
 
 
 def run_case(parser):
-    from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
+    from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE
     from contracts.support.native_contract import ROOT, offline
 
     parser.add_argument(
@@ -148,28 +147,11 @@ def run_case(parser):
     else:
         result = {"reference": REFERENCE_COMMIT, "worker_sha256": args.worker_sha256}
         with tempfile.TemporaryDirectory(prefix="sayu-adapter-log-") as tmp:
-            for side in ("native", "loader"):
-                work = Path(tmp) / side
-                work.mkdir()
-                if side == "native":
-                    copy_reference(args.reference.resolve(), work)
-                output = work / "result.json"
-                cmd = [
-                    sys.executable
-                    if side == "native"
-                    else str(args.loader_python.resolve()),
-                    *current_command(),
-                    "--side",
-                    side,
-                    "--worker",
-                    str(worker),
-                    "--output",
-                    str(output),
-                ]
-                if args.worker_sha256:
-                    cmd.extend(["--worker-sha256", args.worker_sha256])
-                subprocess.run(cmd, cwd=work, check=True, timeout=120)
-                result[side] = json.loads(output.read_bytes())
+            flags = ["--worker", worker]
+            if args.worker_sha256:
+                flags.extend(["--worker-sha256", args.worker_sha256])
+            _, reports = observe_sides(args, Path(tmp), "--side", flags)
+            result.update(reports)
         if result["native"] != result["loader"]:
             raise AssertionError(result)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf8")

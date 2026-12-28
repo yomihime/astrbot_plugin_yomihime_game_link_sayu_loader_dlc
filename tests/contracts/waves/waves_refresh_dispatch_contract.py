@@ -211,7 +211,7 @@ def native_control():
     contract.run_upstream(operation=child)
 
 
-def run_dispatch(parser):
+def _run_dispatch(parser):
     from contracts.delivery.player_delivery_contract import check
     from contracts.waves.waves_role_list_contract import PUBLISHER_AGENT, Scenario as RoleList, snapshot_region
     from contracts.accounts import upstream_account_contract as native
@@ -352,4 +352,4 @@ def run_case(parser):
     elif "--mode" in sys.argv:
         native_control()
     else:
-        run_dispatch(parser)
+        _run_dispatch(parser)

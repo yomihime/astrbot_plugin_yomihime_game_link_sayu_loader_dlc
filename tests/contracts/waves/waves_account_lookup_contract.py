@@ -5,17 +5,21 @@ For the worker pass --worker and --worker-sha256. Run compare NATIVE.json LOADER
 All publisher access is disabled. Only synthetic owners and role rows are seeded.
 """
 
-from contextlib import closing
 import importlib
 import json
 import os
-import sqlite3
-import sys
-from unittest.mock import patch
 
-from contracts.waves.owners import OWNERS, offline_backend, owner_case
 from contracts.accounts import upstream_account_contract as contract
-from contracts.mys.fixture_role_ids import OTHER_ROLE, PRIMARY_ROLE
+from contracts.mys.fixture_role_ids import OTHER_OWNER_ROLE, OTHER_ROLE, PRIMARY_ROLE, RAIL_ROLE, SECOND_BINDING_ROLE
+from contracts.waves.waves_owner_rows_contract import (
+    OWNERS,
+    databases,
+    models,
+    offline_backend,
+    owner_case,
+    paired_phases,
+    reject_http,
+)
 
 PHASE = "WAVES_LOOKUP_FIXTURE_PHASE"
 COOKIE = contract.SYNTHETIC
@@ -53,18 +57,11 @@ LOOKUPS = (
 def stored_rows(work):
     """Read only fixture ownership and game discriminators, omitting all credentials."""
     owners = {}
-    for path in (work / "data").rglob("*"):
-        if path.suffix not in (".sqlite3", ".db"):
-            continue
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-            if not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='wavesuser' COLLATE NOCASE"
-            ).fetchone():
-                continue
-            for actor, adapter, label, game in db.execute(
-                "SELECT user_id, bot_id, platform, game_id FROM wavesuser ORDER BY id"
-            ):
-                owners.setdefault(f"{actor}/{adapter}", []).append([label, game])
+    for _, db in databases(work, "wavesuser"):
+        for actor, adapter, label, game in db.execute(
+            "SELECT user_id, bot_id, platform, game_id FROM wavesuser ORDER BY id"
+        ):
+            owners.setdefault(f"{actor}/{adapter}", []).append([label, game])
     return owners
 
 
@@ -75,28 +72,14 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
     before_start = stored_rows(work)
     async with backend as (send, _handlers):
         after_start = stored_rows(work)
-        import aiohttp
-        import httpx
-        import httpx2
         from gsuid_core.sv import SV
         from gsuid_core.utils.database.base_models import with_session
 
-        model_module = next(
-            name for name in sys.modules
-            if name.endswith(".utils.database.models") and hasattr(sys.modules[name], "WavesUser")
-        )
-        model = sys.modules[model_module].WavesUser
+        module = models()
+        model, model_module = module.WavesUser, module.__name__
         weights = importlib.import_module(model_module.rsplit(".database.", 1)[0] + ".custom_weight")
 
-        def unexpected(*args, **kwargs):
-            attempts.append("HTTP")
-            raise AssertionError("unexpected HTTP during a local lookup")
-
-        for client, method in (
-            (aiohttp.ClientSession, "_request"), (httpx.Client, "send"),
-            (httpx.AsyncClient, "send"), (httpx2.Client, "send"), (httpx2.AsyncClient, "send"),
-        ):
-            stack.enter_context(patch.object(client, method, unexpected))
+        reject_http(stack, attempts)
 
         service = SV("Synthetic owner lookup fixture", area="DIRECT")
 
@@ -164,12 +147,8 @@ def expected_result(case, marker):
 
 
 def compare(native, loader):
-    assert native["snapshot"] == loader["snapshot"] and native["commit"] == loader["commit"]
-    assert loader["worker_origin"] == "frozen"
     known_migration = {("exact", 3): "legacy", ("exact", 0): None, ("uid", 2): "pgr", ("uid", 9): None}
-    for receipt in (native, loader):
-        phases = receipt["phases"]
-        assert [p["phase"] for p in phases] == [1, 2] and phases[0]["pid"] != phases[1]["pid"]
+    for phases in paired_phases(native, loader, 2):
         saved = {"/".join(owner): [[marker, game] for _, game, marker, _ in ROWS] for owner in OWNERS}
         assert phases[0]["before_start"] == phases[0]["after_start"] == {}
         assert phases[0]["after_stop"] == phases[1]["before_start"] == saved
@@ -177,7 +156,7 @@ def compare(native, loader):
                  for owner, rows in saved.items()}
         assert phases[1]["after_start"] == phases[1]["after_stop"] == after
         for phase in phases:
-            assert not phase["http_attempts"] and phase["lifecycle"]["scheduler_stopped"]
+            assert not phase["http_attempts"]
             assert len(phase["cases"]) == len(OWNERS) * len(LOOKUPS) * (2 if phase["phase"] == 1 else 1)
             for i, case in enumerate(phase["cases"]):
                 field, value, game, marker = LOOKUPS[i % len(LOOKUPS)]
@@ -196,3 +175,112 @@ def compare(native, loader):
 
 def run_case(parser):
     owner_case(parser, child, compare, phase=PHASE, count=2)
+
+
+QUOTA_PHASE = "SAYU_WAVES_BIND_QUOTA_PHASE"
+QUOTA_ROWS = (
+    # The upstream query tests cookie/status, preserves duplicates and does not filter game or is_login.
+    (
+        (PRIMARY_ROLE, COOKIE, None, 3),
+        (PRIMARY_ROLE, COOKIE, "", 2),
+        (OTHER_ROLE, "", None, 3),
+        (RAIL_ROLE, COOKIE, "expired", 3),
+    ),
+    ((OTHER_OWNER_ROLE, COOKIE, None, 3),),
+    ((RAIL_ROLE, COOKIE, None, 3),),
+)
+
+
+async def quota_child(key, mode, work, libraries, stack, lifecycle, *_):
+    backend = offline_backend(key, mode, work, libraries, stack, lifecycle)
+    phase = int(os.environ[QUOTA_PHASE])
+    observations = {}
+    async with backend as (send, _):
+        from gsuid_core.sv import SV
+        from gsuid_core.utils.database.base_models import with_session
+
+        module = models()
+        service = SV("Fixture binding eligibility", area="DIRECT")
+
+        @with_session
+        async def seed(cls, session, actor, adapter):
+            for uid, cookie, status, game in QUOTA_ROWS[OWNERS.index((actor, adapter))]:
+                session.add(cls(user_id=actor, bot_id=adapter, uid=uid, cookie=cookie,
+                                status=status, game_id=game, is_login=False))
+
+        @service.on_fullmatch("eligibilityseed", prefix=False, block=True)
+        async def seed_rows(bot, ev):
+            assert phase == 1
+            await seed(module.WavesUser, ev.user_id, ev.bot_id)
+            await bot.send("seeded")
+
+        @service.on_fullmatch("eligibilityread", prefix=False, block=True)
+        async def read(bot, ev):
+            eligible = await module.WavesUser.select_user_cookie_uids(ev.user_id)
+            bound = await module.WavesBind.get_uid_list_by_game(ev.user_id, ev.bot_id)
+            await bot.send(json.dumps({"eligible": eligible, "bound": bound}))
+
+        async def call(owner, text):
+            parts = await send(owner[0], text, len(observations), owner[1])
+            assert len(parts) == 1 and set(parts[0]) == {"text"}, parts
+            return parts[0]["text"]
+
+        async def snapshot(name):
+            observations[name] = [
+                json.loads(await call(owner, "eligibilityread")) for owner in OWNERS
+            ]
+
+        if phase == 1:
+            await snapshot("empty")
+            for owner in OWNERS:
+                assert await call(owner, "eligibilityseed") == "seeded"
+            await snapshot("seeded")
+            roles = (PRIMARY_ROLE, OTHER_ROLE, RAIL_ROLE, SECOND_BINDING_ROLE, OTHER_OWNER_ROLE)
+            for i, uid in enumerate(roles):
+                observations[f"bind_{i}"] = await call(OWNERS[0], "ww绑定" + uid)
+        await snapshot("end")
+    return {
+        "phase": phase,
+        "pid": os.getpid(),
+        "cases": observations,
+        "lifecycle": lifecycle,
+    }
+
+
+def compare_quota(native, loader):
+    for (first, second), shared in zip(paired_phases(native, loader, 2), (True, False), strict=True):
+        obs = first["cases"]
+        assert obs["empty"] == [{"eligible": [], "bound": None}] * 3
+        a = [PRIMARY_ROLE, PRIMARY_ROLE]
+        e = (
+            [a + [RAIL_ROLE], [OTHER_OWNER_ROLE], a + [RAIL_ROLE]]
+            if shared
+            else [a, [OTHER_OWNER_ROLE], [RAIL_ROLE]]
+        )
+        assert obs["seeded"] == [{"eligible": x, "bound": None} for x in e], obs[
+            "seeded"
+        ]
+        roles = [PRIMARY_ROLE, OTHER_ROLE, RAIL_ROLE] + (
+            [SECOND_BINDING_ROLE] if shared else []
+        )
+        for i, role in enumerate(roles):
+            assert f"特征码[{role}]绑定成功" in obs[f"bind_{i}"], obs[f"bind_{i}"]
+        for i in range(len(roles), 5):
+            assert obs[f"bind_{i}"] == "[鸣潮] 绑定特征码达到上限", obs[f"bind_{i}"]
+        assert obs["end"] == [
+            {"eligible": x, "bound": roles[::-1] if i == 0 else None}
+            for i, x in enumerate(e)
+        ]
+        assert second["cases"]["end"] == obs["end"]
+    for i in (0, 1, 2, 4):
+        assert (
+            native["phases"][0]["cases"][f"bind_{i}"]
+            == loader["phases"][0]["cases"][f"bind_{i}"]
+        )
+    print(
+        "4/5 binding replies identical; 1 documented adapter-isolation difference; same-owner rows survive restart"
+    )
+
+
+def run_binding_quota(parser):
+    owner_case(parser, quota_child, compare_quota, phase=QUOTA_PHASE, count=2)

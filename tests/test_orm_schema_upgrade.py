@@ -24,8 +24,8 @@ class SchemaUpgradeTests(unittest.TestCase):
         self.user.commit()
         self.models = {"settings": {"id", "owner", "lang"}, "record": {"id"}}
 
-    def sync(self):
-        schema = snapshot(self.template.execute, self.models)
+    def sync(self, source=None):
+        schema = snapshot((source or self.template).execute, self.models)
         with self.user:
             self.user.execute("BEGIN")
             reconcile(self.user.execute, schema, self.models)
@@ -77,51 +77,23 @@ class SchemaUpgradeTests(unittest.TestCase):
             [("user",), ("other",)],
         )
 
-    def test_unsupported_constraints_do_not_create_weaker_columns(self):
-        for declaration in (
-            "TEXT CHECK(length(lang)>0)",
-            "TEXT REFERENCES record(id)",
-            "TEXT GENERATED ALWAYS AS (owner)",
-            "TEXT NOT NULL",
-        ):
-            with self.subTest(declaration=declaration):
-                with closing(sqlite3.connect(":memory:")) as fixture:
-                    fixture.execute(
-                        f"CREATE TABLE settings(id INTEGER PRIMARY KEY, owner TEXT, lang {declaration})"
-                    )
-                    schema = snapshot(fixture.execute, self.models)
-                    with self.assertRaises(Unsupported), self.user:
-                        self.user.execute("BEGIN")
-                        reconcile(self.user.execute, schema, self.models)
-                self.assertEqual(self.names(), ["id", "owner"])
-
-    def test_retained_column_drift_blocks_only_a_requested_addition(self):
-        for decl in (
-            "TEXT NOT NULL",
-            "TEXT DEFAULT 'fallback'",
-            "TEXT COLLATE NOCASE",
-            "TEXT CHECK(length(owner)>0)",
-            "TEXT REFERENCES parent(id)",
-        ):
-            with (
-                self.subTest(declaration=decl),
-                closing(sqlite3.connect(":memory:")) as src,
-            ):
-                src.execute(
-                    f"CREATE TABLE settings(id INTEGER PRIMARY KEY, owner {decl})"
-                )
-                reconcile(
-                    self.user.execute, snapshot(src.execute, self.models), self.models
-                )
-                src.execute("ALTER TABLE settings ADD COLUMN lang TEXT")
-                with self.assertRaises(Unsupported), self.user:
-                    self.user.execute("BEGIN")
-                    reconcile(
-                        self.user.execute,
-                        snapshot(src.execute, self.models),
-                        self.models,
-                    )
-                self.assertEqual(self.names(), ["id", "owner"])
+    def test_unsupported_new_constraints_or_retained_drift_block_addition(self):
+        additions = ("TEXT CHECK(length(lang)>0)", "TEXT REFERENCES record(id)",
+                     "TEXT GENERATED ALWAYS AS (owner)", "TEXT NOT NULL")
+        retained = ("TEXT NOT NULL", "TEXT DEFAULT 'fallback'", "TEXT COLLATE NOCASE",
+                    "TEXT CHECK(length(owner)>0)", "TEXT REFERENCES parent(id)")
+        for field, declarations in (("lang", additions), ("owner", retained)):
+            for declaration in declarations:
+                with self.subTest(field=field, declaration=declaration), closing(sqlite3.connect(":memory:")) as src:
+                    columns = declaration if field == "owner" else f"TEXT, lang {declaration}"
+                    src.execute(f"CREATE TABLE settings(id INTEGER PRIMARY KEY, owner {columns})")
+                    if field == "owner":
+                        # Drift alone is harmless until the requested migration.
+                        reconcile(self.user.execute, snapshot(src.execute, self.models), self.models)
+                        src.execute("ALTER TABLE settings ADD COLUMN lang TEXT")
+                    with self.assertRaises(Unsupported):
+                        self.sync(src)
+                    self.assertEqual(self.names(), ["id", "owner"])
 
     def test_new_foreign_table_and_index_collision_rollback(self):
         self.template.execute("CREATE TABLE record(id INTEGER REFERENCES settings(id))")

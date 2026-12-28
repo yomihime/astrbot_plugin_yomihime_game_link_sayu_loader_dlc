@@ -198,6 +198,15 @@ class Capture:
 
         return patch.object(TCPConnector, "_create_connection", connect)
 
+    def worker_transport(self):
+        import httpx2
+
+        client = httpx2.AsyncClient
+        return patch.object(
+            httpx2, "AsyncClient",
+            lambda **kw: client(transport=httpx2.MockTransport(self.worker_http), **kw),
+        )
+
     def worker_http(self, req):
         from httpx2 import Response
 
@@ -347,7 +356,6 @@ async def main_async(work, worker):
 
     sys.path.insert(0, str(worker))
     import plugin_mys as mys
-    import httpx2
     from plugin_bindings import binding_scope
 
     for name, url in mys.PUBLIC_BBS_READ_ROUTES.items():
@@ -362,17 +370,10 @@ async def main_async(work, worker):
         fp=FP,
     )
     loader_capture = Capture()
-    client = httpx2.AsyncClient
     with (
         binding_scope("actor", "adapter", True, writable=True),
         mys.account_scope("gs", session),
-        patch.object(
-            httpx2,
-            "AsyncClient",
-            lambda **kw: client(
-                transport=httpx2.MockTransport(loader_capture.worker_http), **kw
-            ),
-        ),
+        loader_capture.worker_transport(),
     ):
         api = mys.MysApi()
         assert local_helpers(api) == helpers

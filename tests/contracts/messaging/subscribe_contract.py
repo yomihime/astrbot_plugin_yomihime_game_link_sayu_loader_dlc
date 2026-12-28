@@ -155,7 +155,7 @@ async def command_changes(manager, *, native):
         await manager.update_subscribe_message("single", name, ev, "updated", uid="x")
         if not native:
             from copy import deepcopy
-            from contracts.storage.orm_retention_contract import raises
+            from contracts.support.worker_cases import raises
             from port_errors import Unsupported
 
             foreign = deepcopy(ev)

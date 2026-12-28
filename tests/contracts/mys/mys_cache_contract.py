@@ -12,6 +12,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from contracts.support.worker_cases import denied_call as denied
 from contracts.support.worker_cases import observe_sides
 from contracts.support.reference import COMMIT, REFERENCE
 from contracts.support.native_contract import ROOT, offline
@@ -201,13 +202,6 @@ async def observe(work, archive):
         borrowed = next(iter(CACHE.values()))
         assert list(borrowed.values()) == [1]
         assert all(private_token not in key for key in borrowed)
-
-        def denied(call):
-            try:
-                call()
-            except Unsupported:
-                return
-            raise AssertionError("cache operation escaped its lease")
 
         async def child():
             assert not CACHE

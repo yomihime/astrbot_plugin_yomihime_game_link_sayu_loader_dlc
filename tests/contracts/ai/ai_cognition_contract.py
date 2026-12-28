@@ -1,13 +1,34 @@
-"""Exercise native and built private AI cognition reads in separate offline processes."""
+"""Cognition tools, private node snapshots and natural-key restoration."""
 
 import asyncio
-import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
+from inspect import signature
 from pathlib import Path
+from typing import get_type_hints
 
-from contracts.support.native_contract import offline
+from contracts.ai.ai_fts_contract import reference
+from contracts.ai.ai_timeline_contract import route
+from contracts.ai.fixtures import (
+    create_tables,
+    installed,
+    managed_database,
+    migrate,
+    native_database,
+    plugin_probe,
+    select_side,
+)
+from contracts.support.worker_cases import denied, refused
+
+
+def probes(script="tests/contracts/ai/ai_cognition_contract.py::ai_nodes"):
+    return (("ai_core.cognition.nodes", script, (
+        "CogNodeExportRow CogEdgeExportRow CogAttExportRow CogAttachmentDict attachment_to_dict "
+        "AICogNode.delete_by_ref AICogNode.purge_scope_keys AICogNode.count_by_scope_keys "
+        "AICogNode.list_scope_keys_by_prefixes AICogNode.export_by_scope_keys AICogNode.restore_exported "
+        "AICogAttachment.find_by_node_and_title AICogAttachment.find_writable_by_title"
+    )),)
 
 
 @dataclass
@@ -43,10 +64,8 @@ async def seed(runtime):
     else:
         from gsuid_core.utils.database import base_models as base
 
-        async with base.engine.begin() as db:
-            for model in (CoreUser, CoreDataAnalysis, AIPersistentState, AIGroupUserActivityStats,
-                          AIMemEpisode, AIMemEntity, AIMemThread, AIMemEdge, AICogNode):
-                await db.run_sync(model.__table__.create, checkfirst=True)
+        await create_tables(base.engine, CoreUser, CoreDataAnalysis, AIPersistentState, AIGroupUserActivityStats,
+                            AIMemEpisode, AIMemEntity, AIMemThread, AIMemEdge, AICogNode)
 
         def session(cls, name):
             return base.async_maker()
@@ -141,21 +160,11 @@ async def check_cognition(runtime):
                 await denied(search(ctx, "sky", kinds="record"))
         ctx.deps.ev = event()
     if runtime:
-        await boundaries(ctx, tools, entry)
+        await boundaries_cognition(ctx, tools, entry)
     return report
 
 
-async def denied(call):
-    from port_errors import Unsupported
-
-    try:
-        await call
-    except Unsupported:
-        return
-    raise AssertionError("missing authorization was ignored")
-
-
-async def boundaries(ctx, tools, entry):
+async def boundaries_cognition(ctx, tools, entry):
     from gsuid_core.ai_core.cognition import remember
     from gsuid_core.ai_core.cognition.nodes import AICogNode
     from plugin_bindings import binding_scope
@@ -185,35 +194,183 @@ async def boundaries(ctx, tools, entry):
         await denied(tools.lookup_person_memory(ctx, "me"))
 
 
-async def exercise(side, worker):
-    sys.addaudithook(offline)
+SCOPE = "user_global:101"
 
-    if side == "native":
-        sys.path.insert(0, str(Path.cwd()))
-        from gsuid_core.utils.database import base_models as base
 
-        assert base._db_type == "sqlite" and Path(base.db_url).resolve().is_relative_to(Path.cwd())
-        await base.init_database()
-        try:
-            return await check_cognition(None)
-        finally:
-            await base.engine.dispose()
-    sys.path.insert(0, str(worker))
-    import sayu_compat
-    from plugin_runtime import PluginRuntime
+def note(ref, **overrides):
+    from gsuid_core.ai_core.cognition.nodes import CogNodeExportRow
 
-    data, source = Path.cwd() / "data", Path.cwd() / "plugins"
-    (source / "CognitionProbe").mkdir(parents=True)
-    (source / "CognitionProbe/__init__.py").touch()
-    sayu_compat.install("CognitionProbe", "", data, source_root=source)
-    runtime = PluginRuntime(data)
-    runtime.install(source, "CognitionProbe")
+    return CogNodeExportRow(kind="self_note", ref=ref, title="笔记", summary="摘要", scope_key=SCOPE,
+                            owner_user_id="101", handle="", source="memory", as_of="", canon="",
+                            created_at=1, updated_at=2, decay=0.8) | overrides
+
+
+def edge(src, dst):
+    from gsuid_core.ai_core.cognition.nodes import CogEdgeExportRow
+
+    return CogEdgeExportRow(src_kind=src["kind"], src_ref=src["ref"], dst_kind=dst["kind"],
+                            dst_ref=dst["ref"], confidence=0.75, edge_kind="related", created_at=3)
+
+
+def attachment():
+    from gsuid_core.ai_core.cognition.nodes import CogAttExportRow
+
+    return CogAttExportRow(node_kind="entity", node_ref="world:bay", title="Bay Guide", summary="摘要",
+                           slot="资料", as_of="", source="plugin", writable=False, handle="kb_plugin:bay",
+                           ref="bay", created_at=4, updated_at=5)
+
+
+async def observe_nodes(native):
+    from gsuid_core.ai_core.cognition.nodes import AICogAttachment as Att
+    from gsuid_core.ai_core.cognition.nodes import AICogNode as Node
+    from gsuid_core.ai_core.cognition.nodes import (
+        CogAttachmentDict,
+        CogKind,
+        attachment_to_dict,
+    )
+
+    assert tuple(signature(Node.restore_exported).parameters) == ("nodes", "edges", "attachments")
+    assert get_type_hints(Node.restore_exported)["return"] is int
+    if native:
+        from gsuid_core.utils.database import base_models as db
+        mount = nullcontext()
+        writer = db.async_maker()
+    else:
+        from plugin_ai.ingestion import private_mount
+        from plugin_ai.store import state_session
+        mount = private_mount()
+        writer = state_session(Node, partition="ai-cognition", write=True)
+
+    hub = note("world:bay", scope_key="", owner_user_id="", source="plugin", kind="entity")
+    rows = [note(f"n{i}") for i in range(401)]
+    edges = [edge(rows[0], rows[-1]), edge(rows[-1], hub)]
+    with mount:
+        assert await Node.restore_exported([hub, *rows], edges, [attachment()]) == 402
+    world = await Node.get(CogKind.ENTITY, hub["ref"])
+    exported = await Node.export_by_scope_keys([""])
+    assert exported == ([hub], [edges[-1]], [attachment()])
+    # Seed a second, writable article without invoking a web or model provider.
+    async with writer as session:
+        session.add(Att(node_id=world.id, ref="article", title="News", source="web", writable=True))
+        await session.commit()
+    assert await Att.find_writable_by_title(world.id, "bay guide") is None
+    assert await Att.find_by_node_and_title(world.id + 1, "NEWS") is None
+    articles = [attachment_to_dict(await Att.find_by_node_and_title(world.id, "  BAY Guide ")),
+                attachment_to_dict(await Att.find_writable_by_title(world.id, " news "))]
+    assert articles[0]["ref"] == "bay" and articles[1]["ref"] == "article"
+    assert all(item.keys() == CogAttachmentDict.__required_keys__ for item in articles)
+    keys = await Node.list_scope_keys_by_prefixes(["user_", "user_global:", "user_"])
+    assert keys == [SCOPE] and not await Node.list_scope_keys_by_prefixes(["user%", "user__"])
+    count = await Node.count_by_scope_keys(keys)
+    assert count == 401 and await Node.count_by_scope_keys([]) == 0
+    assert await Node.export_by_scope_keys([]) == ([], [], [])
+    snapshot = await Node.export_by_scope_keys(keys)
+    assert snapshot == (rows, edges, [])
+    before = await Node.get(CogKind.SELF_NOTE, "n0")
+    assert await Node.purge_scope_keys(keys) == count and await Node.purge_scope_keys(keys) == 0
+    assert not (await Node.export_by_scope_keys([""]))[1]
+    assert await Node.restore_exported([note("placeholder")], [], []) == 1
+    for _ in range(2):
+        assert await Node.restore_exported(*snapshot) == count
+    assert before.id != (await Node.get(CogKind.SELF_NOTE, "n0")).id
+    for expected in (1, 0):
+        assert await Node.delete_by_ref(CogKind.SELF_NOTE, "placeholder") == expected
+    assert await Node.export_by_scope_keys(keys) == snapshot
+    assert await Node.restore_exported([note("n0", summary="更新")], [], []) == 1
+    assert (await Node.get(CogKind.SELF_NOTE, "n0")).summary == "更新"
+    return dict(count=count, keys=keys, articles=articles, world=exported, edges=snapshot[1])
+
+
+async def boundaries_nodes():
+    from gsuid_core.ai_core.cognition.nodes import AICogAttachment as Att
+    from gsuid_core.ai_core.cognition.nodes import AICogEdge as Edge
+    from gsuid_core.ai_core.cognition.nodes import AICogNode as Node
+    from gsuid_core.ai_core.cognition.nodes import CogKind
+    from plugin_ai.store import state_session
+    from plugin_bindings import binding_scope
     from service_settings import management_scope
+    from target_transport import command_reply
 
-    try:
-        with management_scope(writable=True):
-            async with runtime.orm.startup():
-                await runtime.orm.migrate()
+    await denied(lambda: Node.count_by_scope_keys([SCOPE]))
+    for write, manage in ((True, False), (False, True)):
+        with binding_scope("101", "a", True, writable=write), management_scope(writable=manage):
+            assert await Node.count_by_scope_keys([SCOPE]) == 401
+            await denied(
+                Node.restore_exported([], [], []),
+                Node.purge_scope_keys([SCOPE]),
+                Node.delete_by_ref(CogKind.SELF_NOTE, "n1"),
+            )
+    for actor, adapter in (("102", "a"), ("101", "b")):
+        with binding_scope(actor, adapter, True):
+            assert not await Node.list_scope_keys_by_prefixes(["user_global:"])
+            assert await Att.find_by_node_and_title(1, "News") is None
+    with binding_scope("101", "a", True, writable=True), management_scope(writable=True):
+        await denied(lambda: asyncio.create_task(Node.export_by_scope_keys([SCOPE])))
+        with command_reply(route("room"), ordered=True):
+            group = "group:room"
+            assert await Node.restore_exported([note("n0", scope_key=group)], [], []) == 1
+            assert await Node.count_by_scope_keys([group]) == 1
+            persona = "self:bot:test_1"
+            assert await Node.restore_exported([note("p", scope_key=persona)], [], []) == 1
+            assert await Node.list_scope_keys_by_prefixes(["self:bot:test_"]) == [persona]
+            assert await Node.purge_scope_keys([persona]) == 1
+            for key in (SCOPE, "group:room2", "self:other:persona"):
+                with refused():
+                    await Node.export_by_scope_keys([key])
+        with command_reply(dict(route("room"), bot_self_id="other"), ordered=True):
+            assert not await Node.count_by_scope_keys([group])
+        with command_reply(dict(route("room"), actor_id="102"), ordered=True), refused():
+            await Node.count_by_scope_keys([group])
+        with command_reply(route("room2"), ordered=True):
+            assert await Node.get(CogKind.SELF_NOTE, "n0") is None
+        await denied(
+            Node.purge_scope_keys([""]),
+            Node.purge_scope_keys([SCOPE, "group:room"]),
+            Node.delete_by_ref(CogKind.SELF_NOTE, "n0"),
+            Node.restore_exported([note("n0", owner_user_id="")], [], []),
+            Node.restore_exported([note("invalid", kind="artifact", owner_user_id="")], [], []),
+            Node.restore_exported([note("n0", summary="bad")], [], [attachment()]),
+        )
+        # The later chunk must not leave earlier updates committed.
+        changes = [note(f"n{i}", summary="bad") for i in range(200)]
+        await denied(lambda: Node.restore_exported([*changes, note("foreign", owner_user_id="102")], [], []))
+        assert (await Node.get(CogKind.SELF_NOTE, "n0")).summary == "更新"
+        # Legacy rows in a damaged partition must not be exposed by a JOIN.
+        local = await Node.get(CogKind.SELF_NOTE, "n0")
+        async with state_session(Node, partition="ai-cognition", write=True) as session:
+            foreign = Node(**note("foreign", scope_key="group:other"))
+            session.add(foreign)
+            await session.flush()
+            session.add(Edge(src_id=local.id, dst_id=foreign.id))
+            session.add(Att(node_id=foreign.id, ref="bad", title="Bad", writable=True))
+            await session.commit()
+        await denied(
+            Node.export_by_scope_keys([SCOPE]),
+            Node.purge_scope_keys([SCOPE]),
+            Node.list_scope_keys_by_prefixes(["group:"]),
+            Node.delete_by_ref(CogKind.SELF_NOTE, "foreign"),
+            Node.restore_exported([], [edge(note("foreign"), note("n1"))], []),
+            Att.find_by_node_and_title(foreign.id, "missing"),
+            Att.find_writable_by_title(foreign.id, "bad"),
+        )
+        assert await Node.count_by_scope_keys([SCOPE]) == 401
+        async with state_session(Node, partition="ai-cognition", write=True) as session:
+            session.add(Node(**note("mixed", owner_user_id="102")))
+            await session.commit()
+        await denied(
+            Node.count_by_scope_keys([SCOPE]),
+            Node.list_scope_keys_by_prefixes(["user_global:"]),
+            Node.export_by_scope_keys([SCOPE]),
+            Node.purge_scope_keys([SCOPE]),
+        )
+
+
+async def exercise_cognition(side, worker):
+    async with plugin_probe(side, worker, "CognitionProbe") as runtime:
+        if runtime is None:
+            async with native_database():
+                return await check_cognition(None)
+        await migrate(runtime)
         report = await check_cognition(runtime)
         from gsuid_core.ai_core.buildin_tools import (
             lookup_person_memory,
@@ -221,10 +378,25 @@ async def exercise(side, worker):
         )
         from gsuid_core.ai_core.models import ToolContext
         from plugin_bindings import binding_scope
+
         ctx = Context(ToolContext(ev=event()))
-    finally:
-        await runtime.stop()
     with binding_scope("123", "test", True):
         await denied(search_cognition(ctx, "mint", kinds="self_note"))
         await denied(lookup_person_memory(ctx, "me"))
     return report
+
+
+async def exercise_nodes(side, worker):
+    if select_side(side, worker):
+        from gsuid_core.ai_core.cognition.nodes import AICogAttachment, AICogEdge, AICogNode
+
+        async with reference(AICogNode, AICogEdge, AICogAttachment):
+            return await observe_nodes(True)
+    from plugin_bindings import binding_scope
+
+    async with installed(source=Path.cwd()) as runtime:
+        async with managed_database(runtime):
+            with binding_scope("101", "a", True, writable=True):
+                report = await observe_nodes(False)
+        await boundaries_nodes()
+        return report

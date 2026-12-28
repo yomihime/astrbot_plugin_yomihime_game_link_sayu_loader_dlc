@@ -1,6 +1,7 @@
 """Exercise owner replies through the real Core command gate and an offline worker."""
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 import re
@@ -12,11 +13,11 @@ from types import SimpleNamespace
 
 from build_local import MANIFEST, ROOT, archive, worker_archive
 
-from contracts.cli import current_command
-from contracts.messaging.command_fixture import mounted, packaged_fixture
-from contracts.support.reference import REFERENCE, copy_reference
+from contracts.messaging.command_fixture import (
+    command_arguments, native_reference, mounted, packaged_fixture, drain, process_messages,
+)
 from contracts.support.native_contract import offline as deny_network
-from contracts.integration.paired_dispatch_contract import loopback, sha
+from contracts.support.host_fixture import sha
 from contracts.paired import isolated_env
 from contracts.support.runtime_fixture import sample_plugins
 
@@ -50,50 +51,20 @@ async def native():
             packet = json.loads(data)
             assert packet["target_type"] == "direct" and packet["target_id"] == "alice"
             messages.extend(p["data"] for p in packet["content"])
-            if messages[-1] == "choose":
-                await deliver("red")
-            elif messages[-1] == "again":
-                await deliver("green")
-                await deliver("blue")
-            elif messages[-1] == "next color":
-                await deliver("violet")
-            elif messages[-1] == "single":
-                await deliver("one")
-            elif messages[-1] == "single=one":
-                await deliver("two")
-            elif messages[-1] == "later":
-                await deliver("chosen")
+            for answer in answers.get(messages[-1], ()):
+                await deliver(answer)
 
+    answers = {
+        "choose": ("red",), "again": ("green", "blue"), "next color": ("violet",),
+        "single": ("one",), "single=one": ("two",), "later": ("chosen",),
+    }
     transport = _Bot("test-platform-1", Socket())
-    transport.start_send_worker()
-    process = asyncio.create_task(transport._process())
-    try:
+    async with process_messages(transport):
         async with asyncio.timeout(16):
             for command in ("dialogue", "expired", "survey", "overlap", "duplicate", "cancel", "traffic", "plugin-error", "replaced"):
                 await deliver(command)
-                await transport.queue.join()
-                await transport._send_queue.join()
+                await drain(transport)
         return messages
-    finally:
-        process.cancel()
-        transport._send_task.cancel()
-        await asyncio.gather(process, transport._send_task, return_exceptions=True)
-
-
-def reference(python, *, single=False):
-    with TemporaryDirectory() as temp:
-        root = Path(temp)
-        copy_reference(REFERENCE, root)
-        target = root / "gsuid_core/plugins" / (
-            "DialogueFixture.py" if single else "DialogueFixture/__init__.py"
-        )
-        target.parent.mkdir(parents=True)
-        target.write_bytes((ROOT / "tests/dialogue_fixture.py").read_bytes())
-        subprocess.run(
-            [python, *current_command(), "--native-child"],
-            cwd=root, env=isolated_env(root), check=True, timeout=90,
-        )
-        return json.loads((root / "results.json").read_bytes())
 
 
 def check_failed_entry(root, binding):
@@ -182,65 +153,31 @@ async def exercise(root, checkout, python, local):
                 line for message in messages for line in transcript(message)
             ]
 
+        @asynccontextmanager
+        async def command(operation, name):
+            start = len(ctx.calls)
+            task = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} {operation} {name}")))
+            try:
+                yield task, start
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        def reply(prompt, answer):
+            code = re.search(r"/ygl ![0-9a-f]{16}", prompt)
+            assert code, prompt
+            return f"{code[0]} {answer}"
+
+        # Each step specifies its ordered frame count and the owner's response.
+        late_turns = {"expired": (2, 2), "survey": (2,)}
         observed = {}
         for operation in (("direct",) if local else ("direct", "account")):
-            first = len(ctx.calls)
-            work = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} {operation} dialogue")))
-            try:
-                output = observed[operation] = []
-                next_message = first
-                for step, answer in enumerate(("red", "green", "blue")):
-                    next_message, prompt, lines = await turn(next_message, work, 3 - step)
-                    code = re.search(r"/ygl ![0-9a-f]{16}", prompt)
-                    assert code, prompt
-                    if step == 0:
-                        assert prompt.index("before") < prompt.index("choose")
-                    output.extend(lines)
-                    text = f"{code[0]} {answer}"
-                    foreign = event(text, "bob")
-                    assert await adapter.handle_event(foreign) and foreign.call_llm is True
-                    response = event(text)
-                    assert await adapter.handle_event(response) is None and response.call_llm is True
-                    assert await adapter.handle_event(event(text))
-                assert await work is None
-                final = await received(next_message, work)
-                output.extend(transcript(final))
-                assert len(ctx.calls) == next_message + 1
-                assert not core.command_dialogues.pending
-            finally:
-                if not work.done():
-                    work.cancel()
-                    await asyncio.gather(work, return_exceptions=True)
-            start = len(ctx.calls)
-            wait = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} {operation} expired")))
-            assert await asyncio.wait_for(wait, 10) is None
-            for index in range(3):
-                start, message, lines = await turn(start, wait, 2 if index < 2 else 1)
-                output.extend(lines)
-                if index < 2:
-                    code = re.search(r"/ygl ![0-9a-f]{16}", message)
-                    assert code and await adapter.handle_event(event(f"{code[0]} late"))
-            assert len(ctx.calls) == start
-            assert not core.command_dialogues.pending
-            work = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} {operation} survey")))
-            try:
-                start, message, lines = await turn(start, work, 3)
-                output.extend(lines)
-                code = re.search(r"/ygl ![0-9a-f]{16}", message)
-                assert code and await adapter.handle_event(event(f"{code[0]} violet")) is None
-                assert await asyncio.wait_for(work, 10) is None
-                start, message, lines = await turn(start, work, 2)
-                output.extend(lines)
-                late = re.search(r"/ygl ![0-9a-f]{16}", message)
-                assert late and await adapter.handle_event(event(f"{late[0]} late"))
-                output.extend(transcript(await received(start, work)))
-                assert len(ctx.calls) == start + 1
-                assert not core.command_dialogues.pending
-            finally:
-                if not work.done():
-                    work.cancel()
-                    await asyncio.gather(work, return_exceptions=True)
+            output = observed[operation] = []
             for name, turns in (
+                ("dialogue", [(3, "red"), (2, "green"), (1, "blue")]),
+                ("expired", []),
+                ("survey", [(3, "violet")]),
                 ("overlap", [(3, "one"), (2, "two")]),
                 ("duplicate", [(3, "chosen")]),
                 ("cancel", []),
@@ -248,60 +185,58 @@ async def exercise(root, checkout, python, local):
                 ("plugin-error", []),
                 ("replaced", []),
             ):
-                start = len(ctx.calls)
-                work = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} {operation} {name}")))
-                try:
-                    for count, answer in turns:
-                        start, message, lines = await turn(start, work, count)
+                async with command(operation, name) as (work, start):
+                    for step, (count, answer) in enumerate(turns):
+                        start, prompt, lines = await turn(start, work, count)
                         output.extend(lines)
-                        code = re.search(r"/ygl ![0-9a-f]{16}", message)
-                        assert code and await adapter.handle_event(event(f"{code[0]} {answer}")) is None
+                        text = reply(prompt, answer)
+                        if name == "dialogue":
+                            if step == 0:
+                                assert prompt.index("before") < prompt.index("choose")
+                            foreign = event(text, "bob")
+                            assert await adapter.handle_event(foreign) and foreign.call_llm is True
+                        response = event(text)
+                        assert await adapter.handle_event(response) is None
+                        if name == "dialogue":
+                            assert response.call_llm is True
+                            assert await adapter.handle_event(event(text))
                     assert await asyncio.wait_for(work, 10) is None
+                    # Expired and survey prompts have already lost their reply grants.
+                    for count in late_turns.get(name, ()):
+                        start, prompt, lines = await turn(start, work, count)
+                        output.extend(lines)
+                        assert await adapter.handle_event(event(reply(prompt, "late")))
                     output.extend(transcript(await received(start, work)))
                     assert len(ctx.calls) == start + 1
-                    assert not core.command_dialogues.pending
-                finally:
-                    if not work.done():
-                        work.cancel()
-                        await asyncio.gather(work, return_exceptions=True)
+                    assert not core.command_dialogues.pending, (operation, name)
+
         # Retiring a live command must invalidate its reply before a new
         # generation accepts input from the same sender.
-        sent = len(ctx.calls)
-        waiting = asyncio.create_task(adapter.handle_event(event(f"/ygl {route} direct dialogue")))
-        try:
+        async with command("direct", "dialogue") as (waiting, sent):
             expected, pending, _ = await turn(sent, waiting, 3)
-            code = re.search(r"/ygl ![0-9a-f]{16}", pending)
-            assert code
+            stale = reply(pending, "stale")
             await enable(False)
             await asyncio.gather(waiting, return_exceptions=True)
             assert not core.command_dialogues.pending and not core.command_dialogues.turns
             assert len(ctx.calls) == expected
             await enable(True)
-            assert await adapter.handle_event(event(f"{code[0]} stale"))
+            assert await adapter.handle_event(event(stale))
             assert len(ctx.calls) == expected
             await enable(False)
-        finally:
-            if not waiting.done():
-                waiting.cancel()
-                await asyncio.gather(waiting, return_exceptions=True)
         return observed
 
 
 def run_case(parser):
-    if sys.argv[1:] == ["--native-child"]:
-        Path("results.json").write_text(json.dumps(asyncio.run(native())), encoding="utf8")
-        raise SystemExit
-    parser.paths("core")
-    fixture = parser.add_mutually_exclusive_group(required=True)
-    fixture.add_argument("--python", type=Path)
-    fixture.add_argument("--local", type=Path, help="private root with the prepared dialogue fixture")
-    parser.paths("native")
-    args = parser.parse_args()
-    sys.addaudithook(loopback)
+    args = command_arguments(parser, native, dialogue=True)
+    if args is None:
+        return
     with TemporaryDirectory() as temp:
         results = asyncio.run(exercise(Path(temp), args.core.resolve(), args.python and args.python.resolve(),
                                        args.local and args.local.resolve()))
-    original = reference(args.native.resolve(), single=bool(args.local))
+    entry = "DialogueFixture.py" if args.local else "DialogueFixture/__init__.py"
+    _, original = native_reference(
+        args.native, {entry: (ROOT / "tests/dialogue_fixture.py").read_bytes()}, environment=isolated_env,
+    )
     assert original == [
         "before", "choose", "again", "result=red/green/blue",
         "single wait", "multiple wait", "result=expired",

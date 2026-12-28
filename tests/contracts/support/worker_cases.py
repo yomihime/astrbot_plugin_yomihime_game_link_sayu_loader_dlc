@@ -5,6 +5,7 @@ import asyncio
 from contextlib import chdir, contextmanager
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -35,14 +36,32 @@ def local_case(parser, exercise, *, hardlinks=False):
 
 
 @contextmanager
+def raises(kind):
+    try:
+        yield
+    except kind:
+        return
+    raise AssertionError(f"expected {kind.__name__}")
+
+
+@contextmanager
 def refused():
     from port_errors import Unsupported
 
-    try:
+    with raises(Unsupported):
         yield
-    except Unsupported:
-        return
-    raise AssertionError("private operation unexpectedly succeeded")
+
+
+async def denied(operation, *others):
+    """Evaluate delayed handles inside the grant check, including attribute lookup."""
+    for call in (operation, *others):
+        with refused():
+            await (call() if callable(call) else call)
+
+
+def denied_call(operation, *args, **kwargs):
+    with refused():
+        operation(*args, **kwargs)
 
 
 def compare_storage(parser, run, message):
@@ -53,13 +72,17 @@ def compare_storage(parser, run, message):
     print(message, "(worker only)" if args.loader_only else "(including native comparison)")
 
 
-def observe_sides(args, root, selector, options, *, environment=None, timeout=120):
+def observe_sides(args, root, selector, options, *, environment=None, timeout=120, prepare=None,
+                  order=("native", "loader")):
     """Run in different directories and return the verified source and both observations."""
     manifest = copy_reference(args.reference.resolve(), root / "native")
     (root / "loader").mkdir()
+    if prepare:
+        prepare()
     observed = {}
     loader = getattr(args, "loader_python", Path(sys.executable))
-    for side, exe in (("native", sys.executable), ("loader", loader.resolve())):
+    for side in order:
+        exe = sys.executable if side == "native" else loader.resolve()
         work = root / side
         observed[side] = observe_child(
             exe, selector, side, *options,
@@ -144,3 +167,48 @@ def compare_archive(parser, observe, *, switch="--sdk-tools", build=None):
     args.output.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True), encoding="utf8")
     if not args.child:
         assert_equal(report["native"], report["loader"])
+
+
+def settings_arguments(parser, *, existing=False, require_digest=True):
+    parser.paths("reference", "worker", "compare", required=False)
+    if require_digest:
+        parser.add_argument("--sha256")
+    parser.paths("output")
+    parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--archive", type=Path, help=argparse.SUPPRESS)
+    if existing:
+        parser.add_argument("--existing", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.worker and args.reference:
+        parser.error("--worker and --reference select different backends")
+    return args
+
+
+def observe_settings(parser, args, *, existing=False, pass_reference=False):
+    """Use a fresh home for each native or packaged configuration generation."""
+    from build_local import ROOT, worker_archive
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        flags = ["--existing"] if existing else []
+        if args.reference:
+            provenance = {"reference": COMMIT, **copy_reference(args.reference.resolve(), work)}
+            if pass_reference:
+                flags.extend(["--reference", work])
+        else:
+            if args.worker:
+                blob = args.worker.read_bytes()
+                if hasattr(args, "sha256") and sha256(blob).hexdigest() != args.sha256:
+                    parser.error("worker digest mismatch")
+            else:
+                spec = json.loads((ROOT / "profiles/lock.json").read_bytes())["starrail"]
+                blob = worker_archive(spec)
+            archive = work / "worker.pyz"
+            archive.write_bytes(blob)
+            provenance = {"worker_sha256": sha256(blob).hexdigest()}
+            flags.extend(["--archive", archive])
+        report = observe_child(
+            sys.executable, "--child", work, *flags, output=work / "observed.json", cwd=work,
+            env={**os.environ, "HOME": tmp, "USERPROFILE": tmp}, timeout=None,
+        )
+    return provenance, report

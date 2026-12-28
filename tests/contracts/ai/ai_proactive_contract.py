@@ -2,13 +2,13 @@
 
 import asyncio
 import json
-import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import memory_scope, create_tables, installed, migrate, native_database, select_side
+from contracts.support.worker_cases import denied_call, refused
 
 
 def probes(script="tests/contracts/ai/ai_proactive_contract.py"):
@@ -236,18 +236,13 @@ async def exercise_dynamic(ev, runtime):
             assert ctx.blocks["relationship"] == "B" * 50 + "…"
         turns.append((text, active))
     if runtime:
-        from port_errors import Unsupported
-
         foreign = event()
         foreign.user_id = "other"
         ctx = AgentHookContext(point=AgentHookPoint.COMPOSE_CONTEXT, ev=foreign)
         for override in (dict(user_id="other"), dict(bot_id=""), dict(group_id="outside"),
                          dict(event=foreign), dict(hook_ctx=ctx)):
-            try:
+            with refused():
                 await assemble_dynamic_context(**(args | override))
-            except Unsupported:
-                continue
-            raise AssertionError("dynamic context escaped its authorization")
     return [direct, actionable, other, turns]
 
 
@@ -257,17 +252,10 @@ async def observe(runtime):
     from gsuid_core.ai_core.proactive.dispatcher import get_dispatcher
     from gsuid_core.ai_core.session_logger import AISessionLogger
 
-    def caller(actor):
-        if runtime is None:
-            return nullcontext()
-        from plugin_bindings import binding_scope
-
-        return binding_scope(actor, "test", True, preferences=True)
-
     ev = event()
     uid = ev.user_id
     report = {"exports": sorted(p.__all__)}
-    with caller(uid):
+    with memory_scope(runtime, uid, "test"):
         dispatcher = get_dispatcher()
         report["policy"] = exercise_policy(p, dispatcher, ev)
         report["leases"] = exercise_dm(p, ev)
@@ -297,9 +285,8 @@ async def observe(runtime):
             ack_autonomy_merge,
             peek_autonomy_merge,
         )
-        from port_errors import Unsupported
 
-        with caller("other"):
+        with memory_scope(runtime, "other", "test"):
             assert p.get_active_dm_lease("other", "test") is None
             for attempt in (
                 lambda: peek_autonomy_merge(ev), lambda: ack_autonomy_merge(ev),
@@ -307,12 +294,8 @@ async def observe(runtime):
                 lambda: p.revoke_dm_lease("other", "foreign"), lambda: log.log_run_start(),
                 lambda: dispatcher.register_send("other", "heartbeat"), lambda: AISessionLogger("..\\outside"),
             ):
-                try:
-                    attempt()
-                except Unsupported:
-                    continue
-                raise AssertionError("private history escaped its authorization")
-        with caller(uid):
+                denied_call(attempt)
+        with memory_scope(runtime, uid, "test"):
             assert p.get_active_dm_lease(uid, "test") is not None
             late = AISessionLogger("late")
             await asyncio.sleep(0)
@@ -321,40 +304,19 @@ async def observe(runtime):
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    root = Path.cwd()
-    if side == "native":
-        sys.path.insert(0, str(root))
+    if select_side(side, worker):
         from gsuid_core.ai_core.database import models, outbound
         from gsuid_core.ai_core.memory.database.preference import AIMemPreference
         from gsuid_core.ai_core.state_store.models import AIPersistentState
-        from gsuid_core.utils.database import base_models as base
-
-        assert base._db_type == "sqlite" and Path(base.db_url).resolve().is_relative_to(root)
-        await base.init_database()
-        try:
-            async with base.engine.begin() as db:
-                for model in (models.UserFavorability, outbound.OutboundAudit, AIPersistentState, AIMemPreference):
-                    await db.run_sync(model.__table__.create, checkfirst=True)
+        async with native_database() as db:
+            await create_tables(db.engine, models.UserFavorability, outbound.OutboundAudit,
+                                AIPersistentState, AIMemPreference)
             return await observe(None)
-        finally:
-            await base.engine.dispose()
-    sys.path.insert(0, str(worker))
-    from plugin_runtime import PluginRuntime
-    from sayu_compat import install
-    from service_settings import management_scope
 
-    source, data = root / "plugins", root / "data"
+    source = Path.cwd() / "plugins"
     (source / "Garden").mkdir(parents=True)
-    install("Garden", "", data, source_root=source)
-    runtime = PluginRuntime(data)
-    runtime.install(source, "Garden")
-    try:
-        with management_scope(writable=True):
-            async with runtime.orm.startup():
-                await runtime.orm.migrate()
+    async with installed("Garden", source=source) as runtime:
+        await migrate(runtime)
         report, late = await observe(runtime)
-    finally:
-        await runtime.stop()
     assert late._closed and late._file_path.is_file() and late._persist_task.done()
     return report

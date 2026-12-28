@@ -145,19 +145,27 @@ def explicit_exports(tree):
 
 def proof_index():
     """Keep the single-probe lookup used by existing inventory consumers."""
-    return {name: paths[-1] for name, paths in probes_by_symbol().items()}
+    return {name: paths[-1].partition("::")[0] for name, paths in probes_by_symbol().items()}
+
+
+def behavior_sample(target):
+    # Shared test files can exercise unrelated grants or reference revisions.
+    # Keep the scenario as the key for limits and expose a real path to callers.
+    path, _, case = target.partition("::")
+    scope = case or Path(path).stem.removesuffix("_contract")
+    sample = {"probe": path, "scope_and_gap": PROBE_LIMITS[scope]}
+    if case:
+        sample["scenario"] = case
+    return sample
 
 
 def contract_record(symbol, kind, node, probe):
     paths = [probe] if isinstance(probe, str) else (probe or [])
     if kind == "overload":
         paths = []
-    probe = paths[-1] if paths else None
-    record = {"symbol": symbol, "kind": kind, "behavior_probe": probe}
-    record["behavior_samples"] = [
-        {"probe": path, "scope_and_gap": PROBE_LIMITS[Path(path).stem.removesuffix("_contract")]}
-        for path in paths
-    ]
+    samples = [behavior_sample(target) for target in paths]
+    probe = samples[-1]["probe"] if samples else None
+    record = {"symbol": symbol, "kind": kind, "behavior_probe": probe, "behavior_samples": samples}
     definition = symbol
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         definition += "(" + ast.unparse(node.args) + ")"
@@ -193,8 +201,11 @@ def annotate_current(record):
     """Indexing a handler's behavior does not establish direct importability."""
     samples = record["behavior_samples"]
     for sample in samples:
-        if sample["probe"] in CURRENT_LIMITS:
-            sample["scope_and_gap"] = CURRENT_LIMITS[sample["probe"]]
+        target = sample["probe"]
+        if "scenario" in sample:
+            target += "::" + sample["scenario"]
+        if target in CURRENT_LIMITS:
+            sample["scope_and_gap"] = CURRENT_LIMITS[target]
     if not samples:
         return
     record["scope_and_gap"] = samples[-1]["scope_and_gap"]
@@ -237,7 +248,7 @@ def run_case(parser):
     uses = consumers()
     guides = {}
     if args.current:
-        from contracts.mys.schemas import declared_imports
+        from contracts.mys.mys_models_contract import declared_imports
 
         proofs = current_probes(request_imports=declared_imports(mys_dir))
         guides = documented_imports(args.reference)

@@ -12,14 +12,10 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[3]
 
-from contracts.cli import observe_child
+from contracts.media.image_contract_fixture import pixels as fingerprint, observe_images
 from contracts.support.reference import COMMIT, REFERENCE, copy_reference
 from sayu_build.image import verified_assets
 from contracts.support.native_contract import offline
-
-
-def fingerprint(image):
-    return [image.mode, image.size, hashlib.sha256(image.tobytes()).hexdigest()]
 
 
 def failure(callback):
@@ -320,29 +316,12 @@ def run_case(parser):
                     assert built.read(name) == data
                 assert built.read("licenses/gsuid_core-COPYING.txt")
             font = native / "gsuid_core/utils/fonts/MiSansVF.ttf"
-            runs = {}
-            for kind, interpreter in (
-                ("native", sys.executable),
-                ("loader", args.loader_python.resolve()),
-            ):
-                output = root / (kind + ".json")
-                runs[kind] = observe_child(
-                    interpreter, "--child", kind, "--archive", archive, "--sha256", args.sha256,
-                    "--font", font,
-                    output=output, cwd=root / kind, timeout=90,
-                )
-            expected, observed = [runs[k]["observations"] for k in ("native", "loader")]
-            report = {
-                "reference": COMMIT,
-                "sources": sources,
-                "worker_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-                **runs,
-                "differences": [
-                    key
-                    for key in expected.keys() | observed.keys()
-                    if expected.get(key) != observed.get(key)
-                ],
-            }
+            runs = observe_images(
+                root, args.loader_python,
+                ["--archive", archive, "--sha256", args.sha256, "--font", font],
+            )
+            report = dict(reference=COMMIT, sources=sources,
+                          worker_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), **runs)
     args.output.write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )

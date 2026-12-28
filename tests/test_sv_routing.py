@@ -16,9 +16,7 @@ from service_settings import management_scope
 
 class RoutingTests(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         loader.install("sample", "sp", self.root, runtime_mode="package")
         self.plugin = loader.Plugins(
             "sample", prefix=["old"], force_prefix=["forced"], alias=["declared"]
@@ -130,9 +128,7 @@ class RoutingTests(unittest.TestCase):
 
 class TriggerTableTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.install()
 
     def install(self):
@@ -212,9 +208,7 @@ class TriggerTableTests(unittest.IsolatedAsyncioTestCase):
 
 class TriggerGenerationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.install()
 
     def install(self):
@@ -317,3 +311,92 @@ class TriggerGenerationTests(unittest.IsolatedAsyncioTestCase):
             await loader.dispatch("go now"),
             [{"text": label} for label in ("observe", "go", "go now", "g")],
         )
+
+    async def test_index_excludes_private_handlers_and_rejects_retired_access(self):
+        from gsuid_core.trigger_index import get_trigger_index, reset_trigger_index
+        from gsuid_core.models import Event
+
+        regular = loader.SV("public")
+
+        @regular.on_keyword("test", prefix=False)
+        async def handler(bot, event):
+            await bot.send("seen")
+
+        with loader.private_service_registration("reserved"):
+            private = loader.SV("private")
+            private.on_keyword("test", prefix=False)(handler)
+            private.on_meta("private")(handler)
+            self.assertIsNone(get_trigger_index().owner_of(private.TL["keyword"]["test"]))
+            with self.assertRaises(loader.NoMatch):
+                await loader.dispatch_event(loader.Event(meta_event_type="private"), mapped=True)
+        index = get_trigger_index()
+        event = Event(raw_text="test", is_tome=True)
+        self.assertEqual([index.owner_of(t) for t in index.candidates(event)], [regular])
+        self.assertIsNone(index.owner_of(private.TL["keyword"]["test"]))
+        self.install()
+        for action in (get_trigger_index, reset_trigger_index, lambda: index.candidates(event),
+                       lambda: index.owner_of(regular.TL["keyword"]["test"])):
+            with self.subTest(action=action), self.assertRaises(Unsupported):
+                action()
+
+    async def test_meta_callback_keeps_adapter_text(self):
+        service = loader.SV("meta-event")
+
+        @service.on_meta("poke")
+        async def observe(bot, event):
+            await bot.send(event.command + ":" + event.text)
+
+        event = loader.Event(
+            raw_text="poke raw", text="adapter text", meta_event_type="poke"
+        )
+        self.assertEqual(
+            await loader.dispatch_event(event, mapped=True),
+            [{"text": "poke:adapter text"}],
+        )
+
+    async def test_meta_uses_live_service_order_even_with_a_cached_text_index(self):
+        from gsuid_core.sv import SL
+        from gsuid_core.trigger_index import get_trigger_index
+
+        first = loader.SV("first")
+        second = loader.SV("second")
+
+        @second.on_meta("poke", block=True)
+        async def lower(bot, event):
+            await bot.send("second")
+
+        @first.on_meta("poke", block=True)
+        async def higher(bot, event):
+            await bot.send("first")
+
+        @first.on_message("ignored")
+        async def passive(bot, event):
+            self.fail("a meta event reached a text listener")
+
+        index = get_trigger_index()
+        event = loader.Event(meta_event_type="poke")
+        for expected in ("first", "second"):
+            with self.subTest(active=expected):
+                if expected == "second":
+                    del SL.lst["first"]
+                    self.assertIs(index, get_trigger_index())
+                self.assertEqual(await loader.dispatch_event(event, mapped=True), [{"text": expected}])
+
+    async def test_structured_triggers_require_compatible_event(self):
+        service = loader.SV("inputs")
+
+        async def echo(bot, event):
+            await bot.send(event.command)
+
+        service.on_fullmatch("run", to_me=True, to_ai="tool")(echo)
+        service.on_file("json")(echo)
+        service.on_meta("poke")(echo)
+        with self.assertRaises(loader.NoMatch):
+            await loader.dispatch("run")
+        for expected, event in (
+            ("run", loader.Event(raw_text="run", is_tome=True)),
+            ("json", loader.Event(file="base64://e30=", file_name="data.json")),
+            ("poke", loader.Event(meta_event_type="poke")),
+        ):
+            with self.subTest(trigger=expected):
+                self.assertEqual(await loader.dispatch_event(event, mapped=True), [{"text": expected}])

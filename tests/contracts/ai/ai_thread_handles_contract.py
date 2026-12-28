@@ -1,19 +1,17 @@
 """Compare scoped thread recall, archived dialogue and knowledge pagination offline."""
 
 import asyncio
-import sys
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import timedelta, timezone
 from importlib.util import find_spec
-from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
 from contracts.ai.ai_memory_writes_contract import SCOPE, START, edge
 from contracts.ai.ai_timeline_contract import context, route
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import memory_database, memory_scope, vector_index
+from contracts.support.worker_cases import denied
 
 
 def probes(script="tests/contracts/ai/ai_thread_handles_contract.py"):
@@ -91,13 +89,6 @@ async def local_vectors(maker):
     from gsuid_core.ai_core.memory.retrieval.thread_recall import (
         recall_thread_candidates,
     )
-    from gsuid_core.ai_core.rag import base
-    from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
-    from gsuid_core.ai_core.rag.embedding_registry import (
-        EmbeddingProviderEntry,
-        register_embedding_provider,
-    )
-    from gsuid_core.ai_core.rag.qlocal import LocalQdrant
     from gsuid_core.ai_core.rag.qmodels import (
         Distance,
         Modifier,
@@ -105,30 +96,15 @@ async def local_vectors(maker):
         VectorParams,
     )
 
-    class Count(EmbeddingProvider):
-        @property
-        def dimension(self):
-            return 3
-
-        @property
-        def max_input_tokens(self):
-            return 8192
-
-        def embed_sync(self, texts):
-            return [[float(text.count(c)) for c in "甲乙丙"] for text in texts]
-
     key = str(UUID(int=63))
     async with maker() as sql:
         sql.add(AIMemEpisode(id=key, qdrant_id=key, scope_key=SCOPE, session_id="original", thread_id="story",
                              speaker_ids=["101"], content="101: 甲乙丙", valid_at=START + timedelta(minutes=1)))
         await sql.commit()
-    register_embedding_provider(EmbeddingProviderEntry("count", Count, plugin="fixture"))
-    base.embedding_provider = Count()
-    base.client = LocalQdrant(Path(":memory:"))
-    try:
+    async with vector_index() as client:
         # Index just the short hit. Native startup would backfill every SQL
         # record and hide whether recall really expanded the matching session.
-        await base.client.create_collection(
+        await client.create_collection(
             collection_name=vector.MEMORY_EPISODES_COLLECTION,
             vectors_config={"dense": VectorParams(size=3, distance=Distance.COSINE)},
             sparse_vectors_config={"sparse": SparseVectorParams(modifier=Modifier.IDF)},
@@ -139,9 +115,6 @@ async def local_vectors(maker):
         assert {ep["id"] for ep in found} == {"first", "part", "next", key}
         assert next(ep["content"] for ep in found if ep["id"] == key) == "101: 甲乙丙"
         return found
-    finally:
-        await base.client.close()
-        base.client = base.embedding_provider = None
 
 
 @dataclass
@@ -215,11 +188,9 @@ async def boundaries(maker):
     from gsuid_core.ai_core.memory.retrieval import thread_recall as api
     from gsuid_core.ai_core.planning import handle_resolver as handles
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
     from target_transport import command_reply
 
-    with raises(Unsupported):
-        await handles.resolve_handle("episode:first")
+    await denied(lambda: handles.resolve_handle("episode:first"))
     for actor, adapter in (("102", "a"), ("101", "b")):
         with binding_scope(actor, adapter, True):
             assert not await handles.kbdoc_char_offsets("doc")
@@ -228,20 +199,18 @@ async def boundaries(maker):
     with binding_scope("101", "a", True):
         assert not await handles.resolve_episode_handle("episode:mixed", viewer_user_id="101", is_private=True)
         assert not await handles.resolve_thread_handle("thread:shared", viewer_user_id="101", is_private=True)
-        for call in (api.recall_thread_candidates("Violet", [SCOPE, "group:room"]),
-                     api.recall_span_threads("Violet", [SCOPE], "102", None),
-                     handles.resolve_thread_handle("thread:story", viewer_user_id="102"),
-                     handles.resolve_episode_handle("episode:first", viewer_user_id="102")):
-            with raises(Unsupported):
-                await call
-        with raises(Unsupported):
-            await asyncio.create_task(handles.kbdoc_char_offsets("doc"))
+        await denied(
+            api.recall_thread_candidates("Violet", [SCOPE, "group:room"]),
+            api.recall_span_threads("Violet", [SCOPE], "102", None),
+            handles.resolve_thread_handle("thread:story", viewer_user_id="102"),
+            handles.resolve_episode_handle("episode:first", viewer_user_id="102"),
+        )
+        await denied(lambda: asyncio.create_task(handles.kbdoc_char_offsets("doc")))
         with command_reply(route(), ordered=True):
             assert await handles.resolve_handle("episode:first") is None
             assert await handles.resolve_handle("thread:story") is None
             assert not await handles.kbdoc_char_offsets("doc")
-            with raises(Unsupported):
-                await api.recall_span_threads("Violet", [SCOPE], "101", "room")
+            await denied(lambda: api.recall_span_threads("Violet", [SCOPE], "101", "room"))
     # Both keys are authorized on this delivery, but the caller selected
     # only one. A reused session ID cannot pull the other key's rows in.
     with binding_scope("101", "a", True, preferences=True), command_reply(route(), ordered=True):
@@ -258,43 +227,12 @@ OPTIONAL_DEPENDENCIES = {"vectors": ("qdrant_client", "sdk unavailable")}
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    native = side == "native"
-    sys.path.insert(0, str(Path.cwd() if native else worker))
-    if native:
-        from gsuid_core.utils.database import base_models as db
+    async with memory_database(side, worker, mentions=False) as (maker, runtime):
+        native = runtime is None
+        if not native:
+            from target_transport import command_reply
 
-        assert db._db_type == "sqlite" and Path(db.db_url).resolve().is_relative_to(Path.cwd())
-        await db.init_database()
-        maker = db.async_maker
-    else:
-        from plugin_ai.identity import identity_session
-        from plugin_bindings import binding_scope
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
-        from service_settings import management_scope
-        from target_transport import command_reply
-
-        data = Path.cwd() / "data"
-        install("fixture", "", data, source_root=Path.cwd())
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), "fixture")
-
-        def maker():
-            return identity_session(write=True)
-
-    try:
-        from gsuid_core.ai_core.memory.database import bulk_ops
-
-        if native:
-            async with db.engine.begin() as conn:
-                for model in bulk_ops.MEMORY_MODELS:
-                    await conn.run_sync(model.__table__.create, checkfirst=True)
-        else:
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
-        with nullcontext() if native else binding_scope("101", "a", True, preferences=True):
+        with memory_scope(runtime):
             await seed(maker)
             report = await recall()
             report.update(await handles())
@@ -304,8 +242,3 @@ async def exercise(side, worker):
         if not native:
             await boundaries(maker)
         return report
-    finally:
-        if native:
-            await db.engine.dispose()
-        else:
-            await runtime.stop()

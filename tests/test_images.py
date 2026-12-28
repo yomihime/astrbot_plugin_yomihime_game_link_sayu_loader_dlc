@@ -100,17 +100,18 @@ class OwnerPartsTests(unittest.TestCase):
     def test_transport_limits_and_invalid_inputs(self):
         pixels = part(Image.new("RGB", (70, 10), "red"))
         tiny = part(Image.new("RGB", (1, 1)))
-        with patch.object(images, "MAX_INPUT_PIXELS", 1024):
-            with self.assertRaises(UnsupportedMessage):
-                prepare([pixels, pixels])
-        with patch.object(images, "MAX_BYTES", 16):
-            with self.assertRaises(UnsupportedMessage):
-                prepare([pixels])
-        with patch.object(images, "MAX_HEIGHT", 1):
-            with self.assertRaises(UnsupportedMessage):
-                prepare([tiny, tiny])
-        for invalid in ({"image": "?"}, {"audio": "unsupported"}):
-            with self.assertRaises(UnsupportedMessage):
+        first = Image.new("RGB", (3, 3), "red")
+        second = Image.new("RGB", (3, 3), "blue")
+        animated = part(first, save_all=True, append_images=[second], duration=30)
+        for case, parts, limits in (
+            ("input pixels", [pixels, pixels], {"MAX_INPUT_PIXELS": 1024}),
+            ("output bytes", [pixels], {"MAX_BYTES": 16}),
+            ("height", [tiny, tiny], {"MAX_HEIGHT": 1}),
+        ):
+            with self.subTest(case=case), patch.multiple(images, **limits), self.assertRaises(UnsupportedMessage):
+                prepare(parts)
+        for case, invalid in (("base64", {"image": "?"}), ("audio", {"audio": "unsupported"}), ("animated", animated)):
+            with self.subTest(case=case), self.assertRaises(UnsupportedMessage):
                 prepare([invalid])
 
     def test_dimension_fit_preserves_entire_images(self):
@@ -162,13 +163,6 @@ class OwnerPartsTests(unittest.TestCase):
         self.assertEqual(image.size, frame.size)
         self.assertEqual(image.getpixel((0, 0))[3], 0)
         self.assertEqual(image.getpixel((80, 60))[3], 255)
-
-    def test_animated_png_fails_without_sending_first_frame(self):
-        first = Image.new("RGB", (3, 3), "red")
-        second = Image.new("RGB", (3, 3), "blue")
-        animated = part(first, save_all=True, append_images=[second], duration=30)
-        with self.assertRaises(UnsupportedMessage):
-            prepare([animated])
 
     def test_public_multi_image_chain_is_complete_or_rejected(self):
         parts = [
@@ -271,40 +265,27 @@ class DraftPosterTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(UnsupportedMessage):
                 prepare([encoded_part(raw)])
 
-    def test_half_raster_must_fit_before_decode(self):
-        with (
-            patch.object(images, "MAX_INPUT_PIXELS", 500_000),
-            patch.object(Image.Image, "convert") as convert,
+    def test_rejects_oversized_posters_before_allocation(self):
+        part = encoded_part(self.jpeg)
+        font = ImageFont.load_default(size=24)
+        for limits, module, operation, parts, reason in (
+            ({"MAX_INPUT_PIXELS": 500_000}, Image.Image, "convert", [part], None),
+            ({"MAX_INPUT_PIXELS": 1_000_000, "worker_font": lambda *args, **kwargs: font},
+             Image, "new", [{"text": "caption"}, part], "composite pixel budget"),
+            ({"MAX_INPUT_IMAGE_BYTES": 128}, images, "_draft_poster", [part], None),
         ):
-            with self.assertRaises(UnsupportedMessage):
-                prepare([encoded_part(self.jpeg)])
-            convert.assert_not_called()
-
-    def test_composite_budget_counts_decode_and_canvas(self):
-        with (
-            patch.object(images, "MAX_INPUT_PIXELS", 1_000_000),
-            patch.object(
-                images, "worker_font", return_value=ImageFont.load_default(size=24)
-            ),
-            patch.object(Image, "new") as canvas,
-        ):
-            with self.assertRaisesRegex(UnsupportedMessage, "composite pixel budget"):
-                prepare([{"text": "caption"}, encoded_part(self.jpeg)])
-            canvas.assert_not_called()
+            with self.subTest(before=operation), patch.multiple(images, **limits), patch.object(module, operation) as allocate:
+                error = self.assertRaisesRegex(UnsupportedMessage, reason) if reason else self.assertRaises(UnsupportedMessage)
+                with error:
+                    prepare(parts)
+                allocate.assert_not_called()
 
     @patch.object(images, "MAX_INPUT_PIXELS", 1_600_000)
     def test_oversized_member_of_multiple_image_chain_rejects_whole_chain(self):
         with self.assertRaises(UnsupportedMessage):
             prepare([{"text": "prefix"}, encoded_part(make_image((20, 20))), encoded_part(self.jpeg)])
 
-    def test_input_and_lossless_tile_byte_budgets(self):
-        with (
-            patch.object(images, "MAX_INPUT_IMAGE_BYTES", 128),
-            patch.object(images, "_draft_poster") as draft,
-        ):
-            with self.assertRaises(UnsupportedMessage):
-                prepare([encoded_part(self.jpeg)])
-            draft.assert_not_called()
+    def test_lossless_tile_byte_budget(self):
         with (
             patch.object(images, "MAX_INPUT_PIXELS", 1_600_000),
             patch.object(images, "MAX_BYTES", 1500),
@@ -324,9 +305,9 @@ class DraftPosterTests(unittest.TestCase):
             )
 
     def test_marker_length_and_header_bound(self):
-        self.assertFalse(images._single_scan_jpeg(b"\xff\xd8\xff\xc0\xff\xffshort"))
-        self.assertFalse(
-            images._single_scan_jpeg(
-                self.jpeg[:2] + b"\xff\xfe\x00\x02" * 1024 + self.jpeg[2:]
-            )
-        )
+        for case, data in (
+            ("short marker", b"\xff\xd8\xff\xc0\xff\xffshort"),
+            ("too many headers", self.jpeg[:2] + b"\xff\xfe\x00\x02" * 1024 + self.jpeg[2:]),
+        ):
+            with self.subTest(case=case):
+                self.assertFalse(images._single_scan_jpeg(data))

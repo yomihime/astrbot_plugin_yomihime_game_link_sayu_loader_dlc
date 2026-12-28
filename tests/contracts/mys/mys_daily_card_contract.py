@@ -5,7 +5,6 @@ and the sealed Core and Loader arguments to the packaged run.
 """
 
 import asyncio
-import base64
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from functools import partial
@@ -19,14 +18,17 @@ import tempfile
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
-from contracts.mys.player import player_options, write_result
-from contracts.media.image_contract_fixture import pixel_signature, set_image_quality
+from contracts.mys.player import restart, player_options, write_result
+from contracts.media.image_contract_fixture import (
+    capture_private_images, observe_pixels, pixel_signature, set_image_quality,
+)
 from contracts.support.reference import COMMIT, verified_cases
 from contracts.mys.mys_activity_contract import Activity
 from contracts.mys.mys_ledger_contract import Ledger, SEED
 from contracts.mys import mys_package_session_fixture as session
 from contracts.support.native_contract import REFERENCE_COMMIT
-from contracts.delivery.player_delivery_contract import ROOT, check, private_text
+from contracts.delivery.player_delivery_contract import ROOT, check
+from contracts.support.host_fixture import private_frame_image, private_text
 
 
 STATES = ("unsigned", "signed", "refused")
@@ -130,15 +132,7 @@ class PrivateCard(Ledger):
         return Ledger.confirm(case, peer, session_id)
 
     async def observe_result(self, services, context, result):
-        from yomihime_game_link_sdk import CacheVisibility
-
-        if result.document is not None:
-            for block in result.document.ordered_blocks:
-                if block.kind == "image":
-                    assert block.visibility.value == "private"
-                    scope = await services.scopes.bind(context)
-                    content = await scope.resources.read(block.asset_id, visibility=CacheVisibility.USER)
-                    self.images[block.asset_id] = pixel_signature(content)
+        await capture_private_images(services, context, result.document, self.images)
 
     async def check_restart(self, command, enable, login, binding, digest):
         assert (await command(self.seed)).status.value == "success"
@@ -150,8 +144,7 @@ class PrivateCard(Ledger):
             await login(route.source)
         for index, stage in enumerate(self.stages, 1):
             if index == 2:
-                await enable(False)
-                await enable(True)
+                await restart(enable)
             before = len(self.deliveries)
             result = await command(self.command)
             assert self.order == [r.role_path for r in self.routes] * index
@@ -169,10 +162,8 @@ class PrivateCard(Ledger):
                 if isinstance(self.expected[stage], str):
                     assert private_text(result) == content == self.expected[stage]
                 else:
-                    assert result.privacy.value == "private" and result.document is None
-                    ((part,),) = result.command_reply.frames
-                    assert part.kind == "image" and isinstance(part.data, bytes)
-                    assert content == part.data and pixel_signature(content) == self.expected[stage]
+                    assert content == private_frame_image(result)
+                    assert pixel_signature(content) == self.expected[stage]
                 continue
             assert result.document.privacy.value == "private"
             if isinstance(self.expected[stage], str):
@@ -249,14 +240,6 @@ def native_main(factory, setup, adapter):
         if Path.cwd().parent != local.resolve(strict=True) or not Path.cwd().name.startswith("upstream-account-"):
             raise ValueError("isolated native directory required")
         setup(Path.cwd() / "data", sys.argv[sys.argv.index("--profile") + 1])
-    compact = contract.compact
-
-    def observe(kind, data):
-        part = compact(kind, data)
-        if kind == "image":
-            part["pixels"] = pixel_signature(base64.b64decode(data.removeprefix("base64://"), validate=True))
-        return part
-
     def scenarios(key, stored):
         assert key in ("genshin", "starrail")
         runpy.run_path(str(SEED))
@@ -273,7 +256,7 @@ def native_main(factory, setup, adapter):
             *((stage, "A", case.command) for stage in case.stages), ("other", "B", case.command),
         ]
 
-    contract.compact = observe
+    contract.compact = observe_pixels(contract.compact)
     session.scenarios = scenarios
     # Match the worker's Windows font search path. A system FriBidi DLL
     # otherwise changes glyph advances even with the same bundled font.

@@ -46,13 +46,12 @@ def consent_for_request(method, url, **kwargs):
 
 async def authorized_rejection(refresh, sdk_path, expected):
     """Run both sides of the worker protocol. Only the issuer service is synthetic."""
-    from player_http import player_scope
+    from contracts.support.runtime_fixture import player_channel
 
     sys.path[:0] = [str(sdk_path), str(Path(__file__).resolve().parents[3] / "packages")]
     import yomihime_game_link_sdk as sdk
 
     sys.modules["sayu_loader._api_v2"] = sdk
-    from sayu_loader.sayu.player_http import PlayerReads
 
     calls = []
 
@@ -63,29 +62,8 @@ async def authorized_rejection(refresh, sdk_path, expected):
             calls.append(input_sha256)
             return sdk.PlayerExchangeResult(code=-100)
 
-    nonce = os.urandom(16).hex()
-    host = PlayerReads("sayugs", nonce, RefusingIssuer())
-    read, write = os.pipe()
-    pending = []
-    with os.fdopen(read, "rb") as incoming, os.fdopen(write, "wb", buffering=0) as outgoing:
-        async def respond(frame):
-            try:
-                reply = await host.reply(frame)
-                outgoing.write(json.dumps(reply).encode("ascii") + b"\n")
-            finally:
-                # An assertion failure must also release the worker's blocking read.
-                outgoing.close()
-
-        def send(frame):
-            assert not pending
-            pending.append(asyncio.create_task(respond(frame)))
-
-        with patch.object(sys, "stdin", SimpleNamespace(buffer=incoming)):
-            with player_scope("sayugs", nonce, send, OTHER, BOT):
-                try:
-                    text = await refresh(OTHER)
-                finally:
-                    await asyncio.gather(*pending)
+    async with player_channel("sayugs", RefusingIssuer(), OTHER, BOT, once=True):
+        text = await refresh(OTHER)
     assert calls == [expected]
     return text, calls
 

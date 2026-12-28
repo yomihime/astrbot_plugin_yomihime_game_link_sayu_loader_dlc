@@ -300,7 +300,7 @@ _GROUPS = {
         "utils.database.bind": "register_plugin_database unregister_plugin_database",
         "utils.database.base_models": "get_simple_schema_info create_async_engine create_engine async_sessionmaker",
     },
-    "tests/contracts/storage/orm_plugin_contract.py": {
+    "tests/contracts/storage/orm_reopen_contract.py::orm_plugin": {
         "utils.database.base_models": "with_session_budget",
         "utils.database.base_models.BaseIDModel": "batch_insert_data_with_update select_rows update_data_by_data",
         "utils.database.base_models.BaseBotIDModel": "update_data_by_xx",
@@ -308,7 +308,7 @@ _GROUPS = {
         "utils.database.base_models.Bind": "switch_uid_by_game get_uid_by_game",
         "utils.database.base_models.User": "get_all_user",
     },
-    "tests/contracts/storage/orm_retention_contract.py": {
+    "tests/contracts/storage/orm_reopen_contract.py::orm_retention": {
         "utils.database.bind": (
             "is_registered_live_sqlite is_registered_live_sqlite_sidecar iter_live_sqlite_paths "
             "register_live_sqlite_path unregister_live_sqlite_path"
@@ -350,7 +350,7 @@ _GROUPS = {
         "server.GsServer": "cached_import load_plugin",
     },
     "tests/contracts/plugins/profile_loading_contract.py": {"server": "has_pending_installs"},
-    "tests/contracts/messaging/trigger_dispatch_contract.py": {
+    "tests/contracts/messaging/trigger_contract.py::trigger_dispatch": {
         "sv.SV": "on_command on_file on_fullmatch on_keyword on_message on_meta on_prefix on_regex on_suffix",
         "handler": "handle_event handle_meta_event",
         "sv": "modify_func",

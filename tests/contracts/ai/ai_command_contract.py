@@ -1,17 +1,17 @@
 """Compare local command plans, rejections, receipt helpers and plugin diagnostics."""
 
-from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
 import inspect
 import os
-from pathlib import Path
 import platform
 import sys
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from contracts.support.worker_cases import compare_archive, refused
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import in_memory, installed, managed_database, select_side
+from contracts.support.worker_cases import compare_archive, denied_call, refused
 
 
 def probes(script="tests/contracts/ai/ai_command_contract.py"):
@@ -44,24 +44,6 @@ def probes(script="tests/contracts/ai/ai_command_contract.py"):
         )),
         ("ai_core.command_aside.source_lookup", script, "receipt_needles command_stems find_receipt_excerpts"),
     )
-
-
-@asynccontextmanager
-async def native_database():
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    from gsuid_core.ai_core.command_exec.models import AICommandAudit
-    from gsuid_core.utils.database import base_models as db
-
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        with (db.core_db.override_for_test(engine), patch.object(db, "engine", engine),
-              patch.object(db, "async_maker", maker)):
-            async with engine.begin() as conn:
-                await conn.run_sync(AICommandAudit.__table__.create, checkfirst=True)
-            yield maker
-    finally:
-        await engine.dispose()
 
 
 @dataclass
@@ -133,12 +115,13 @@ async def policies(ctx):
             assert isinstance(plan.commands[0], policy.SimpleCommand)
         results.append((asdict(plan), ce.decide(plan)))
     assert {row[1][0] for row in results} == {ce.Decision.DENY, ce.Decision.ALLOW, ce.Decision.APPROVAL}
-    assert ce.command_exec_config.set_config("path_arg_policy", "deny")
-    assert ce.decide(ce.analyze("echo ../outside"))[0] == ce.Decision.DENY
-    assert ce.command_exec_config.set_config("allow_network", False)
-    assert ce.decide(ce.analyze("git"))[0] == ce.Decision.DENY
-    assert ce.command_exec_config.set_config("approval_mode", "all")
-    assert ce.decide(ce.analyze("echo fixture"))[0] == ce.Decision.APPROVAL
+    for key, value, command, expected in (
+        ("path_arg_policy", "deny", "echo ../outside", ce.Decision.DENY),
+        ("allow_network", False, "git", ce.Decision.DENY),
+        ("approval_mode", "all", "echo fixture", ce.Decision.APPROVAL),
+    ):
+        assert ce.command_exec_config.set_config(key, value)
+        assert ce.decide(ce.analyze(command))[0] == expected, key
     assert ce.command_exec_config.set_config("approval_mode", "smart")
     assert ce.command_exec_config.set_config("enable", True)
     assert tools._cmd_visible_to_master(ctx) and not tools._master_and_enabled(context(False, 6).deps.ev)[0]
@@ -326,35 +309,24 @@ async def boundaries(root, runtime, ctx, sdk):
         await ce.run_argv([], "", 1, 1)
     with refused():
         await ce.run_resolved(ctx.deps.ev, [], 1)
-    with refused():
-        executor.build_safe_env()
-    with refused():
-        executor.resolve_cwd("../outside")
+    denied_call(lambda: executor.build_safe_env())
+    denied_call(lambda: executor.resolve_cwd("../outside"))
     with management_scope(writable=True):
         assert ce.command_exec_config.set_config("sandbox_dir", "../outside")
-        with refused():
-            executor.get_sandbox_dir()
+        denied_call(lambda: executor.get_sandbox_dir())
         assert ce.command_exec_config.set_config("sandbox_dir", "")
     assert plugin_read.resolve_plugin_file(root, "DATA/hidden.py") is None
-    with refused():
-        plugin_read.iter_plugin_text_files(root.parent)
-    with refused():
-        plugin_read.iter_plugin_text_files(root / "data")
-    with refused():
-        plugin_read.iter_plugin_text_files(root / "feature" / "..")
-    with refused():
-        plugin_read.iter_plugin_text_files(root, suffixes=frozenset({".bin"}))
-    with refused():
-        plugin_read.iter_plugin_text_files(root, max_bytes=None)
-    with refused():
-        source_lookup.find_receipt_excerpts(root.parent, "sample")
+    denied_call(lambda: plugin_read.iter_plugin_text_files(root.parent))
+    denied_call(lambda: plugin_read.iter_plugin_text_files(root / "data"))
+    denied_call(lambda: plugin_read.iter_plugin_text_files(root / "feature" / ".."))
+    denied_call(lambda: plugin_read.iter_plugin_text_files(root, suffixes=frozenset({".bin"})))
+    denied_call(lambda: plugin_read.iter_plugin_text_files(root, max_bytes=None))
+    denied_call(lambda: source_lookup.find_receipt_excerpts(root.parent, "sample"))
     if not sdk:
-        with refused():
-            plugin_read.make_plugin_source_tool(root)
+        denied_call(lambda: plugin_read.make_plugin_source_tool(root))
     else:
         retained = plugin_read.make_plugin_source_tool(root)
-        with refused():
-            plugin_read.make_plugin_source_tool([root, root.parent])
+        denied_call(lambda: plugin_read.make_plugin_source_tool([root, root.parent]))
     # Some Windows sandboxes disallow creating any hard link. Use the real
     # fixture's metadata with only its link count changed.
     stat = Path.stat
@@ -376,8 +348,7 @@ async def boundaries(root, runtime, ctx, sdk):
     with binding_scope("fixture", "example", True):
         with refused():
             await run_command(ctx, "")
-        with refused():
-            recall.save_advice("fixture", "检查说明", "overwritten")
+        denied_call(lambda: recall.save_advice("fixture", "检查说明", "overwritten"))
     with binding_scope("fixture", "example", True, writable=True):
         assert recall.lookup_advice("fixture", "检查说明", persona_name="local") == "建议"
         with refused():
@@ -399,21 +370,15 @@ async def boundaries(root, runtime, ctx, sdk):
             await retained.function(ctx, "manual.md")
     for operation in (lambda: ce.analyze("fixture"), lambda: models.cfg_get("enable"),
                       lambda: plugin_read.iter_plugin_text_files(root)):
-        with refused():
-            operation()
+        denied_call(operation)
 
 
-async def reopen(data):
-    from plugin_runtime import PluginRuntime
-    from sayu_compat import install
+async def reopen():
     from plugin_bindings import binding_scope
     from plugin_ai.store import state_session
     from sqlalchemy import select
 
-    install("fixture", "", data)
-    runtime = PluginRuntime(data)
-    runtime.install(Path.cwd(), "fixture")
-    try:
+    async with installed():
         from gsuid_core.ai_core.command_exec.models import AICommandAudit
         from gsuid_core.ai_core.command_aside.recall import lookup_advice
         with binding_scope("fixture", "example", True, writable=True):
@@ -421,8 +386,6 @@ async def reopen(data):
             async with state_session(AICommandAudit, partition="ai-command") as db:
                 records = (await db.execute(select(AICommandAudit))).scalars().all()
                 assert len(records) == 2 and all(row.status == "denied" for row in records)
-    finally:
-        await runtime.stop()
 
 
 async def paired(root, ctx, sdk, maker):
@@ -431,39 +394,29 @@ async def paired(root, ctx, sdk, maker):
 
 
 async def observe(kind, archive, sdk):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(archive if kind == "loader" else Path.cwd()))
+    select_side(kind, archive)
     root = Path.cwd() / "source" / "fixture"
     if kind == "native":
-        async with native_database() as maker:
+        from gsuid_core.ai_core.command_exec.models import AICommandAudit
+
+        async with in_memory(AICommandAudit) as maker:
             return await paired(root, context(sdk), sdk, maker)
 
-    from plugin_runtime import PluginRuntime
-    from sayu_compat import install
     from plugin_bindings import binding_scope
-    from service_settings import management_scope
 
-    data = Path.cwd() / "data"
-    install("fixture", "", data)
-    runtime = PluginRuntime(data)
-    runtime.install(Path.cwd(), "fixture")
-    try:
+    async with installed() as runtime:
         ctx = context(sdk)
         from gsuid_core.ai_core.buildin_tools import run_command
         with refused():
             await run_command(ctx, "")
-        with management_scope(writable=True):
-            async with runtime.orm.startup():
-                await runtime.orm.migrate()
+        async with managed_database(runtime):
             with binding_scope("fixture", "example", True, writable=True):
                 result = await paired(root, ctx, sdk, None)
         if not sdk:
             assert "pydantic_ai" not in sys.modules
         await boundaries(root, runtime, ctx, sdk)
-        await reopen(data)
+        await reopen()
         return result
-    finally:
-        await runtime.stop()
 
 
 def run_case(parser):

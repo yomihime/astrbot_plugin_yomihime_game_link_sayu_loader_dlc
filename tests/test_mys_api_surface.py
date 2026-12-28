@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Dict
 from unittest.mock import AsyncMock, Mock, patch
 
+from packages.sayu_loader.sayu import player_sources
+
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY = ROOT / ".sayu-local/reference"
 sys.path[:0] = [str(ROOT / "worker"), str(ROOT / "scripts")]
@@ -43,13 +45,138 @@ class MysApiBoundary(unittest.IsolatedAsyncioTestCase):
         ))
         self.goods = dict(goods_name="example", goods_unit="1", price="1", goods_id="item", tier_id="fixture")
 
+    def test_selectors_bind_each_input_without_disclosing_credentials(self):
+        from plugin_account_intake import _game_cookie_selector, _cookie_binding
+        from plugin_role_cookie import _selector
+
+        role = {"uid": "1", "region": "cn_gf01"}
+        template = ["app", "GET", "/sample", [["name", "value"]], ["field"]]
+        for select, fields, changes, hidden in (
+            (_selector, ("1", "id=example;session=fixture", "https://example.test/login",
+                         role, {"x-rpc-device_id": "device"}, True),
+             ("2", "id=example;session=other", "https://example.test/other",
+              dict(role, uid="2"), {"x-rpc-device_id": "other"}, False), ("session=fixture",)),
+            (_game_cookie_selector, ("example-input", self.uid),
+             ("example-inputx", self.uid + "0"), ("example-input",)),
+            (_cookie_binding, (self.uid, "synthetic-input", template),
+             (self.uid + "0", "synthetic-input0", []), ("synthetic-input", "value")),
+        ):
+            with self.subTest(selector=select.__name__):
+                original = select(*fields)
+                for secret in hidden:
+                    self.assertNotIn(secret, original)
+                for index, replacement in enumerate(changes):
+                    with self.subTest(field=index):
+                        self.assertNotEqual(original, select(*fields[:index], replacement, *fields[index + 1:]))
+        original = _cookie_binding(self.uid, "synthetic-input", template)
+        for index, replacement in enumerate(("other", "POST", "/other", [], ["other"])):
+            changed = template.copy()
+            changed[index] = replacement
+            with self.subTest(template_field=index):
+                self.assertNotEqual(original, _cookie_binding(self.uid, "synthetic-input", changed))
+
+    def test_ordered_get_requires_original_fields_and_separate_issued_cookie(self):
+        from plugin_account_intake import IssuerUnavailable
+        from plugin_role_cookie import ordered_application
+
+        spec = player_sources.ORDERED_GETS["sayu_gs_regtime_cn"]
+        cookie = "id=example;token=fixture"
+        badge = "e_hk4e_token=yglc1_" + "a" * 64
+        bundle = badge + ";" + cookie
+        params = dict(spec.prefix, badge_uid="1", badge_region="cn_gf01")
+        args = (spec, params, {"Cookie": bundle}, cookie, {"User-Agent": "Fixture"})
+        self.assertEqual(ordered_application(*args), (bundle, args[-1]))
+        invalid = (cookie, cookie + ";" + badge, bundle + ";extra=1",
+                   bundle.replace("yglc1_", "ygls1_"), bundle.replace("fixture", "rotated"))
+        for index, (fields, headers) in enumerate((
+            *((params, {"Cookie": value}) for value in invalid),
+            (dict(reversed(list(params.items()))), args[2]), (params, dict(args[2], DS="forged")),
+        )):
+            with self.subTest(case=index), self.assertRaises(IssuerUnavailable):
+                ordered_application(spec, fields, headers, *args[3:])
+
+    async def test_game_cookie_requires_its_own_grant(self):
+        from plugin_account_intake import IssuerUnavailable, _game_cookie_selector, _session_credential
+
+        value = "example-input"
+        selector = _game_cookie_selector(value, self.uid)
+        with self.assertRaises(IssuerUnavailable):
+            _session_credential(selector, self.uid, None)
+        for method in (self.client.get_cookie_token, self.client.get_cookie_token_by_game_token):
+            for index, (token, uid) in enumerate((
+                (value, self.uid), (value, "other"), (value, 7), ("", self.uid),
+                ("a" * 4097, self.uid), ("a\nb", self.uid), (True, self.uid),
+            )):
+                with self.subTest(call=method.__name__, case=index), self.assertRaises(IssuerUnavailable):
+                    await method(token, uid)
+
+    def test_device_selector_binds_session_profile_and_existing_fingerprint(self):
+        from plugin_account_intake import IssuerUnavailable, _device_selector
+
+        info = "Fixture/ExampleModel/ExampleOS/Build.Sample"
+        fingerprint = "fixture-fp"
+        requests = (
+            ("session", info, fingerprint), ("other", info, fingerprint), ("session", info + "2", fingerprint),
+            ("session", info, "other-fp"), ("session", info, None),
+        )
+        self.assertEqual(len({_device_selector(*r) for r in requests}), len(requests))
+        with self.assertRaises(IndexError):
+            _device_selector("session", "invalid", fingerprint)
+        for value in ("", "a" * 65, "mixed field", True):
+            with self.assertRaises(IssuerUnavailable):
+                _device_selector("session", info, value)
+
+    async def test_session_selector_includes_every_nonlegacy_field(self):
+        from plugin_account_intake import _session_credential
+
+        token = "v2_fixture=="
+        plain = f"stuid={self.uid};stoken={token}"
+        for explicit in ("", token):
+            self.assertEqual(_session_credential(explicit, self.uid, plain), (token, token))
+            for full in (
+                plain + ";mid=alias_1",
+                plain + ";mid=alias_2",
+                plain.replace("stoken=", "stoken_v2="),
+                plain.replace("stoken=", "stoken_v2=") + ";mid=alias_1",
+            ):
+                self.assertEqual(_session_credential(explicit, self.uid, full), (token, full))
+
+    async def test_full_session_input_cannot_smuggle_cookie_fields(self):
+        from plugin_account_intake import IssuerUnavailable
+
+        exchange = AsyncMock()
+        with patch("plugin_account_intake._private_reference", exchange):
+            for explicit, full in (
+                ("a;mid=b", None),
+                ("", f"stuid={self.uid};stoken=a;mid="),
+                ("", f"stuid={self.uid};stoken=a;mid=b;mid=b"),
+                ("", f"stuid={self.uid};stoken=a;mid=b\n"),
+                ("", f"stuid={self.uid};stoken=a;mid=" + "a" * 65),
+                ("", f"stuid={self.uid};stoken=a;stoken_v2=a"),
+                ("", f"stuid={self.uid};stoken=a;other=b"),
+                ("", f"stuid={self.uid};stoken_v2=;mid=b"),
+                ("", f"stuid={self.uid};stoken_v2=a;mid=b;"),
+                ("", f"stuid={self.uid};stoken_v2=" + "a" * 4096),
+                ("a", f"stuid={self.uid};stoken=b"),
+                ("a", f"stuid={self.uid};stoken=b;mid=alias"),
+                ("a", f"stuid={self.uid};stoken=a;account_id=other;mid=alias"),
+                ("", "stuid=other;stoken=a"),
+                ("", f"stuid={self.uid};stoken=a\nb"),
+            ):
+                with self.subTest(explicit=bool(explicit)), self.assertRaises(IssuerUnavailable):
+                    await self.client.get_cookie_token_by_stoken(explicit, self.uid, full)
+        exchange.assert_not_awaited()
+
     async def test_empty_owner_returns_native_error_before_signature_or_token_lookup(self):
         with patch.object(topup_request, "gen_payment_sign") as sign, patch.object(
             self.client, "get_hk4e_token"
         ) as badge:
-            self.assertEqual(await self.client.topup(uid=self.uid, goods={}), -51)
-            self.assertEqual(await self.client.check_order(order={}, uid=self.uid), -51)
-            self.assertEqual(await self.client.post_draw(uid=self.uid, role_id=1), -51)
+            for call, kwargs in (
+                (self.client.topup, {"goods": {}}), (self.client.check_order, {"order": {}}),
+                (self.client.post_draw, {"role_id": 1}),
+            ):
+                with self.subTest(operation=call.__name__):
+                    self.assertEqual(await call(uid=self.uid, **kwargs), -51)
             sign.assert_not_called()
             badge.assert_not_called()
         self.read.assert_not_called()
@@ -219,21 +346,15 @@ def native_cookie_serializer(root, blob):
 class PinnedAccountProjectionTests(unittest.TestCase):
     """Compare the post-issuer branch and Cookie serialization without any HTTP."""
 
-    @unittest.skipUnless(REFERENCE.is_dir(), "requires the pinned native account sources")
-    def test_current_projection(self):
-        self.check_projection(
-            REFERENCE,
-            "0769c9251eae0476b3420e8f862f88f80d992573",
-            "0a0126e06d3b16415705b074436aadf7453763e3",
-        )
-
-    @unittest.skipUnless(LEGACY.is_dir(), "requires the legacy native account sources")
-    def test_legacy_projection(self):
-        self.check_projection(
-            LEGACY,
-            "0d2e6bced22d6afa2c4645977043af1d041f0fb9",
-            "3bb7a0496dbcebc8c63fd0939f5ea65876f9d4ee",
-        )
+    def test_pinned_account_projections(self):
+        for revision, root, request, cookie in (
+            ("current", REFERENCE, "0769c9251eae0476b3420e8f862f88f80d992573", "0a0126e06d3b16415705b074436aadf7453763e3"),
+            ("legacy", LEGACY, "0d2e6bced22d6afa2c4645977043af1d041f0fb9", "3bb7a0496dbcebc8c63fd0939f5ea65876f9d4ee"),
+        ):
+            with self.subTest(revision=revision):
+                if not root.is_dir():
+                    self.skipTest(f"requires the {revision} native account sources")
+                self.check_projection(root, request, cookie)
 
     def check_projection(self, root, request_blob, cookie_blob):
         native = reference_projection(root, request_blob)

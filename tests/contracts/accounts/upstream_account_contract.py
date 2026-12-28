@@ -30,12 +30,12 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
-
 from build_local import ROOT, LOCAL, worker_archive
 
 from contracts.cli import CaseParser, current_command
 from sayu_build.environments import selected
 from contracts.mys.fixture_role_ids import PRIMARY_ROLE, SECOND_BINDING_ROLE
+from contracts.support.runtime_fixture import private_env, profile_libraries
 from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
 from contracts.support import reference as current_reference
 from contracts.mys import mys_package_session_fixture as mys_session
@@ -204,7 +204,7 @@ async def native(work, package, libraries, lifecycle, include_core_login=False, 
         importlib.import_module("gsuid_core.buildin_plugins.core_command.user_login")
     if include_card:
         importlib.import_module("gsuid_core.buildin_plugins.core_command.core_user")
-        from contracts.accounts.binding_card_contract import load_models
+        from contracts.accounts.account_status_contract import load_models
 
         load_models()
     class ImportErrors(logging.Handler):
@@ -478,20 +478,9 @@ def install_loader_io(stack, work):
     if getattr(game_profile, "PUBLIC_RESOURCES_ONLY", False):
         from resource_httpx import static_httpx
 
-        launch = subprocess.Popen
+        from contracts.support.runtime_fixture import offline_broker
 
-        def fenced(argv, **kwargs):
-            if argv[:3] != [sys.executable, "-IB", "-c"] or argv[4:] != [str(archive)]:
-                raise ValueError("unexpected resource child")
-            # Execute the frozen broker normally, installing its socket guard
-            # before the first request. Only this bootstrap subprocess is allowed.
-            prefix = (
-                "import sys;sys.path.insert(0,sys.argv[1]);"
-                "from worker_storage import install_offline_guard;install_offline_guard();"
-            )
-            return launch([*argv[:3], prefix + argv[3], *argv[4:]], **kwargs)
-
-        with patch.object(subprocess, "Popen", fenced):
+        with offline_broker(archive, unexpected=ValueError):
             stack.enter_context(resource_broker.activate(archive))
         stack.enter_context(static_httpx(game_profile, resource_broker.CLIENT))
     install_write_guard(work, work / "data")
@@ -724,7 +713,7 @@ async def child(
 
     anonymous = None
     if public_http_core:
-        from contracts.services.anonymous_account_fixture import OfflineReads
+        from contracts.services.anonymous_ipc_contract import OfflineReads
 
         worker_hash = hashlib.sha256((work / "worker.pyz").read_bytes()).hexdigest()
         anonymous = OfflineReads(
@@ -769,14 +758,14 @@ async def child(
             )
         async with backend as (send, handlers):
             if inventory_card:
-                from contracts.accounts.account_status_contract import exercise_inventory
+                from contracts.accounts.account_enumeration_contract import exercise_inventory
 
                 hits.clear()
                 cards = await exercise_inventory(send, status_source, work / "data", compact_worker)
                 assert not hits
                 return dict(inventory_cards=cards, lifecycle=lifecycle)
             if binding_card:
-                from contracts.accounts.binding_card_contract import exercise
+                from contracts.accounts.account_status_contract import exercise_cards as exercise
 
                 return dict(lifecycle=lifecycle, **await exercise(
                     send, scenarios(key), hits, loader=mode == "loader"
@@ -1252,51 +1241,24 @@ def run_case(
                 for p in (args.native_result, args.loader_result, args.offline_result)
             )
         )
-    elif args.mode == "compare" and args.inventory_card:
-        from contracts.accounts.account_status_contract import compare_inventory
-
-        result = compare_inventory(
-            json.loads(args.native_result.read_bytes()), json.loads(args.loader_result.read_bytes()),
-            reference, LOCK[args.profile],
-        )
-    elif args.mode == "compare" and args.binding_card:
-        from contracts.accounts.binding_card_contract import compare as compare_cards
-
-        result = compare_cards(
-            json.loads(args.native_result.read_bytes()), json.loads(args.loader_result.read_bytes()),
-            current_reference.COMMIT, LOCK[args.profile],
-        )
-    elif args.mode == "compare" and args.account_status:
-        from contracts.accounts.account_status_contract import compare as compare_status
-
-        result = compare_status(
-            json.loads(args.native_result.read_bytes()), json.loads(args.loader_result.read_bytes()),
-            reference, LOCK[args.profile],
-        )
-    elif args.mode == "compare" and args.interactive_export:
-        from contracts.messaging.interactive_export_contract import compare as compare_export
-
-        result = compare_export(
-            json.loads(args.native_result.read_bytes()), json.loads(args.loader_result.read_bytes()),
-            LOCK[args.profile], reference,
-        )
-    elif args.mode == "compare" and args.mys_session:
-        result = mys_session.verify(
-            args.profile,
-            json.loads(args.native_result.read_bytes()),
-            json.loads(args.loader_result.read_bytes()),
-            args.mys_stored,
-            LOCK[args.profile],
-            reference,
-        )
     elif args.mode == "compare":
-        result = compare(
-            args.profile,
-            json.loads(args.native_result.read_bytes()),
-            json.loads(args.loader_result.read_bytes()),
-            reference=reference, ordered=args.ordered_reply,
-        )
-        exit_code = int(result["status"] != "matched")
+        native_data, loader_data = (json.loads(path.read_bytes()) for path in (args.native_result, args.loader_result))
+        spec = LOCK[args.profile]
+        if args.inventory_card or args.binding_card or args.account_status:
+            from contracts.accounts.account_enumeration_contract import compare_inventory
+            from contracts.accounts.account_status_contract import compare as compare_status, compare_cards
+
+            compare_account = compare_inventory if args.inventory_card else compare_cards if args.binding_card else compare_status
+            result = compare_account(native_data, loader_data, reference, spec)
+        elif args.interactive_export:
+            from contracts.messaging.interactive_export_contract import compare as compare_export
+
+            result = compare_export(native_data, loader_data, spec, reference)
+        elif args.mys_session:
+            result = mys_session.verify(args.profile, native_data, loader_data, args.mys_stored, spec, reference)
+        else:
+            result = compare(args.profile, native_data, loader_data, reference=reference, ordered=args.ordered_reply)
+            exit_code = int(result["status"] != "matched")
     elif args.child:
         lifecycle = {"phase": "initialize", "finished": [], "logged_errors": []}
         with ExitStack() as outer:
@@ -1336,11 +1298,7 @@ def run_case(
             local / args.profile,
             (ROOT / "profiles" / f"{args.profile}-requirements.txt").read_bytes(),
         )
-        libraries = (
-            exe.parent.parent / "Lib/site-packages"
-            if os.name == "nt"
-            else next((exe.parent.parent / "lib").glob("python*/site-packages"))
-        )
+        libraries = profile_libraries(exe)
         with tempfile.TemporaryDirectory(dir=local, prefix="upstream-account-") as tmp:
             work = Path(tmp)
             source = work / "plugins"
@@ -1378,32 +1336,12 @@ def run_case(
                     z.extractall(source)
             home = work / "private-home"
             home.mkdir()
-            env = {
-                k: v
-                for k, v in os.environ.items()
-                if k.upper() in ("SYSTEMROOT", "WINDIR", "LANG", "PATH")
-            }
-            if not inherit_path:
-                env.pop("PATH", None)
+            env = private_env(home, inherit=("PATH",) if inherit_path else ())
             if args.mode == "native" and os.name == "nt":
                 for name in ("PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"):
                     value = os.environ.get(name)
                     if value in ("AMD64", "x86", "ARM64", "ARM"):
                         env[name] = value
-            env.update(
-                {
-                    k: str(home)
-                    for k in (
-                        "HOME",
-                        "USERPROFILE",
-                        "APPDATA",
-                        "LOCALAPPDATA",
-                        "TEMP",
-                        "TMP",
-                        "XDG_CACHE_HOME",
-                    )
-                }
-            )
             out = work / "observed.json"
             command = [
                 sys.executable if args.mode == "native" else str(exe),
@@ -1411,28 +1349,14 @@ def run_case(
                 "--child",
                 "--local", str(local),
                 *child_args,
-                *(["--interactive-export"] if args.interactive_export else []),
-                *(["--account-status"] if args.account_status else []),
-                *(["--binding-card"] if args.binding_card else []),
-                *(["--inventory-card"] if args.inventory_card else []),
-                *(["--ordered-reply"] if args.ordered_reply else []),
+                *("--" + name.replace("_", "-") for name in (
+                    "interactive_export", "account_status", "binding_card", "inventory_card", "ordered_reply",
+                ) if getattr(args, name)),
                 *(["--current"] if current else []),
                 *(["--mys-session"] if args.mys_session else []),
-                *(
-                    [
-                        "--public-http-package",
-                        str(args.public_http_package.resolve()),
-                        "--public-http-sha256",
-                        args.public_http_sha256,
-                    ]
-                    if args.public_http_package
-                    else []
-                ),
-                *(
-                    ["--public-http-core", str(args.public_http_core.resolve())]
-                    if args.public_http_core
-                    else []
-                ),
+                *(["--public-http-package", str(args.public_http_package.resolve()),
+                   "--public-http-sha256", args.public_http_sha256] if args.public_http_package else []),
+                *(["--public-http-core", str(args.public_http_core.resolve())] if args.public_http_core else []),
                 *(["--mys-stored"] if args.mys_stored else []),
                 "--profile",
                 args.profile,

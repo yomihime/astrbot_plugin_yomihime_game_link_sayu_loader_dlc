@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 from build_local import worker_archive
 
+from contracts.support.worker_cases import denied
 from contracts.cli import current_command, observe_child
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE
 from contracts.support.native_contract import offline
@@ -51,7 +52,6 @@ async def process_cases(worker, reference, abrupt):
     sys.path.insert(0, str(worker))
     from plugin_pool import activate_process_pool, install_pool
     from plugin_pool_process import _snapshot
-    from port_errors import Unsupported
     from sayu_compat import package
     from worker_storage import install_offline_guard, install_write_guard
 
@@ -95,13 +95,6 @@ async def process_cases(worker, reference, abrupt):
             if await asyncio.to_thread(sys.stdin.buffer.readline, 32) == b"retire\n":
                 os._exit(51)
             raise AssertionError("missing test handshake")
-
-        async def denied(call):
-            try:
-                await call
-            except Unsupported:
-                return
-            raise AssertionError("unavailable process operation succeeded")
 
         original = native_pool(reference)
         try:

@@ -10,27 +10,25 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import registry
 from sqlmodel import Field, SQLModel
 
-from contracts.support.worker_cases import compare_storage
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import (
+    assert_observations,
+    compile_oracle,
+    installed,
+    journal_reference,
+    migrate,
+    oracle_database,
+    oracle_module,
+    select_side,
+)
+from contracts.support.worker_cases import compare_storage, denied, denied_call, refused
 from sayu_build.ai import package as ai_assets
-from sayu_build.ai.journal import source
 from sayu_build.ai.journal_prompts import templates
 
 KEY = ("101", "a", "pilot")
 PREFIX = "gsuid_core.ai_core."
 CARD = "Identity: Pilot\nStyle: Friendly.\nTone Markers: Hey, yep"
-
-
-def reference(name):
-    if name not in ai_assets.DIGESTS:
-        return source(name)
-    return ai_assets.verified_source(ai_assets.REFERENCE, "gsuid_core/ai_core/" + name,
-                                     ai_assets.DIGESTS[name])
 
 
 @asynccontextmanager
@@ -40,40 +38,26 @@ async def oracle(root):
     from gsuid_core.ai_core import journal, resource
     from gsuid_core.utils.database import base_models
 
-    db = create_async_engine("sqlite+aiosqlite:///:memory:")
-    maker = async_sessionmaker(db, expire_on_commit=False)
-    mapping = registry()
+    async with oracle_database(explicit_commit=True) as (db, maker, mapping, transaction):
+        class Base(SQLModel, registry=mapping):
+            id: int = Field(default=None, primary_key=True)
+            bot_id: str
+            user_id: str
 
-    class Base(SQLModel, registry=mapping):
-        id: int = Field(default=None, primary_key=True)
-        bot_id: str
-        user_id: str
+        def local(fn):
+            async def wrapped(*args, **kwargs):
+                return fn(*args, **kwargs)
+            return wrapped
 
-    def transaction(fn):
-        async def wrapped(cls, *args, **kwargs):
-            async with maker() as session:
-                result = await fn(cls, session, *args, **kwargs)
-                await session.commit()
-                return result
-        return wrapped
-
-    def local(fn):
-        async def wrapped(*args, **kwargs):
-            return fn(*args, **kwargs)
-        return wrapped
-
-    def load(name):
-        path = name.replace(".", "/") + ".py"
-        module = ModuleType(PREFIX + name)
-        module.__package__ = module.__name__.rpartition(".")[0]
-        sys.modules[module.__name__] = module
-        tree = ast.parse(reference(path))
-        if name == "database.models":
-            index = next(i for i, n in enumerate(tree.body) if getattr(n, "name", "") == "UserFavorability")
-            tree.body = tree.body[:index + 1]
-        elif name == "journal.dream":
-            # Only the lossless archive parser is needed, never the scheduler.
-            tree = ast.parse(ai_assets._declarations(reference(path), """
+        def load(name):
+            module, path = oracle_module(name)
+            tree = ast.parse(journal_reference(path))
+            if name == "database.models":
+                index = next(i for i, n in enumerate(tree.body) if getattr(n, "name", "") == "UserFavorability")
+                tree.body = tree.body[:index + 1]
+            elif name == "journal.dream":
+                # Only the lossless archive parser is needed, never the scheduler.
+                tree = ast.parse(ai_assets._declarations(journal_reference(path), """
 from __future__ import annotations
 import json, re
 from dataclasses import dataclass
@@ -83,11 +67,9 @@ from .storage import _tz_dt, _is_user_shard, _append_jsonl_sync
 from .sanitizer import truncate_at_boundary
 """, """_ARCHIVE_KEY_RE ArchiveRecord read_journal_archive_sync archive_shard_entries _JSON_FENCE_RE
 DreamSlots GroundTruthDigest rule_rollover_shard _parse_dream_slots_output"""))
-        exec(compile(tree, path, "exec"), vars(module))
-        return module
+            return compile_oracle(module, tree, path)
 
-    try:
-        with (patch.dict(sys.modules), patch.object(pool, "to_thread", local),
+        with (patch.object(pool, "to_thread", local),
               patch.object(base_models, "BaseModel", Base),
               patch.object(base_models, "with_session", transaction),
               patch.object(base_models, "with_read_session", transaction),
@@ -112,9 +94,6 @@ DreamSlots GroundTruthDigest rule_rollover_shard _parse_dream_slots_output"""))
                     sanitizer=sys.modules[PREFIX + "journal.sanitizer"], persona=load("persona.resource"),
                     catalog=load("prompt_group.catalog"), prompts=load("prompt_group.store"),
                 )
-    finally:
-        await db.dispose()
-        mapping.dispose()
 
 
 def pure_cases(api):
@@ -232,7 +211,6 @@ async def persona_lifecycle(api):
     )
     from gsuid_core.ai_core.meme.pack_model import PackStore
     from gsuid_core.ai_core.persona.config_rules import EMPTY_CHANNEL_DEPLOYMENT
-    from port_errors import Unsupported
 
     config = persona.persona_config_manager
     await persona.init_default_personas()
@@ -246,7 +224,7 @@ async def persona_lifecycle(api):
     for field, value in (("private_scope", "specific"), ("target_users", ["101"]), ("group_scope", "all")):
         assert active.set_config(field, value)
     assert api.manager.resolve_persona_for_group_or_session(group_id="123") == "pilot"
-    with patch.object(config, "restore_channel_deployment", return_value=False), raises(Unsupported):
+    with patch.object(config, "restore_channel_deployment", return_value=False), refused():
         await persona.copy_persona("pilot")
     assert not (persona.PERSONA_PATH / "pilot2").exists()
     name = await persona.copy_persona("pilot")
@@ -273,26 +251,19 @@ async def persona_lifecycle(api):
 async def boundaries(api):
     from gsuid_core.ai_core import journal, persona
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
 
-    with raises(Unsupported):
-        journal.get_journal_path("pilot")
+    denied_call(lambda: journal.get_journal_path("pilot"))
     with binding_scope("101", "a", True, preferences=True):
         original = journal.get_journal_path("pilot")
-        with raises(Unsupported):
-            await asyncio.create_task(journal.record_journal_entry(journal.JournalEntry(0, "", "", "", "bad")))
-        with raises(Unsupported):
-            await api.model.get_or_create_user_favorability("other", "a", "pilot")
-        with raises(Unsupported):
-            await api.view.fetch_relationship("101", "b")
-        with raises(Unsupported):
-            await persona.copy_persona("pilot")
-        with raises(Unsupported):
-            await persona.delete_persona("pilot")
-        with raises(Unsupported):
-            api.prompts.create_group("bad")
-        with raises(Unsupported):
-            await journal.init_journal_scheduler()
+        await denied(
+            lambda: asyncio.create_task(journal.record_journal_entry(journal.JournalEntry(0, "", "", "", "bad"))),
+            lambda: api.model.get_or_create_user_favorability("other", "a", "pilot"),
+            lambda: api.view.fetch_relationship("101", "b"),
+            lambda: persona.copy_persona("pilot"),
+            lambda: persona.delete_persona("pilot"),
+        )
+        denied_call(lambda: api.prompts.create_group("bad"))
+        await denied(lambda: journal.init_journal_scheduler())
         path = journal.get_journal_path("linked")
         # Filesystem policies may forbid creating links. Supply only the
         # link count and exercise the actual read/write guards on a real file.
@@ -306,16 +277,14 @@ async def boundaries(api):
             return info
 
         with patch.object(Path, "stat", linked_stat):
-            with raises(Unsupported):
-                journal.get_journal_path("linked")
-            with raises(Unsupported):
-                journal.save_journal_content("linked", "attempt")
+            denied_call(lambda: journal.get_journal_path("linked"))
+            denied_call(lambda: journal.save_journal_content("linked", "attempt"))
         assert path.read_text(encoding="utf8") == "unchanged"
         path.unlink()
     for actor, adapter in (("102", "a"), ("101", "b")):
         with binding_scope(actor, adapter, True, preferences=True):
             assert journal.get_journal_path("pilot") != original
-            with raises(Unsupported):
+            with refused():
                 await api.dream.archive_shard_entries(original.parent / "archives", date_str="2025-01-01",
                                                       shard_id="123", kind="daily", entries=["bad"], now_ts=0)
             assert "Edited" not in journal.get_journal_content("pilot")
@@ -323,28 +292,18 @@ async def boundaries(api):
             assert not await api.model.get_scores_for(["101"], adapter, "pilot")
     with binding_scope("101", "a", True):
         assert "Edited" in journal.get_journal_content("pilot")
-        with raises(Unsupported):
-            journal.save_journal_content("pilot", "bad")
-        with raises(Unsupported):
-            await api.model.create_user_favorability("101", "a", "unauthorized")
+        denied_call(lambda: journal.save_journal_content("pilot", "bad"))
+        await denied(lambda: api.model.create_user_favorability("101", "a", "unauthorized"))
 
 
 async def run(worker, root, loader_only):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(worker))
+    select_side("loader", worker)
     from plugin_bindings import binding_scope
-    from plugin_runtime import PluginRuntime
-    from port_errors import Unsupported
-    from sayu_compat import install
     from service_settings import management_scope
 
-    data = root / "data"
     previous = None
     for reopen in (False, True):
-        install("probe", "", data, source_root=root)
-        runtime = PluginRuntime(data)
-        runtime.install(root, "probe")
-        try:
+        async with installed("probe", source=root) as runtime:
             from gsuid_core.ai_core import (
                 classifier,
                 journal,
@@ -361,18 +320,16 @@ async def run(worker, root, loader_only):
                                   engine=engine, manager=journal, storage=storage, sanitizer=sanitizer, dream=dream,
                                   persona=persona, catalog=catalog, prompts=store)
             assert "userfavorability" not in SQLModel.metadata.tables
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
+            await migrate(runtime)
             with binding_scope("101", "a", True, preferences=True), management_scope(writable=True):
                 if reopen:
-                    with raises(Unsupported):
+                    with refused():
                         previous.manager.get_journal_content("pilot")
-                    with raises(Unsupported):
+                    with refused():
                         await previous.model.get_user_favorability(*KEY)
-                    with raises(Unsupported):
+                    with refused():
                         previous.persona.get_voice_anchor("pilot")
-                    with raises(Unsupported):
+                    with refused():
                         previous.persona.build_persona_prompt
                     assert "Edited" in journal.get_journal_content("pilot")
                     assert (await relationship.fetch_relationship(*KEY)).score == 95
@@ -382,7 +339,7 @@ async def run(worker, root, loader_only):
                 for module in (classifier, journal, relationship, persona, prompt_group):
                     if not loader_only:
                         name = module.__name__.removeprefix(PREFIX)
-                        tree = ast.parse(reference(name + "/__init__.py"))
+                        tree = ast.parse(journal_reference(name + "/__init__.py"))
                         exported = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                                         and getattr(n.targets[0], "id", "") == "__all__")
                         assert module.__all__ == exported
@@ -393,14 +350,10 @@ async def run(worker, root, loader_only):
                     async with oracle(root) as original:
                         expected = await cases(original)
                 actual = await cases(api)
-                if expected is not None:
-                    for key, value in expected.items():
-                        assert actual[key] == value, key
+                assert_observations(expected, actual)
                 await persona_lifecycle(api)
             await boundaries(api)
             previous = api
-        finally:
-            await runtime.stop()
 
 
 def run_case(parser):

@@ -397,7 +397,7 @@ def run_native():
     native.run_upstream(operation=exercise, inherit_path=not private_path, spawn=spawn)
 
 
-def run_sdk(parser):
+def _run_sdk(parser):
     parser.paths("core", "native", "package", "output")
     parser.add_argument("--current", action="store_true", help="Require the current reference on both sides")
     parser.add_argument("--check-receiver", action="store_true")
@@ -645,4 +645,4 @@ def run_case(parser):
     elif "--mode" in sys.argv:
         run_native()
     else:
-        run_sdk(parser)
+        _run_sdk(parser)

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+from contracts.support.worker_cases import denied
 from contracts.cli import current_command
 from contracts.support.reference import COMMIT, MANIFEST_BLOBS, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
@@ -163,13 +164,6 @@ async def phase(mode, worker, reopen):
         from plugin_runtime import PluginRuntime
         from port_errors import Unsupported
         from service_settings import management_scope
-
-        async def denied(call):
-            try:
-                await call
-            except Unsupported:
-                return
-            raise AssertionError("expected a grant denial")
 
         source = here / "source"
         sayu_compat.install("DatabaseFixture", "fixture", here / "data", source_root=source,

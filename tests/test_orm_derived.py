@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 import sys
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
@@ -247,26 +247,32 @@ class AccountUsageTests(unittest.IsolatedAsyncioTestCase):
             await conn.run_sync(LibraryAccount.__table__.create)
         self.owner = SimpleNamespace(actor="reader", adapter="local")
         self.physical = account_columns(LibraryAccount.__table__)
-        self.touch = AccountTouch(LibraryAccount, self.physical, self.owner)
         async with AsyncSession(self.engine) as seed:
             for cookie, created in (("group", None), ("group", 122), ("unrelated", 34)):
                 seed.add(LibraryAccount(user_id="reader", bot_id="local", cookie=cookie, created_time=created))
             await seed.commit()
 
-    async def exercise(self, change=None):
+    @asynccontextmanager
+    async def monitored_session(self):
+        touch = AccountTouch(LibraryAccount, self.physical, self.owner)
+
         def verify(_conn, _cursor, sql, params, ctx, many):
-            self.touch.statement(sql, params, ctx, many)
+            touch.statement(sql, params, ctx, many)
+
         event.listen(self.engine.sync_engine, "before_cursor_execute", verify)
         try:
-            async with AsyncSession(self.engine) as real:
-                result = await LibraryAccount.note_usage(self.touch.session(real), 1)
-                self.assertTrue(result)
-                if change:
-                    change(self.touch.rows[1][0])
-                await self.touch.flush(real)
-                await real.commit()
+            async with AsyncSession(self.engine) as session:
+                yield touch, session
         finally:
             event.remove(self.engine.sync_engine, "before_cursor_execute", verify)
+
+    async def exercise(self, change=None):
+        async with self.monitored_session() as (touch, session):
+            self.assertTrue(await LibraryAccount.note_usage(touch.session(session), 1))
+            if change:
+                setattr(touch.rows[1][0], *change)
+            await touch.flush(session)
+            await session.commit()
 
     async def test_independent_name_and_table_supported_and_same_signature_lookup_preserved(self):
         self.assertEqual(declarations(LibraryAccount, self.physical), {LibraryAccount.note_usage.__wrapped__})
@@ -276,49 +282,33 @@ class AccountUsageTests(unittest.IsolatedAsyncioTestCase):
                 LibraryAccount.created_time, LibraryAccount.last_used_time
             ).order_by(LibraryAccount.id))).all(), [(888, 888), (122, None), (34, None)])
 
-    async def test_other_changed_field_rejected_before_flush(self):
-        with self.assertRaises(Unsupported):
-            await self.exercise(lambda row: setattr(row, "cookie", "other"))
-        async with AsyncSession(self.engine) as session:
-            self.assertEqual((await session.get(LibraryAccount, 1)).cookie, "group")
-            self.assertIsNone((await session.get(LibraryAccount, 1)).last_used_time)
-
-    async def test_non_clock_value_rejected(self):
-        with self.assertRaises(Unsupported):
-            await self.exercise(lambda row: setattr(row, "last_used_time", 887))
+    async def test_changed_cookie_or_nonclock_time_rejected_before_flush(self):
+        for change in (("cookie", "other"), ("last_used_time", 887)):
+            with self.subTest(field=change[0]):
+                with self.assertRaises(Unsupported):
+                    await self.exercise(change)
+                async with AsyncSession(self.engine) as session:
+                    row = await session.get(LibraryAccount, 1)
+                    self.assertEqual(row.cookie, "group")
+                    self.assertIsNone(row.last_used_time)
 
     async def test_existing_creation_time_and_added_or_deleted_rows_refused(self):
         for change in ("replace creation", "add", "delete"):
-            touch = AccountTouch(LibraryAccount, self.physical, self.owner)
-            def verify(conn, cursor, sql, params, ctx, many):
-                touch.statement(sql, params, ctx, many)
-            event.listen(self.engine.sync_engine, "before_cursor_execute", verify)
-            try:
-                async with AsyncSession(self.engine) as session:
-                    row = (await touch.session(session).execute(select(LibraryAccount).where(
-                        LibraryAccount.id == 2
-                    ))).scalars().one()
+            with self.subTest(change=change):
+                async with self.monitored_session() as (touch, session):
+                    rows = await touch.session(session).execute(select(LibraryAccount).where(LibraryAccount.id == 2))
+                    row = rows.scalars().one()
                     if change == "add":
                         session.add(LibraryAccount(user_id="reader", bot_id="local", cookie="new"))
                     elif change == "delete":
                         await session.delete(row)
                     else:
                         row.created_time = 888
-                    with self.assertRaises(Unsupported, msg=change):
+                    with self.assertRaises(Unsupported):
                         await touch.flush(session)
-            finally:
-                event.remove(self.engine.sync_engine, "before_cursor_execute", verify)
 
     async def test_scalar_projection_and_unrelated_reads_refused(self):
-        self.assertFalse(self.touch.permits(sqlite3.SQLITE_READ, self.physical[0], "cookie", "main", None))
-        async with AsyncSession(self.engine) as session:
-            async def run():
-                await self.touch.session(session).execute(select(LibraryAccount.cookie))
-            def verify(conn, cursor, sql, params, ctx, many):
-                self.touch.statement(sql, params, ctx, many)
-            event.listen(self.engine.sync_engine, "before_cursor_execute", verify)
-            try:
-                with self.assertRaises(Unsupported):
-                    await run()
-            finally:
-                event.remove(self.engine.sync_engine, "before_cursor_execute", verify)
+        async with self.monitored_session() as (touch, session):
+            self.assertFalse(touch.permits(sqlite3.SQLITE_READ, self.physical[0], "cookie", "main", None))
+            with self.assertRaises(Unsupported):
+                await touch.session(session).execute(select(LibraryAccount.cookie))

@@ -6,7 +6,6 @@ import hashlib
 from importlib.metadata import version
 import json
 import logging
-import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -16,6 +15,7 @@ from shutil import copytree
 from contracts.cli import observe_child
 from contracts.support.reference import COMMIT, REFERENCE, copy_reference
 from sayu_build.environments import selected, verify_versions
+from contracts.support.runtime_fixture import private_env
 from contracts.support.native_contract import ROOT, offline
 
 LOCAL = ROOT / ".sayu-local"
@@ -590,26 +590,7 @@ def run(args):
             work = tmp / kind
             home = work / "private-home"
             home.mkdir()
-            env = {
-                key: value
-                for key, value in os.environ.items()
-                if key.upper() in {"SYSTEMROOT", "WINDIR", "LANG"}
-            }
-            env.update(
-                {
-                    key: str(home)
-                    for key in (
-                        "HOME",
-                        "USERPROFILE",
-                        "APPDATA",
-                        "LOCALAPPDATA",
-                        "TMP",
-                        "TEMP",
-                        "TMPDIR",
-                        "XDG_CACHE_HOME",
-                    )
-                }
-            )
+            env = private_env(home, tmpdir=True)
             for phase in ("transaction", "reopen"):
                 receipt = tmp / f"{kind}-{phase}.json"
                 report["runs"].setdefault(kind, {})[phase] = observe_child(

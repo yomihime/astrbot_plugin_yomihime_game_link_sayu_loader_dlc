@@ -12,7 +12,7 @@ from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[3]
 
-from contracts.cli import observe_child
+from contracts.support.worker_cases import observe_sides
 from contracts.config.config_log_checks import (
     history_cases,
     locale_cases,
@@ -22,7 +22,7 @@ from contracts.config.config_log_checks import (
     setting_cases,
 )
 from contracts.support.native_contract import offline
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.support.reference import COMMIT, REFERENCE
 
 
 async def exception_probe(log):
@@ -411,18 +411,12 @@ def run_case(parser):
     else:
         result = {"reference": COMMIT, "worker_sha256": args.sha256}
         with tempfile.TemporaryDirectory(prefix="sayu-config-log-") as tmp:
-            for mode in ("loader", "native"):
-                work = Path(tmp) / mode
-                work.mkdir()
-                if mode == "native":
-                    copy_reference(args.reference.resolve(), work)
-                output = work / "observed.json"
-                result[mode] = observe_child(
-                    sys.executable if mode == "native" else str(args.loader_python.resolve()),
-                    "--mode", mode, "--worker", args.worker.resolve(), "--sha256", args.sha256,
-                    output=output, cwd=work, timeout=60,
-                    env={**os.environ, "HOME": str(work), "USERPROFILE": str(work)},
-                )
+            flags = ["--worker", args.worker.resolve(), "--sha256", args.sha256]
+            _, reports = observe_sides(
+                args, Path(tmp), "--mode", flags, timeout=60, order=("loader", "native"),
+                environment=lambda folder: {**os.environ, "HOME": str(folder), "USERPROFILE": str(folder)},
+            )
+            result.update(reports)
         if result["loader"] != result["native"]:
             raise AssertionError(result)
     args.output.write_text(

@@ -12,6 +12,7 @@ from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 
+from contracts.support.worker_cases import denied_call as _denied
 from contracts.support.worker_cases import observe_sides
 from contracts.support.native_contract import offline
 from contracts.support.reference import COMMIT, REFERENCE
@@ -24,16 +25,6 @@ def _read(path):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         return [row[0] for row in db.execute("SELECT value FROM snapshot_probe ORDER BY rowid")]
-
-
-def _denied(call, *args):
-    from port_errors import Unsupported
-
-    try:
-        call(*args)
-    except Unsupported:
-        return
-    raise AssertionError("SQLite maintenance escaped its startup or path grant")
 
 
 async def _worker_checks(base, runtime, bind, dest, pending, physical):

@@ -1,6 +1,47 @@
 """Native/worker comparison for plugin extension APIs, using no model or transport."""
 
 from dataclasses import asdict
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from contracts.support.worker_cases import denied_call, refused
+
+
+def embedding_scores():
+    from gsuid_core.ai_core.configs.ai_config import local_embedding_config
+    from gsuid_core.ai_core.rag import base
+    from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
+    from gsuid_core.ai_core.rag.embedding.local import resolve_fastembed_model_spec
+    from gsuid_core.ai_core.rag.embedding.static_mmap import find_known_static_model
+
+    class MetadataOnly(EmbeddingProvider):
+        dimension = 256
+
+        def embed_sync(self, texts):
+            raise AssertionError("model execution is outside this test")
+
+    blink = "minishlab/blink-multilingual-64M-int8"
+    assert blink in local_embedding_config.get_config("embedding_model_name").options
+    assert find_known_static_model("  " + blink.upper()) == find_known_static_model(blink)
+    assert find_known_static_model("unlisted") is None
+    specs = [resolve_fastembed_model_spec(name) for name in (blink, "minishlab/potion-retrieval-32M")]
+    assert [spec.static_max_tokens for spec in specs] == [8192, 512]
+    assert [spec.dense_score_scale for spec in specs] == [0.55, 0.70]
+    assert base.embedding_provider is None and base.get_dense_score_scale() == MetadataOnly().dense_score_scale == 1.0
+    assert MetadataOnly().model_identifier.endswith(".MetadataOnly")
+    scores = []
+    for scale in (0, 2, 1, *(spec.dense_score_scale for spec in specs)):
+        with patch.object(base, "embedding_provider", SimpleNamespace(dense_score_scale=scale)):
+            effective = base.get_dense_score_scale()
+            assert effective == (scale if 0 < scale <= 1 else 1.0)
+            thresholds = (0, 0.1, 0.85, 0.92, 1)
+            raw = [base.scale_dense_threshold(value) for value in thresholds]
+            assert sorted(set(raw)) == raw
+            for expected, value in zip(thresholds, raw):
+                assert abs(base.calibrate_dense_score(value) - expected) < 0.0002
+            scores.append([effective, raw, base.calibrate_dense_score(1.2), base.calibrate_dense_score(-0.1)])
+    assert base.embedding_provider is None
+    return dict(specs=[asdict(spec) for spec in specs], scales=scores)
 
 
 def chunk_checks():
@@ -321,16 +362,10 @@ async def verify_extension_boundaries():
     from gsuid_core.ai_core.configs import attribution as attrs, request_headers
     from gsuid_core.ai_core.mcp import config_manager
     from gsuid_core.ai_core.rag import base, chunking, knowledge, tool_lexical as lex
-    from port_errors import Unsupported
 
     options = dict(config_full_name="openai++local", task_level="low", scope=None, session_id="", create_by="TEST")
     if find_spec("pydantic_ai") is None:
-        try:
-            request_headers.resolve_model_request_settings(**options)
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("model settings merged without the plugin dependency")
+        denied_call(lambda: request_headers.resolve_model_request_settings(**options))
 
     def denied(request):
         raise PermissionError("fixture")
@@ -373,16 +408,9 @@ async def verify_extension_boundaries():
             lambda: lex.lexical_scores("late"), lambda: config_manager.suggest_shared_env_keys({}),
             lambda: kits.enable_kit(kit.kit_id), register.get_manual_entities, attrs.get_attribution_resolver,
         ):
-            try:
-                action()
-            except Unsupported:
-                continue
-            raise AssertionError("retired plugin extension accepted")
+            denied_call(action)
         for callback in (query, route.semantic_match_nodes, lambda _: base.embed_texts_with_backoff([], forbidden)):
-            try:
+            with refused():
                 await callback("late")
-            except Unsupported:
-                continue
-            raise AssertionError("retired retrieval callback accepted")
 
     return retired

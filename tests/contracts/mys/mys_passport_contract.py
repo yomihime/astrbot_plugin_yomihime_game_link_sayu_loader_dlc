@@ -1,35 +1,25 @@
 """Probe CN account token projection with native HTTP and an isolated SDK issuer."""
 
-import asyncio
-from functools import partial
-from hashlib import sha256
 import json
-from pathlib import Path
 import re
-import runpy
-import shutil
 import sys
-import tempfile
+from functools import partial
 from uuid import UUID
 
-from contracts.mys.player import player_options, write_result
 from contracts.mys import mys_package_session_fixture as session
-from contracts.support.reference import COMMIT, verified_cases
 from contracts.mys.mys_ledger_contract import Ledger
-from contracts.delivery.player_delivery_contract import ROOT, check
+from contracts.mys.player import EXCHANGE as PROBE
+from contracts.mys.player import (
+    ascii_digest as digest, compare_player, install_probe, native_probe, native_text, restart,
+)
+from contracts.support.reference import COMMIT, verified_cases
 
-
-PROBE = ROOT / "tests/player_fixture/cn_passport.py"
 ACCOUNT = session.ACCOUNT
 URL = "https://passport-api.mihoyo.com/account/ma-cn-session/app/exchange"
 CASES = ("missing", "refused", "partial", "legacy", "complete")
 HYP_CASES = ("hyp_missing", "hyp_refused", "hyp_invalid", "hyp_login", "hyp_automatic", "hyp_complete")
 TICKET_URL = "https://passport-api.mihoyo.com/account/ma-cn-verifier/app/createAuthTicketByGameBiz"
 LOGIN_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/app/loginByAuthTicket"
-
-
-def digest(value):
-    return sha256(value.encode("ascii")).hexdigest()
 
 
 def request(case):
@@ -76,11 +66,8 @@ def hyp_reply(method, url, headers, key, calls, *, params=None, body=None):
 
 
 def native(hyp):
-    from contracts.accounts import upstream_account_contract as runner
-
     def scenarios(profile, stored):
         assert profile in ("genshin", "starrail") and stored
-        runpy.run_path(str(PROBE))
         first = {}
 
         def reply(method, url, headers, key, calls, *, params=None, body=None):
@@ -114,14 +101,11 @@ def native(hyp):
                 "token": {"token": value}, "user_info": {"aid": ACCOUNT, "mid": "issued_mid"},
             }}
 
-        session.reply = hyp_reply if hyp else reply
-        session.handler_trace = partial(session.handler_trace, extra=("passport_probe",))
-        return [(case, "A", request(case)) for case in (HYP_CASES if hyp else CASES)]
+        return hyp_reply if hyp else reply, [(case, "A", request(case)) for case in (HYP_CASES if hyp else CASES)]
 
     if "--current" not in sys.argv:
         raise ValueError("passport comparison requires --current")
-    session.scenarios = scenarios
-    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1", child_args=("--hyp",) if hyp else ())
+    native_probe(scenarios, ("passport_probe",), plugin=PROBE, child_args=("--hyp",) if hyp else ())
 
 
 def consent(case):
@@ -159,8 +143,7 @@ class Passport(Ledger):
     def test_plugin(self, generation):
         folder = generation / "fixture" / self.package
         folder.mkdir(parents=True)
-        shutil.copyfile(PROBE, folder / "__init__.py")
-        return folder.parent
+        return install_probe(PROBE, folder)
 
     def player_policy(self, owner):
         from ygl_test_subject.services.player_delivery import PlayerDelivery, PlayerExchangeSchema
@@ -220,8 +203,7 @@ class Passport(Ledger):
     async def check_restart(self, command, enable, login, binding, package):
         for case in self.cases:
             if case in ("legacy", "hyp_automatic"):
-                await enable(False)
-                await enable(True)
+                await restart(enable)
             assert await self.command_text(command, request(case)) == self.expected[case], case
         assert self.calls == self.cases[1:]
         assert (await command(request(self.cases[-1]), "bob")).status.value == "error"
@@ -235,29 +217,21 @@ def run_case(parser):
     hyp = "--hyp" in sys.argv
     if hyp:
         sys.argv.remove("--hyp")
-    if "--mode" in sys.argv:
-        return native(hyp)
-    player_options(parser)
-    args = parser.parse_args()
-    raw = args.native.read_bytes()
+    compare_player(parser, lambda: native(hyp), partial(prepare_passport, hyp), reference=COMMIT)
+
+
+def prepare_passport(hyp, args, raw, folder):
     rows = verified_cases(raw, args.profile)
     expected = {}
     cases = HYP_CASES if hyp else CASES
     for case, row in zip(cases, rows, strict=True):
-        assert row["case"] == case and row["input"] == request(case)
-        assert row["actor"] == "A" and row["adapter"] == "test-platform-1"
-        assert row["executed_handlers"] == ["<run_path>.passport_probe"] and not row["external_http"]
+        assert row["case"] == case and row["actor"] == "A"
         calls = ({"hyp_missing": [], "hyp_refused": ["ticket"], "hyp_invalid": ["ticket"]}
                  .get(case, ["ticket", "login"]) if hyp else {"missing": [], "refused": [4]}.get(case, [4, 2]))
-        assert row["http_details"] == calls, case
-        (part,) = row["parts"]
-        expected[case] = part["text"]
+        expected[case] = native_text(row, request(case), "<run_path>.passport_probe", calls)
     assert expected[cases[0]] == "-100" and expected[cases[1]] == "-777"
     if hyp:
         assert expected["hyp_invalid"] == "-999" and expected["hyp_login"] == "-778"
     assert len(set(expected.values())) == len(cases)
-    with tempfile.TemporaryDirectory(dir=ROOT / ".sayu-local") as folder:
-        scenario = Passport(Path(folder), args.profile, expected)
-        args.source = scenario.source
-        report = asyncio.run(check(args, Path(folder), scenario))
-    write_result(args, report, raw, reference=COMMIT)
+    scenario = Passport(folder, args.profile, expected)
+    return scenario, scenario.source

@@ -1,24 +1,20 @@
 """Compare role session issuance and paged private GETs on a sealed pair.
 
 Run once per region with --mode native --profile genshin and --mys-stored
-or --mys-session. Use the resulting --native file in the paired run.
+or --mys-session. Pass --current to both sides when comparing 0.13.0.
 """
 
-from contextlib import AsyncExitStack, asynccontextmanager
-from functools import partial
 import json
 import re
-import runpy
+import sys
 import time
+from contextlib import AsyncExitStack, asynccontextmanager
 from urllib.parse import urlsplit
 
-from contracts.mys.player import compare_player
 from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP
-from contracts.mys import mys_package_session_fixture as session
-from contracts.mys.mys_ledger_contract import Ledger, SEED
-from contracts.mys.mys_role_card_contract import application_constants
-from contracts.mys.mys_role_cookie_contract import digest
-from contracts.delivery.player_delivery_contract import ROOT
+from contracts.mys.mys_ledger_contract import Ledger
+from contracts.mys.player import compare_player, digest, native_probe, native_text, restart
+from contracts.support.reference import verified_receipt
 
 STORED = "fixture-history-session"
 MATERIAL = digest("test query material") + "+/="
@@ -33,8 +29,8 @@ def encode(data):
 
 
 class History(Ledger):
-    def __init__(self, overseas, root=None):
-        super().__init__("genshin", overseas)
+    def __init__(self, overseas, root=None, *, current):
+        super().__init__("genshin", overseas, current=current)
         self.root = root
         territory = "os" if overseas else "cn"
         self.initial_login_source = "sayu_gs_key_" + territory
@@ -50,7 +46,7 @@ class History(Ledger):
         self.path = "/gacha_info/api/getGachaLog"
         self.business = "hk4e_global" if overseas else "hk4e_cn"
         self.login_body = dict(auth_appid="webview_gacha", game_biz=self.business, game_uid=self.test_uid, region=self.region)
-        self.login_headers = application_constants(overseas)
+        self.login_headers = self.constants.copy()
         if overseas:
             self.login_headers.update({"x-rpc-device_id": NOTE_DEVICE, "x-rpc-device_fp": NOTE_FP})
         else:
@@ -113,7 +109,7 @@ class History(Ledger):
                 return {"retcode": -100}
             return {"retcode": 0, "data": {"authkey": MATERIAL, "sign_type": 2, "authkey_ver": 1}}
         assert method == "GET" and not body and str(url) == "https://" + self.resource + self.path
-        assert bool(actual.pop("DS", None)) == self.overseas and actual == application_constants(self.overseas)
+        assert bool(actual.pop("DS", None)) == self.overseas and actual == self.constants
         assert type(params["page"]) is int
         result = self.get_response([(k, str(v)) for k, v in params.items()])
         calls.append({"method": "GET", "pool": self.history[-1]})
@@ -153,7 +149,7 @@ class History(Ledger):
             owner, self.source, self.resource, self.path, "account",
             PlayerRoleQuery("uid", "region", (self.region,), fields),
             PlayerDelivery(None, proof_header="DS", forward_proof=self.overseas, private_query=query,
-                           role_headers=PlayerApplicationHeaders(tuple(application_constants(self.overseas).items()))),
+                           role_headers=PlayerApplicationHeaders(tuple(self.constants.items()))),
         )
 
     @asynccontextmanager
@@ -197,7 +193,7 @@ class History(Ledger):
                 self.resource_requests += 1
                 assert request.method == "GET" and not request.can_read_body
                 assert not request.cookies and "Authorization" not in request.headers
-                assert all(request.headers.get(k) == v for k, v in application_constants(self.overseas).items())
+                assert all(request.headers.get(k) == v for k, v in self.constants.items())
                 assert "x-rpc-device_id" not in request.headers and "x-rpc-device_fp" not in request.headers
                 proof = request.headers.get("DS")
                 assert bool(proof) == self.overseas
@@ -257,8 +253,7 @@ class History(Ledger):
                 assert await self.command_text(command, self.text(stage), "bob") == "-51"
                 assert not self.reader.receipts
             if stage == "reopen":
-                await enable(False)
-                await enable(True)
+                await restart(enable)
             await compare(stage)
             if stage == "malformed":
                 for invalid in ("changed", "echo"):
@@ -297,12 +292,9 @@ class History(Ledger):
 
 
 def native_main():
-    from contracts.accounts import upstream_account_contract as runner
-
     def scenarios(key, stored):
         assert key == "genshin"
-        runpy.run_path(str(SEED))
-        case = History(not stored)
+        case = History(not stored, current="--current" in sys.argv)
         stages = iter(STAGES)
 
         def provider(method, url, *args, **kwargs):
@@ -311,31 +303,23 @@ def native_main():
                 case.history = []
             return case.native(method, url, *args, **kwargs)
 
-        session.reply = provider
-        session.handler_trace = partial(session.handler_trace, extra=("read_history", "send_refresh_gacha_info"))
-        return [
+        return provider, [
             ("prepare", "A", case.prepare), ("missing", "A", case.text("missing")), ("seed", "A", case.seed), ("bind", "A", case.bind),
             *((stage, "A", case.text(stage)) for stage in STAGES),
             ("unregistered", "A", "gs刷新抽卡记录"),
         ]
 
-    session.scenarios = scenarios
-    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1")
+    native_probe(scenarios, ("read_history", "send_refresh_gacha_info"))
 
 
 def prepare_player(args, raw, folder):
-    native = json.loads(raw)
-    assert native["verified_blobs"] == native["manifest_blobs"] and native["reference"].startswith("96cd7353")
-    lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["genshin"]
-    assert native["snapshot"] == lock["snapshot_sha256"] and native["commit"] == lock["commit"]
+    native = verified_receipt(raw, args.profile, current=args.current)
     rows = {r["case"]: r for r in native["cases"]}
     overseas = rows["issued"]["http_details"][0]["overseas"]
-    case = History(overseas, folder)
+    case = History(overseas, folder, current=args.current)
     case.texts, case.pools = {}, {}
     for stage in ("missing", *STAGES):
         row = rows[stage]
-        assert row["input"] == case.text(stage) and row["adapter"] == "test-platform-1" and not row["external_http"]
-        assert row["executed_handlers"] == ["<run_path>.read_history"]
         case.pools[stage] = list(POOLS) if stage == "refresh" else [] if stage in (
             "missing", "issued", "rejected"
         ) else ["400"]
@@ -343,8 +327,7 @@ def prepare_player(args, raw, folder):
         calls = [item for pool in case.pools[stage] for item in (post, {"method": "GET", "pool": pool})]
         if stage in ("rejected", "issued"):
             calls.append(post)
-        assert row["http_details"] == calls, stage
-        case.texts[stage] = [part["text"] for part in row["parts"]]
+        case.texts[stage] = [native_text(row, case.text(stage), "<run_path>.read_history", calls)]
     assert case.texts["missing"] == ["-51"] and case.texts["rejected"] == ["-100"]
     assert case.texts["issued"] == [encode({"authkey": digest(REFERENCE), "sign_type": 2, "authkey_ver": 1})]
     assert case.texts["refusal"] == ["-777"] and case.texts["malformed"] == [encode({"missing": "data"})]
@@ -361,4 +344,4 @@ def prepare_player(args, raw, folder):
 
 
 def run_case(parser):
-    compare_player(parser, native_main, prepare_player, profiles=("genshin",))
+    compare_player(parser, native_main, prepare_player, profiles=("genshin",), current=True)

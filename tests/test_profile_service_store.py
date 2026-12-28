@@ -20,9 +20,7 @@ from service_settings import management_scope
 
 class ProfileStoreTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.install()
 
     def install(self, name="probe", path=None):
@@ -32,6 +30,11 @@ class ProfileStoreTests(unittest.TestCase):
 
         self.store = plugin_config_store
         self.assertIs(self.store.get_all(), config_plugins)
+
+    def assert_denied(self, *operations):
+        for call, *args in operations:
+            with self.subTest(operation=call.__name__, arguments=args), self.assertRaises(Unsupported):
+                call(*args)
 
     def test_independent_store_shares_authority_but_not_dirty_or_retired_state(self):
         from gsuid_core.config import PluginConfigStore
@@ -53,9 +56,7 @@ class ProfileStoreTests(unittest.TestCase):
             other.save_all()
         self.install()
         with management_scope(writable=True):
-            for action in (other.get_all, other.save_dirty, PluginConfigStore):
-                with self.assertRaises(Unsupported):
-                    action()
+            self.assert_denied((other.get_all,), (other.save_dirty,), (PluginConfigStore,))
 
     def test_routing_uses_the_active_projection_and_declared_role(self):
         plugin = loader.Plugins("probe", force_prefix=["cp"])
@@ -187,16 +188,11 @@ class ProfileStoreTests(unittest.TestCase):
                     view.update(bad)
                 self.assertEqual(view["priority"], 2)
                 self.assertFalse(view["sv"]["test"]["enabled"])
-            for action in [
-                lambda: self.store.get("foreign"),
-                lambda: self.store.get_all()["foreign"],
-                lambda: self.store.set("foreign", {}),
-                lambda: self.store.save("foreign"),
-                lambda: view.get("pm"),
-                lambda: self.store.mark_dirty("foreign"),
-            ]:
-                with self.assertRaises(Unsupported):
-                    action()
+            self.assert_denied(
+                (self.store.get, "foreign"), (self.store.get_all().__getitem__, "foreign"),
+                (self.store.set, "foreign", {}), (self.store.save, "foreign"),
+                (view.get, "pm"), (self.store.mark_dirty, "foreign"),
+            )
             with self.assertRaises(ValueError):
                 self.store.set("probe", {"priority": True})
             self.assertIs(view, self.store.get("probe"))
@@ -294,25 +290,14 @@ class ProfileStoreTests(unittest.TestCase):
             saved_grant = copy_context()
         arg["sv"]["test"]["enabled"] = False
         self.assertTrue(view["enabled"])
-        for action in [
-            lambda: view.update({"enabled": False}),
-            view.clear,
-            lambda: saved_grant.run(view.pop, "enabled"),
-            self.store.save_all,
-            self.store.save_dirty,
-            lambda: self.store.mark_dirty("probe"),
-        ]:
-            with self.assertRaises(Unsupported):
-                action()
+        self.assert_denied(
+            (view.update, {"enabled": False}), (view.clear,), (saved_grant.run, view.pop, "enabled"),
+            (self.store.save_all,), (self.store.save_dirty,), (self.store.mark_dirty, "probe"),
+        )
         with management_scope(writable=True):
             old = self.store
             self.install("other", self.root / "other")
-            with self.assertRaises(Unsupported):
-                self.store.set("other", {})
-            with self.assertRaises(Unsupported):
-                old.get("probe")
-            with self.assertRaises(Unsupported):
-                view.get("enabled")
+            self.assert_denied((self.store.set, "other", {}), (old.get, "probe"), (view.get, "enabled"))
         with management_scope(writable=True):
             self.store.set("other", {"priority": 1})
 
@@ -391,10 +376,7 @@ class ProfileStoreTests(unittest.TestCase):
             self.assertEqual(PluginConfigStore().get("probe")["priority"], 8)
             self.store.set("probe.py", {"priority": 9})
             self.store.save_dirty()
-            with self.assertRaises(Unsupported):
-                self.store.set("unrelated.py", {})
-            with self.assertRaises(Unsupported):
-                self.store.set("probe.py", {"pm": 0})
+            self.assert_denied((self.store.set, "unrelated.py", {}), (self.store.set, "probe.py", {"pm": 0}))
 
         plugin, service = self.install_standalone()
         self.assertEqual(self.store.get("probe.py")["priority"], 9)
@@ -429,27 +411,22 @@ class ProfileStoreTests(unittest.TestCase):
         path = self.root / "services.sqlite3"
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE settings(kind,name,enabled,priority)")
-            db.executemany(
-                "INSERT INTO settings VALUES(?,?,?,?)",
-                [
-                    ("plugin", "probe", 1, 9),
-                    ("service", "test", 0, 4),
-                ],
-            )
+            db.executemany("INSERT INTO settings VALUES(?,?,?,?)", [
+                ("plugin", "probe", 1, 9), ("service", "test", 0, 4),
+            ])
         self.install()
         query = loader.SV("test")
         self.assertFalse(query.enabled)
         self.assertEqual(query.priority, 4)
-        with management_scope(writable=True):
-            loader.flush_loaded_service_settings()
-            query.set(priority=8)
-        self.install()
-        query = loader.SV("test")
-        self.assertEqual(query.priority, 4)
-        with management_scope(writable=True):
-            query.set(priority=8, is_lazy=False)
-        self.install()
-        self.assertEqual(loader.SV("test").priority, 8)
+        for options, expected in (({}, 4), ({"is_lazy": False}, 8)):
+            with self.subTest(options=options):
+                with management_scope(writable=True):
+                    if not options:
+                        loader.flush_loaded_service_settings()
+                    query.set(priority=8, **options)
+                self.install()
+                query = loader.SV("test")
+                self.assertEqual(query.priority, expected)
         self.assertEqual(self.store.get("probe")["priority"], 9)
 
     def test_legacy_rejection_and_incomplete_cleanup_preserve_user_files(self):
@@ -490,9 +467,8 @@ class ProfileStoreTests(unittest.TestCase):
                 db.execute(
                     "UPDATE profile_service_config SET payload=?", ('{"priority": 5}',)
                 )
-            with self.assertRaisesRegex(RuntimeError, "another generation"):
-                self.store.save_dirty()
-            with self.assertRaisesRegex(RuntimeError, "another generation"):
-                self.store.save_dirty()
+            for retry in (False, True):
+                with self.subTest(retry=retry), self.assertRaisesRegex(RuntimeError, "another generation"):
+                    self.store.save_dirty()
         self.install()
         self.assertEqual(self.store.get("probe")["priority"], 5)

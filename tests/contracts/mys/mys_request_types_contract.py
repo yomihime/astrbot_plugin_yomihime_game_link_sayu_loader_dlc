@@ -2,23 +2,24 @@
 
 import ast
 import asyncio
-from contextlib import ExitStack
-from datetime import datetime
 import hashlib
-from importlib import import_module
 import json
-from pathlib import Path
+import logging
 import sys
 import tempfile
+from contextlib import ExitStack
+from datetime import datetime
+from importlib import import_module
+from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from contracts.support.worker_cases import observe_sides
-from contracts.mys.mys_account_contract import Capture, COOKIE, DEVICE, FP, UID
-from contracts.mys.schemas import declared_imports
+from contracts.mys.mys_account_contract import COOKIE, DEVICE, FP, UID, Capture
+from contracts.mys.mys_models_contract import declared_imports
+from contracts.support.native_contract import ROOT, offline
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT
-from contracts.support.native_contract import offline
-
+from contracts.support.reference import REFERENCE, copy_reference
+from contracts.support.worker_cases import observe_sides
 
 PREFIX = "gsuid_core.utils.api.mys."
 
@@ -159,7 +160,6 @@ async def child(mode, reference, worker):
             from plugin_bindings import binding_scope
             from plugin_mys import Account, account_scope
             from service_settings import management_scope
-            import httpx2
 
             work = Path.cwd()
             data = work / "private"
@@ -173,10 +173,7 @@ async def child(mode, reference, worker):
             stack.enter_context(binding_scope("reader", "adapter", True, writable=True, account_records=True))
             account = Account(UID, COOKIE, lambda *args: {"DS": "fixture"}, device_id=DEVICE, fp=FP)
             stack.enter_context(account_scope("gs", account))
-            client = httpx2.AsyncClient
-            stack.enter_context(patch.object(httpx2, "AsyncClient", lambda **kw: client(
-                transport=httpx2.MockTransport(capture.worker_http), **kw
-            )))
+            stack.enter_context(capture.worker_transport())
         try:
             for name, names in imports.items():
                 module = import_module(PREFIX + name)
@@ -216,3 +213,115 @@ def run_case(parser):
                       "native_record_methods": record_methods,
                       **reports}
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+
+
+async def bbs_reads(api, capture):
+    results = {}
+    for name, method, args, payload in (
+        (
+            "public_post",
+            "get_bbs_post_detail",
+            ("10001",),
+            {"retcode": 0, "data": {"post": {"subject": "Fixture"}}},
+        ),
+        ("missing_post", "get_bbs_post_detail", ("10002",), {"code": -42}),
+        ("missing_data", "get_bbs_post_detail", ("10003",), {"retcode": 0}),
+        (
+            "collection",
+            "get_bbs_collection",
+            ("50001",),
+            {"retcode": 0, "data": {"posts": ["p"]}},
+        ),
+        (
+            "empty_collection",
+            "get_bbs_collection",
+            ("50002", "6"),
+            {"retcode": 0, "data": {}},
+        ),
+    ):
+        capture.payload = payload
+        try:
+            value = {"value": await getattr(api, method)(*args)}
+        except Exception as exc:
+            value = {"exception": type(exc).__name__, "detail": str(exc)}
+        results[name] = value
+    return results
+
+
+async def compare_bbs(worker):
+    sys.addaudithook(offline)
+    from gsuid_core.utils.api.mys_api import _MysApi
+    from plugin_bindings import binding_scope
+    from plugin_mys import Account, MysApi, account_scope
+
+    native, product = Capture(), Capture()
+
+    with native.native_transport():
+        reference = await bbs_reads(_MysApi(), native)
+    api = MysApi()
+    with product.worker_transport():
+        try:
+            await api.get_bbs_post_detail("10001")
+        except NotImplementedError as exc:
+            unavailable = str(exc)
+        else:
+            raise AssertionError("missing issuer must stop before HTTP")
+        assert not product.calls
+        api._authorize_public_bbs = (
+            lambda method, url, params: "fixture-public-signature"
+        )
+        actual = await bbs_reads(api, product)
+        assert (
+            reference == actual
+            and native.calls == product.calls
+            and len(product.calls) == 5
+        )
+        with (
+            binding_scope("actor", "adapter", True, writable=True),
+            account_scope("gs", Account("10001", COOKIE)),
+        ):
+            product.payload = {"retcode": 0, "data": {"post": "same public read"}}
+            assert (await api.get_bbs_post_detail("10001"))["post"]
+    assert all(
+        "cookie" not in h and "x-rpc-device_id" not in h and "x-rpc-device_fp" not in h
+        for h in native.prepared + product.prepared
+    )
+    assert actual["public_post"] == {"value": {"post": {"subject": "Fixture"}}}
+    assert (
+        actual["missing_post"] == {"value": -42}
+        and actual["missing_data"]["exception"] == "KeyError"
+    )
+    assert actual["collection"] == {"value": ["p"]} and actual["empty_collection"] == {
+        "value": -500
+    }
+    return {
+        "reference": REFERENCE_COMMIT,
+        "worker_sha256": hashlib.sha256(
+            (worker if worker.is_file() else worker / "plugin_mys.py").read_bytes()
+        ).hexdigest(),
+        "cases": actual,
+        "requests": native.calls,
+        "headers": {"native": native.prepared, "loader": product.prepared},
+        "without_issuer": {"exception": unavailable, "http_calls": 0},
+        "scope": "Native generated the web signature. Loader used an explicitly injected test issuer and omitted the original mobile client headers. Neither sent owner credentials or device identifiers. No live signature, profile session, or endpoint acceptance was verified.",
+    }
+
+
+def run_bbs(parser):
+    sys.stdout.reconfigure(encoding="utf8")
+    sys.stderr.reconfigure(encoding="utf8")
+    parser.add_argument("--reference", type=Path, default=REFERENCE)
+    parser.add_argument("--worker", type=Path, default=ROOT / "worker")
+    parser.paths("output")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="sayu-bbs-") as tmp:
+        work = Path(tmp)
+        copy_reference(args.reference, work)
+        sys.path[:0] = [str(work), str(args.worker.resolve())]
+        try:
+            report = asyncio.run(compare_bbs(args.worker.resolve()))
+        finally:
+            logging.shutdown()
+            sys.excepthook = sys.__excepthook__
+    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+    print("Matched five original public BBS outcomes with an injected web issuer.")

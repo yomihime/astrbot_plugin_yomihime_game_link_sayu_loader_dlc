@@ -18,7 +18,8 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from contracts.accounts import upstream_account_contract as contract
-from contracts.waves.waves_binding_cleanup_contract import databases, snapshot
+from contracts.waves.waves_binding_cleanup_contract import snapshot
+from contracts.waves.waves_owner_rows_contract import databases
 
 
 original_child = contract.child

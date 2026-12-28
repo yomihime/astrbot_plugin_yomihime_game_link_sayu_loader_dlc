@@ -9,57 +9,18 @@ import runpy
 import secrets
 import shutil
 import sqlite3
-import subprocess
 import sys
 import tempfile
-import time
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import patch
-from zipfile import ZipFile
 
 from contracts.cli import case_command
+from contracts.support.host_fixture import (
+    check_command_frames, check_private_image, command_port, core_test_root, delivery_core,
+    document_lines, module_switch, owner_database, single_route,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
-
-def private_text(result):
-    """Read a single private text part from the actual command result."""
-    assert result.status.value == "success" and result.privacy.value == "private"
-    if hasattr(result, "command_reply"):
-        assert result.document is None
-        ((part,),) = result.command_reply.frames
-        assert part.kind == "text" and isinstance(part.data, str)
-        return part.data
-    assert result.document.privacy.value == "private"
-    (part,) = result.document.ordered_blocks
-    return part.text
-
-
-def command_port(ingress, accepting):
-    """Use Core's event-scoped port for both command inputs and ordered replies."""
-    from tests.host.test_astrbot_runtime import _Context, _MessageChain
-    from ygl_test_subject.adapters.astrbot.message_port import AstrBotMessagePort
-    from ygl_test_subject.presentation.command_card import CommandCardRenderer
-    from ygl_test_subject.yomihime_game_link_sdk.contexts import InvocationOrigin
-
-    context = _Context()
-    port = AstrBotMessagePort(
-        context, image_factory=bytes, plain_factory=str, chain_factory=_MessageChain,
-        command_current=lambda value: accepting() and ingress.validate(InvocationOrigin.COMMAND, value),
-    )
-    return context, port, CommandCardRenderer()
-
-
-def check_command_frames(outcome, deliveries, conversation, *, adapter="test-platform-1"):
-    """Require the adapter event to contain the original frames in order."""
-    result = outcome.result
-    assert result.privacy.value == "private" and result.document is None
-    assert outcome.output.status.value == "sent" and outcome.output.receipt is not None
-    frames = result.command_reply.frames
-    assert frames and len(deliveries) == len(frames)
-    for frame, (target, message) in zip(frames, deliveries, strict=True):
-        assert target == f"{adapter}:FriendMessage:{conversation}"
-        assert all(p.kind in ("image", "text") for p in frame)
-        assert list(message.chain) == [p.data for p in frame]
 
 
 def account_tables(profile):
@@ -136,8 +97,7 @@ async def check_enrollment_errors(
         ("material", card_path),
         ("resource", card_path),
     ]
-    assert result.status.value == "success"
-    assert [b.kind for b in result.document.ordered_blocks] == ["image"]
+    check_private_image(result)
     stored = account_tables(profile)
     assert (
         sum(len(rows) for (_, table), rows in stored.items() if table == "gsuser") == 1
@@ -180,24 +140,14 @@ def observe_worker_ready(callback):
 
 def offline_worker(archive, source, data, *, on_ready=None):
     """The business worker and its resource process cannot connect to a network."""
+    from contracts.support.runtime_fixture import offline_broker
+
     sys.path.insert(0, archive)
     from worker_storage import install_offline_guard
 
-    launch = subprocess.Popen
-
-    class Broker(launch):
-        def __init__(self, argv, **kwargs):
-            if argv[:3] != [sys.executable, "-IB", "-c"] or argv[4:] != [archive]:
-                raise PermissionError("unexpected child process in the account fixture")
-            prelude = (
-                "import sys;sys.path.insert(0,sys.argv[1]);"
-                "from worker_storage import install_offline_guard;install_offline_guard();"
-            )
-            super().__init__([*argv[:3], prelude + argv[3], archive], **kwargs)
-
     install_offline_guard()
     sys.argv = [archive, source, data]
-    with patch.object(subprocess, "Popen", Broker), observe_worker_ready(on_ready):
+    with offline_broker(archive), observe_worker_ready(on_ready):
         runpy.run_path(archive, run_name="__main__")
 
 
@@ -210,51 +160,6 @@ def add_paired_options(parser, *, require_commit=False):
     add_core_archive_options(parser)
     parser.add_argument("--core-commit", required=require_commit)
     parser.add_argument("--current", action="store_true", help="Require the current pinned native receipt")
-
-
-def core_test_root(args, root):
-    checkout = args.core.resolve()
-    archive = getattr(args, "core_archive", None)
-    expected = getattr(args, "core_archive_sha256", None)
-    if archive is None and expected is None:
-        return checkout
-    if not archive or not expected or not getattr(args, "core_commit", None):
-        raise ValueError("packaged Core requires its archive, SHA-256 and reference commit")
-    # Hash and extract the same open file, using the paired Core's own manifest verifier.
-    with archive.open("rb") as stream:
-        if sha256(stream.read()).hexdigest() != expected:
-            raise ValueError("Core archive SHA-256 mismatch")
-        stream.seek(0)
-        scripts = checkout / "scripts"
-        sys.path.insert(0, str(scripts))
-        try:
-            verifier = runpy.run_path(str(scripts / "repository_archive.py"))
-            verifier["repository_files"](stream)
-        finally:
-            sys.path.remove(str(scripts))
-        stream.seek(0)
-        package = root / "core"
-        package.mkdir()
-        with ZipFile(stream) as frozen:
-            if json.loads(frozen.read("BUILD.json"))["source_commit"] != args.core_commit:
-                raise ValueError("Core archive commit differs from the fixture checkout")
-            frozen.extractall(package)
-    # The release omits the controlled issuer and adapter fixtures.
-    shutil.copytree(
-        checkout / "tests", package / "tests", ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
-    )
-    # The adapter event fixture imports these build helpers for its own test module.
-    for name in ("build_release.py", "build_dashboard_zip.py", "release_envelope.py"):
-        target = package / "scripts" / name
-        if not target.exists():
-            shutil.copyfile(scripts / name, target)
-    # The current build helper reads Vite's path map at import time. It is a
-    # test-only build input, never an overlay on a packaged Core resource.
-    asset_map = Path("pages/frontend/src/asset-paths.json")
-    if (checkout / asset_map).is_file() and not (package / asset_map).exists():
-        (package / asset_map).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(checkout / asset_map, package / asset_map)
-    return package
 
 
 def observe_read_reuse(stack):
@@ -279,19 +184,11 @@ async def check(args, root, scenario=None):
     import tests  # The reference checkout's canonical SDK aliases.
     from tests.fixtures.player_delivery import player_peer
     from tests.host.test_astrbot_runtime import _Event
-    from tests.services.test_admin_operations import _MessagePort, _Renderer
+    from tests.services.test_admin_operations import _Renderer
     from ygl_test_subject.adapters.astrbot.runtime import (
         _AstrBotMessageIngress,
         _MessageReceipts,
     )
-    from ygl_test_subject.core.contracts.administration import AdminOperation
-    from ygl_test_subject.extensions.hot_update_protocol import (
-        b05_manifest_bytes,
-        parse_package_manifest,
-        parse_release,
-    )
-    from ygl_test_subject.infrastructure.http_transport import AioHttpTransport
-    from ygl_test_subject.infrastructure.secret_codec import AESGCMSecretCodec
     from ygl_test_subject.services.core_runtime import CoreRuntime
     from ygl_test_subject.services.player_source import (
         PlayerReadPolicy,
@@ -305,27 +202,12 @@ async def check(args, root, scenario=None):
 
     for component in (tests, sdk, sys.modules[CoreRuntime.__module__]):
         assert Path(component.__file__).resolve().is_relative_to(core_root)
-    package = args.package.resolve()
-    digest = sha256(package.read_bytes()).hexdigest()
-    assert digest == args.sha256
-    route = {"genshin": "sayugs", "starrail": "sayusr", "waves":"sayuww"}[args.profile]
-    prefix = {"genshin": "gs", "starrail": "sr", "waves":"ww"}[args.profile]
+    binding, route, extension, _ = single_route(
+        args, root, sdk, args.profile, "account_module", profile=getattr(scenario, "profile", None)
+    )
+    prefix = {"genshin": "gs", "starrail": "sr", "waves": "ww"}[args.profile]
+    digest = args.sha256
     owner = "sayu_loader/" + route
-    with ZipFile(package) as z:
-        for item in parse_release(z.read("release.json"))["files"]:
-            assert sha256(z.read(item["path"])).hexdigest() == item["sha256"]
-        manifest = json.loads(
-            b05_manifest_bytes(
-                parse_package_manifest(
-                    z.read("packages/sayu_loader/yomihime.manifest.json"),
-                    host_install=True,
-                )
-            )
-        )
-        z.extractall(root / "package")
-    sys.path.insert(0, str(root / "package/packages"))
-    sys.modules["sayu_loader._api_v2"] = sdk
-    from sayu_loader.sayu import module as loader
 
     state = ModuleType("sayu_player_fixture_state")
     state.capability = getattr(scenario,"capability","account")
@@ -333,21 +215,6 @@ async def check(args, root, scenario=None):
     state.observe_result = getattr(scenario, "observe_result", None)
     state.identities = {}
     sys.modules[state.__name__] = state
-    binding = loader.WORKERS[state.key]
-    for filename, expected in (binding[1:3], binding[3:5]):
-        assert sha256(Path(filename).read_bytes()).hexdigest() == expected
-    profile = getattr(scenario, "profile", None) or root / "profile"
-    loader.WORKERS[state.key] = (*binding[:-1], str(profile))
-    extension = root / "extensions/sayu_loader"
-    extension.mkdir(parents=True)
-    (spec,) = (m for m in manifest["modules"] if m["route"] == route)
-    manifest["modules"] = [spec]
-    manifest["module_order"] = [spec["module_id"]]
-    spec["factory_entry"] = "account_module:Factory"
-    from ygl_test_subject.extensions.disk_manifest import parse_manifest
-
-    parse_manifest(json.dumps(manifest).encode())
-    (extension / "yomihime.manifest.json").write_text(json.dumps(manifest), "utf8")
     shutil.copyfile(
         ROOT / "tests/player_fixture/account_module.py", extension / "account_module.py"
     )
@@ -399,28 +266,24 @@ async def check(args, root, scenario=None):
         )
     cookie = f"account_id={ACCOUNT};cookie_token={COOKIE}"
     raw = args.native.read_bytes()
-    native = json.loads(raw)
-    from contracts.support.reference import COMMIT, MANIFEST_BLOBS, verified_cases
+    from contracts.support.reference import COMMIT, verified_receipt, verify_source
     from contracts.support.native_contract import REFERENCE_COMMIT
 
     requested = COMMIT if getattr(args, "current", False) else REFERENCE_COMMIT
     reference = getattr(scenario, "native_reference", requested)
     if requested == COMMIT or reference == COMMIT:
-        verified_cases(raw, args.profile)
-    counts = {REFERENCE_COMMIT: 1592, COMMIT: MANIFEST_BLOBS}
+        native = verified_receipt(raw, args.profile, current=True)
+        assert native["snapshot"] == binding[4]
+    else:
+        native = json.loads(raw)
+        verify_source(native, binding[4], current=False)
     assert native["reference"] == reference
-    assert native["snapshot"] == binding[4]
-    assert native["verified_blobs"] == native["manifest_blobs"] == counts[reference]
     oracle = {case["case"]: case for case in native["cases"]}
 
     def credentials():
         rows = []
         for actor, identity in state.identities.items():
-            user, adapter = identity["actor_id"], identity["adapter_id"]
-            db_key = sha256(
-                json.dumps([adapter, user], ensure_ascii=True).encode()
-            ).hexdigest()
-            db = root / "profile/orm" / (db_key + ".sqlite3")
+            db, user, adapter = owner_database(root / "profile", identity)
             if not db.exists():
                 continue
             from contextlib import closing
@@ -511,66 +374,23 @@ async def check(args, root, scenario=None):
         approved_peers = getattr(scenario, "approved_peers", (peer,))
         peers_by_source = {p.config.policy.source_id: p for p in approved_peers}
         assert len(peers_by_source) == len(approved_peers)
-        transport = AioHttpTransport()
-        stack.push_async_callback(transport.close)
-        key = secrets.token_bytes(32)
-        context = cards = None
-        port = getattr(scenario, "message_port", _MessagePort())
         typed = hasattr(sdk, "CommandReply")
-        if typed or getattr(scenario, "command_images", False):
-            context, port, cards = command_port(ingress, lambda: core.accepting)
-            if scenario is not None:
-                scenario.deliveries = context.calls
-        core = CoreRuntime(
-            database=root / "db.sqlite",
-            extension_root=root / "extensions",
-            file_root=root / "files",
-            secret_root=root / "secrets",
-            secret_codec=AESGCMSecretCodec(SimpleNamespace(get_key=lambda: key)),
-            http_transport=transport,
+        context, port, cards = command_port(ingress, lambda: core.accepting, scenario=scenario)
+        core = delivery_core(
+            stack, root, ingress, owner,
             renderer=scenario.renderer() if hasattr(scenario, "renderer") else _Renderer(),
             message_port=port,
             command_card_renderer=cards,
             source_health=source_health,
-            display_limits=sdk.DisplayLimits(2, 4096),
-            admin_context_validator=lambda *_: False,
-            host_ingress_validator=ingress.validate,
-            host_message_current_validator=ingress.current,
-            config_principal_id="fixture",
-            identity_namespace="fixture",
-            pump_interval=3600,
-            cleanup_timeout=10,
-            managed_module_owners={owner},
             player_issuers=tuple(p.config for p in approved_peers),
             player_read_policies=tuple(p.config.policy for p in approved_peers),
         )
         await core.start()
         stack.push_async_callback(core.close, timeout=15)
-        source = core.admin_authorization.register_source(
-            "player-fixture",
-            resources=core.admin_operations.module_resources(),
-            operations={AdminOperation.SET_ENABLED},
-        )
+        change = module_switch(core, "player-fixture", subject="synthetic")
+
         async def enable(enabled):
-            request = object()
-            proof = source.issue(
-                subject="synthetic",
-                request=request,
-                expiry=time.time() + 60,
-                operations=source.operations,
-                resources=source.resources,
-                live=lambda actual: actual is request,
-            )
-            try:
-                await core.admin_operations.set_enabled(
-                    None,
-                    owner,
-                    enabled,
-                    expected_registry_revision=core.registry.snapshot().revision,
-                    authorization=proof,
-                )
-            finally:
-                source.end(proof)
+            await change(owner, enabled)
 
         await enable(True)
 
@@ -637,16 +457,17 @@ async def check(args, root, scenario=None):
         ]:
             before = len(peer.receipts)
             result = await command(text, who)
-            blocks = getattr(result.document, "ordered_blocks", ())
-            texts = []
-            for block in blocks:
-                if isinstance(block, sdk.TextBlock):
-                    texts.append(block.text)
-                elif isinstance(block, sdk.TableBlock):
-                    texts += [
-                        *block.columns,
-                        *(str(cell) for row in block.rows for cell in row),
-                    ]
+            if typed:
+                if result.status.value == "success":
+                    assert result.command_reply is not None
+                frames = result.command_reply.frames if result.command_reply else ()
+                blocks = [part for frame in frames for part in frame]
+                texts = [part.data for part in blocks if part.kind == "text"]
+            else:
+                blocks = getattr(result.document, "ordered_blocks", ())
+                texts = document_lines(result.document)
+            if case == "intake":
+                check_private_image(result)
             assert COOKIE not in repr(result) and cookie not in repr(result)
             steps[case] = dict(
                 status=result.status.value,
@@ -661,10 +482,6 @@ async def check(args, root, scenario=None):
             and not steps["wrong_cookie"]["http"]
         )
         assert steps["wrong_cookie"]["credential_rows"] == []
-        assert (
-            steps["intake"]["block_kinds"] == ["image"]
-            and steps["intake"]["status"] == "success"
-        )
         assert (
             steps["intake"]["credential_rows"]
             == steps["other"]["credential_rows"]
@@ -695,10 +512,10 @@ async def check(args, root, scenario=None):
                 expected = "".join(
                     p["text"] for p in oracle["status"]["parts"] if "text" in p
                 )
-                assert (
-                    "".join(steps[label]["text"]).strip()
-                    == expected.replace("\n", "").strip()
-                )
+                if typed:
+                    assert steps[label]["text"] == [expected]
+                else:
+                    assert "".join(steps[label]["text"]).strip() == expected.replace("\n", "").strip()
         assert (await command("fixture-revoke")).status.value == "success"
         before = len(peer.receipts)
         after = await command(prefix + "当前状态")

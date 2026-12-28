@@ -5,20 +5,18 @@ or --mys-session (overseas). Use --resource exchange for both receipts and
 --resource regtime, calendar or index with the domestic one.
 """
 
+import json
+import secrets
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import partial
 from hashlib import sha256
 from http.cookies import SimpleCookie
-import json
-import runpy
-import secrets
 from urllib.parse import urlsplit
 
-from contracts.mys.player import compare_player
-from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP
 from contracts.mys import mys_package_session_fixture as session
-from contracts.mys.mys_ledger_contract import Ledger, SEED
+from contracts.mys.fixture_role_ids import NOTE_DEVICE, NOTE_FP
+from contracts.mys.mys_ledger_contract import Ledger
 from contracts.mys.mys_role_card_contract import application_constants
+from contracts.mys.player import compare_player, digest, native_probe, native_text, restart
 
 HOST = "hk4e-api.mihoyo.com"
 PATHS = {
@@ -39,10 +37,6 @@ STAGES = {
 
 def bundle(values):
     return ";".join(f"{k}={v}" for k, v in values.items())
-
-
-def digest(value):
-    return sha256(value.encode("utf8")).hexdigest()
 
 
 class Badge(Ledger):
@@ -261,8 +255,7 @@ class Badge(Ledger):
                 assert (await command("fixture-revoke " + self.initial_login_source)).status.value == "success"
                 await login(self.initial_login_source)
             if stage == "reopened":
-                await enable(False)
-                await enable(True)
+                await restart(enable)
             assert await self.command_text(command, self.command) == self.texts[stage], stage
         count = 2 if self.action == "exchange" else 1
         assert self.issuances == count
@@ -285,11 +278,8 @@ class Badge(Ledger):
 
 
 def native_main():
-    from contracts.accounts import upstream_account_contract as runner
-
     def scenarios(key, stored):
         assert key == "genshin"
-        runpy.run_path(str(SEED))
         cases = [Badge(not stored, action) for action in STAGES if stored or action == "exchange"]
         active = iter(case for case in cases for _ in STAGES[case.action])
         current = None
@@ -300,15 +290,12 @@ def native_main():
                 current = next(active)
             return current.native(method, url, *args, **kwargs)
 
-        session.reply = provider
-        session.handler_trace = partial(session.handler_trace, extra=("badge_record", "regtime"))
-        return [
+        return provider, [
             ("seed", "A", cases[0].seed), ("bind", "A", cases[0].bind),
             *((case.action + "-" + name, "A", case.command) for case in cases for name in STAGES[case.action]),
         ]
 
-    session.scenarios = scenarios
-    runner.run_upstream(inherit_path=False, primary_adapter="test-platform-1")
+    native_probe(scenarios, ("badge_record", "regtime"))
 
 
 def prepare_player(args, raw, folder):
@@ -318,17 +305,14 @@ def prepare_player(args, raw, folder):
     case.texts = {}
     for stage in STAGES[args.resource]:
         row = rows[args.resource + "-" + stage]
-        assert row["input"] == case.command and row["adapter"] == "test-platform-1" and not row["external_http"]
-        assert row["executed_handlers"] == [
+        handler = (
             "plugins.GenshinUID.GenshinUID.genshinuid_roleinfo.regtime" if case.signed
             else "<run_path>.badge_record"
-        ]
+        )
         calls = [{"post": True, "overseas": overseas, "checked_cookie": True}]
         if args.resource != "exchange":
             calls.append({"get": args.resource, "ordered": True, "signed": case.signed})
-        assert row["http_details"] == calls
-        (part,) = row["parts"]
-        case.texts[stage] = part["text"]
+        case.texts[stage] = native_text(row, case.command, handler, calls)
     if case.signed:
         assert "注册时间为" in case.texts["valid"] and "数据获取错误" in case.texts["malformed"]
     elif args.resource == "exchange":

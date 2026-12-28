@@ -16,31 +16,13 @@ from contracts.inventory.contract_inventory import (
 
 
 class ContractInventoryTests(unittest.TestCase):
-    def test_all_paired_cases_are_reachable_without_importing_their_sdks(self):
-        from contracts.paired import CASES, FULL_DEPENDENCIES, LOCAL_TOOLS, OFFLINE_SAMPLE, SDK_PLUGIN
-
-        found = {}
-        for path in (ROOT / "tests/contracts").glob("*/*_contract.py"):
-            source = path.read_text(encoding="utf-8")
-            if "async def exercise(" not in source:
-                continue
-            nodes = ast.parse(source).body
-            if any(isinstance(n, ast.FunctionDef) and n.name == "run_case" for n in nodes):
-                continue  # These scenarios also run different phases or a separate layout.
-            for node in nodes:
-                if not isinstance(node, ast.AsyncFunctionDef) or node.name != "exercise":
-                    continue
-                if node.args.args and node.args.args[0].arg == "side":
-                    name = path.stem.removesuffix("_contract")
-                    self.assertNotIn(name, found)
-                    found[name] = path.parent.name
-        self.assertEqual(CASES, found)
-        self.assertLessEqual(FULL_DEPENDENCIES | LOCAL_TOOLS | SDK_PLUGIN | OFFLINE_SAMPLE, CASES.keys())
-        self.assertTrue(LOCAL_TOOLS.isdisjoint(SDK_PLUGIN))
-        self.assertTrue(OFFLINE_SAMPLE.isdisjoint(LOCAL_TOOLS | SDK_PLUGIN))
+    @classmethod
+    def setUpClass(cls):
+        cls.baseline = probes_by_symbol()
+        cls.current = current_probes()
 
     def test_probe_schema_and_aliases_come_from_the_selected_reference(self):
-        from contracts.mys.schemas import MODULES
+        from contracts.mys.mys_models_contract import MODULES
 
         with tempfile.TemporaryDirectory() as temp:
             mys = Path(temp)
@@ -116,20 +98,11 @@ class ContractInventoryTests(unittest.TestCase):
         ])
 
     def test_sdk_definitions_and_core_reexports_are_distinct(self):
-        index = current_probes()
+        index = self.current
         self.assertIn("tests/contracts/plugins/sdk_plugin_contract.py", index["gscore_sdk.plugin.Plugin.on_command"])
         self.assertIn("tests/contracts/messaging/message_contract.py", index["gsuid_core.models.Event"])
         self.assertIn("tests/contracts/messaging/bot_identity_contract.py", index["gscore_sdk.wire.messages.Event.__eq__"])
         self.assertNotIn("gsuid_core.models.Event.__eq__", index)
-
-    def test_all_current_probes_have_a_scope(self):
-        paths = sorted({path for probes in current_probes().values() for path in probes})
-        node = ast.parse("def f(): pass").body[0]
-        row = contract_record("gsuid_core.probe", "FunctionDef", node, paths)
-        self.assertEqual(len(row["behavior_samples"]), len(paths))
-        for item in row["behavior_samples"]:
-            self.assertTrue(item["scope_and_gap"].strip(), item["probe"])
-            self.assertTrue((ROOT / item["probe"]).is_file(), item["probe"])
 
     def test_plugin_guides_resolve_source_names_without_running_examples(self):
         from contracts.inventory.sources import import_examples
@@ -152,7 +125,7 @@ class ContractInventoryTests(unittest.TestCase):
         ])
 
     def test_current_refresh_keeps_handler_and_empty_role_comparisons(self):
-        index = current_probes()
+        index = self.current
         for name in ("utils.cookie_manager.add_ck.get_ck_by_stoken",
                      "utils.cookie_manager.add_ck.refresh_ck_by_uid_list",
                      "buildin_plugins.core_command.user_login.send_refresh_ck_msg"):
@@ -168,51 +141,58 @@ class ContractInventoryTests(unittest.TestCase):
             self.assertIn("rejects", record["behavior_samples"][-2]["scope_and_gap"])
 
     def test_supervised_recycle_does_not_imply_host_or_shell_control(self):
-        index = current_probes()
+        index = self.current
         prefix = "gsuid_core.buildin_plugins.core_command.core_restart.restart."
         self.assertEqual(index[prefix + "restart_genshinuid"], ["tests/contracts/runtime/worker_restart_contract.py"])
         self.assertNotIn(prefix + "get_restart_command", index)
         for path in ("app_life", "web_app"):
             self.assertEqual(index["gsuid_core." + path + ".app"], ["tests/contracts/runtime/app_life_contract.py"])
 
-    def test_persistent_cache_has_its_own_probe_separate_from_in_memory_delivery(self):
-        index = current_probes()
-        self.assertEqual(index["gsuid_core.utils.database.models.Subscribe.send"],
-                         ["tests/contracts/messaging/notification_contract.py", "tests/contracts/messaging/subscribe_contract.py"])
-        for name in ("message_history.manager.HistoryManager.get_before",
-                     "message_history.hub.HistoryHub.subscribe"):
-            self.assertEqual(index["gsuid_core." + name], ["tests/contracts/messaging/subscribe_contract.py"])
-        for name in ("enqueue", "query_messages", "CoreMessageCacheSession.rebuild"):
-            self.assertEqual(index["gsuid_core.message_history.cache." + name], ["tests/contracts/storage/history_cache_contract.py"])
+    def test_current_storage_probes_distinguish_backends_and_scopes(self):
+        messages = "tests/contracts/messaging/"
+        storage = "tests/contracts/storage/"
+        history = storage + "delivery_state_contract.py::history_cache"
+        traffic = storage + "delivery_state_contract.py::traffic"
+        subscribe = messages + "subscribe_contract.py"
+        bind = storage + "database_bind_contract.py"
+        engine = storage + "database_engine_contract.py"
+        db = "utils.database."
+        expected = {
+            db + "models.Subscribe.send": [messages + "notification_contract.py", subscribe],
+            "message_history.manager.HistoryManager.get_before": [subscribe],
+            "message_history.hub.HistoryHub.subscribe": [subscribe],
+            "message_history.cache.enqueue": [history],
+            "message_history.cache.query_messages": [history],
+            "message_history.cache.CoreMessageCacheSession.rebuild": [history],
+            "global_val.get_global_val": [messages + "message_contract.py", traffic],
+            "global_val.rollover_global_val": [traffic],
+            db + "global_val_models.CoreDataAnalysis.get_daily_command_totals": [traffic],
+            db + "bind.DatabaseBind.write_session": [bind, engine],
+            db + "bind.register_plugin_database": [bind, engine],
+            db + "startup.prepare_registered_plugin_databases": [bind],
+            db + "base_models.Bind.switch_uid_by_game": [
+                bind, storage + "orm_contract.py", storage + "orm_reopen_contract.py::orm_plugin",
+            ],
+            db + "bind.DatabaseBind.override_for_test": [engine],
+            db + "base_models.User.mark_invalid": ["tests/contracts/accounts/binding_snapshot_contract.py::stored_user"],
+        }
+        for name, paths in expected.items():
+            with self.subTest(symbol=name):
+                self.assertEqual(self.current["gsuid_core." + name], paths)
 
-    def test_counter_queries_distinguish_memory_and_persistent_storage(self):
-        probes = current_probes()
-        traffic = "tests/contracts/services/traffic_contract.py"
-        self.assertEqual(probes["gsuid_core.global_val.get_global_val"], ["tests/contracts/messaging/message_contract.py", traffic])
-        self.assertEqual(probes["gsuid_core.global_val.rollover_global_val"], [traffic])
-        symbol = "gsuid_core.global_val.get_global_val"
-        row = contract_record(symbol, "AsyncFunctionDef", ast.parse("async def f(): pass").body[0], probes[symbol])
-        self.assertIn("rollover", row["behavior_samples"][-1]["scope_and_gap"])
-        self.assertEqual(probes["gsuid_core.utils.database.global_val_models.CoreDataAnalysis.get_daily_command_totals"],
-                         [traffic])
-
-    def test_database_samples_do_not_imply_an_unrestricted_engine(self):
-        index = current_probes()
-        base = "gsuid_core.utils.database."
-        for key in ("bind.DatabaseBind.write_session", "bind.register_plugin_database"):
-            self.assertEqual(index[base + key], ["tests/contracts/storage/database_bind_contract.py", "tests/contracts/storage/database_engine_contract.py"])
-        self.assertEqual(index[base + "startup.prepare_registered_plugin_databases"], ["tests/contracts/storage/database_bind_contract.py"])
-        self.assertEqual(index[base + "base_models.Bind.switch_uid_by_game"], [
-            "tests/contracts/storage/database_bind_contract.py", "tests/contracts/storage/orm_contract.py", "tests/contracts/storage/orm_plugin_contract.py",
-        ])
-        symbol = base + "bind.DatabaseBind.override_for_test"
-        self.assertEqual(index[symbol], ["tests/contracts/storage/database_engine_contract.py"])
-        row = contract_record(symbol, "FunctionDef", ast.parse("def override_for_test(): pass").body[0], index[symbol])
-        self.assertIn("scoped in-memory", row["scope_and_gap"])
-        self.assertEqual(index[base + "base_models.User.mark_invalid"], ["tests/contracts/accounts/stored_user_contract.py"])
+        for name, definition, scope in (
+            ("global_val.get_global_val", "async def f(): pass", "rollover"),
+            (db + "bind.DatabaseBind.override_for_test", "def override_for_test(): pass", "scoped in-memory"),
+        ):
+            with self.subTest(scope=scope):
+                symbol = "gsuid_core." + name
+                node = ast.parse(definition).body[0]
+                row = contract_record(symbol, type(node).__name__, node, self.current[symbol])
+                self.assertIn(scope, row["scope_and_gap"])
+                self.assertIn(scope, row["behavior_samples"][-1]["scope_and_gap"])
 
     def test_current_probes_keep_model_ownership_and_distinct_routing_constraints(self):
-        index = current_probes()
+        index = self.current
         model = "gsuid_core.utils.database."
         self.assertIn("tests/contracts/storage/orm_contract.py", index[model + "_legacy_mihoyo_models.GsUID.uid_exist"])
         self.assertNotIn(model + "models.GsUID.uid_exist", index)
@@ -228,7 +208,7 @@ class ContractInventoryTests(unittest.TestCase):
 
     def test_request_alias_identity_does_not_imply_endpoint_execution(self):
         symbol = "gsuid_core.utils.api.mys.request.probe_alias"
-        self.assertNotIn(symbol, current_probes())
+        self.assertNotIn(symbol, self.current)
         index = current_probes(request_imports={"request": {"probe_alias": ["api", "PROBE"]}})
         self.assertEqual(index[symbol], ["tests/contracts/mys/mys_request_types_contract.py"])
         self.assertNotIn("gsuid_core.utils.api.mys.api.PROBE", index)
@@ -239,7 +219,7 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertIn("does not authorize", row["scope_and_gap"])
 
     def test_current_account_probe_distinguishes_internal_validation_from_export(self):
-        index = current_probes()
+        index = self.current
         for name, status in (("_deal_ck", "internal_only"), ("deal_ck", "sampled")):
             symbol = "gsuid_core.utils.cookie_manager.add_ck." + name
             node = ast.parse(f"async def {name}(): pass").body[0]
@@ -250,7 +230,7 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertNotIn("gsuid_core.utils.api.mys.account_request.AccountMysApi.check_qrcode", index)
 
     def test_inherited_binding_operations_link_to_the_defining_classes(self):
-        index = probes_by_symbol()
+        index = self.baseline
         base = "gsuid_core.utils.database.base_models."
         for method in ("Bind.get_uid_by_game", "BaseModel.select_data", "BaseBotIDModel.update_data_by_uid_without_bot_id"):
             self.assertIn("tests/contracts/accounts/binding_contract.py", index[base + method])
@@ -265,7 +245,7 @@ class ContractInventoryTests(unittest.TestCase):
 
     def test_shared_symbol_keeps_each_probe_and_its_own_limits(self):
         symbol = "gsuid_core.server.GsServer.cached_import"
-        paths = probes_by_symbol()[symbol]
+        paths = self.baseline[symbol]
         self.assertEqual(paths, [
             "tests/contracts/support/native_contract.py",
             "tests/contracts/plugins/package_discovery_contract.py",
@@ -278,7 +258,7 @@ class ContractInventoryTests(unittest.TestCase):
         self.assertEqual(contract_record(symbol, "overload", node, paths)["behavior_samples"], [])
 
     def test_owner_refresh_evidence_distinguishes_both_issuers_and_local_checks(self):
-        index = probes_by_symbol()
+        index = self.baseline
         for name in (
             "utils.cookie_manager.add_ck.get_ck_by_stoken",
             "utils.cookie_manager.add_ck.refresh_ck_by_uid_list",
@@ -313,13 +293,20 @@ def image(data): return bytes(data)
         self.assertEqual([row["behavior_probe"] for row in rows[:2]], [None, None])
 
     def test_each_behavior_probe_has_a_runnable_path_and_scope(self):
-        root = Path(__file__).resolve().parents[1]
         node = ast.parse("def sample(): pass").body[0]
-        for probe in {path for paths in probes_by_symbol().values() for path in paths}:
-            with self.subTest(probe=probe):
-                self.assertTrue((root / probe).is_file())
-                row = contract_record("sample", "function", node, probe)
-                self.assertTrue(row["scope_and_gap"].strip())
+        for version, index in (("baseline", self.baseline), ("current", self.current)):
+            paths = sorted({target for probes in index.values() for target in probes})
+            row = contract_record("sample", "FunctionDef", node, paths)
+            samples = row["behavior_samples"]
+            self.assertEqual(len(samples), len(paths))
+            for target, sample in zip(paths, samples, strict=True):
+                with self.subTest(reference=version, target=target):
+                    path, _, case = target.partition("::")
+                    self.assertEqual((sample["probe"], sample.get("scenario", "")), (path, case))
+                    self.assertTrue((ROOT / path).is_file())
+                    self.assertTrue(sample["scope_and_gap"].strip())
+                    single = contract_record("sample", "function", node, target)
+                    self.assertEqual(single["scope_and_gap"], sample["scope_and_gap"])
 
     def test_frozen_probe_keeps_packaged_code(self):
         from contracts.runtime.surface_observation import probe_archive

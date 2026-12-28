@@ -51,6 +51,14 @@ class BotInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.port = Conversation()
         self.bot = host.Bot._bound(ev=self.origin, interaction=self.port)
 
+    async def test_interaction_timeout_and_unbound_rejection(self):
+        self.assertIsNone(await self.bot.receive_resp("question", timeout=0.01))
+        self.port.prompt.assert_awaited_once_with("question")
+        with self.assertRaises(TimeoutError):
+            await self.bot.receive_mutiply_resp(timeout=0.01)
+        with self.assertRaises(UnsupportedMessage):
+            await Bot(None, Event()).receive_resp("question")
+
     async def test_private_reference_cannot_be_exported_in_a_forward_node(self):
         marker = "ygls1_" + "a" * 64
         with self.assertRaises(UnsupportedMessage):

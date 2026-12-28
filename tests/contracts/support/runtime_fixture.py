@@ -1,8 +1,12 @@
 """Test message phases, identity, host registry and private worker bindings."""
 
 import ast
+import asyncio
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -31,6 +35,24 @@ PHASES = [
 ]
 
 
+def private_env(home, *, inherit=(), tmpdir=False):
+    """Redirect child state to its scratch directory, inheriting only named inputs."""
+    allowed = {"SYSTEMROOT", "WINDIR", "LANG", *inherit}
+    env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    paths = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "XDG_CACHE_HOME")
+    env.update(dict.fromkeys(paths, str(home)))
+    if tmpdir:
+        env["TMPDIR"] = str(home)
+    return env
+
+
+def profile_libraries(executable):
+    prefix = Path(executable).parent.parent
+    if os.name == "nt":
+        return prefix / "Lib/site-packages"
+    return next((prefix / "lib").glob("python*/site-packages"))
+
+
 def event_for(phase, number):
     direct = phase == 0 and number in (9, 10)
     actor = "actor"
@@ -45,6 +67,86 @@ def event_for(phase, number):
         "conversation_kind": "direct" if direct else "group",
         "message_id": f"m{number}",
     }
+
+
+class RevocableAccess:
+    """Use the same live permission for synchronous and async SDK checks."""
+
+    def __init__(self, sdk):
+        self.sdk = sdk
+        self.active = True
+
+    def check(self):
+        if not self.active:
+            raise self.sdk.AccessDenied()
+
+    async def check_async(self):
+        self.check()
+
+
+@contextmanager
+def offline_broker(archive, *, unexpected=PermissionError):
+    """Run the archived resource process with the socket guard installed before the first request."""
+    archive = str(archive)
+
+    class Broker(subprocess.Popen):
+        def __init__(self, argv, **kwargs):
+            if argv[:3] != [sys.executable, "-IB", "-c"] or argv[4:] != [archive]:
+                raise unexpected("unexpected resource child")
+            prelude = (
+                "import sys;sys.path.insert(0,sys.argv[1]);"
+                "from worker_storage import install_offline_guard;install_offline_guard();"
+            )
+            super().__init__([*argv[:3], prelude + argv[3], archive], **kwargs)
+
+    with patch.object(subprocess, "Popen", Broker):
+        yield
+
+
+@contextmanager
+def reply_pipe(host, *, once=False, failure_frame=None):
+    """Send the bridge's actual replies back through the worker's blocking stdin."""
+    pending = []
+    read, write = os.pipe()
+    with (
+        os.fdopen(read, "rb") as incoming,
+        os.fdopen(write, "wb", buffering=0) as outgoing,
+        patch.object(sys, "stdin", SimpleNamespace(buffer=incoming)),
+    ):
+        async def respond(frame):
+            try:
+                reply = await host.reply(frame)
+                outgoing.write(json.dumps(reply).encode("ascii") + b"\n")
+            except BaseException:
+                # Always release the blocking reader, even on a failed host assertion.
+                if failure_frame is not None:
+                    outgoing.write(failure_frame)
+                else:
+                    outgoing.close()
+                raise
+            if once:
+                outgoing.close()
+
+        def send(frame):
+            if once:
+                assert not pending
+            pending.append(asyncio.create_task(respond(frame)))
+
+        yield send, pending
+
+
+@asynccontextmanager
+async def player_channel(module, service, actor, adapter, *, once=False):
+    from player_http import player_scope
+    from sayu_loader.sayu.player_http import PlayerReads
+
+    nonce = os.urandom(16).hex()
+    host = PlayerReads(module, nonce, service)
+    with reply_pipe(host, once=once) as (send, pending), player_scope(module, nonce, send, actor, adapter):
+        try:
+            yield pending
+        finally:
+            await asyncio.gather(*pending)
 
 
 def command_scope(sdk, view, *, http=None):
@@ -88,6 +190,16 @@ def sample_plugins():
     return registry(sample_locks(), manifest)
 
 
+def install_sample_runtime(sdk):
+    """Expose a fresh, unbound sample registry before the child imports the adapter."""
+    sys.modules["sayu_loader._api_v2"] = sdk
+    runtime = ModuleType("sayu_loader.sayu.runtime")
+    runtime.PLUGINS = sample_plugins()
+    runtime.WORKERS = {}
+    sys.modules[runtime.__name__] = runtime
+    return runtime
+
+
 def adapter(binding):
     # Import the production adapter with only the SDK symbols resolved at import.
     package = ModuleType("recovery_fixture")
@@ -124,3 +236,53 @@ def adapter(binding):
     ):
         spec.loader.exec_module(target)
     return target
+
+
+def select_side(side, worker):
+    """A contract process must import its subject from exactly one side."""
+    from contracts.support.native_contract import offline
+
+    sys.addaudithook(offline)
+    root = Path.cwd()
+    sys.path.insert(0, str(root if side == "native" else worker))
+    return root
+
+
+@asynccontextmanager
+async def installed_runtime(source, package, data, prefix="", **options):
+    """Provide a registered runtime without starting plugin hooks or granting access."""
+    from plugin_runtime import PluginRuntime
+    from sayu_compat import install
+
+    install(package, prefix, data, **options)
+    runtime = PluginRuntime(data)
+    try:
+        runtime.install(source, package)
+        yield runtime
+    finally:
+        await runtime.stop()
+
+
+@asynccontextmanager
+async def started_plugin(source, package, data, prefix="", **options):
+    """Run plugin startup with a write grant that expires before the test."""
+    from plugin_runtime import PluginRuntime
+    from sayu_compat import install
+    from service_settings import management_scope
+
+    install(package, prefix, data, source_root=source, **options)
+    runtime = PluginRuntime(data)
+    try:
+        with management_scope(writable=True):
+            await runtime.start(source, package)
+        yield runtime
+    finally:
+        await runtime.stop()
+
+
+def rpc_runtime(side, worker):
+    """Select a native peer or the worker with the default private fixture installed."""
+    root = select_side(side, worker)
+    if side == "native":
+        return nullcontext()
+    return installed_runtime(root, "fixture", root / "data")

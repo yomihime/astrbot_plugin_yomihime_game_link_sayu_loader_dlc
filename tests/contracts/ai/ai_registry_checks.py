@@ -6,6 +6,8 @@ from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
+from contracts.support.worker_cases import denied_call, refused
+
 
 async def disabled_services():
     from gsuid_core.ai_core.gate import AIDisabledError
@@ -191,14 +193,8 @@ async def skill_checks(is_loader):
     seen.append(await tools.install_skill(context, "https://example.invalid/blocked", skill_name="../invalid"))
     assert seen[-2]["status"] == 1 and seen[-2]["msg"] in seen[-1]
     if is_loader:
-        from port_errors import Unsupported
-
-        try:
+        with refused():
             await tools.install_skill(context, "https://example.invalid/blocked")
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("network installation requires a grant")
 
         for action in (
             lambda: api.register_plugin_skill_directory(source, "another"),
@@ -207,18 +203,10 @@ async def skill_checks(is_loader):
             lambda: api.set_skill_enabled(book.name, False, state_path=source / "denied.json"),
             lambda: loader.load_skill_from_dir(source.parent.parent),
         ):
-            try:
-                action()
-            except Unsupported:
-                continue
-            raise AssertionError("unscoped skills operation")
+            denied_call(action)
         assert api.is_skill_enabled(book.name)
-        try:
+        with refused():
             await tools.run_skill_script(context, book.name, "example.py")
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("plugin script execution was not denied")
     return seen
 
 

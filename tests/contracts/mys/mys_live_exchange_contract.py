@@ -12,7 +12,8 @@ import tempfile
 
 from contracts.cli import case_command
 from contracts.mys.mys_package_session_fixture import ACCOUNT, UID, account_response
-from contracts.mys.mys_reference_contract import Scenario as ProjectionScenario, sha
+from contracts.mys.mys_reference_contract import Scenario as ProjectionScenario
+from contracts.mys.player import digest as sha, restart
 from contracts.delivery.player_delivery_contract import check
 
 
@@ -44,7 +45,7 @@ class Scenario(ProjectionScenario):
     async def native_wire(self, request):
         """Accept only the pinned OS operations, forwarded from the offline child."""
         from aiohttp import ClientSession, DummyCookieJar
-        from contracts.mys.mys_reference_oracle import TICKET, COOKIE
+        from contracts.mys.mys_reference_contract import TICKET, COOKIE
 
         assert set(request) == {
             "method",
@@ -136,7 +137,7 @@ class Scenario(ProjectionScenario):
 
         def configure(app, peer):
             from aiohttp import web
-            from contracts.mys.mys_reference_oracle import COOKIE
+            from contracts.mys.mys_reference_contract import COOKIE
 
             @web.middleware
             async def original_failure(request, handler):
@@ -177,7 +178,7 @@ class Scenario(ProjectionScenario):
 
     async def original_failure(self):
         import aiohttp
-        from contracts.mys.mys_reference_oracle import COOKIE
+        from contracts.mys.mys_reference_contract import COOKIE
 
         native = self.native_exchange.project
         async with aiohttp.ClientSession(
@@ -305,8 +306,7 @@ class Scenario(ProjectionScenario):
                         True
                     ]
                     self.live.disconnect = False
-                    await enable(False)
-                    await enable(True)
+                    await restart(enable)
                 previous = self.serialized
                 # Only publish this record to the resource endpoint after the
                 # issuer has actually issued it. Business input is never logged.
@@ -333,8 +333,7 @@ class Scenario(ProjectionScenario):
                 )
                 assert self.serialized != previous and self.rows("alice") == [True]
                 assert self.issued.count(("cookie", sha(value))) == 1
-            await enable(False)
-            await enable(True)
+            await restart(enable)
 
         self.reopen = reopen_and_rotate
         report = await self.observe(command, self.peer, binding, digest)

@@ -6,18 +6,18 @@ declaration and column set, and requires its corresponding worker.
 
 import argparse
 import asyncio
-from contextlib import nullcontext
 import hashlib
-from http.cookies import SimpleCookie
 import json
-import os
-from pathlib import Path
-import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
+from functools import partial
+from http.cookies import SimpleCookie
+from pathlib import Path
 from types import SimpleNamespace
 
-from contracts.cli import current_command
+from contracts.accounts.binding_snapshot_contract import native_table, observe_phases, setup_bindings
+from contracts.support.reference import select_reference
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -159,12 +159,20 @@ async def enrollment_without_exchange(inputs):
     return receipt
 
 
-async def denied(operation):
+async def denied(operation, message="binding operation exceeded its delivery grant"):
     try:
         await operation
     except NotImplementedError:
         return
-    raise AssertionError("binding operation exceeded its delivery grant")
+    raise AssertionError(message)
+
+
+def scoped_binding(mode, actor, adapter, **options):
+    if mode == "native":
+        return nullcontext()
+    from plugin_bindings import binding_scope
+
+    return binding_scope(actor, adapter, True, **options)
 
 
 async def binding_list_probe(mode, phase, model):
@@ -173,13 +181,7 @@ async def binding_list_probe(mode, phase, model):
     owner, other = "list-owner", "list-other"
     second_adapter = "list-second-adapter"
 
-    def scope(actor, adapter, **options):
-        if mode == "native":
-            return nullcontext()
-        from plugin_bindings import binding_scope
-
-        return binding_scope(actor, adapter, True, **options)
-
+    scope = partial(scoped_binding, mode)
     if phase == "write":
         with scope(owner, BOT):
             assert await model.select_data_list(owner, BOT) is None
@@ -232,13 +234,7 @@ async def binding_fields_probe(mode, phase, model):
     columns = ("uid", "sr_uid", "bb_uid", "bbb_uid", "zzz_uid", "wd_uid", "mys_id")
     fields = dict(zip(columns, ("0001_0002", "0003", None, "", "0004", "0005", "0006"), strict=True))
 
-    def scope(owner, bot):
-        if mode == "native":
-            return nullcontext()
-        from plugin_bindings import binding_scope
-
-        return binding_scope(owner, bot, True, uid_write=True, account_records=True)
-
+    scope = partial(scoped_binding, mode, uid_write=True, account_records=True)
     if phase == "write":
         with scope(actor, adapter):
             assert await model.update_data(actor, adapter, **fields) == 0
@@ -327,12 +323,7 @@ async def filtered_update_probe(mode, phase, model):
     by = {"user_id": actor, "bot_id": adapter}
     others = ((actor, "second-platform"), ("second-owner", adapter))
 
-    def scope(user, bot, *, uid_write=False):
-        if mode == "native":
-            return nullcontext()
-        from plugin_bindings import binding_scope
-
-        return binding_scope(user, bot, True, account_records=True, uid_write=uid_write)
+    scope = partial(scoped_binding, mode, account_records=True, uid_write=False)
 
     async def states():
         return [(row.uid, row.sr_uid) for row in await model.select_data_list(actor, adapter)]
@@ -374,13 +365,6 @@ async def filtered_update_probe(mode, phase, model):
         assert await states() == expected
         assert [row.group_id for row in await model.select_data_list(actor, adapter)] == ["", ""]
         if mode == "loader":
-            async def denied(call):
-                try:
-                    await call
-                except NotImplementedError:
-                    return
-                raise AssertionError("update escaped its owner scope")
-
             for target in (
                 {},
                 {"bot_id": adapter},
@@ -402,12 +386,7 @@ async def filtered_update_probe(mode, phase, model):
             for bad_id in (False, 10, "10"):
                 await denied(model.insert_data(actor, adapter, id=bad_id, uid="third"))
             await denied(model.update_data(actor, adapter, group_id=None))
-            try:
-                await model.update_data_by_xx(by, group_id="other-room")
-            except NotImplementedError:
-                pass
-            else:
-                raise AssertionError("account grant modified a group association")
+            await denied(model.update_data_by_xx(by, group_id="other-room"), "account grant modified a group association")
             assert await states() == expected
     for user, bot in others:
         with scope(user, bot):
@@ -420,11 +399,7 @@ async def uid_insert_group_probe(mode, phase, model):
     actor, adapter = "uid-group-owner", "uid-group-adapter"
 
     def scope(*, actor_id=actor, adapter_id=adapter, group_write=False, uid_write=True):
-        if mode == "native":
-            return nullcontext()
-        from plugin_bindings import binding_scope
-
-        return binding_scope(actor_id, adapter_id, True, writable=group_write, uid_write=uid_write)
+        return scoped_binding(mode, actor_id, adapter_id, writable=group_write, uid_write=uid_write)
 
     if phase == "write":
         with scope():
@@ -432,12 +407,7 @@ async def uid_insert_group_probe(mode, phase, model):
             assert await model.insert_uid(actor, adapter, "xx", "unused") == -3
             assert await model.select_data(actor, adapter) is None
             if mode == "loader":
-                try:
-                    await model.insert_uid(actor, adapter, "11", "new-group")
-                except NotImplementedError:
-                    pass
-                else:
-                    raise AssertionError("a UID grant created a group association")
+                await denied(model.insert_uid(actor, adapter, "11", "new-group"), "a UID grant created a group association")
                 assert await model.select_data(actor, adapter) is None
         with scope(group_write=True):
             assert await model.insert_uid(actor, adapter, "11", "original-group") == 0
@@ -448,12 +418,7 @@ async def uid_insert_group_probe(mode, phase, model):
     if mode == "loader":
         for options in ({"actor_id": "other"}, {"adapter_id": "elsewhere"}, {"uid_write": False}):
             with scope(**options):
-                try:
-                    await model.insert_uid(actor, adapter, "44", "unused")
-                except NotImplementedError:
-                    pass
-                else:
-                    raise AssertionError("a mismatched or read-only grant changed the binding")
+                await denied(model.insert_uid(actor, adapter, "44", "unused"), "a mismatched or read-only grant changed the binding")
     with scope():
         row = await model.select_data(actor, adapter)
         assert (row.uid, row.sr_uid, row.group_id) == ("11_22", "33", "original-group")
@@ -557,11 +522,7 @@ async def batch_probe(mode, phase, model):
     from sqlalchemy.orm.exc import StaleDataError, UnmappedInstanceError
 
     user, bot = "fixture-batch-owner", "fixture-batch-adapter"
-    if mode == "loader":
-        from plugin_bindings import binding_scope
-
-    def scope(**kw):
-        return binding_scope(user, bot, True, **kw) if mode == "loader" else nullcontext()
+    scope = partial(scoped_binding, mode, user, bot)
 
     def new(uid):
         return model(user_id=user, bot_id=bot, uid=uid)
@@ -620,21 +581,11 @@ async def batch_probe(mode, phase, model):
             for item in (bad_actor, bad_adapter, model(user_id=user, bot_id=bot, group_id="foreign"),
                          model(user_id=user, bot_id=bot, id=1)):
                 first = new("rolled back")
-                try:
-                    await model.batch_insert_data([first, item])
-                except NotImplementedError:
-                    pass
-                else:
-                    raise AssertionError("batch exceeded invocation authority")
+                await denied(model.batch_insert_data([first, item]), "batch exceeded invocation authority")
                 assert inspect(first).transient and first.id is None
             for limited in ({}, {"uid_write": True}, {"writable": True}):
                 with scope(**limited):
-                    try:
-                        await model.batch_insert_data([new("no account grant")])
-                    except NotImplementedError:
-                        pass
-                    else:
-                        raise AssertionError("batch accepted without private account authority")
+                    await denied(model.batch_insert_data([new("no account grant")]), "batch accepted without private account authority")
             from gsuid_core.utils.database import base_models
 
             with scope(writable=True, account_records=True):
@@ -655,12 +606,7 @@ async def batch_probe(mode, phase, model):
                 assert not unused_path.exists()
             finally:
                 model.path = real_path
-            try:
-                await asyncio.create_task(model.batch_insert_data([new("other task")]))
-            except NotImplementedError:
-                pass
-            else:
-                raise AssertionError("batch accepted a copied invocation")
+            await denied(asyncio.create_task(model.batch_insert_data([new("other task")])), "batch accepted a copied invocation")
             assert before == await snapshot()
         return {"count": len(before), "rows_sha256": hashlib.sha256(json.dumps(before).encode()).hexdigest()}
 
@@ -683,12 +629,7 @@ async def binding_storage_probe(runtime, model):
         model.update_data_by_data({"user_id": ACTOR}, {"uid": "0001"}),
         model.get_all_data(),
     ):
-        try:
-            await method
-        except NotImplementedError:
-            pass
-        else:
-            raise AssertionError("a global binding method acquired private storage")
+        await denied(method, "a global binding method acquired private storage")
     statements = (
         select(model),
         insert(model).values(user_id=ACTOR, bot_id=BOT),
@@ -708,12 +649,7 @@ async def binding_storage_probe(runtime, model):
     assert (await model.select_data(ACTOR, BOT)).model_dump() == snapshot
 
 
-def role_scope(mode, actor, adapter):
-    if mode == "native":
-        return nullcontext()
-    from plugin_bindings import binding_scope
-
-    return binding_scope(actor, adapter, True, account_records=True)
+role_scope = partial(scoped_binding, account_records=True)
 
 
 async def role_update_probe(mode, phase, model):
@@ -941,38 +877,21 @@ async def probe(
 
     sys.addaudithook(offline)
     if mode == "loader":
-        sys.path.insert(0, str(worker))
+        runtime = await setup_bindings(worker)
         from plugin_bindings import binding_scope
-        from plugin_runtime import PluginRuntime
-        import sayu_compat
-
-        data = Path.cwd() / "data"
-        data.mkdir(exist_ok=True)
-        sayu_compat.install("Example", "ex", data, source_root=Path.cwd())
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), "Example")
-        from service_settings import management_scope
-
-        with management_scope(writable=True):
-            async with runtime.orm.startup():
-                await runtime.orm.migrate()
-        scope = binding_scope(ACTOR, BOT, True, writable=True, account_records=True)
-    else:
-        sys.path.insert(0, str(Path.cwd()))
-        from gsuid_core.utils.database import base_models
         from gsuid_core.utils.database.models import GsBind
 
-        await base_models.init_database()
-        async with base_models.engine.begin() as connection:
-            await connection.run_sync(GsBind.__table__.create, checkfirst=True)
+        scope = binding_scope(ACTOR, BOT, True, writable=True, account_records=True)
+    else:
+        _, GsBind = await native_table("GsBind", True)
         scope = nullcontext()
-    from gsuid_core.utils.database.models import GsBind
-    if only_filtered_updates:
-        return {"filtered_update": await filtered_update_probe(mode, phase, GsBind)}
-    if only_distinct:
-        return {"distinct": await distinct_bindings(mode, phase, GsBind)}
-    if only_role_upserts:
-        return {"role_upsert": await role_upsert_probe(mode, phase, GsBind)}
+    for selected, name, check in (
+        (only_filtered_updates, "filtered_update", filtered_update_probe),
+        (only_distinct, "distinct", distinct_bindings),
+        (only_role_upserts, "role_upsert", role_upsert_probe),
+    ):
+        if selected:
+            return {name: await check(mode, phase, GsBind)}
     from gsuid_core.utils.database.api import get_uid
     from gsuid_core.utils.cookie_manager.add_ck import get_all_bind_uid
 
@@ -1015,10 +934,10 @@ async def probe(
         result["roles_after"] = await get_all_bind_uid(BOT, ACTOR)
         result["list"] = await GsBind.get_uid_list_by_game(ACTOR, BOT)
         result["sr_value"] = await GsBind.get_uid_by_game(ACTOR, BOT, "sr")
-        result["group"] = (await GsBind.select_data(ACTOR, BOT)).group_id
-        result["implicit_adapter"] = (await GsBind.select_data(ACTOR)).group_id
         row = await GsBind.select_data(ACTOR, BOT)
         assert isinstance(row, GsBind)
+        result["group"] = row.group_id
+        result["implicit_adapter"] = (await GsBind.select_data(ACTOR)).group_id
         result["public_model"] = binding_type_probe(row, current=current)
         if mode == "loader":
             await binding_storage_probe(runtime, GsBind)
@@ -1043,12 +962,7 @@ async def probe(
     if mode == "loader":
         with binding_scope(ACTOR, BOT, True):
             await GsBind.get_uid_by_game(ACTOR, BOT)
-            try:
-                await GsBind.delete_uid(ACTOR, BOT, "000000002")
-            except NotImplementedError:
-                pass
-            else:
-                raise AssertionError("read-only route permitted a UID mutation")
+            await denied(GsBind.delete_uid(ACTOR, BOT, "000000002"), "read-only route permitted a UID mutation")
         for private, actor, adapter in [
             (False, ACTOR, BOT),
             (True, "other", BOT),
@@ -1062,12 +976,7 @@ async def probe(
                     GsBind.delete_uid(ACTOR, BOT, "000000002"),
                     get_all_bind_uid(BOT, ACTOR),
                 ):
-                    try:
-                        await operation
-                    except NotImplementedError:
-                        pass
-                    else:
-                        raise AssertionError("owner data escaped its invocation scope")
+                    await denied(operation, "owner data escaped its invocation scope")
     result["binding_list_rows"], result["list_without_adapter"] = await binding_list_probe(
         mode, phase, GsBind
     )
@@ -1119,13 +1028,7 @@ def run_case(parser):
             current=args.current,
         ))
     else:
-        if args.current:
-            from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
-        else:
-            from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference
-
-            REFERENCE = ROOT / ".sayu-local/reference"
-
+        REFERENCE_COMMIT, REFERENCE, copy_reference = select_reference(args.current)
         result = {"reference": REFERENCE_COMMIT}
         with tempfile.TemporaryDirectory(prefix="sayu-bindings-") as folder:
             from build_local import worker_archive
@@ -1136,41 +1039,13 @@ def run_case(parser):
                 lock = json.loads((ROOT / "profiles/lock.json").read_bytes())
                 worker.write_bytes(worker_archive(lock["starrail"], offline=True))
             result["worker_sha256"] = hashlib.sha256(worker.read_bytes()).hexdigest()
-            for mode in ["native", "loader"]:
-                work = Path(folder) / mode
-                work.mkdir()
-                if mode == "native":
-                    copy_reference((args.reference or REFERENCE).resolve(), work)
-                phases = []
-                for phase in ["write", "reopen"]:
-                    log = work / (phase + ".json")
-                    command = [
-                        str(args.loader_python.resolve()) if mode == "loader" else sys.executable,
-                        *current_command(),
-                        "--mode",
-                        mode,
-                        "--worker",
-                        str(worker.resolve()),
-                        "--phase",
-                        phase,
-                        "--output",
-                        str(log),
-                        *(["--current"] if args.current else []),
-                        *(["--role-updates"] if args.role_updates else []),
-                        *(["--role-upserts"] if args.role_upserts else []),
-                        *(["--only-role-upserts"] if args.only_role_upserts else []),
-                        *(["--only-distinct"] if args.only_distinct else []),
-                        *(["--only-filtered-updates"] if args.only_filtered_updates else []),
-                    ]
-                    env = {
-                        k: v
-                        for k, v in os.environ.items()
-                        if k.upper() in {"SYSTEMROOT", "WINDIR", "LANG"}
-                    }
-                    env.update(TMP=str(work), TEMP=str(work), TMPDIR=str(work))
-                    subprocess.run(command, cwd=work, env=env, check=True, timeout=45)
-                    phases.append(json.loads(log.read_bytes()))
-                result[mode] = phases
+            root = Path(folder)
+            copy_reference((args.reference or REFERENCE).resolve(), root / "native")
+            switches = ("current", "role_updates", "role_upserts", "only_role_upserts", "only_distinct",
+                        "only_filtered_updates")
+            flags = ["--" + name.replace("_", "-") for name in switches if getattr(args, name)]
+            result.update(observe_phases(args, root, worker, ("write", "reopen"),
+                                         selector="--mode", timeout=45, flags=flags))
         # Native queries every adapter when bot_id is absent. Keep the measured
         # results for both engines while comparing explicit-adapter rows directly.
         if not args.only_role_upserts and not args.only_distinct and not args.only_filtered_updates:

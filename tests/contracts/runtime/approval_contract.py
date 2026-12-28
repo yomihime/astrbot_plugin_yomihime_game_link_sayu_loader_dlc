@@ -10,6 +10,7 @@ from copy import copy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from contracts.support.worker_cases import denied
 from contracts.cli import current_command
 from contracts.support.native_contract import offline
 from contracts.support.reference import REFERENCE, copy_reference
@@ -230,16 +231,6 @@ async def native():
             await shutdown_scheduler()
     finally:
         await base_models.engine.dispose()
-
-
-async def denied(action):
-    from port_errors import Unsupported
-
-    try:
-        await action
-    except Unsupported:
-        return
-    raise AssertionError("approval crossed an authority boundary")
 
 
 async def loader(worker, root):

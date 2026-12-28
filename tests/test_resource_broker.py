@@ -14,6 +14,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "worker")]
+from contracts.support.resource_fixture import resource_snapshot
 from port_errors import Unsupported  # noqa: E402
 from plugin_public_http import PublishedImages  # noqa: E402
 from resource_broker import MAX_FILE, MAX_INDEX, allowed, fetch  # noqa: E402
@@ -163,55 +164,21 @@ class BrokerTest(TestCase):
             with self.assertRaisesRegex(ValueError, "checksums changed"):
                 published_images(snapshot, lock, profile, root)
 
-    def test_source_manifest_uses_the_pinned_archive_and_actual_download_call(self):
-        with TemporaryDirectory() as tmp:
-            archive = Path(tmp) / "plugin.zip"
-            with ZipFile(archive, "w") as z:
-                z.writestr(
-                    "Fixture/plugin.py",
-                    "from gsuid_core.utils.download_resource.download_core import download_all_file as load\n"
-                    "icon='https://publisher.example.org/a.png'\n"
-                    "origin='https://publisher.example.org'\n"
-                    "album=f'{origin}/static'\n"
-                    "art={'cover': f'{album}/cover.png', 'tiles': [f'{album}/tile.jpg']}\n"
-                    "dynamic=f'{album}/{user_input}.png'\n"
-                    "if supplied: album = custom_album\n"
-                    "uncertain=f'{album}/after_branch.png'\n"
-                    "async def fetch():\n"
-                    " mapping={'wiki/art':ART, f'build/{PLATFORM}':BIN}\n"
-                    " other={'ignored/dir': DATA}\n"
-                    " await load('Fixture', mapping)\n",
-                )
-            lock = {
-                "package": "Fixture",
-                "snapshot_sha256": sha256(archive.read_bytes()).hexdigest(),
-            }
-            self.assertEqual(
-                from_snapshot(archive, lock),
-                (
-                    [
-                        "https://publisher.example.org/a.png",
-                        "https://publisher.example.org/static/cover.png",
-                        "https://publisher.example.org/static/tile.jpg",
-                    ],
-                    ["wiki/art"],
-                ),
-            )
-            with self.assertRaises(ValueError):
-                from_snapshot(archive, dict(lock, snapshot_sha256="0" * 64))
-
-    def test_standalone_manifest_reads_only_the_owned_file(self):
-        with TemporaryDirectory() as tmp:
-            archive = Path(tmp) / "sources.zip"
-            url = "https://publisher.example.org/owned.png"
-            with ZipFile(archive, "w") as z:
-                z.writestr("Fixture.py", f"icon = {url!r}")
-                z.writestr("Other.py", "icon = 'https://publisher.example.org/other.png'")
-            lock = {"package": "Fixture", "snapshot_sha256": sha256(archive.read_bytes()).hexdigest()}
-            self.assertEqual(from_snapshot(archive, lock), ([url], []))
-
-    def test_directory_discovery_preserves_grants_across_build_modes(self):
-        source = """from gsuid_core.utils.download_resource import download_core as mirror
+    def test_declarations_in_pinned_source_snapshots(self):
+        plugin = """from gsuid_core.utils.download_resource.download_core import download_all_file as load
+icon='https://publisher.example.org/a.png'
+origin='https://publisher.example.org'
+album=f'{origin}/static'
+art={'cover': f'{album}/cover.png', 'tiles': [f'{album}/tile.jpg']}
+dynamic=f'{album}/{user_input}.png'
+if supplied: album = custom_album
+uncertain=f'{album}/after_branch.png'
+async def fetch():
+ mapping={'wiki/art':ART, f'build/{PLATFORM}':BIN}
+ other={'ignored/dir': DATA}
+ await load('Fixture', mapping)
+"""
+        notes = """from gsuid_core.utils.download_resource import download_core as mirror
 OWNER = 'Notes'
 ICON = 'https://example.org/icon.png'
 async def warm():
@@ -231,16 +198,30 @@ async def local():
     finally:
         release()
 """
-        with TemporaryDirectory() as tmp:
-            archive = Path(tmp) / "plugin.zip"
-            with ZipFile(archive, "w") as package:
-                package.writestr("Notes.py", source)
-            lock = {"package": "Notes", "snapshot_sha256": sha256(archive.read_bytes()).hexdigest()}
-            expected = ["books", "guides/pages", "music/art"]
-            self.assertEqual(from_snapshot(archive, lock), (["https://example.org/icon.png"], expected))
-            self.assertEqual(from_snapshot(archive, lock, directories_only=True), ([], expected))
-            with self.assertRaises(ValueError):
-                from_snapshot(archive, dict(lock, snapshot_sha256="0" * 64), directories_only=True)
+        owned = "https://publisher.example.org/owned.png"
+        cases = (
+            ("Fixture", {"Fixture/plugin.py": plugin}, [
+                "https://publisher.example.org/a.png",
+                "https://publisher.example.org/static/cover.png",
+                "https://publisher.example.org/static/tile.jpg",
+            ], ["wiki/art"]),
+            ("Fixture", {
+                "Fixture.py": f"icon = {owned!r}",
+                "Other.py": "icon = 'https://publisher.example.org/other.png'",
+            }, [owned], []),
+            ("Notes", {"Notes.py": notes}, ["https://example.org/icon.png"], [
+                "books", "guides/pages", "music/art",
+            ]),
+        )
+        for package, files, urls, directories in cases:
+            with TemporaryDirectory() as tmp:
+                archive, lock = resource_snapshot(Path(tmp), package, files)
+                for only in (False, True):
+                    with self.subTest(files=tuple(files), directories_only=only):
+                        found = from_snapshot(archive, lock, directories_only=only)
+                        self.assertEqual(found, ([] if only else urls, directories))
+                        with self.assertRaises(ValueError):
+                            from_snapshot(archive, dict(lock, snapshot_sha256="0" * 64), directories_only=only)
 
     def test_image_helpers_and_broker_use_the_same_exact_url_set(self):
         image = self.profile.STATIC_RESOURCE_URLS[0]

@@ -1,21 +1,111 @@
 """Compare account method arguments through a frozen worker and loopback issuer."""
 
 import asyncio
-from dataclasses import replace
 import json
-from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from hashlib import md5, sha256
+from pathlib import Path
+from uuid import NAMESPACE_URL, uuid3
 
 from contracts.cli import case_command
-from contracts.mys.mys_cookie_application_fixture import CookieDevice, account_cookie_application
+from contracts.delivery.player_delivery_contract import add_core_archive_options, check, offline_worker
+from contracts.support.host_fixture import private_text
+from contracts.mys.fixture_role_ids import NOTE_DEVICE
 from contracts.mys.mys_live_exchange_contract import Scenario as LiveExchange
 from contracts.mys.mys_package_session_fixture import ACCOUNT
-from contracts.mys.mys_reference_oracle import COOKIE, COOKIE_CN, TICKET, TICKET_CN, fingerprint
-from contracts.mys.mys_reference_contract import sha
-from contracts.delivery.player_delivery_contract import add_core_archive_options, check, offline_worker, private_text
+from contracts.mys.mys_reference_contract import COOKIE, COOKIE_CN, TICKET, TICKET_CN, fingerprint
+from contracts.mys.mys_role_card_contract import application_constants
+from contracts.mys.player import EXCHANGE, digest as sha, install_probe
+
+
+def template(values):
+    return sha256(json.dumps(values, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def account_device(account):
+    # Calculated from the synthetic publisher ID, independent of the role seed.
+    device = str(uuid3(NAMESPACE_URL, str(account)))
+    return device, md5(device.encode(), usedforsecurity=False).hexdigest()[:13]
+
+
+def account_cookie_application(account):
+    device, fingerprint = account_device(account)
+    static = sorted((k.lower(), v) for k, v in application_constants(False).items())
+    return template([
+        "session-cookie-cn-account-v1", "GET",
+        "https://passport-api.mihoyo.com/account/auth/api/getCookieAccountInfoBySToken",
+        static, device, fingerprint, "stoken-uid",
+    ])
+
+
+class CookieDevice:
+    source = "sayu_role_device"
+
+    def __init__(self, fingerprint):
+        self.fp = fingerprint
+        self.events = []
+        self.approved = template([
+            "role-fingerprint-v1", "gs", "POST",
+            "https://public-data-api.mihoyo.com/device-fp/api/getFp",
+            sorted((k.lower(), v) for k, v in application_constants(False).items()),
+            "native-default", "fresh-device-and-seed",
+        ])
+
+    @asynccontextmanager
+    async def servers(self, case, policy, root, **options):
+        from tests.fixtures.player_delivery import player_peer
+        from tests.fixtures.player_exchange import LiveIssuer
+        from ygl_test_subject.services.player_delivery import PlayerDelivery
+        from ygl_test_subject.services.player_source import PlayerReadPolicy, PlayerRoleQuery
+
+        def issue(kind, selector, claims):
+            assert kind == "device_initialize" and selector == self.approved
+            assert claims["role_id"] == claims["sub"] == ACCOUNT
+            assert claims["region"] == "os_euro"
+            self.events.append("device")
+            return 0, {
+                "device_id": NOTE_DEVICE, "fingerprint": self.fp,
+                "seed_id": "sample-seed", "seed_time": "1700000000000",
+            }, claims["exchange_inputs"], claims["credential_sha256"]
+
+        init = PlayerReadPolicy(
+            policy.module_id, self.source, "public-data-api.mihoyo.com", "/device-fp/api/getFp",
+            "account", PlayerRoleQuery("uid", "region", ("os_euro",)),
+            PlayerDelivery(None, exchange_path="/exchange", role_exchange="device_initialize"),
+        )
+        issuer = LiveIssuer(root / "preparation.sqlite", issue)
+        routes = {}
+        async with player_peer(policy, local_routes=routes, **options) as primary, player_peer(
+            init, configure_app=issuer.configure, local_routes=routes, issuer_host="prepare.example.test",
+        ) as self.peer:
+            case.approved_peers = (primary, self.peer)
+            yield primary
+
+    def confirm(self, sid):
+        code = self.peer.confirm(sid, ACCOUNT, b"preparation", role=ACCOUNT, region="os_euro")
+        self.peer.codes[code][1].update(
+            exchange_inputs={"cookie": [], "session": []}, device_input_sha256=self.approved,
+        )
+        return code
+
+    def observe_cookie(self, claims, *, selector=None, enroll=False):
+        if selector is None:
+            assert claims["cookie_application_sha256"] == account_cookie_application(ACCOUNT)
+        else:
+            assert claims["cookie_applications"][selector] == {
+                "sha256": account_cookie_application(ACCOUNT), "device_enrollment": enroll,
+            }
+        assert self.events and self.events[-1] == "device", "legacy cookie exchange expects a role device first"
+        self.events.append("cookie")
+
+    async def authorize(self, login, command, *, renew=False):
+        if renew:
+            assert (await command("fixture-revoke " + self.source)).status.value == "success"
+        await login(self.source)
 
 
 class Arguments(LiveExchange):
@@ -57,13 +147,7 @@ class Arguments(LiveExchange):
         source = generation / "fixture-arguments"
         name = "GenshinUID" if self.game == "genshin" else "StarRailUID"
         package = source / name
-        package.mkdir(parents=True, exist_ok=True)
-        fixture = (
-            Path(__file__).resolve().parents[3]
-            / "tests/player_fixture/exchange_arguments.py"
-        )
-        shutil.copyfile(fixture, package / "__init__.py")
-        return str(source)
+        return str(install_probe(EXCHANGE, package))
 
     def player_policy(self, owner):
         policy = super().player_policy(owner)
@@ -207,29 +291,33 @@ class Arguments(LiveExchange):
         )
 
 
-def run_case(parser):
+def compare_exchange(parser, scenario, *, regional=False):
     if sys.argv[1:2] == ["--worker-child"]:
         return offline_worker(*sys.argv[2:])
     parser.paths("core", "package", "native", "reference-source", "output")
     parser.add_argument("--core-commit", required=True)
     add_core_archive_options(parser)
-    parser.add_argument("--v2", action="store_true")
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
-    parser.add_argument("--territory", choices=("cn", "os"), required=True)
+    if regional:
+        parser.set_defaults(v2=False, territory="cn", kind="ticket")
+    else:
+        parser.add_argument("--v2", action="store_true")
+        parser.add_argument("--territory", choices=("cn", "os"), required=True)
+        parser.set_defaults(kind="session")
     args = parser.parse_args()
-    args.source, args.kind, args.native_python = (
-        "sayu_player_" + args.territory,
-        "session",
-        None,
-    )
+    args.source, args.native_python = "sayu_player_" + args.territory, None
     head = subprocess.check_output(
         ["git", "-C", str(args.core), "rev-parse", "HEAD"], text=True
     ).strip()
     assert head == args.core_commit
     subprocess.run(["git", "-C", str(args.core), "diff", "--quiet", "HEAD"], check=True)
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
-        report = asyncio.run(check(args, Path(tmp), Arguments(args, Path(tmp))))
+        report = asyncio.run(check(args, Path(tmp), scenario(args, Path(tmp))))
     report["core_commit"] = head
     report["core_archive_sha256"] = args.core_archive_sha256
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+
+
+def run_case(parser):
+    compare_exchange(parser, Arguments)

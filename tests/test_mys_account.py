@@ -17,100 +17,25 @@ sys.modules.setdefault("player_sources", player_sources)
 
 
 class MysAccountTest(unittest.IsolatedAsyncioTestCase):
-    def test_role_cookie_selector_binds_endpoint_device_and_role_without_raw_cookie(self):
-        from plugin_role_cookie import _selector
-
-        data = {"uid": "1", "region": "cn_gf01"}
-        args = ("1", "id=example;session=fixture", "https://example.test/login", data,
-                {"x-rpc-device_id": "device"}, True)
-        selected = _selector(*args)
-        self.assertNotIn("session=fixture", selected)
-        for index, value in enumerate((
-            "2", "id=example;session=other", "https://example.test/other", dict(data, uid="2"),
-            {"x-rpc-device_id": "other"}, False,
-        )):
-            self.assertNotEqual(_selector(*args[:index], value, *args[index + 1:]), selected)
-
-    def test_ordered_get_requires_original_fields_and_separate_issued_cookie(self):
-        from plugin_account_intake import IssuerUnavailable
-        from plugin_role_cookie import ordered_application
-
-        spec = player_sources.ORDERED_GETS["sayu_gs_regtime_cn"]
-        cookie = "id=example;token=fixture"
-        badge = "e_hk4e_token=yglc1_" + "a" * 64
-        bundle = badge + ";" + cookie
-        params = dict(spec.prefix, badge_uid="1", badge_region="cn_gf01")
-        args = (spec, params, {"Cookie": bundle}, cookie, {"User-Agent": "Fixture"})
-        self.assertEqual(ordered_application(*args), (bundle, args[-1]))
-        for value in (
-            cookie, cookie + ";" + badge, bundle + ";extra=1", bundle.replace("yglc1_", "ygls1_"),
-            bundle.replace("fixture", "rotated"),
-        ):
-            with self.assertRaises(IssuerUnavailable):
-                ordered_application(spec, params, {"Cookie": value}, *args[3:])
-        with self.assertRaises(IssuerUnavailable):
-            ordered_application(spec, dict(reversed(list(params.items()))), *args[2:])
-        with self.assertRaises(IssuerUnavailable):
-            ordered_application(spec, params, dict(args[2], DS="forged"), *args[3:])
-
-    async def test_game_cookie_selector_binds_both_fields_and_requires_its_own_grant(self):
-        from plugin_account_intake import IssuerUnavailable, _game_cookie_selector, _session_credential
-
-        value = "example-input"
-        selector = _game_cookie_selector(value, self.uid)
-        self.assertNotIn(value, selector)
-        self.assertNotEqual(selector, _game_cookie_selector(value, self.uid + "0"))
-        self.assertNotEqual(selector, _game_cookie_selector(value + "x", self.uid))
-        with self.assertRaises(IssuerUnavailable):
-            _session_credential(selector, self.uid, None)
-        for method in (self.api.get_cookie_token, self.api.get_cookie_token_by_game_token):
-            for token, uid in (
-                (value, self.uid), (value, "other"), (value, 7), ("", self.uid),
-                ("a" * 4097, self.uid), ("a\nb", self.uid), (True, self.uid),
-            ):
-                with self.assertRaises(IssuerUnavailable):
-                    await method(token, uid)
-
-    def test_cookie_templates_are_not_interchangeable(self):
-        from plugin_account_intake import _cookie_binding
-
-        source = "synthetic-input"
-        template = ["app", "GET", "/sample", [["name", "value"]], ["field"]]
-        original = _cookie_binding(self.uid, source, template)
-        self.assertNotIn(source, original)
-        self.assertNotIn("value", original)
-        for index, replacement in enumerate(("other", "POST", "/other", [], ["other"])):
-            changed = template.copy()
-            changed[index] = replacement
-            self.assertNotEqual(original, _cookie_binding(self.uid, source, changed))
-        self.assertNotEqual(original, _cookie_binding(self.uid + "0", source, template))
-        self.assertNotEqual(original, _cookie_binding(self.uid, source + "0", template))
-
-    def test_device_selector_binds_session_profile_and_existing_fingerprint(self):
-        from plugin_account_intake import IssuerUnavailable, _device_selector
-
-        info = "Fixture/ExampleModel/ExampleOS/Build.Sample"
-        fingerprint = "fixture-fp"
-        requests = [
-            ("session", info, fingerprint),
-            ("other", info, fingerprint),
-            ("session", info + "2", fingerprint),
-            ("session", info, "other-fp"),
-            ("session", info, None),
-        ]
-        self.assertEqual(len({_device_selector(*r) for r in requests}), len(requests))
-        with self.assertRaises(IndexError):
-            _device_selector("session", "invalid", fingerprint)
-        for value in ("", "a" * 65, "mixed field", True):
-            with self.assertRaises(IssuerUnavailable):
-                _device_selector("session", info, value)
-
     def setUp(self):
         self.uid = "100000001"
         self.authorize = Mock(return_value={"DS": "issuer-fixture"})
         self.account = mys.Account(self.uid, "session-fixture", self.authorize)
         self.endpoint = mys.ENDPOINTS["DAILY_NOTE"]
         self.api = mys.MysApi()
+
+    def mock_client(self, handler):
+        import httpx2
+
+        client = httpx2.AsyncClient
+        return patch.object(httpx2, "AsyncClient", lambda **kw: client(transport=httpx2.MockTransport(handler), **kw))
+
+    def stored_role(self, account):
+        users = SimpleNamespace(select_data_by_uid=AsyncMock())
+        models = SimpleNamespace(GsUser=users, GsUID=SimpleNamespace(get_main_uid=AsyncMock(return_value=account.uid)))
+        self.enterContext(patch.object(mys, "_owner_models", return_value=models))
+        request = self.enterContext(patch("player_http.read_account", AsyncMock(return_value=b'{"retcode":0,"data":{"ok":true}}')))
+        return users, request
 
     async def test_public_account_methods_dispatch_to_the_selected_region(self):
         from plugin_account_intake import IssuerUnavailable, intake_issuer
@@ -180,47 +105,6 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
                     await player_http._locked_exchange(lease, source, frame)
             self.assertEqual(writes, [{**frame, "invocation": nonce, "seq": 1}])
 
-    async def test_session_selector_includes_every_nonlegacy_field(self):
-        from plugin_account_intake import _session_credential
-
-        token = "v2_fixture=="
-        plain = f"stuid={self.uid};stoken={token}"
-        for explicit in ("", token):
-            self.assertEqual(_session_credential(explicit, self.uid, plain), (token, token))
-            for full in (
-                plain + ";mid=alias_1",
-                plain + ";mid=alias_2",
-                plain.replace("stoken=", "stoken_v2="),
-                plain.replace("stoken=", "stoken_v2=") + ";mid=alias_1",
-            ):
-                self.assertEqual(_session_credential(explicit, self.uid, full), (token, full))
-
-    async def test_full_session_input_cannot_smuggle_cookie_fields(self):
-        from plugin_account_intake import IssuerUnavailable
-
-        exchange = AsyncMock()
-        with patch("plugin_account_intake._private_reference", exchange):
-            for explicit, full in (
-                ("a;mid=b", None),
-                ("", f"stuid={self.uid};stoken=a;mid="),
-                ("", f"stuid={self.uid};stoken=a;mid=b;mid=b"),
-                ("", f"stuid={self.uid};stoken=a;mid=b\n"),
-                ("", f"stuid={self.uid};stoken=a;mid=" + "a" * 65),
-                ("", f"stuid={self.uid};stoken=a;stoken_v2=a"),
-                ("", f"stuid={self.uid};stoken=a;other=b"),
-                ("", f"stuid={self.uid};stoken_v2=;mid=b"),
-                ("", f"stuid={self.uid};stoken_v2=a;mid=b;"),
-                ("", f"stuid={self.uid};stoken_v2=" + "a" * 4096),
-                ("a", f"stuid={self.uid};stoken=b"),
-                ("a", f"stuid={self.uid};stoken=b;mid=alias"),
-                ("a", f"stuid={self.uid};stoken=a;account_id=other;mid=alias"),
-                ("", "stuid=other;stoken=a"),
-                ("", f"stuid={self.uid};stoken=a\nb"),
-            ):
-                with self.subTest(explicit=bool(explicit)), self.assertRaises(IssuerUnavailable):
-                    await self.api.get_cookie_token_by_stoken(explicit, self.uid, full)
-        exchange.assert_not_awaited()
-
     async def test_private_owner_scope_required_for_provisioning(self):
         for actor, adapter, private, writable in (
             ("", "adapter", True, True),
@@ -263,17 +147,10 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
                     setattr(session, field, replacement)
                     return httpx2.Response(200, json={"retcode": 0, "data": "old"})
 
-                client = httpx2.AsyncClient
                 with (
                     binding_scope("actor", "adapter", True, writable=True),
                     mys.account_scope("gs", session),
-                    patch.object(
-                        httpx2,
-                        "AsyncClient",
-                        lambda **kw: client(
-                            transport=httpx2.MockTransport(reply), **kw
-                        ),
-                    ),
+                    self.mock_client(reply),
                 ):
                     value = await self.api.endpoint_request(
                         self.endpoint,
@@ -434,12 +311,7 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
             ):
                 return await self.api.get_info(self.uid)
 
-        client = httpx2.AsyncClient
-        with patch.object(
-            httpx2,
-            "AsyncClient",
-            lambda **kw: client(transport=httpx2.MockTransport(respond), **kw),
-        ):
+        with self.mock_client(respond):
             first = asyncio.create_task(deliver("owner-a"))
             second = asyncio.create_task(deliver("owner-b"))
             try:
@@ -532,8 +404,6 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
         from port_errors import Unsupported
 
         params = {"role_id": self.uid, "server": "cn_gf01"}
-        users = SimpleNamespace(select_data_by_uid=AsyncMock())
-        request = AsyncMock(return_value=b'{"retcode":0,"data":{"ok":true}}')
         profile = "fixture/Model/OS/Build.sample"
 
         def row(info):
@@ -548,39 +418,35 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
                 mys._StoredSession(3, "cookie", "OWNER"), lambda: True,
             )
 
-        with (
-            patch.object(mys, "_owner_models", return_value=SimpleNamespace(
-                GsUser=users, GsUID=SimpleNamespace(get_main_uid=AsyncMock(return_value=self.uid)),
-            )),
-            patch("player_http.read_account", request),
+        users, request = self.stored_role(self.account)
+        self.assertEqual(
+            self.api._parse_device_info("invalid"), ("invalid", "PHK110", "14", "SKQ1.221119.001")
+        )
+        self.assertIn("Android 14; PHK110", self.api._device_user_agent("invalid", None))
+        for agent in ("okhttp/4.9.3", "HYPContainer/1.3.3.182"):
+            self.assertEqual(self.api._device_user_agent("invalid", agent), agent)
+        users.select_data_by_uid.side_effect = [row(profile)] * 4
+        for untrusted in (
+            {"x-rpc-device_id": "foreign", "x-rpc-device_fp": "fp"},
+            {"Cookie": "other"}, {"cookie": "other"}, {"DS": "untrusted"},
         ):
-            self.assertEqual(
-                self.api._parse_device_info("invalid"), ("invalid", "PHK110", "14", "SKQ1.221119.001")
-            )
-            self.assertIn("Android 14; PHK110", self.api._device_user_agent("invalid", None))
-            for agent in ("okhttp/4.9.3", "HYPContainer/1.3.3.182"):
-                self.assertEqual(self.api._device_user_agent("invalid", agent), agent)
-            users.select_data_by_uid.side_effect = [row(profile)] * 4
-            with self.assertRaises(Unsupported):
-                await read({"x-rpc-device_id": "foreign", "x-rpc-device_fp": "fp"})
-            for untrusted in ({"Cookie": "other"}, {"cookie": "other"}, {"DS": "untrusted"}):
-                with self.assertRaises(Unsupported):
-                    await read(untrusted)
-            request.assert_not_awaited()
-            users.select_data_by_uid.side_effect = [row(profile), row(None), row(profile), row(profile)]
-            self.assertEqual(await read(), -51)
-            expected = request.await_args
-            result = await read({"User-Agent": "ignored", "x-rpc-device_id": "ignored"})
-            self.assertEqual(result["data"], {"ok": True})
-            self.assertEqual(request.await_args.args, expected.args)
-            actual_fields, expected_fields = dict(request.await_args.kwargs), dict(expected.kwargs)
-            users.select_data_by_uid.side_effect = [row(profile), row(None)]
-            self.assertTrue(await actual_fields.pop("guard")())
-            self.assertFalse(await expected_fields.pop("guard")())
-            self.assertEqual(actual_fields, expected_fields)
-            users.select_data_by_uid.side_effect = [row(profile)]
-            mys._owner_models().GsUID.get_main_uid.side_effect = [self.uid, "100000009"]
-            self.assertFalse(await request.await_args.kwargs["guard"]())
+            with self.subTest(headers=list(untrusted)), self.assertRaises(Unsupported):
+                await read(untrusted)
+        request.assert_not_awaited()
+        users.select_data_by_uid.side_effect = [row(profile), row(None), row(profile), row(profile)]
+        self.assertEqual(await read(), -51)
+        expected = request.await_args
+        result = await read({"User-Agent": "ignored", "x-rpc-device_id": "ignored"})
+        self.assertEqual(result["data"], {"ok": True})
+        self.assertEqual(request.await_args.args, expected.args)
+        actual_fields, expected_fields = dict(request.await_args.kwargs), dict(expected.kwargs)
+        users.select_data_by_uid.side_effect = [row(profile), row(None)]
+        self.assertTrue(await actual_fields.pop("guard")())
+        self.assertFalse(await expected_fields.pop("guard")())
+        self.assertEqual(actual_fields, expected_fields)
+        users.select_data_by_uid.side_effect = [row(profile)]
+        mys._owner_models().GsUID.get_main_uid.side_effect = [self.uid, "100000009"]
+        self.assertFalse(await request.await_args.kwargs["guard"]())
 
     async def test_mapped_role_requires_a_private_signed_cookie_read_in_its_territory(self):
         models = SimpleNamespace(GsUser=SimpleNamespace(select_data_by_uid=AsyncMock()))
@@ -613,28 +479,21 @@ class MysAccountTest(unittest.IsolatedAsyncioTestCase):
             "device_id": self.api.get_overseas_device_id(identity),
             "fp": self.api.get_overseas_device_fp(identity),
         }
-        users = SimpleNamespace(select_data_by_uid=AsyncMock())
-        request = AsyncMock(return_value=b'{"retcode":0,"data":{"ok":true}}')
-        with (
-            patch.object(mys, "_owner_models", return_value=SimpleNamespace(
-                GsUser=users, GsUID=SimpleNamespace(get_main_uid=AsyncMock(return_value=account.uid)),
-            )),
-            patch("player_http.read_account", request),
-        ):
-            for name in ("GCG_INFO", "GCG_DECK", "PLAYER_INFO"):
-                async def read():
-                    return await self.api._read_stored_role(
-                        account, "gs", mys.ENDPOINTS[name].os, params, None,
-                        mys._StoredSession(7, "cookie", "RANDOM"), lambda: True,
-                    )
+        users, request = self.stored_role(account)
+        for name in ("GCG_INFO", "GCG_DECK", "PLAYER_INFO"):
+            async def read():
+                return await self.api._read_stored_role(
+                    account, "gs", mys.ENDPOINTS[name].os, params, None,
+                    mys._StoredSession(7, "cookie", "RANDOM"), lambda: True,
+                )
 
-                for changes in ({"fp": None}, {"device_id": None}, {"device_info": "custom-device"}):
-                    changed = SimpleNamespace(**(original | changes))
-                    users.select_data_by_uid.side_effect = [changed]
-                    request.reset_mock()
-                    with self.assertRaises(Unsupported):
-                        await read()
-                    request.assert_not_awaited()
-                    users.select_data_by_uid.side_effect = [SimpleNamespace(**original), changed]
-                    self.assertEqual(await read(), -51)
-                    request.assert_awaited_once()
+            for changes in ({"fp": None}, {"device_id": None}, {"device_info": "custom-device"}):
+                changed = SimpleNamespace(**(original | changes))
+                users.select_data_by_uid.side_effect = [changed]
+                request.reset_mock()
+                with self.assertRaises(Unsupported):
+                    await read()
+                request.assert_not_awaited()
+                users.select_data_by_uid.side_effect = [SimpleNamespace(**original), changed]
+                self.assertEqual(await read(), -51)
+                request.assert_awaited_once()

@@ -1,17 +1,14 @@
 """Compare private memory drawers, participants, entity edits and FTS repair offline."""
 
 import asyncio
-import sys
-from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from inspect import iscoroutinefunction, signature
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import memory_database, memory_scope
+from contracts.support.worker_cases import denied, raises, refused
 
 SCOPE = "user_global:101"
 START = datetime(2025, 3, 1, 8)
@@ -182,7 +179,6 @@ async def inconsistent_links(api, maker):
         AIMemThread,
         mem_episode_entity_mentions,
     )
-    from port_errors import Unsupported
     from sqlmodel import select
 
     async with maker() as sql:
@@ -197,16 +193,12 @@ async def inconsistent_links(api, maker):
                           fact="cross-scope thread", thread_id="elsewhere", qdrant_id="ref"))
         await sql.execute(mem_episode_entity_mentions.insert(), dict(entity_id="mention", episode_id="ep001"))
         await sql.commit()
-    with raises(Unsupported):
-        await api.batch_entity_edge_counts(["endpoint"])
-    with raises(Unsupported):
-        await api.load_entity_detail_payload("endpoint")
+    await denied(lambda: api.batch_entity_edge_counts(["endpoint"]))
+    await denied(lambda: api.load_entity_detail_payload("endpoint"))
     # The drawer rejects the thread after the SQL flush. Neither the entity
     # rename nor the attempted new split entity should survive the failure.
-    with raises(Unsupported):
-        await api.patch_entity_record("linked", name="Rejected")
-    with raises(Unsupported):
-        await api.split_entity_records("linked", edge_ids=["ref"], new_name="Uncommitted")
+    await denied(lambda: api.patch_entity_record("linked", name="Rejected"))
+    await denied(lambda: api.split_entity_records("linked", edge_ids=["ref"], new_name="Uncommitted"))
     async with maker() as sql:
         assert (await sql.get(AIMemEntity, "linked")).name == "linked"
         assert (await sql.get(AIMemEdge, "ref")).source_entity_id == "linked"
@@ -224,40 +216,35 @@ async def boundaries(api, maker):
     )
     from gsuid_core.ai_core.rag import base
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
     from target_transport import command_reply
 
-    with raises(Unsupported):
-        await api.resolve_participants_batch([])
+    await denied(lambda: api.resolve_participants_batch([]))
     with binding_scope("101", "a", True):
         before = await api.load_entity_detail_payload("alice")
-        for call in (
-            api.patch_entity_record("alice", name="Denied"), api.merge_entity_records("alice", "place"),
+        await denied(
+            api.patch_entity_record("alice", name="Denied"),
+            api.merge_entity_records("alice", "place"),
             api.split_entity_records("alice", edge_ids=["e1"], new_name="Denied"),
-            api.reconcile_scope_index_full(SCOPE), asyncio.create_task(api.load_entity_detail_payload("alice")),
-        ):
-            with raises(Unsupported):
-                await call
+            api.reconcile_scope_index_full(SCOPE),
+            asyncio.create_task(api.load_entity_detail_payload("alice")),
+        )
     with binding_scope("101", "a", True, preferences=True):
-        for call in (
-            api.patch_entity_record("rose", name="Denied"), api.merge_entity_records("alice", "place"),
+        await denied(
+            api.patch_entity_record("rose", name="Denied"),
+            api.merge_entity_records("alice", "place"),
             api.split_entity_records("alice", edge_ids=["e1", "e8"], new_name="Denied"),
             api.reconcile_scope_index_full(SCOPE, vectors_only=True),
             api.resolve_participants_batch([(SCOPE, ["101"]), ("group:room", ["202"])]),
             api.resolve_thread_participants_batch([AIMemThread(scope_key="group:room")]),
-        ):
-            with raises(Unsupported):
-                await call
+        )
         with patch.object(base, "client", object()):
-            with raises(Unsupported):
-                await api.reconcile_scope_index_full(SCOPE)
-            with raises(Unsupported):
-                await api.patch_entity_record("alice", name="Denied")
+            await denied(lambda: api.reconcile_scope_index_full(SCOPE))
+            await denied(lambda: api.patch_entity_record("alice", name="Denied"))
         stores = {object(): (("a", "101", "another-bot", ""), None, None)}
-        with patch.object(ai_core, "_local_vectors", stores, create=True), raises(Unsupported):
+        with patch.object(ai_core, "_local_vectors", stores, create=True), refused():
             await api.patch_entity_record("alice", summary="Denied")
         assert await api.load_entity_detail_payload("alice") == before
-        with command_reply(dict(route(), actor_id="102"), ordered=True), raises(Unsupported):
+        with command_reply(dict(route(), actor_id="102"), ordered=True), refused():
             await api.batch_entity_edge_counts(["alice"])
         with command_reply(route(), ordered=True):
             ep = await AIMemEpisode.create_episode("group:room", "Orchid", ["101"], START)
@@ -267,19 +254,18 @@ async def boundaries(api, maker):
             assert (await api.resolve_participants_batch([("group:room", ["101"])]))[0][0]["name"] == "Group"
             ok, _, detail = await api.patch_entity_record("room", summary="New summary")
             assert ok and detail["summary"] == "New summary"
-            for call in (
-                api.load_entity_detail_payload("alice"), api.batch_entity_edge_counts(["room", "alice"]),
-                api.patch_entity_record("room", aliases=["Alias"]), api.patch_entity_record("alice", name="Denied"),
+            await denied(
+                api.load_entity_detail_payload("alice"),
+                api.batch_entity_edge_counts(["room", "alice"]),
+                api.patch_entity_record("room", aliases=["Alias"]),
+                api.patch_entity_record("alice", name="Denied"),
                 api.reconcile_scope_index_full(SCOPE),
-            ):
-                with raises(Unsupported):
-                    await call
+            )
         await index_rollback(api, maker)
         await inconsistent_links(api, maker)
         with command_reply(route(), ordered=True):
             assert await fts.match_episode_ids(["group:room"], ["orchids"], 1) == [ep.id]
-            with raises(Unsupported):
-                await api.load_entity_detail_payload("mention")
+            await denied(lambda: api.load_entity_detail_payload("mention"))
     for actor, adapter in (("102", "a"), ("101", "b")):
         with binding_scope(actor, adapter, True):
             assert await api.load_entity_detail_payload("alice") is None
@@ -288,64 +274,28 @@ async def boundaries(api, maker):
             ]
 
 
+def user_models():
+    from gsuid_core.utils.database.models import CoreUser
+
+    return (CoreUser,)
+
+
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    native = side == "native"
-    sys.path.insert(0, str(Path.cwd() if native else worker))
-    if native:
-        from gsuid_core.utils.database import base_models as db
-
-        assert db._db_type == "sqlite" and Path(db.db_url).resolve().is_relative_to(Path.cwd())
-        await db.init_database()
-        maker = db.async_maker
-    else:
-        from plugin_ai.identity import identity_session
-        from plugin_bindings import binding_scope
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
-        from service_settings import management_scope
-
-        data = Path.cwd() / "data"
-        install("fixture", "", data, source_root=Path.cwd())
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), "fixture")
-
-        def maker():
-            return identity_session(write=True)
-
-    try:
-        from gsuid_core.ai_core.memory.database import (
-            bulk_ops,
-            mem_episode_entity_mentions,
-        )
+    async with memory_database(side, worker, extra_models=user_models) as (maker, runtime):
+        native = runtime is None
         from gsuid_core.webconsole import ai_memory_curation as api
 
-        if native:
-            from gsuid_core.utils.database.models import CoreUser
+        if not native:
+            from plugin_bindings import binding_scope
 
-            async with db.engine.begin() as conn:
-                for model in (*bulk_ops.MEMORY_MODELS, CoreUser):
-                    await conn.run_sync(model.__table__.create, checkfirst=True)
-                await conn.run_sync(mem_episode_entity_mentions.create, checkfirst=True)
-        else:
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    await runtime.orm.migrate()
-        with nullcontext() if native else binding_scope("101", "a", True, writable=True):
+        with memory_scope(runtime, write=True):
             thread = await seed(maker)
-        with nullcontext() if native else binding_scope("101", "a", True, preferences=True):
+        with memory_scope(runtime):
             report = await read(api, thread)
             report.update(await edit(api))
         if not native:
             await boundaries(api, maker)
-    finally:
-        if native:
-            await db.engine.dispose()
-        else:
-            await runtime.stop()
     if not native:
-        from port_errors import Unsupported
-
-        with binding_scope("101", "a", True), raises(Unsupported):
+        with binding_scope("101", "a", True), refused():
             await api.batch_entity_edge_counts([])
     return report

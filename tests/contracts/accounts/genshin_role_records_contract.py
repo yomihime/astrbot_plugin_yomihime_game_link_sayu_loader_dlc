@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from contracts.cli import observe_child
 from contracts.mys import mys_package_session_fixture as session
 from contracts.mys.mys_role_card_contract import account_test_device, application_constants
-from contracts.mys.mys_multi_exchange_contract import result_text
+from contracts.support.host_fixture import result_text
 from contracts.delivery.player_delivery_contract import ROOT, add_paired_options, check, observe_read_reuse
 
 TEST_ACCOUNT = "700000007"

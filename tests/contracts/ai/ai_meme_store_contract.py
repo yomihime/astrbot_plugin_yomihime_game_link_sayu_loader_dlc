@@ -1,14 +1,12 @@
-"""Compare private meme metadata, pack membership and term matching using real SQLite."""
+"""SQLite meme metadata, pack membership, image selection and persona library imports."""
 
 import asyncio
-import sys
 from dataclasses import asdict
 from datetime import datetime
-from pathlib import Path
-from unittest.mock import patch
 
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.ai_persona_contract import bundle, png
+from contracts.ai.fixtures import in_memory, installed, managed_database, select_side
+from contracts.support.worker_cases import denied, raises, refused
 
 
 def probes(script="tests/contracts/ai/ai_meme_store_contract.py"):
@@ -34,6 +32,26 @@ def probes(script="tests/contracts/ai/ai_meme_store_contract.py"):
             search_by_ids get_by_persona search_by_tags search_lexical_candidates confirm_sendable
             random_pick_in_packs least_used_pick_in_packs list_pack_members
          """)),
+    )
+
+
+def library_probes(script="tests/contracts/ai/ai_meme_store_contract.py::ai_library"):
+    return (
+        ("ai_core.cognition.extra_backends", script, "search_memes_backend search_meme_knowledge_backend"),
+        ("ai_core.buildin_tools.meme_tools", script, "search_meme record_meme"),
+        ("ai_core.meme.pack_migrate", script, "migrate_pack_sql finish_pack_payload"),
+        ("ai_core.meme.library", script, "get_memes_base_path get_folder_path write_member_payloads MemeLibrary " +
+         " ".join(f"MemeLibrary.{name}" for name in """
+            exists get_record save_raw save_prepared move_file delete_meme drop_missing_files purge_memes
+            update_tags mark_tag_failed mark_rejected search search_scored search_by_text sync_to_qdrant
+            remove_from_index
+         """.split())),
+        ("ai_core.meme.filter", script, "MemeFilter.check_and_filter MemeFilter.increment_daily_count"),
+        ("ai_core.meme.selector", script, "pick"),
+        ("ai_core.persona.store", script, "find_bundle_root"),
+        ("ai_core.persona.bundle", script, (
+            "BundleImportResult BundleMemeTags BundleError import_bundle_dir export_persona_bundle write_zip_to_dir"
+        )),
     )
 
 
@@ -80,11 +98,11 @@ async def records():
     assert ids(await Record.search_lexical_candidates(["你好"], pack_ids=["main"])) == ["a"]
     assert not await Record.search_lexical_candidates(["你好"], pack_ids=[])
     assert ids(await Record.confirm_sendable(["b", "c", "a"], ["main"])) == ["b", "a"]
-    assert (await Record.least_used_pick("common")).meme_id == "b"
-    assert (await Record.least_used_pick_in_packs(["main"])).meme_id == "b"
+    for pick, scope in ((Record.least_used_pick, "common"), (Record.least_used_pick_in_packs, ["main"])):
+        assert (await pick(scope)).meme_id == "b"
     assert await Record.batch_set_enabled(["b", "b", "missing"], False) == ["b"]
-    assert (await Record.random_pick("common")).meme_id == "a"
-    assert (await Record.random_pick_in_packs(["main"])).meme_id == "a"
+    for pick, scope in ((Record.random_pick, "common"), (Record.random_pick_in_packs, ["main"])):
+        assert (await pick(scope)).meme_id == "a"
     assert ids(await Record.confirm_sendable(["b", "a"], ["main"])) == ["a"]
     return dict(stats=await Record.get_stats(), personas=await Record.get_distinct_personas(),
                 purge=await Record.list_for_purge(status="manual"))
@@ -175,7 +193,6 @@ async def boundaries(group_term_id):
     from gsuid_core.ai_core.meme.pack_model import PackStore as Packs
     from gsuid_core.utils.database.base_models import with_session
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
     from service_settings import management_scope
     from sqlalchemy.exc import IntegrityError
 
@@ -189,35 +206,27 @@ async def boundaries(group_term_id):
             assert not await Terms.match_terms("打卡", bot_id=adapter)
     with binding_scope("reader", "example", True):
         assert await Record.exists_by_meme_id("a")
-        with raises(Unsupported):
-            await Record.delete_by_meme_id("a")
-        with raises(Unsupported):
-            await asyncio.create_task(Packs.list_summaries())
+        await denied(lambda: Record.delete_by_meme_id("a"))
+        await denied(lambda: asyncio.create_task(Packs.list_summaries()))
     with binding_scope("reader", "example", True, preferences=True):
         with management_scope(writable=False):
             assert await Packs.get_pack("managed")
-            with raises(Unsupported):
-                await Packs.delete_pack("managed")
-            with raises(Unsupported):
-                await generic_write(Record)
-        with raises(Unsupported):
-            await Terms.match_terms("打卡", bot_id="foreign")
-        with raises(Unsupported):
-            await Terms.bump_hit(group_term_id)
-        with raises(Unsupported):
-            await Terms.match_terms("打卡", bot_id="example", scope_key="group:elsewhere")
-        with raises(Unsupported):
-            await Record.update_record("a", {"source_user": "foreign"})
-        with raises(Unsupported):
-            await Record.insert_record(Record(meme_id="d", file_path="d.png", source_user="foreign"))
-        with raises(Unsupported):
-            await Record.update_record("a", {"_sa_instance_state": None})
+            await denied(lambda: Packs.delete_pack("managed"))
+            await denied(lambda: generic_write(Record))
+        await denied(
+            lambda: Terms.match_terms("打卡", bot_id="foreign"),
+            lambda: Terms.bump_hit(group_term_id),
+            lambda: Terms.match_terms("打卡", bot_id="example", scope_key="group:elsewhere"),
+            lambda: Record.update_record("a", {"source_user": "foreign"}),
+            lambda: Record.insert_record(Record(meme_id="d", file_path="d.png", source_user="foreign")),
+            lambda: Record.update_record("a", {"_sa_instance_state": None}),
+        )
         assert await Packs.get_pack("managed") and not await Record.exists_by_meme_id("d")
         await Packs.replace_binds("pilot", ["managed"])
         with raises(IntegrityError):
             await Packs.replace_binds("pilot", ["duplicate", "duplicate"])
         assert await Packs.pack_ids_for_persona("pilot") == ["managed"]
-    with binding_scope("reader", "example", False, preferences=True), raises(Unsupported):
+    with binding_scope("reader", "example", False, preferences=True), refused():
         await Record.exists_by_meme_id("a")
 
 
@@ -253,69 +262,161 @@ async def upgrade(runtime):
         engine.dispose()
 
 
+async def library(loader):
+    from gsuid_core.ai_core.meme.filter import MemeFilter
+    from gsuid_core.ai_core.meme.library import (
+        MemeLibrary as Library,
+    )
+    from gsuid_core.ai_core.meme.library import (
+        get_folder_path,
+        get_memes_base_path,
+        write_member_payloads,
+    )
+    from gsuid_core.ai_core.meme.pack_model import PackStore
+    from gsuid_core.ai_core.meme.selector import pick
+    from gsuid_core.ai_core.persona import Persona
+    from gsuid_core.ai_core.persona.config import persona_config_manager as manager
+
+    data = png("plum")
+    for width, height, accepted in ((128, 96, True), (9, 9, False)):
+        assert bool(await MemeFilter.check_and_filter(data, "image/png", width, height, "hall")) == accepted
+    row = await Library.save_raw(data, "image/png", source_group="hall", source_user="reader")
+    assert row is not None
+    await MemeFilter.increment_daily_count("hall")
+    mid = row.meme_id
+    assert await Library.exists(mid) and not await Library.exists("missing")
+    assert await Library.save_raw(data, "image/png") is None
+    original = get_memes_base_path() / row.file_path
+    assert original.is_file() and await Library.move_file(mid, "common")
+    moved = get_folder_path("common") / original.name
+    assert not original.exists() and moved.is_file()
+    assert await Library.update_tags(mid, title="微笑", status="manual", emotion_tags=["早安"], enabled=True)
+    pack = await PackStore.ensure_named_pack("Spring")
+    assert await PackStore.add_member(pack.pack_id, mid)
+    await Persona.get("Pilot").save_content("example")
+    assert manager.get_config("Pilot").set_config("allow_meme_reply", True)
+    assert await PackStore.add_bind_if_missing("Pilot", pack.pack_id)
+    record = await Library.get_record(mid)
+    await Library.sync_to_qdrant(record)
+    await write_member_payloads([mid])
+    assert not await Library.search([1.0, 0.0])
+    scored, = await Library.search_scored("微笑", pack_ids=[pack.pack_id])
+    assert scored.record.meme_id == mid and scored.lexical_score > 0.0
+    match, = await Library.search_by_text("微笑", folder="common")
+    assert match.meme_id == mid
+    assert not await Library.search_by_text("微笑", folder="inbox")
+    from gsuid_core.ai_core.buildin_tools.meme_tools import record_meme, search_meme
+    from gsuid_core.ai_core.cognition import CogKind, CogScope, search_cognition
+    from gsuid_core.ai_core.meme.pack_migrate import (
+        finish_pack_payload,
+        migrate_pack_sql,
+    )
+    from gsuid_core.ai_core.meme.pack_model import AiMemePackMigration
+    from gsuid_core.models import Event
+
+    ev = Event(user_id="reader", user_type="group", group_id="hall", bot_id="example", msg_id="msg")
+    assert manager.set_channel_scopes("Pilot", group_scope="all")[0]
+    assert manager.get_persona_for_session(ev.session_id) == "Pilot"
+    found = await search_meme(ev, "微笑")
+    assert mid in found and "早安" in found
+    saved = await record_meme(ev, "微笑", "招呼")
+    assert "微笑" in saved
+    if loader:
+        from service_settings import management_scope
+
+        with management_scope(writable=False), refused():
+            await record_meme(ev, "invalid", "invalid")
+        foreign = Event(user_id="reader", user_type="group", group_id="elsewhere", bot_id="example")
+        await denied(lambda: record_meme(foreign, "invalid", "invalid"))
+    kinds = frozenset((CogKind.MEME, CogKind.MEME_KNOWLEDGE))
+    scope = CogScope(user_id="reader", group_id="hall", bot_id="example", persona_name="Pilot")
+    matches = await search_cognition("微笑", kinds=kinds, scope=scope)
+    assert {hit.kind for hit in matches} == kinds
+    first, reason = await pick("微笑", "Pilot", "session")
+    second, cooldown = await pick("微笑", "Pilot", "session")
+    assert first.meme_id == mid and second is None
+    for expected in ((1, 0), (0, 0)):
+        assert await migrate_pack_sql() == expected
+    await finish_pack_payload()
+    assert await AiMemePackMigration.has_at_least(1) and not await AiMemePackMigration.has_at_least(2)
+    if loader:
+        await file_boundaries(mid, data, moved)
+    await Library.remove_from_index(mid)
+    await Library.mark_tag_failed(mid)
+    await Library.mark_rejected(mid, 0.95)
+    rejected = await Library.get_record(mid)
+    assert rejected.status == "rejected" and rejected.folder == "rejected"
+    assert await Library.delete_meme(mid) and not await Library.exists(mid)
+    lost = await Library.save_raw(png("purple"), "image/png")
+    (get_memes_base_path() / lost.file_path).unlink()
+    assert await Library.drop_missing_files() == 1
+    for color in ("green", "red"):
+        assert await Library.save_raw(png(color), "image/png")
+    count, errors = await Library.purge_memes(folder="inbox", batch_size=1)
+    assert count == 2 and not errors
+    return [row.width, row.height, scored.lexical_score, scored.score, reason, cooldown,
+            rejected.status, count, moved.exists(), [hit.source for hit in matches], found.replace(mid, "id"), saved]
+
+
+async def file_boundaries(mid, data, path):
+    from gsuid_core.ai_core.meme.library import MemeLibrary as Library
+    from gsuid_core.ai_core.meme.library import get_folder_path
+    from plugin_bindings import binding_scope
+    from service_settings import management_scope
+
+    with management_scope(writable=False):
+        await denied(lambda: Library.delete_meme(mid))
+        await denied(lambda: Library.move_file(mid, "other"))
+    with binding_scope("other", "example", True, preferences=True):
+        assert not await Library.exists(mid)
+        assert not (get_folder_path("common") / path.name).exists()
+        await denied(lambda: Library.save_raw(data, "image/png", source_user="reader"))
+    assert path.is_file() and await Library.exists(mid)
+
+
 async def in_library(side, worker, observe, after=None, *, with_cognition=False):
-    sys.addaudithook(offline)
-    root = Path.cwd()
-    if side == "native":
-        sys.path.insert(0, str(root))
+    if select_side(side, worker):
         from gsuid_core.ai_core.meme import database_model as records
         from gsuid_core.ai_core.meme import pack_model as packs
-        from gsuid_core.utils.database import base_models as db
-        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-        try:
-            maker = async_sessionmaker(engine, expire_on_commit=False)
-            with (db.core_db.override_for_test(engine), patch.object(db, "engine", engine),
-                  patch.object(db, "async_maker", maker)):
-                async with engine.begin() as conn:
-                    for model in (records.AiMemeRecord, records.AiMemeKnowledge, packs.AiMemePack,
-                                  packs.AiMemePackItem, packs.AiMemePackMigration, packs.AiPersonaMemeBind):
-                        await conn.run_sync(model.__table__.create)
-                    if with_cognition:
-                        from gsuid_core.ai_core.cognition.nodes import AICogNode
+        models = [records.AiMemeRecord, records.AiMemeKnowledge, packs.AiMemePack,
+                  packs.AiMemePackItem, packs.AiMemePackMigration, packs.AiPersonaMemeBind]
+        if with_cognition:
+            from gsuid_core.ai_core.cognition.nodes import AICogNode
 
-                        await conn.run_sync(AICogNode.__table__.create)
-                return await observe()
-        finally:
-            await engine.dispose()
+            models.append(AICogNode)
+        async with in_memory(*models, checkfirst=False):
+            return await observe()
 
-    sys.path.insert(0, str(worker))
     import game_profile
     from plugin_bindings import binding_scope
-    from plugin_runtime import PluginRuntime
-    from port_errors import Unsupported
-    from sayu_compat import install
-    from service_settings import management_scope
     from target_transport import command_reply
 
-    data = root / "data"
-    name = game_profile.PACKAGE
-    install(name, "", data, runtime_mode="package")
-    runtime = PluginRuntime(data)
-    runtime.install(root, name)
-    try:
+    async with installed(game_profile.PACKAGE, package=True) as runtime:
         from gsuid_core.ai_core.meme.pack_model import PackStore
 
-        with management_scope(writable=True):
-            async with runtime.orm.startup():
-                await runtime.orm.migrate()
+        async with managed_database(runtime):
             route = dict(actor_id="reader", adapter_id="example", message_id="msg", group_id="hall",
                          conversation_kind="group")
             with binding_scope("reader", "example", True, preferences=True), command_reply(route, ordered=False):
                 report = await observe()
             if after is not None:
                 await after(runtime, report)
-    finally:
-        await runtime.stop()
-    with binding_scope("reader", "example", True), raises(Unsupported):
+    with binding_scope("reader", "example", True), refused():
         await PackStore.list_summaries()
     return report
 
 
-async def exercise(side, worker):
+async def exercise_meme_store(side, worker):
     async def checks(runtime, report):
         await boundaries(report["term"][1])
         await upgrade(runtime)
 
     return await in_library(side, worker, observe, checks)
+
+
+async def exercise_library(side, worker):
+    async def observe():
+        return {"library": await library(side == "loader"), "bundle": await bundle(side == "loader")}
+
+    return await in_library(side, worker, observe, with_cognition=True)

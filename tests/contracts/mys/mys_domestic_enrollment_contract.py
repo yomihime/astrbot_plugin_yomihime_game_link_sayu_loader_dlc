@@ -1,16 +1,13 @@
 """Compare native enrollment with an isolated, signed loopback device issuer."""
 
 import asyncio
-import base64
 from contextlib import closing, contextmanager, ExitStack
 import hashlib
 from http.cookies import SimpleCookie
 import json
-import os
 from pathlib import Path
 import runpy
 import secrets
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -21,12 +18,17 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from contracts.mys.player import actor_database, digest as sha, install_probe, restart
 from contracts.cli import case_command, current_command
 from contracts.mys.fixture_role_ids import NOTE_PROFILE, OTHER_ROLE, PRIMARY_ROLE, SECOND_BINDING_ROLE
-from contracts.media.image_contract_fixture import pixel_signature, set_image_quality
-from contracts.mys.mys_cookie_application_fixture import account_device, account_cookie_application
-from contracts.mys.mys_native_enrollment import read_frame, write_frame
+from contracts.media.image_contract_fixture import (
+    capture_private_images, observe_pixels, pixel_signature, set_image_quality,
+)
+from contracts.mys.mys_exchange_arguments_contract import account_device, account_cookie_application
+from contracts.mys.mys_native_enrollment import run_native_handler
 from contracts.mys.mys_package_session_fixture import ACCOUNT
+from contracts.support.host_fixture import private_frame_image, private_text, result_text
+from contracts.support.runtime_fixture import private_env, profile_libraries
 from contracts.support.reference import copy_reference, COMMIT as REFERENCE_COMMIT
 from contracts.delivery import player_delivery_contract as delivery
 from contracts.accounts import upstream_account_contract as upstream
@@ -41,10 +43,6 @@ WEB_PLUGIN = (
 )
 PROFILE_PLUGIN = WEB_PLUGIN.with_name("stored_device.py")
 GAMES = {"genshin": ("gs", 2, "cn_gf01"), "starrail": ("sr", 6, "prod_gf_cn")}
-
-
-def sha(value):
-    return hashlib.sha256(value.encode("utf8")).hexdigest()
 
 
 def note_path(game):
@@ -389,17 +387,7 @@ async def native_handler(libraries, game, kind, values):
     lifecycle = {"phase": "initialize", "finished": [], "logged_errors": []}
     with ExitStack() as stack:
         set_image_quality(Path.cwd() / "data", 37)
-        compact = upstream.compact
-
-        def observe_part(kind, data):
-            part = compact(kind, data)
-            if kind == "image":
-                part["pixels"] = pixel_signature(
-                    base64.b64decode(data.removeprefix("base64://"), validate=True)
-                )
-            return part
-
-        stack.enter_context(patch.object(upstream, "compact", observe_part))
+        stack.enter_context(patch.object(upstream, "compact", observe_pixels(upstream.compact)))
 
         def scenarios(*a, **kw):
             if messages[0][0] == "profile":
@@ -599,30 +587,11 @@ def run_native(
             archive.extractall(work / "gsuid_core/plugins")
     home = work / "private-home"
     home.mkdir()
-    inherited = {"SYSTEMROOT", "WINDIR", "LANG", "PROCESSOR_ARCHITECTURE"}
+    inherited = {"PROCESSOR_ARCHITECTURE"}
     if inherit_path:
         inherited.add("PATH")
-    env = {key: value for key, value in os.environ.items() if key.upper() in inherited}
-    env.update(
-        dict.fromkeys(
-            (
-                "HOME",
-                "USERPROFILE",
-                "APPDATA",
-                "LOCALAPPDATA",
-                "TEMP",
-                "TMP",
-                "XDG_CACHE_HOME",
-            ),
-            str(home),
-        )
-    )
-    venv = Path(binding[0]).parent.parent
-    libraries = (
-        venv / "Lib/site-packages"
-        if os.name == "nt"
-        else next((venv / "lib").glob("python*/site-packages"))
-    )
+    env = private_env(home, inherit=inherited)
+    libraries = profile_libraries(binding[0])
     argv = [
         str(args.native_python.resolve()),
         *current_command(),
@@ -719,30 +688,14 @@ class Domestic:
                     part.kind == "image" for frame in result.command_reply.frames for part in frame
                 )
             return
-        from yomihime_game_link_sdk import CacheVisibility
-
-        if result.document is not None:
-            for block in result.document.ordered_blocks:
-                if block.kind == "image":
-                    assert block.visibility.value == "private"
-                    scope = await services.scopes.bind(context)
-                    content = await scope.resources.read(
-                        block.asset_id, visibility=CacheVisibility.USER
-                    )
-                    self.images[block.asset_id] = pixel_signature(content)
+        await capture_private_images(services, context, result.document, self.images)
 
     def test_plugin(self, generation):
         if not (self.web or self.seeding):
             return generation / "source"
         plugin = "GenshinUID" if self.args.profile == "genshin" else "StarRailUID"
         target = generation / "fixture-source" / plugin
-        target.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(PROFILE_PLUGIN if self.seeding else WEB_PLUGIN, target / "__init__.py")
-        shutil.copyfile(
-            Path(__file__).with_name("fixture_role_ids.py"),
-            target / "fixture_role_ids.py",
-        )
-        return target.parent
+        return install_probe(PROFILE_PLUGIN if self.seeding else WEB_PLUGIN, target, role_ids=True)
 
     def player_policy(self, owner):
         from ygl_test_subject.services.player_delivery import (
@@ -880,7 +833,7 @@ class Domestic:
                 # An independent writer changes the isolated test account while
                 # the worker is waiting for a confirmed external save.
                 assert not self.interleaved
-                with closing(sqlite3.connect(self.owner_db()[0].as_uri() + "?mode=rw", uri=True)) as db:
+                with closing(sqlite3.connect(actor_database(self.profile)[0].as_uri() + "?mode=rw", uri=True)) as db:
                     with db:
                         changed = db.execute(
                             "UPDATE gsuser SET device_info=? WHERE mys_id=? AND device_info=?",
@@ -1033,19 +986,8 @@ class Domestic:
     def selector(self):
         return self.session_header if self.args.v2 else self.session
 
-    def owner_db(self):
-        state = sys.modules["sayu_player_fixture_state"]
-        (identity,) = [v for k, v in state.identities.items() if k.endswith(":alice")]
-        who, adapter = identity["actor_id"], identity["adapter_id"]
-        db_path = (
-            self.profile
-            / "orm"
-            / (sha(json.dumps([adapter, who], ensure_ascii=True)) + ".sqlite3")
-        )
-        return db_path, who, adapter
-
     def verify_owner(self, *, pending=False, previous=None, absent_fp=False):
-        db, who, adapter = self.owner_db()
+        db, who, adapter = actor_database(self.profile)
         device_id, cookie = previous or (self.metadata["device_id"], self.serialized)
         role = "uid" if self.args.profile == "genshin" else "sr_uid"
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
@@ -1068,15 +1010,13 @@ class Domestic:
             check_role_index([db], self.args.profile, self.values)
 
     async def check_restart(self, command, enable, login, binding, digest):
-        from contracts.mys.mys_multi_exchange_contract import result_text
-
         async def set_profile(value):
             await enable(False)
             self.seeding = True
             await enable(True)
             result = await command("fixtureprofile " + value)
             assert result.status.value == "success"
-            assert delivery.private_text(result) == "profile stored"
+            assert private_text(result) == "profile stored"
             await enable(False)
             self.seeding = False
             self.seeded = True
@@ -1116,8 +1056,7 @@ class Domestic:
         if self.args.mode in ("unknown", "disabled"):
             assert steps[1]["status"] == "error" and not self.images and not self.frame_image_count
             assert snapshots == [EMPTY, dict(EMPTY, gsuid=1)]
-            await enable(False)
-            await enable(True)
+            await restart(enable)
             assert (await command(text)).status.value == "error"
             assert self.calls == expected
             # A second, manual command runs the native single-role branch
@@ -1136,8 +1075,6 @@ class Domestic:
             )
         assert steps[1]["status"] == "success", steps
         if hasattr(result, "command_reply"):
-            from contracts.mys.mys_reference_contract import private_frame_image
-
             image = pixel_signature(private_frame_image(result))
         else:
             (block,) = result.document.ordered_blocks
@@ -1154,14 +1091,12 @@ class Domestic:
             assert [name for name, _ in original["http"] if name in ("cookie", "role-card")] == [
                 "cookie", "role-card"
             ]
-            await enable(False)
-            await enable(True)
+            await restart(enable)
             assert counts((self.profile / "orm").glob("*.sqlite3")) == EMPTY
             return dict(package=digest, worker=binding[2], mode="empty", exchange=self.calls, steps=steps,
                         tables=snapshots, native=original, image=image, redacted=True, unchanged_on_reopen=True)
         self.verify_owner()
-        await enable(False)
-        await enable(True)
+        await restart(enable)
         self.verify_owner()
         accepted = self.args.mode == "accepted"
         native_inputs = dict(self.values)
@@ -1212,10 +1147,9 @@ class Domestic:
                 assert self.interleaved and reply.status.value == "error"
                 assert self.calls == expected
                 self.verify_owner(previous=previous)
-                await enable(False)
-                await enable(True)
+                await restart(enable)
                 self.verify_owner(previous=previous)
-                tables = counts([self.owner_db()[0]])
+                tables = counts([actor_database(self.profile)[0]])
                 assert tables == dict(gsuid=2, gsuser=1, gscache=0)
                 return dict(
                     package=digest, worker=binding[2], upstream=binding[4],
@@ -1234,8 +1168,7 @@ class Domestic:
             assert [[r[0], r[1]] for r in self.peer.receipts[before:]] == wire
             pending = "read_fp" in self.values and not self.args.clear_before_read
             self.verify_owner(pending=pending)
-            await enable(False)
-            await enable(True)
+            await restart(enable)
             self.verify_owner(pending=pending)
             refresh = dict(
                 text=sha(summary),
@@ -1253,8 +1186,7 @@ class Domestic:
                 expected.append("device_initialize")
                 assert self.calls == expected
                 self.verify_owner()
-                await enable(False)
-                await enable(True)
+                await restart(enable)
                 self.verify_owner()
             assert [r[0] for r in self.peer.receipts[before:]] == ["material"]
             self.wrong_session = False
@@ -1266,8 +1198,7 @@ class Domestic:
             if self.args.change_during_initialize:
                 assert self.interleaved and note.status.value == "error"
                 assert len(self.peer.receipts) == before
-                await enable(False)
-                await enable(True)
+                await restart(enable)
                 self.verify_owner(absent_fp=True)
                 return dict(
                     package=digest, worker=binding[2], upstream=binding[4],
@@ -1276,8 +1207,7 @@ class Domestic:
                     native_comparison=False,
                 )
             self.verify_owner()
-            await enable(False)
-            await enable(True)
+            await restart(enable)
             self.verify_owner()
         calls = [r[0] for r in self.peer.receipts[before:]]
         resource = (
@@ -1428,19 +1358,7 @@ def run_case(parser):
     if sys.argv[1:2] == ["--worker-child"]:
         return delivery.offline_worker(*sys.argv[2:])
     if sys.argv[1:2] == ["--native-child"]:
-        with os.fdopen(os.dup(1), "wb") as wire, open(os.devnull, "wb") as quiet:
-            os.dup2(quiet.fileno(), 1)
-            os.dup2(quiet.fileno(), 2)
-            report = asyncio.run(
-                native_handler(
-                    Path(sys.argv[2]),
-                    sys.argv[3],
-                    sys.argv[4],
-                    read_frame(sys.stdin.buffer),
-                )
-            )
-            write_frame(wire, report)
-        return
+        return run_native_handler(native_handler)
     for name in (
         "core",
         "package",

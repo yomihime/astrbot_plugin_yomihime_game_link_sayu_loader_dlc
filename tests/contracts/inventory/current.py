@@ -11,7 +11,7 @@ def _adapter_and_storage_probes():
     orm = "tests/contracts/storage/orm_contract.py"
     cache = "tests/contracts/storage/cache_contract.py"
     providers = "tests/contracts/services/public_api_contract.py"
-    directory = "tests/contracts/runtime/core_directory_contract.py"
+    directory = "tests/contracts/storage/user_directory_contract.py::core_directory"
     language = "tests/contracts/config/user_language_contract.py"
     requests = "tests/contracts/mys/mys_request_types_contract.py"
     user_methods = "insert_user get_user_lang set_user_lang get_names_by_ids get_group_ids_for_user"
@@ -64,10 +64,10 @@ def _adapter_and_storage_probes():
 
 
 def _player_read_probes():
-    card = "tests/contracts/mys/mys_role_card_loader_contract.py"
+    card = "tests/contracts/mys/mys_role_card_contract.py::mys_role_card_loader"
     errors = "tests/contracts/mys/mys_read_error_contract.py"
     records = "tests/contracts/accounts/genshin_role_records_contract.py"
-    inbound = "tests/contracts/messaging/inbound_profile_contract.py"
+    inbound = "tests/contracts/storage/user_directory_contract.py::inbound_profile"
     inventory = "tests/contracts/accounts/upstream_account_contract.py"
     request = "utils.api.mys.request.MysApi"
     base = "utils.api.mys.base_request.BaseMysApi"
@@ -87,12 +87,12 @@ def _player_read_probes():
 
 
 def _transport_probes():
-    group = "tests/contracts/storage/database_group_contract.py"
+    group = "tests/contracts/storage/sqlite_writes_contract.py::database_group"
     notifications = "tests/contracts/messaging/notification_contract.py"
     web = "tests/contracts/plugins/management_web_contract.py"
     http = "tests/contracts/ai/ai_http_contract.py"
     trigger = "tests/contracts/ai/ai_trigger_contract.py"
-    kits = "tests/contracts/ai/ai_kit_contract.py"
+    kits = "tests/contracts/ai/ai_persona_contract.py::ai_kit"
     meme = "tests/test_ai_meme.py"
     return (
         ("utils.database.models", group, "_GROUP_COUNT_UPDATE_CHUNK CoreGroup.update_group_counts"),
@@ -180,8 +180,8 @@ def _sdk_probes():
     config = "tests/contracts/config/sdk_config_contract.py"
     ai = "tests/contracts/ai/sdk_ai_contract.py"
     state = "tests/contracts/runtime/runtime_views_contract.py"
-    retired = "tests/contracts/plugins/registry_retirement_contract.py"
-    models = "tests/contracts/runtime/task_models_contract.py"
+    retired = "tests/contracts/runtime/lifecycle_registration_contract.py::registry_retirement"
+    models = "tests/contracts/runtime/webconsole_contract.py::task_models"
     return (
         ("gscore_sdk", plugin, "Context Event MessageSegment Plugin TypedConfig meta_service"),
         ("gscore_sdk.plugin", plugin, (
@@ -238,41 +238,41 @@ def current_probes(*, request_imports=None):
     from contracts.ai.ai_conversation_contract import probes as conversation_probes
     from contracts.ai.ai_curation_contract import probes as curation_probes
     from contracts.ai.ai_discovery_contract import probes as discovery_probes
-    from contracts.ai.ai_favorability_contract import probes as favorability_probes
+    from contracts.ai.ai_binding_contract import probes as favorability_probes
     from contracts.ai.ai_ingestion_contract import probes as ingestion_probes
     from contracts.ai.ai_local_checks import probes as ai_local_probes
     from contracts.ai.ai_output_contract import probes as output_probes
     from contracts.ai.ai_persona_contract import probes as persona_probes
-    from contracts.ai.ai_lexical_contract import probes as lexical_probes
+    from contracts.ai.ai_fts_contract import probes as lexical_probes
     from contracts.ai.ai_meme_store_contract import probes as meme_store_probes
-    from contracts.ai.ai_library_contract import probes as library_probes
+    from contracts.ai.ai_meme_store_contract import library_probes
     from contracts.ai.ai_bulk_contract import probes as bulk_probes
     from contracts.ai.ai_bridge_contract import probes as bridge_probes
     from contracts.ai.ai_channel_contract import probes as channel_probes
-    from contracts.ai.ai_migrations_contract import probes as migration_probes
-    from contracts.ai.ai_http_runs_contract import probes as run_probes
+    from contracts.ai.ai_bulk_contract import migration_probes
+    from contracts.ai.ai_http_contract import probes as run_probes
     from contracts.ai.ai_task_state_contract import probes as task_probes
     from contracts.ai.ai_thread_handles_contract import probes as thread_probes
-    from contracts.ai.ai_turns_contract import probes as turn_probes
+    from contracts.ai.ai_task_state_contract import turn_probes
     from contracts.storage.db_ports_contract import probes as db_probes
-    from contracts.storage.orm_retry_contract import probes as retry_probes
-    from contracts.services.service_discovery_contract import probes as discovery_checks
+    from contracts.storage.sqlite_writes_contract import probes as retry_probes
+    from contracts.plugins.import_layout_contract import probes as discovery_checks
     from contracts.runtime.worker_ports_contract import probes as port_probes
     from contracts.ai.ai_memory_writes_contract import probes as memory_writes_probes
-    from contracts.ai.ai_nodes_contract import probes as nodes_probes
+    from contracts.ai.ai_cognition_contract import probes as nodes_probes
     from contracts.ai.ai_federation_contract import probes as federation_probes
     from contracts.ai.ai_planning_contract import probes as planning_probes
     from contracts.ai.ai_proactive_contract import probes as proactive_probes
     from contracts.ai.ai_retrieval_contract import probes as retrieval_probes
-    from contracts.ai.ai_search_contract import probes as search_probes
+    from contracts.ai.ai_web_contract import search_probes
     from contracts.ai.ai_timeline_contract import probes as timeline_probes
     from contracts.ai.ai_web_contract import probes as web_probes
-    from contracts.ai.ai_wire_contract import probes as wire_probes
+    from contracts.ai.ai_provider_contract import probes as wire_probes
     from contracts.storage.backup_archive_cases import PROBES as archive_probes
     from contracts.config.trace_metadata_contract import PROBES as trace_probes
     from contracts.services.resource_manager_contract import probes as manager_probes
     from contracts.config.private_settings_contract import probes as settings_probes
-    from contracts.runtime.scheduler_api_contract import probes as scheduler_probes
+    from contracts.runtime.webconsole_contract import probes as scheduler_probes
     from contracts.integration.sdk_proxy_contract import probes as proxy_probes
     from contracts.messaging.sdk_triggers_contract import probes as sdk_trigger_probes
 
@@ -281,14 +281,14 @@ def current_probes(*, request_imports=None):
     enrollment = "tests/contracts/mys/mys_domestic_enrollment_contract.py"
     database = "tests/contracts/storage/database_bind_contract.py"
     tables = "tests/contracts/storage/table_management_contract.py"
-    traffic = "tests/contracts/services/traffic_contract.py"
-    archive = "tests/contracts/storage/history_cache_contract.py"
+    traffic = "tests/contracts/storage/delivery_state_contract.py::traffic"
+    archive = "tests/contracts/storage/delivery_state_contract.py::history_cache"
     resources = "tests/contracts/services/resource_download_contract.py"
     target = "tests/contracts/messaging/target_contract.py"
     reply = "tests/contracts/messaging/command_reply_contract.py"
     local = "tests/contracts/plugins/plugin_local_contract.py"
     drawing = "tests/contracts/media/image_tools_contract.py"
-    stored = "tests/contracts/accounts/stored_user_contract.py"
+    stored = "tests/contracts/accounts/binding_snapshot_contract.py::stored_user"
     push = "tests/contracts/storage/push_model_contract.py"
     subscription = "tests/contracts/messaging/subscribe_contract.py"
     lifecycle = "tests/contracts/runtime/worker_restart_contract.py"
@@ -759,8 +759,8 @@ def current_probes(*, request_imports=None):
             "pending_dep_sync_path has_pending_dep_sync mark_pending_dep_sync clear_pending_dep_sync "
             "worker_command dependency_sync_command"
         )),
-        ("startup_info", "tests/contracts/runtime/startup_order_contract.py", "CoreStartupInfo core_startup_info"),
-        ("server", "tests/contracts/runtime/startup_order_contract.py", "on_core_start_before core_start_before_execute"),
+        ("startup_info", "tests/contracts/runtime/lifespan_contract.py::startup_order", "CoreStartupInfo core_startup_info"),
+        ("server", "tests/contracts/runtime/lifespan_contract.py::startup_order", "on_core_start_before core_start_before_execute"),
         ("app_life", web, "app"),
         ("aps", "tests/contracts/runtime/scheduler_contract.py", (
             "Job scheduler job_defaults misfire_grace_time start_scheduler shutdown_scheduler "
@@ -828,7 +828,7 @@ def current_probes(*, request_imports=None):
         ("utils.database.models.CoreGroup", database, "update_group_counts"),
         ("utils.api.utils", database, "cache_data"),
         ("utils.cache", "tests/contracts/mys/mys_cache_contract.py", "gs_cache CACHE IMAGE_CACHE"),
-        ("utils.api.minigg.request", "tests/contracts/services/minigg_contract.py", (
+        ("utils.api.minigg.request", "tests/contracts/services/public_api_contract.py::minigg", (
             "MINIGG_AUDIO_URL MINIGG_URL MINIGG_MAP_URL minigg_request"
         )),
         ("utils.database.base_models", database,
@@ -857,17 +857,17 @@ def current_probes(*, request_imports=None):
         ("utils.cookie_manager.add_ck", enrollment,
          "deal_ck _deal_ck build_cn_account_cookie get_all_bind_uid get_ck_by_stoken refresh_ck_by_uid_list"),
         ("buildin_plugins.core_command.user_login", enrollment, "send_add_ck_msg send_refresh_ck_msg"),
-        ("utils.api.mys.account_request.AccountMysApi", "tests/contracts/mys/mys_game_session_contract.py",
+        ("utils.api.mys.account_request.AccountMysApi", "tests/contracts/mys/mys_game_cookie_contract.py::mys_game_session",
          "get_stoken_by_game_token get_cookie_token_by_stoken"),
         ("utils.api.mys.account_request.AccountMysApi", "tests/contracts/mys/mys_game_cookie_contract.py",
          "get_cookie_token get_cookie_token_by_game_token"),
-        ("utils.api.mys.request.MysApi", "tests/contracts/mys/mys_game_session_contract.py", "get_mihoyo_bbs_info"),
+        ("utils.api.mys.request.MysApi", "tests/contracts/mys/mys_game_cookie_contract.py::mys_game_session", "get_mihoyo_bbs_info"),
         ("utils.api.mys.account_request.AccountMysApi", "tests/contracts/mys/mys_passport_contract.py",
          "get_cookie_token_by_stoken_cn exchange_hyp_stoken_to_bbs_stoken _parse_stoken_fields"),
         ("utils.api.mys.base_request.BaseMysApi", "tests/contracts/mys/mys_device_contract.py",
          "device_login_and_save"),
-        ("utils.cookie_manager.add_fp", "tests/contracts/mys/mys_device_binding_contract.py", "deal_fp"),
-        ("buildin_plugins.core_command.user_login", "tests/contracts/mys/mys_device_binding_contract.py",
+        ("utils.cookie_manager.add_fp", "tests/contracts/mys/mys_device_contract.py::mys_device_binding", "deal_fp"),
+        ("buildin_plugins.core_command.user_login", "tests/contracts/mys/mys_device_contract.py::mys_device_binding",
          "send_add_device_msg"),
         ("meta_plugins", registry, (
             "add_meta_register_hook remove_meta_register_hook add_meta_unregister_hook "

@@ -9,8 +9,10 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
-from contracts.support.worker_cases import compare_archive, refused
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import (
+    counting_provider, in_memory, installed, managed_database, select_side, vector_index,
+)
+from contracts.support.worker_cases import compare_archive, denied, denied_call, refused
 
 
 def probes(script="tests/contracts/ai/ai_retrieval_contract.py"):
@@ -47,22 +49,12 @@ EPISODE, ENTITY, EDGE, TARGET = (str(UUID(int=i)) for i in range(1, 5))
 async def native_database():
     from gsuid_core.ai_core.memory.database import AIMemPreference, fts, models
     from gsuid_core.ai_core.state_store.models import AIPersistentState
-    from gsuid_core.utils.database import base_models as db
     from gsuid_core.utils.database.models import CoreUser
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        with (db.core_db.override_for_test(engine), patch.object(db, "engine", engine),
-              patch.object(db, "async_maker", maker), patch.object(fts, "_FTS_READY", False)):
-            async with engine.begin() as conn:
-                for model in (models.AIMemEpisode, models.AIMemEntity, models.AIMemEdge, models.AIMemThread,
-                              CoreUser, AIPersistentState, AIMemPreference):
-                    await conn.run_sync(model.__table__.create, checkfirst=True)
+    async with in_memory(models.AIMemEpisode, models.AIMemEntity, models.AIMemEdge, models.AIMemThread,
+                         CoreUser, AIPersistentState, AIMemPreference) as maker:
+        with patch.object(fts, "_FTS_READY", False):
             yield maker
-    finally:
-        await engine.dispose()
 
 
 async def write_points():
@@ -163,35 +155,14 @@ async def local_vectors(unclosed=None):
     from gsuid_core.ai_core.memory import vector
     from gsuid_core.ai_core.memory.vector import ops
     from gsuid_core.ai_core.rag import base
-    from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
-    from gsuid_core.ai_core.rag.embedding_registry import (
-        EmbeddingProviderEntry,
-        register_embedding_provider,
-    )
     from gsuid_core.ai_core.rag.qlocal import LocalQdrant
-
-    class Count(EmbeddingProvider):
-        @property
-        def dimension(self):
-            return 3
-
-        @property
-        def max_input_tokens(self):
-            return 8192
-
-        def embed_sync(self, texts):
-            return [[float(s.count(c)) for c in "甲乙丙"] for s in texts]
 
     loader = unclosed is not None
     if loader:
-        with refused():
-            LocalQdrant(Path("forbidden"))
-        with patch.object(base, "embedding_provider", Count()), refused():
+        denied_call(lambda: LocalQdrant(Path("forbidden")))
+        with patch.object(base, "embedding_provider", counting_provider()), refused():
             LocalQdrant(Path(":memory:"))
-    register_embedding_provider(EmbeddingProviderEntry("fixture", Count, plugin="fixture"))
-    base.embedding_provider = Count()
-    base.client = LocalQdrant(Path(":memory:"))
-    try:
+    async with vector_index(name="fixture"):
         collections = await vector.ensure_memory_collections(spawn_background=False)
         await write_points()
         points = await query_points()
@@ -206,12 +177,10 @@ async def local_vectors(unclosed=None):
         if loader:
             from plugin_bindings import binding_scope
 
-            with refused():
-                await vector.search_episodes("甲", ["user_global:other"])
+            await denied(lambda: vector.search_episodes("甲", ["user_global:other"]))
             with binding_scope("other", "example", True, writable=True), refused():
                 await vector.search_episodes("甲", ["user_global:other"])
-            with refused():
-                await asyncio.create_task(vector.search_episodes("甲", [SCOPE]))
+            await denied(lambda: asyncio.create_task(vector.search_episodes("甲", [SCOPE])))
             with patch.object(base, "client", object()), refused():
                 await vector.search_episodes("甲", [SCOPE])
         await ops.delete_episode_vectors_by_ids([EPISODE])
@@ -224,15 +193,10 @@ async def local_vectors(unclosed=None):
                 await write_points()
                 assert other_client.local_collection_map()
         return payload
-    finally:
-        await base.client.close()
-        base.client = None
-        base.embedding_provider = None
 
 
 async def observe(kind, archive, sdk):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(archive if kind == "loader" else Path.cwd()))
+    select_side(kind, archive)
     if kind == "native":
         async with native_database() as maker:
             result = dict(disabled=await disabled(), lexical=await lexical(maker))
@@ -241,37 +205,23 @@ async def observe(kind, archive, sdk):
             return result
 
     from plugin_bindings import binding_scope
-    from plugin_runtime import PluginRuntime
-    from sayu_compat import install
-    from service_settings import management_scope
 
-    data = Path.cwd() / "data"
-    install("fixture", "", data)
-    runtime = PluginRuntime(data)
-    runtime.install(Path.cwd(), "fixture")
     unclosed = []
-    try:
+    async with installed() as runtime:
         from gsuid_core.ai_core.memory.retrieval import dual_route as route
         from plugin_ai.identity import identity_session
 
         result = dict(disabled=await disabled())
-        with refused():
-            await retrieve("stock")
-        with management_scope(writable=True):
-            async with runtime.orm.startup():
-                await runtime.orm.migrate()
+        await denied(lambda: retrieve("stock"))
+        async with managed_database(runtime):
             with binding_scope("fixture", "example", True, writable=True):
                 result["lexical"] = await lexical(lambda: identity_session(write=True))
-                with refused():
-                    await route.dual_route_retrieve("stock", "other", enable_system2=False)
-                with refused():
-                    route.schedule_touch_edges_accessed([EDGE])
+                await denied(lambda: route.dual_route_retrieve("stock", "other", enable_system2=False))
+                denied_call(lambda: route.schedule_touch_edges_accessed([EDGE]))
                 if sdk:
                     result["vectors"] = await local_vectors(unclosed)
         if not sdk:
             assert "pydantic_ai" not in sys.modules
-    finally:
-        await runtime.stop()
     for old in unclosed:
         assert old._client is None
         assert not old._inner._client.collections

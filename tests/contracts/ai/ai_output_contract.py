@@ -2,7 +2,6 @@
 
 import asyncio
 import re
-import sys
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -10,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from contracts.ai.ai_fts_contract import reference
-from contracts.storage.orm_retention_contract import raises
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import installed, managed_database, select_side
+from contracts.support.worker_cases import denied, denied_call, raises
 
 
 def probes(script="tests/contracts/ai/ai_output_contract.py"):
@@ -217,53 +216,43 @@ async def boundaries(rid):
     from gsuid_core.ai_core.rag import base
     from plugin_ai.planning import workspace
     from plugin_bindings import binding_scope
-    from port_errors import Unsupported
     from target_transport import private_command_reply
 
     Record = store.AIToolOutputRecord
     args = ("lookup", "x" * 5000, event(), "", "", "")
-    with raises(Unsupported):
-        await Record.list_admin()
+    await denied(lambda: Record.list_admin())
     with binding_scope("other", "example", True, writable=True):
         assert await Record.get_by_id(rid) is None
         assert await Record.delete_by_ids([rid]) == (0, [])
-        with raises(Unsupported):
-            await helper.persist_tool_return(*args)
-        with raises(Unsupported):
-            await Record.list_admin_dicts(owner_user_id="reader")
-        with raises(Unsupported):
-            await maybe_attach_web_record(title="foreign", summary="blocked", record_id=rid, as_of="")
+        await denied(
+            lambda: helper.persist_tool_return(*args),
+            lambda: Record.list_admin_dicts(owner_user_id="reader"),
+            lambda: maybe_attach_web_record(title="foreign", summary="blocked", record_id=rid, as_of=""),
+        )
     with binding_scope("reader", "example", True):
         assert await Record.get_by_id(rid)
-        with raises(Unsupported):
-            await Record.delete_by_ids([rid])
-        with raises(Unsupported):
-            await helper.persist_tool_return(*args)
+        await denied(lambda: Record.delete_by_ids([rid]))
+        await denied(lambda: helper.persist_tool_return(*args))
     with binding_scope("reader", "example", True, writable=True):
         route = dict(actor_id="reader", adapter_id="example", bot_self_id="another", message_id="msg",
                      conversation_kind="direct")
         with private_command_reply(route):
             assert await Record.list_admin() == ([], 0)
             assert await AICogNode.get(CogKind.TOOL_OUTPUT, rid) is None
-            with raises(Unsupported):
-                await helper.persist_tool_return(*args)
-        with raises(Unsupported):
-            await asyncio.create_task(helper.persist_tool_return(*args))
-        with raises(Unsupported):
-            await helper.persist_tool_return("lookup", args[1], event(adapter="foreign"), "", "", "")
-        with raises(Unsupported):
-            await helper.persist_tool_return("lookup", args[1], None, "", "", "")
-        with raises(Unsupported):
-            helper.schedule_persist_tool_return(*args)
-        with raises(Unsupported):
-            await helper.persist_subagent_result("profile", args[1], None, "res")
+            await denied(lambda: helper.persist_tool_return(*args))
+        await denied(
+            lambda: asyncio.create_task(helper.persist_tool_return(*args)),
+            lambda: helper.persist_tool_return("lookup", args[1], event(adapter="foreign"), "", "", ""),
+            lambda: helper.persist_tool_return("lookup", args[1], None, "", "", ""),
+        )
+        denied_call(lambda: helper.schedule_persist_tool_return(*args))
+        await denied(lambda: helper.persist_subagent_result("profile", args[1], None, "res"))
         with patch.object(base, "client", object()), patch.object(base, "embedding_model", object()):
-            with raises(Unsupported):
-                await helper.persist_tool_return(*args)
-            with raises(Unsupported):
-                await store.search_tool_outputs("text", owner_user_id="reader")
-            with raises(Unsupported):
-                await store.ensure_tool_output_collection()
+            await denied(
+                lambda: helper.persist_tool_return(*args),
+                lambda: store.search_tool_outputs("text", owner_user_id="reader"),
+                lambda: store.ensure_tool_output_collection(),
+            )
         assert not await Record.search(keyword="x" * 20)
         folder = workspace("root", "task")
         folder.mkdir(parents=True, exist_ok=True)
@@ -272,8 +261,7 @@ async def boundaries(rid):
         borrowed = Record(id="borrowed", task_id="task", root_task_id="root", owner_user_id="reader",
                           session_id="client", scope_key="", tool_name="borrow", date_str="", payload_path=str(path))
         await Record.batch_insert_data([borrowed])
-        with raises(Unsupported):
-            await Record.delete_by_ids([rid, "borrowed"])
+        await denied(lambda: Record.delete_by_ids([rid, "borrowed"]))
         assert path.read_text(encoding="utf8") == "keep" and await Record.get_by_id(rid)
         await collision(args)
 
@@ -309,43 +297,20 @@ async def collision(args):
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    root = Path.cwd()
-    if side == "native":
-        sys.path.insert(0, str(root))
-        async with reference() as folder:
-            from gsuid_core.ai_core.cognition.nodes import (
-                AICogAttachment,
-                AICogEdge,
-                AICogNode,
-            )
-            from gsuid_core.ai_core.planning import tool_output_helper as helper
-            from gsuid_core.ai_core.planning.models import AIAgentTask
-            from gsuid_core.utils.database import base_models as db
+    if select_side(side, worker):
+        from gsuid_core.ai_core.cognition.nodes import AICogAttachment, AICogEdge, AICogNode
+        from gsuid_core.ai_core.planning import tool_output_helper as helper
+        from gsuid_core.ai_core.planning.models import AIAgentTask
 
-            async with db.engine.begin() as conn:
-                for model in (AICogNode, AICogEdge, AICogAttachment, AIAgentTask):
-                    await conn.run_sync(model.__table__.create)
+        async with reference(AICogNode, AICogEdge, AICogAttachment, AIAgentTask) as folder:
             with patch.object(helper, "ARTIFACT_ROOT", folder):
                 report, _ = await observe(True)
             return report
-    sys.path.insert(0, str(worker))
     from plugin_bindings import binding_scope
-    from plugin_runtime import PluginRuntime
-    from sayu_compat import install
-    from service_settings import management_scope
 
-    data = root / "data"
-    install("OutputProbe", "", data, source_root=root)
-    runtime = PluginRuntime(data)
-    runtime.install(root, "OutputProbe")
-    try:
-        with management_scope(writable=True):
-            async with runtime.orm.startup():
-                await runtime.orm.migrate()
+    async with installed("OutputProbe", source=Path.cwd()) as runtime:
+        async with managed_database(runtime):
             with binding_scope("reader", "example", True, writable=True):
                 report, rid = await observe(False)
             await boundaries(rid)
         return report
-    finally:
-        await runtime.stop()

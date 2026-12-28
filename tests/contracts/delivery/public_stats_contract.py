@@ -31,8 +31,8 @@ from zipfile import ZipFile
 
 import httpx
 
-from contracts.support.runtime_fixture import worker_bindings
-from contracts.services.minigg_catalog_contract import ResponsePipe, digest
+from contracts.support.runtime_fixture import RevocableAccess, worker_bindings
+from contracts.services.catalog_sources_contract import ResponsePipe, digest
 from contracts.support.native_contract import offline
 
 WAVES = {
@@ -221,16 +221,9 @@ async def check(args, temp):
     )
     original = httpx.AsyncClient
     native_wire, sdk_wire, comparisons = [], [], []
-    active = True
+    access = RevocableAccess(sdk)
     payload = BODY
     response_headers = {}
-
-    def check_active():
-        if not active:
-            raise sdk.AccessDenied()
-
-    async def check_authority():
-        check_active()
 
     def native_origin(request):
         native_wire.append(
@@ -277,7 +270,7 @@ async def check(args, temp):
             declarations, sdk_origin, module_id=owner
         )
         return core("services.module_services")._BoundHttp(
-            service, check_active, check_authority, read_only=True
+            service, access.check, access.check_async, read_only=True
         )
 
     with ZipFile(snapshot) as source:
@@ -364,7 +357,7 @@ async def check(args, temp):
         assert "error" in answer and "body" not in answer
     absent = await AnonymousReads(route, NONCE, bound(()), ctx).reply(frame)
     assert absent["error"] == "source_not_declared"
-    active = False
+    access.active = False
     expired = await AnonymousReads(route, NONCE, bound(module.sources), ctx).reply(
         frame
     )
@@ -377,13 +370,13 @@ async def check(args, temp):
             route, NONCE, bound(module.sources), ctx
         ).reply(ann_frame)
         assert expired_ann["error"] == "request_rejected"
-        active = True
+        access.active = True
         missing_ann = await AnonymousReads(route, NONCE, bound(()), ctx).reply(
             ann_frame
         )
         assert missing_ann["error"] == "source_not_declared"
         assert len(sdk_wire) == before
-    active = True
+    access.active = True
     host = AnonymousReads(route, NONCE, bound(module.sources), ctx)
     pipe = ResponsePipe(host)
     with (

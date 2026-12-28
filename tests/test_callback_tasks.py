@@ -29,9 +29,11 @@ PROFILE = SimpleNamespace(OWNER_WRITES=("direct",))
 
 class CallbackTaskTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        root = tempfile.TemporaryDirectory()
-        self.addCleanup(root.cleanup)
-        host.install("Probe", "", Path(root.name), runtime_mode="package")
+        self.install()
+
+    def install(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        host.install("Probe", "", Path(directory), runtime_mode="package")
 
     def delivery(self, *, write=None, ordered=True, dialogue=None):
         request = dict(event=EVENT, ordered_reply=ordered, private_image=True,
@@ -343,17 +345,16 @@ class CallbackTaskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[0]["ask"], [[{"text": "A"}], [{"text": "B"}]])
         return captured, [f["seq"] for f in frames]
 
-    async def test_latest_single_waiter_owns_the_reply(self):
-        result, polls = await self.exercise_waiters(first_multi=False, second_multi=False, answers=["first"])
-        self.assertCountEqual(result, [("B", "first"), ("A", None)])
-        self.assertEqual(polls, [1])
-
-    async def test_first_multi_waiter_keeps_its_slot(self):
-        result, polls = await self.exercise_waiters(first_multi=True, second_multi=True, answers=["first"])
-        self.assertCountEqual(result, [("A", "first"), ("B", "timeout")])
-        self.assertEqual(polls, [1])
-
-    async def test_single_consumes_first_then_multi(self):
-        result, polls = await self.exercise_waiters(first_multi=True, second_multi=False, answers=["one", "two"])
-        self.assertEqual(result, [("B", "one"), ("A", "two")])
-        self.assertEqual(polls, [1, 2])
+    async def test_waiter_priority_and_reply_order(self):
+        for index, (first, second, answers, expected) in enumerate((
+            (False, False, ["first"], [("B", "first"), ("A", None)]),
+            (True, True, ["first"], [("A", "first"), ("B", "timeout")]),
+            (True, False, ["one", "two"], [("B", "one"), ("A", "two")]),
+        )):
+            with self.subTest(first_multi=first, second_multi=second):
+                if index:
+                    self.install()
+                result, polls = await self.exercise_waiters(first_multi=first, second_multi=second, answers=answers)
+                compare = self.assertEqual if len(answers) > 1 else self.assertCountEqual
+                compare(result, expected)
+                self.assertEqual(polls, list(range(1, len(answers) + 1)))

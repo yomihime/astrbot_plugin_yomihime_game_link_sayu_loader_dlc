@@ -1,75 +1,17 @@
 """Run one unchanged SDK plugin through registration, delivery, storage and shutdown."""
 
 import asyncio
-import json
 import sys
 from base64 import b64decode
 from pathlib import Path
 from unittest import TestCase
 
-from contracts.support.native_contract import offline
+from contracts.messaging.sdk_triggers_contract import (
+    PLUGIN, identity, native_messages, native_plugins, sdk_fixture, text_inputs,
+)
+from contracts.support.runtime_fixture import started_plugin
 
-PLUGIN = "SdkProbe"
 INPUTS = [("alice", "zzcount first"), ("bob", "zzadd second"), ("alice", "zzcount third"), ("alice", "zzquote")]
-
-
-def identity(i, user, *, group=False):
-    return dict(actor_id=user, adapter_id="probe", bot_self_id="receiver", group_id="room" if group else "",
-                conversation_kind="group" if group else "direct", message_id=f"message-{i}")
-
-
-def normalize(segment):
-    kind, value = segment["type"], segment["data"]
-    if kind == "reply":
-        return {"quote_command": value}
-    if kind == "image":
-        value = value.removeprefix("base64://")
-    return {kind: value}
-
-
-async def native_messages(inputs=INPUTS, *, group_last=True):
-    from gsuid_core.bot import _Bot
-    from gsuid_core.handler import handle_event
-    from gsuid_core.models import Message, MessageReceive
-    from starlette.websockets import WebSocketState
-
-    frames = []
-
-    class Socket:
-        application_state = WebSocketState.CONNECTED
-
-        async def send_bytes(self, data):
-            packet = json.loads(data)
-            assert (packet["target_type"], packet["target_id"]) == (
-                e["conversation_kind"], e["group_id"] or e["actor_id"],
-            )
-            # The adapter serializes the group both as a target and as a
-            # trailing routing segment. YGL binds it on the command route.
-            content = packet["content"]
-            if e["group_id"]:
-                *content, target = content
-                assert (target["type"], target["data"]) == ("group", e["group_id"])
-            frames.append([normalize(s) for s in content])
-
-    bot = _Bot("probe", Socket())
-    bot.start_send_worker()
-    process = asyncio.create_task(bot._process())
-    try:
-        async with asyncio.timeout(20):
-            for i, (user, command) in enumerate(inputs):
-                e = identity(i, user, group=group_last and i == len(inputs) - 1)
-                await handle_event(bot, MessageReceive(
-                    bot_id=e["adapter_id"], bot_self_id=e["bot_self_id"], user_id=user,
-                    user_type=e["conversation_kind"], group_id=e["group_id"] or None, user_pm=6, msg_id=e["message_id"],
-                    content=[Message("text", command)],
-                ))
-                await bot.queue.join()
-                await bot._send_queue.join()
-    finally:
-        process.cancel()
-        bot._send_task.cancel()
-        await asyncio.gather(process, bot._send_task, return_exceptions=True)
-    return frames
 
 
 async def loader_messages():
@@ -192,30 +134,13 @@ def check_frames(unit, frames, hits):
     assert frames[-1] == [{"quote_command": f"message-{len(hits)}"}, {"text": "complete"}], frames[-1]
 
 
-async def native(_source):
-    from gsuid_core import server, shutdown
-    from gsuid_core.gss import gss
-    from gsuid_core.utils.database import base_models
-
-    await base_models.init_database()
-    from gsuid_core.utils.database.startup import ensure_core_database_tables
-
-    await ensure_core_database_tables()
-    entry, = gss.load_plugin(PLUGIN)
-    assert gss.cached_import(*entry) is not None
-    unit = sys.modules["plugins." + PLUGIN]
-    await server.core_start_before_execute()
-    await server.core_start_execute()
-    try:
+async def native():
+    async with native_plugins((PLUGIN,), databases=(PLUGIN,)):
+        unit = sys.modules["plugins." + PLUGIN]
         data = catalog(unit)
-        frames = await native_messages()
+        frames = await native_messages(text_inputs(INPUTS, group_last=True))
         check_frames(unit, frames, (2, 2, 4))
         remove_registration()
-    finally:
-        shutdown.shutdown_event.set()
-        await server.core_shutdown_execute()
-        await unit.db.dispose()
-        await base_models.engine.dispose()
     return dict(catalog=data, frames=frames, events=unit.events)
 
 
@@ -434,19 +359,13 @@ async def read(): return 'nested ready'
 
 
 async def loader(source):
-    import sayu_compat
-    from plugin_runtime import PluginRuntime
     from port_errors import Unsupported
     from service_settings import management_scope
 
     data = source.parent / "data"
     report = retired = None
     for hits in ((2, 2, 4), (6, 4, 8)):
-        sayu_compat.install(PLUGIN, "", data, source_root=source, runtime_mode="package")
-        runtime = PluginRuntime(data)
-        with management_scope(writable=True):
-            await runtime.start(source, PLUGIN)
-        try:
+        async with started_plugin(source, PLUGIN, data, runtime_mode="package") as runtime:
             from gscore_sdk.plugin import (
                 get_local_meta_service,
                 set_active_worker_backend,
@@ -483,8 +402,6 @@ async def loader(source):
             if report is not None:
                 with management_scope(writable=True):
                     remove_registration()
-        finally:
-            await runtime.stop()
         assert "SdkCounts" not in all_config_list
         assert unit.events[:2] == ["before", "started"] and unit.events[-1] == "closed"
         if report is None:
@@ -494,10 +411,5 @@ async def loader(source):
 
 
 async def exercise(side, worker):
-    sys.addaudithook(offline)
-    source = Path.cwd() / "gsuid_core/plugins"
-    entry = source / PLUGIN / "__init__.py"
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    entry.write_bytes((Path(__file__).resolve().parents[3] / "tests/sdk_plugin_fixture.py").read_bytes())
-    sys.path.insert(0, str(worker if side == "loader" else Path.cwd()))
-    return await (loader if side == "loader" else native)(source)
+    source = sdk_fixture(side, worker, "sdk_plugin_fixture.py")
+    return await loader(source) if side == "loader" else await native()

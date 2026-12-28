@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 import subprocess
 import sys
@@ -30,9 +31,7 @@ from sayu_build.service_reads import declare_service_reads  # noqa: E402
 
 class PluginProfiles(unittest.TestCase):
     def setUp(self):
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(self.enterContext(TemporaryDirectory()))
         self.manifest = json.loads(
             (ROOT / "packages/sayu_loader/yomihime.manifest.json").read_bytes()
         )
@@ -40,8 +39,7 @@ class PluginProfiles(unittest.TestCase):
     def test_dashboard_logo_is_in_the_release_inventory(self):
         from build_local import assemble_payload
 
-        self.register("notes")
-        locks, manifest = select_profiles(self.root, self.manifest, plugins=["notes"])
+        locks, manifest = self.select("notes")
         payload = assemble_payload({}, registry(locks, manifest), manifest, locks, True)
         logo = payload["logo.png"]
         self.assertEqual(logo, (ROOT / "logo.png").read_bytes())
@@ -73,22 +71,28 @@ class PluginProfiles(unittest.TestCase):
     def register(self, route, public=False, *, account=None):
         folder = self.root / "plugins" / route
         folder.mkdir(parents=True)
-        (folder / "plugin.json").write_text(
-            json.dumps(
-                {
-                    "package": "Notes",
-                    "module_id": route,
-                    "public": public,
-                    **({"account": account} if account is not None else {}),
-                    "snapshot_sha256": "a" * 64,
-                }
-            )
-        )
+        record = dict(package="Notes", module_id=route, public=public, snapshot_sha256="a" * 64)
+        if account is not None:
+            record["account"] = account
+        (folder / "plugin.json").write_text(json.dumps(record))
+
+    def select(self, *routes, **configured):
+        for name in routes:
+            self.register(name)
+        for name, fields in configured.items():
+            self.register(name, **fields)
+        return select_profiles(self.root, self.manifest, plugins=[*routes, *configured])
+
+    def assert_local_grant_rejected(self, name, **changes):
+        path = self.root / "plugins" / name / "plugin.json"
+        record = json.loads(path.read_bytes())
+        for field, value in changes.items():
+            path.write_text(json.dumps({**record, field: value}))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                local_lock(self.root, name)
 
     def test_read_service_is_private_declared_and_dependency_only(self):
-        self.register("one", public=True, account=True)
-        self.register("two")
-        locks, manifest = select_profiles(self.root, self.manifest, plugins=("one", "two"))
+        locks, manifest = self.select(one=dict(public=True, account=True), two={})
         bindings = declare_service_reads(locks, manifest, ["one=two:Docs:lookup"])
         operation, = bindings
         self.assertEqual(bindings[operation], ("one", "two", "Docs", "lookup"))
@@ -107,10 +111,7 @@ class PluginProfiles(unittest.TestCase):
                          (operation, "read_only", "owner"))
 
     def test_invalid_service_bindings_dont_mutate_the_manifest(self):
-        self.register("one")
-        self.register("two")
-        self.register("three")
-        locks, manifest = select_profiles(self.root, self.manifest, plugins=("one", "two", "three"))
+        locks, manifest = self.select("one", "two", "three")
         valid = "one=two:Docs:lookup"
         for declarations in (
             [valid, "bad"], ["one=unknown:Docs:lookup"], [valid, valid],
@@ -122,43 +123,31 @@ class PluginProfiles(unittest.TestCase):
             self.assertNotIn("service_exports", str(locks))
             self.assertNotIn("required_capabilities", str(manifest["modules"]))
 
-    def test_local_tools_are_scoped_to_selected_offline_plugins(self):
-        self.register("one")
-        self.register("two")
-        locks, _ = select_profiles(self.root, self.manifest, plugins=["one", "two"])
-        for routes, offline in ((["one"], False), (["missing"], True), (["two", "two"], True)):
-            with self.assertRaises(ValueError):
-                enable_local_ai_tools(locks, routes, offline=offline)
-        enable_local_ai_tools(locks, ["two"], offline=True)
-        self.assertTrue(locks["two"]["local_ai_tools"])
-        self.assertNotIn("local_ai_tools", locks["one"])
-        record = self.root / "plugins/two/plugin.json"
-        record.write_text(json.dumps(dict(json.loads(record.read_bytes()), local_ai_tools=True)))
-        with self.assertRaises(ValueError):
-            local_lock(self.root, "two")
-
-    def test_mcp_vault_is_a_build_time_grant_for_one_private_local_route(self):
-        self.register("first")
-        self.register("second", account=True)
-        locks, manifest = select_profiles(self.root, self.manifest, plugins=["first", "second"])
-        for selection in (["first"], ["unknown"], ["second", "second"]):
-            with self.assertRaises(ValueError):
-                enable_mcp_vaults(locks, manifest, selection)
-        enable_mcp_vaults(locks, manifest, ["second"])
-        self.assertTrue(locks["second"]["mcp_vault"])
-        self.assertNotIn("mcp_vault", locks["first"])
-        self.assertNotIn("mcp_vault", local_lock(self.root, "second"))
-        record = self.root / "plugins/second/plugin.json"
-        record.write_text(json.dumps(dict(json.loads(record.read_bytes()), mcp_vault=True)))
-        with self.assertRaises(ValueError):
-            local_lock(self.root, "second")
+    def test_local_grants_require_explicit_build_time_selection(self):
+        for grant, first, second, account in (
+            ("local_ai_tools", "one", "two", None), ("mcp_vault", "first", "second", True),
+        ):
+            with self.subTest(grant=grant):
+                locks, manifest = self.select(first, **{second: {"account": account}})
+                if grant == "local_ai_tools":
+                    with self.assertRaises(ValueError):
+                        enable_local_ai_tools(locks, [first], offline=False)
+                    enable = partial(enable_local_ai_tools, locks, offline=True)
+                else:
+                    with self.assertRaises(ValueError):
+                        enable_mcp_vaults(locks, manifest, [first])
+                    enable = partial(enable_mcp_vaults, locks, manifest)
+                for routes in (["missing"], [second, second]):
+                    with self.subTest(routes=routes), self.assertRaises(ValueError):
+                        enable(routes)
+                enable([second])
+                self.assertTrue(locks[second][grant])
+                self.assertNotIn(grant, locks[first])
+                self.assertNotIn(grant, local_lock(self.root, second))
+                self.assert_local_grant_rejected(second, **{grant: True})
 
     def test_custom_routes_do_not_inherit_samples_or_other_routes(self):
-        self.register("first")
-        self.register("second", public=True)
-        locks, manifest = select_profiles(
-            self.root, self.manifest, plugins=["first", "second"]
-        )
+        locks, manifest = self.select("first", second=dict(public=True))
         self.assertEqual(manifest["module_order"], ["first", "second"])
         self.assertEqual(
             registry(locks, manifest),
@@ -187,12 +176,7 @@ class PluginProfiles(unittest.TestCase):
             select_profiles(self.root, self.manifest, plugins=["notes", "notes"])
 
     def test_only_explicit_private_account_and_consent_commands(self):
-        self.register("basic")
-        self.register("private", account=True)
-        self.register("shared", public=True)
-        locks, manifest = select_profiles(
-            self.root, self.manifest, plugins=["basic", "private", "shared"]
-        )
+        locks, manifest = self.select("basic", private=dict(account=True), shared=dict(public=True))
         for selection in (["missing"], ["basic", "basic"]):
             with self.assertRaises(ValueError):
                 enable_notifications(manifest, selection)
@@ -218,11 +202,7 @@ class PluginProfiles(unittest.TestCase):
     def test_account_api_catalog_is_scoped_to_selected_private_operation(self):
         from build_local import assemble_payload
 
-        self.register("notes", public=True, account=True)
-        self.register("calendar", account=True)
-        locks, manifest = select_profiles(
-            self.root, self.manifest, plugins=["notes", "calendar"]
-        )
+        locks, manifest = self.select(notes=dict(public=True, account=True), calendar=dict(account=True))
         enable_account_apis(
             locks, manifest, self.manifest, ["notes=hkrpg", "notes=hk4e"]
         )
@@ -263,12 +243,7 @@ class PluginProfiles(unittest.TestCase):
                     source["authorization_only"] = False
         with self.assertRaises(ValueError):
             enable_account_apis(locks, manifest, self.manifest, ["local=hkrpg"])
-        path = self.root / "plugins/local/plugin.json"
-        record = json.loads(path.read_bytes())
-        for field in ("player_policies", "role_session_writeback", "player_api"):
-            path.write_text(json.dumps({**record, field: ["sayugs"]}))
-            with self.assertRaises(ValueError):
-                local_lock(self.root, "local")
+        self.assert_local_grant_rejected("local", player_policies=["sayugs"], role_session_writeback=["sayugs"], player_api=["sayugs"])
 
     def test_upload_policy_is_per_module_and_does_not_accept_credentials(self):
         path = self.root / "grants.json"
@@ -292,17 +267,7 @@ class PluginProfiles(unittest.TestCase):
                 upload_policy(path, ["first"], **options)
 
     def test_invalid_routes_and_record_mismatch(self):
-        for name in (
-            "",
-            "help",
-            "../elsewhere",
-            "sayuww",
-            "waves",
-            "sayugs",
-            "X",
-            "foo/bar",
-            "nul",
-        ):
+        for name in ("", "help", "../elsewhere", "sayuww", "waves", "sayugs", "X", "foo/bar", "nul"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check_route(name)
         self.register("notes")

@@ -1,18 +1,18 @@
 """Compare local tool discovery, scopes and activation with isolated GsCore."""
 
 import asyncio
-from contextlib import contextmanager
 import gc
 import importlib.util
 import inspect
-from pathlib import Path
 import sys
+import warnings
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-import warnings
 
-from contracts.support.worker_cases import compare_archive
-from contracts.support.native_contract import offline
+from contracts.ai.fixtures import installed, select_side
+from contracts.support.worker_cases import compare_archive, denied_call, refused
 
 
 def probes(script="tests/contracts/ai/ai_discovery_contract.py"):
@@ -294,12 +294,8 @@ async def boundaries(runtime, sdk):
             return get_capability_gaps()
 
         assert await current().start(gaps()) == [("private query", 1)]
-        try:
+        with refused():
             await asyncio.create_task(gaps())
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("foreign task acquired discovery history")
         event = context(sdk=sdk).deps.ev
         with runtime.orm.history.delivery(event):
             assert not get_capability_gaps()
@@ -315,62 +311,37 @@ async def boundaries(runtime, sdk):
 
         offered = context(offered=["fixture_stock"])
         offered.deps.extra["suspend"] = denied
-        try:
+        with refused():
             await find_tools(offered, "库存增减")
-        except Unsupported:
-            assert not offered.deps.dynamic_tool_names
-        else:
-            raise AssertionError("unsupported visibility check granted access")
+        assert not offered.deps.dynamic_tool_names
         ctx = context()
         ctx.deps.extra["suspend"] = runtime.stop
-        try:
+        with refused():
             await find_tools(ctx, "fixture_stock")
-        except Unsupported:
-            assert not ctx.deps.dynamic_tool_names
-        else:
-            raise AssertionError("tool activation resumed after retirement")
+        assert not ctx.deps.dynamic_tool_names
     else:
         await runtime.stop()
     for operation in (get_capability_gaps, register.get_all_tools, agent_node.list_static_packs):
-        try:
-            operation()
-        except Unsupported:
-            continue
-        raise AssertionError("stale registry remained callable")
+        denied_call(operation)
 
 
 async def observe(kind, archive, sdk):
-    sys.addaudithook(offline)
-    sys.path.insert(0, str(archive if kind == "loader" else Path.cwd()))
+    select_side(kind, archive)
     sys.path.insert(1, str(Path(__file__).resolve().parents[3] / "tests" / "ai_fixture" / "plugins" / "fixture"))
-    runtime = None
-    if kind == "loader":
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
-
-        data = Path.cwd() / "data"
-        install("fixture", "", data)
-        runtime = PluginRuntime(data)
-        runtime.install(Path.cwd(), "fixture")
-    try:
+    async with installed() if kind == "loader" else nullcontext() as runtime:
         rows = []
         if sdk:
             import discovery
 
             rows = discovery.install()
         off = await disabled(kind == "loader", sdk)
-        if kind == "native":
-            with native_registry_helpers():
-                report = await paired(sdk, rows)
-        else:
+        with native_registry_helpers() if kind == "native" else nullcontext():
             report = await paired(sdk, rows)
+        if kind == "loader":
             if not sdk:
                 assert "pydantic_ai" not in sys.modules
             await boundaries(runtime, sdk)
         return dict(disabled=off, **report)
-    finally:
-        if runtime:
-            await runtime.stop()
 
 
 def run_case(parser):

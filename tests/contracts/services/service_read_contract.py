@@ -3,7 +3,6 @@
 import asyncio
 import json
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
@@ -11,13 +10,14 @@ from zipfile import ZipFile
 
 from build_local import ROOT, build
 
-from contracts.cli import current_command
-from contracts.messaging.command_fixture import mounted, verified_manifest
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference
+from contracts.messaging.command_fixture import (
+    command_arguments, native_reference, mounted, verified_manifest,
+)
+from contracts.support.reference import COMMIT
 from contracts.support.native_contract import offline
-from contracts.integration.paired_dispatch_contract import loopback, sha
+from contracts.support.host_fixture import sha
 from contracts.paired import isolated_env
-from contracts.plugins.sdk_plugin_contract import native_messages
+from contracts.messaging.sdk_triggers_contract import native_messages, native_plugins, text_inputs
 
 PLUGINS = {"notebook": "Notebook", "reader": "Reader"}
 TURNS = [
@@ -29,44 +29,15 @@ TURNS = [
 async def native():
     sys.addaudithook(offline)
     sys.path.insert(0, str(Path.cwd()))
-    from gsuid_core import server, shutdown
-    from gsuid_core.gss import gss
-    from gsuid_core.utils.database import base_models
-
-    await base_models.init_database()
-    from gsuid_core.utils.database.startup import ensure_core_database_tables
-
-    await ensure_core_database_tables()
-    for name in PLUGINS.values():
-        entry, = gss.load_plugin(name + ".py")
-        assert gss.cached_import(*entry) is not None
-    try:
-        await server.core_start_before_execute()
-        await server.core_start_execute()
-        frames = await native_messages([("alice", text) for _, text in TURNS], group_last=False)
+    names = [name + ".py" for name in PLUGINS.values()]
+    async with native_plugins(names, databases=("Notebook",)):
+        messages = text_inputs([("alice", text) for _, text in TURNS], group_last=False)
+        frames = await native_messages(messages)
         return [f[0]["text"] for f in frames if len(f) == 1]
-    finally:
-        shutdown.shutdown_event.set()
-        await server.core_shutdown_execute()
-        await sys.modules["plugins.Notebook"].db.dispose()
-        await base_models.engine.dispose()
 
 
 def source(route):
     return (ROOT / f"tests/{route}_fixture.py").read_bytes()
-
-
-def reference(exe):
-    with TemporaryDirectory() as temp:
-        root = Path(temp)
-        proof = copy_reference(REFERENCE, root)
-        for route, name in PLUGINS.items():
-            target = root / "gsuid_core/plugins" / (name + ".py")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(source(route))
-        subprocess.run([exe, *current_command(), "--native-child"],
-                       cwd=root, env=isolated_env(root), check=True, timeout=90)
-        return dict(proof, native=json.loads((root / "answers.json").read_bytes()))
 
 
 async def exercise(root, checkout, local):
@@ -154,13 +125,12 @@ async def exercise(root, checkout, local):
 
 
 def run_case(parser):
-    if sys.argv[1:] == ["--native-child"]:
-        Path("answers.json").write_text(json.dumps(asyncio.run(native())), encoding="utf8")
+    args = command_arguments(parser, native, output=True)
+    if args is None:
         return
-    parser.paths("core", "local", "native", "output")
-    args = parser.parse_args()
-    sys.addaudithook(loopback)
-    report = dict(reference(args.native.resolve()), reference=COMMIT)
+    entries = {name + ".py": source(route) for route, name in PLUGINS.items()}
+    proof, frames = native_reference(args.native, entries, environment=isolated_env)
+    report = dict(proof, native=frames, reference=COMMIT)
     with TemporaryDirectory() as temp:
         report.update(asyncio.run(exercise(Path(temp), args.core.resolve(), args.local.resolve())))
     assert report["native"] == report["loader"]

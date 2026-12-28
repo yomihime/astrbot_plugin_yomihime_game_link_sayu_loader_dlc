@@ -9,9 +9,11 @@ import struct
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 import zlib
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "packages"))
 from sayu_loader.sayu.linked_media import (
     InvocationMedia,
     parse_parent,
@@ -21,13 +23,12 @@ from sayu_loader.sayu.linked_media import (
 from sayu_loader.sayu.media_sources import PUBLISHED_MEDIA, attachment_key
 
 
+def response(url, mime, body):
+    return SimpleNamespace(final_url=url, status_code=200, headers={"Content-Type": mime}, body=body)
+
+
 def chunk(kind, body):
-    return (
-        struct.pack(">I", len(body))
-        + kind
-        + body
-        + struct.pack(">I", zlib.crc32(kind + body))
-    )
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
 
 def png(*, width=1, height=1, before=b"", pixel=0):
@@ -147,23 +148,17 @@ class MediaBudgetTests(unittest.IsolatedAsyncioTestCase):
             host, mime, body = SPEC.parent_host, "application/json", self.parent
         else:
             host, mime, body = SPEC.media_host, "image/png", self.body
-        return SimpleNamespace(
-            final_url="https://" + host + path,
-            status_code=200,
-            body=body,
-            headers={"Content-Type": mime},
-        )
+        return response("https://" + host + path, mime, body)
 
     async def test_finite_budgets(self):
-        for _ in range(4):
-            await self.port.parent()
-        with self.assertRaises(ValueError):
-            await self.port.parent()
-        (ticket,) = self.port.entries
-        for _ in range(16):
-            await self.port.media(ticket)
-        with self.assertRaises(ValueError):
-            await self.port.media(ticket)
+        for operation, count in ((self.port.parent, 4), (self.port.media, 16)):
+            args = () if operation == self.port.parent else tuple(self.port.entries)
+            with self.subTest(operation=operation.__name__):
+                self.assertEqual(len(args), int(operation == self.port.media))
+                for _ in range(count):
+                    await operation(*args)
+                with self.assertRaises(ValueError):
+                    await operation(*args)
         self.assertEqual(len(self.calls), 20)
 
     async def test_changed_parent_and_child(self):
@@ -238,11 +233,11 @@ class DatasetAttachmentTests(unittest.IsolatedAsyncioTestCase):
         row["content"] = "x" * (64 * 1024) + f'<img src="{other}">'
         self.assertEqual([item for item, _ in spec.children(doc)], [banner])
 
-    async def test_cached_document_names_require_a_new_parent_in_each_invocation(self):
-        from unittest.mock import AsyncMock, patch
+    def worker_imports(self):
+        return patch.object(sys, "path", [str(ROOT / "worker"), str(ROOT / "packages/sayu_loader/sayu"), *sys.path])
 
-        root = Path(__file__).resolve().parents[1]
-        with patch.object(sys, "path", [str(root / "worker"), str(root / "packages/sayu_loader/sayu"), *sys.path]):
+    async def test_cached_document_names_require_a_new_parent_in_each_invocation(self):
+        with self.worker_imports():
             from anonymous_http import read_scope
             from anonymous_sources import DATASETS
             from linked_media_reader import DatasetReader
@@ -305,11 +300,7 @@ class DatasetAttachmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cache_needs_the_authorized_parent_and_owner_task(self):
         from tempfile import TemporaryDirectory
-        from unittest.mock import AsyncMock, patch
-
-        shared = Path(__file__).resolve().parents[1] / "packages/sayu_loader/sayu"
-        worker = Path(__file__).resolve().parents[1] / "worker"
-        with patch.object(sys, "path", [str(worker), str(shared), *sys.path]):
+        with self.worker_imports():
             from anonymous_http import read_scope
             import linked_media_reader as reader
             from plugin_image_fetch import install_image_fetch
@@ -366,42 +357,26 @@ class DatasetAttachmentTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(raised.exception.response.status_code, 403)
                     self.assertEqual(wire.await_count, 5)
 
-    async def test_extensionless_response_requires_png_headers_container_and_decode(
-        self,
-    ):
+    def media_port(self, fetch, nonce):
+        sdk = SimpleNamespace(HttpRequest=lambda *args: args)
+        return InvocationMedia(self.spec, sdk, SimpleNamespace(fetch=fetch), nonce * 32)
+
+    async def test_extensionless_response_requires_png_headers_container_and_decode(self):
         raw = png()
-        responses = [
-            ("image/jpeg", raw),
-            ("image/png", b"<html>error</html>"),
-            ("image/png", raw),
-        ]
-        for content_type, body in responses:
-
-            async def fetch(request):
-                return SimpleNamespace(
-                    final_url=self.url,
-                    status_code=200,
-                    headers={"Content-Type": content_type},
-                    body=body,
-                )
-
-            port = InvocationMedia(
-                self.spec,
-                SimpleNamespace(HttpRequest=lambda *args: args),
-                SimpleNamespace(fetch=fetch),
-                "2" * 32,
-            )
-            await port.bind_parent(self.raw)
-            if content_type == "image/png" and body == raw:
-                self.assertEqual(await port.media(next(iter(port.entries))), raw)
-            else:
-                with self.assertRaises(ValueError):
-                    await port.media(next(iter(port.entries)))
+        for mime, body, valid in (("image/jpeg", raw, False), ("image/png", b"<html>error</html>", False),
+                                  ("image/png", raw, True)):
+            with self.subTest(mime=mime, valid=valid):
+                port = self.media_port(AsyncMock(return_value=response(self.url, mime, body)), "2")
+                await port.bind_parent(self.raw)
+                ticket, = port.entries
+                if valid:
+                    self.assertEqual(await port.media(ticket), raw)
+                else:
+                    with self.assertRaises(ValueError):
+                        await port.media(ticket)
 
     async def test_refresh_revokes_old_tickets_before_io_and_can_recover(self):
         from importlib.util import module_from_spec, spec_from_file_location
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, patch
         import sayu_loader
 
         class SourceError(Exception):
@@ -414,42 +389,20 @@ class DatasetAttachmentTests(unittest.IsolatedAsyncioTestCase):
             ServiceUnavailable=RuntimeError,
             AccessDenied=PermissionError,
         )
-        host_file = (
-            Path(__file__).resolve().parents[1]
-            / "packages/sayu_loader/sayu/anonymous_http.py"
-        )
-        module_spec = spec_from_file_location(
-            "sayu_loader.sayu.fixture_anonymous", host_file
-        )
+        host_file = ROOT / "packages/sayu_loader/sayu/anonymous_http.py"
+        module_spec = spec_from_file_location("sayu_loader.sayu.fixture_anonymous", host_file)
         module = module_from_spec(module_spec)
         with patch.object(sayu_loader, "_api_v2", sdk, create=True):
             module_spec.loader.exec_module(module)
         http = SimpleNamespace(fetch=AsyncMock())
-        scope = SimpleNamespace(
-            module_id="sayu_loader/sayugs",
-            capability_id="query",
-            origin="command",
-            parent_id=None,
-        )
+        scope = SimpleNamespace(module_id="sayu_loader/sayugs", capability_id="query", origin="command", parent_id=None)
         port = module.AnonymousReads("sayugs", "3" * 32, http, scope)
         registry = port.attachments[self.spec.media_source]
-        good = dict(
-            status_code=200,
-            body=self.raw,
-            final_url=self.spec.url(),
-            headers={"Content-Type": "text/html; charset=utf-8"},
-        )
+        good = vars(response(self.spec.url(), "text/html; charset=utf-8", self.raw))
 
         def ask(source, selector):
-            return port.reply(
-                {
-                    "get": source,
-                    "invocation": port.nonce,
-                    "seq": port.sequence + 1,
-                    "timeout_ms": 4000,
-                    "selector": selector,
-                }
-            )
+            return port.reply(dict(get=source, invocation=port.nonce, seq=port.sequence + 1,
+                                   timeout_ms=4000, selector=selector))
 
         async def valid():
             http.fetch.side_effect = None
@@ -475,12 +428,7 @@ class DatasetAttachmentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("error", await ask(self.spec.media_source, ticket))
             self.assertEqual(before, http.fetch.await_count)
         ticket = await valid()
-        http.fetch.return_value = SimpleNamespace(
-            status_code=200,
-            body=png(),
-            final_url=self.url,
-            headers={"Content-Type": "image/png"},
-        )
+        http.fetch.return_value = response(self.url, "image/png", png())
         self.assertIn("body", await ask(self.spec.media_source, ticket))
         self.assertEqual(registry.budget.calls, 1)
         other_url = self.url.replace("-2", "-3")
@@ -489,12 +437,7 @@ class DatasetAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(ticket, next_ticket)
         self.assertEqual(registry.budget.calls, 1)
         self.assertIn("error", await ask(self.spec.media_source, ticket))
-        http.fetch.return_value = SimpleNamespace(
-            status_code=200,
-            body=png(),
-            final_url=other_url,
-            headers={"Content-Type": "image/png"},
-        )
+        http.fetch.return_value = response(other_url, "image/png", png())
         self.assertIn("body", await ask(self.spec.media_source, next_ticket))
 
     async def test_late_media_from_the_old_index_cannot_publish_or_close_the_new_index(
@@ -505,19 +448,9 @@ class DatasetAttachmentTests(unittest.IsolatedAsyncioTestCase):
         async def delayed(request):
             entered.set()
             await finish.wait()
-            return SimpleNamespace(
-                final_url=self.url,
-                status_code=200,
-                headers={"Content-Type": "text/html"},
-                body=b"invalid",
-            )
+            return response(self.url, "text/html", b"invalid")
 
-        port = InvocationMedia(
-            self.spec,
-            SimpleNamespace(HttpRequest=lambda *a: a),
-            SimpleNamespace(fetch=delayed),
-            "4" * 32,
-        )
+        port = self.media_port(delayed, "4")
         await port.bind_parent(self.raw, port.revision)
         old = next(iter(port.entries))
         pending = asyncio.create_task(port.media(old))

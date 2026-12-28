@@ -5,12 +5,13 @@ through the SDK source and stop working when the invocation is revoked.
 """
 
 import asyncio
+from contextlib import contextmanager
 from hashlib import sha256
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -18,6 +19,181 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from contracts.cli import current_command
+from contracts.support.runtime_fixture import (
+    RevocableAccess, command_scope, offline_broker, reply_pipe, worker_bindings,
+)
+
+
+class OfflineReads:
+    def __init__(self, core, root, hits, *, digest=None, worker_hash=None):
+        manifest = "packages/sayu_loader/yomihime.manifest.json"
+        if root.is_dir():
+            data = (root / manifest).read_bytes()
+        else:
+            if sha256(root.read_bytes()).hexdigest() != digest:
+                raise ValueError("frozen host package digest mismatch")
+            with ZipFile(root) as z:
+                data = z.read(manifest)
+                bindings = worker_bindings(z)
+                if bindings["waves"][2] != worker_hash:
+                    raise ValueError(
+                        "worker does not belong to the frozen host package"
+                    )
+        sys.path[:0] = [str(core.parent), str(root / "packages")]
+
+        def load(path):
+            return import_module(core.name + "." + path)
+
+        self.sdk = load("yomihime_game_link_sdk")
+        sys.modules["sayu_loader._api_v2"] = self.sdk
+        self.bridge = import_module("sayu_loader.sayu.anonymous_http").AnonymousReads
+        protocol = load("extensions.hot_update_protocol")
+        envelope = protocol.parse_package_manifest(
+            data,
+            host_install=True,
+        )
+        manifest = load("extensions.disk_manifest").parse_manifest(
+            protocol.b05_manifest_bytes(envelope)
+        )
+        module = next(m for m in manifest.modules if m.module_id == "sayuww")
+        declarations = module.sources
+        self.module_id = manifest.global_module_id("sayuww")
+        rules = import_module("sayu_loader.sayu.anonymous_sources")
+        expected = {key: rule[0] for key, rule in rules.SOURCES["sayuww"].items()}
+        expected.update(
+            (row.source, row.host) for row in rules.DATASETS.values()
+            if row.route == "sayuww"
+        )
+        expected[rules.HAKUSH_SOURCE] = rules.HAKUSH_HOST
+        public = {src.source_id: src.host for src in declarations if not src.authorization_only}
+        protected = {src.source_id: src.host for src in declarations if src.authorization_only}
+        assert public == expected
+        roles = {c.capability_id for c in module.capabilities if "sayu_waves_roles" in c.required_sources}
+        assert roles == {"account_remote"}
+        assert protected == {"sayu_waves_roles": "api.kurobbs.com"}
+        assert all(src.max_redirects == 0 and src.credential_ref is None for src in declarations)
+        self.count = 0
+        self.calls = []
+        self.origin = {"sayu_kuro_ip": (200, b"192.0.2.1")}
+
+        async def transport(request):
+            assert (
+                request.method == "GET" and not request.headers and request.body is None
+            )
+            assert request.credential_ref is None
+            assert request.source_id in public
+            hits.append([request.method, request.host, request.path])
+            self.count += 1
+            self.calls.append((request.source_id, request.path, request.query))
+            response = self.origin.get(request.source_id, (503, b"fixture unavailable"))
+            return self.sdk.HttpResponse(response[0], {}, response[1])
+
+        self.http = load("infrastructure.http").SourceHttpService(
+            declarations, transport, module_id=self.module_id
+        )
+        self.bound = load("services.module_services")._BoundHttp
+
+    @contextmanager
+    def invocation(self):
+        from anonymous_http import read_scope
+
+        nonce = os.urandom(16).hex()
+        access = RevocableAccess(self.sdk)
+        host = self.bridge("sayuww", nonce, self.bound(self.http, access.check, access.check_async))
+        with reply_pipe(host, failure_frame=b"{}\n") as (submit, pending):
+            try:
+                with read_scope(nonce, submit):
+                    yield
+            finally:
+                access.active = False
+                for task in pending:
+                    if task.done():
+                        task.result()
+                    else:
+                        task.cancel()
+
+    async def check_fallbacks(self):
+        import httpx
+        from plugins.XutheringWavesUID.XutheringWavesUID.utils.util import get_public_ip
+        from port_errors import Unsupported
+
+        kuro, ipify, httpbin = ("sayu_kuro_ip", "sayu_ipify", "sayu_httpbin")
+        steps = (
+            ({ipify: (200, b'{"ip":"192.0.2.2"}')}, "192.0.2.2", (kuro, ipify)),
+            (
+                {httpbin: (200, b'{"origin":"192.0.2.3"}')},
+                "192.0.2.3",
+                (kuro, ipify, httpbin),
+            ),
+            ({}, None, (kuro, ipify, httpbin)),
+        )
+        for index, (origins, expected, attempts) in enumerate(steps):
+            self.calls.clear()
+            self.origin = origins
+            with self.invocation():
+                # The unchanged function caches by argument for 24 hours.
+                fallback = f"192.0.2.{90 + index}"
+                actual = await get_public_ip(fallback)
+                assert actual == (fallback if expected is None else expected), (actual, expected, self.calls)
+            assert [c[0] for c in self.calls] == list(attempts)
+            for source, path, query in self.calls:
+                assert (path, query) == {
+                    kuro: ("/event/ip", ()),
+                    ipify: ("/", (("format", "json"),)),
+                    httpbin: ("/ip", ()),
+                }[source]
+        self.origin = {
+            kuro: (200, b"<html>error</html>"),
+            ipify: (200, b'{"ip": false}'),
+            httpbin: (200, b'{"origin":"192.0.2.3, 2001:db8::9"}'),
+        }
+        with self.invocation():
+            assert await get_public_ip("192.0.2.93") == "192.0.2.3, 2001:db8::9"
+        self.origin = {
+            kuro: (200, b"x" * 5000),
+            ipify: (200, b'{"ip":"192.0.2.1","ip":"192.0.2.2"}'),
+        }
+        with self.invocation():
+            assert await get_public_ip("192.0.2.94") == "192.0.2.94"
+        before = self.count
+        url = "https://api.ipify.org/?format=json"
+        async with httpx.AsyncClient() as client:
+            with self.invocation():
+                for method, address, kwargs in (
+                    ("POST", url, {}),
+                    ("GET", url + "&uid=private", {}),
+                    ("GET", "https://api.ipify.org/other?format=json", {}),
+                    ("GET", url, {"headers": {"Authorization": "fixture"}}),
+                    ("GET", url, {"headers": {"Cookie": "fixture=1"}}),
+                    ("GET", url, {"content": b"fixture"}),
+                ):
+                    try:
+                        await client.request(method, address, **kwargs)
+                    except (Unsupported, httpx.RequestError):
+                        pass
+                    else:
+                        raise AssertionError(
+                            "non-anonymous or undeclared request accepted"
+                        )
+                child = asyncio.create_task(client.get(url))
+                try:
+                    await child
+                except Unsupported:
+                    pass
+                else:
+                    raise AssertionError("copied task inherited anonymous read scope")
+            try:
+                await client.get(url)
+            except Unsupported:
+                pass
+            else:
+                raise AssertionError("request accepted after invocation")
+        assert before == self.count
+        return {
+            "fixed_fallbacks": len(steps),
+            "rejected_body_scenarios": 2,
+            "denied_without_transport": 8,
+        }
 
 
 def worker_main(archive, source, data):
@@ -25,17 +201,6 @@ def worker_main(archive, source, data):
     import aiohttp
 
     sys.path.insert(0, str(archive))
-    launch = subprocess.Popen
-
-    def fence(arguments, **kwargs):
-        if arguments[:3] != [sys.executable, "-IB", "-c"] or arguments[4:] != [
-            str(archive)
-        ]:
-            raise PermissionError("unexpected child in offline fixture")
-        prelude = "import sys;sys.path.insert(0,sys.argv[1]);from worker_storage import install_offline_guard;install_offline_guard();"
-        return launch(
-            [*arguments[:3], prelude + arguments[3], *arguments[4:]], **kwargs
-        )
 
     class Rejected:
         async def __aenter__(self):
@@ -54,16 +219,13 @@ def worker_main(archive, source, data):
 
     sys.argv = [str(archive), str(source), str(data)]
     with (
-        patch.object(subprocess, "Popen", fence),
+        offline_broker(archive),
         patch.object(aiohttp.ClientSession, "_request", reject),
     ):
         runpy.run_path(str(archive), run_name="__main__")
 
 
 async def check(package, digest, core):
-    from contracts.services.anonymous_account_fixture import OfflineReads
-    from contracts.support.runtime_fixture import command_scope
-
     if sha256(package.read_bytes()).hexdigest() != digest:
         raise ValueError("package digest mismatch")
     with tempfile.TemporaryDirectory() as directory:
@@ -100,22 +262,13 @@ async def check(package, digest, core):
             capability_id="account",
             conversation_kind="direct",
         )
-        active = True
-
-        def require_active():
-            if not active:
-                raise sdk.AccessDenied()
-
-        async def check_active():
-            require_active()
-
+        access = RevocableAccess(sdk)
         bound = command_scope(
-            sdk, context,
-            http=fixture.bound(fixture.http, require_active, check_active),
+            sdk, context, http=fixture.bound(fixture.http, access.check, access.check_async),
         )
 
         async def bind(value):
-            require_active()
+            access.check()
             assert value is context
             return bound
 
@@ -152,7 +305,7 @@ async def check(package, digest, core):
                     response.get("error"), hits
                 )
                 assert hits == [["GET", "event.kurobbs.com", "/event/ip"]]
-                active = False
+                access.active = False
                 try:
                     await module.exchange(request, owner_context=context)
                 except sdk.AccessDenied:
@@ -161,7 +314,7 @@ async def check(package, digest, core):
                     raise AssertionError("revoked invocation started another exchange")
                 assert len(hits) == 1
             finally:
-                active = False
+                access.active = False
                 await module.stop()
         return {
             "package": digest,

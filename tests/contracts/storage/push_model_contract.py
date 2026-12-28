@@ -14,6 +14,7 @@ from zipfile import ZipFile
 
 from build_local import ROOT, worker_archive
 
+from contracts.support.worker_cases import denied
 from contracts.cli import observe_child
 from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
 from contracts.support.native_contract import offline
@@ -336,13 +337,6 @@ async def check(mode, phase, archive, config_switch=False, builtin_only=False):
             with scope(actor, adapter):
                 assert await table.select_data_by_uid(UID, "sr") is None
                 assert not await table.select_rows()
-
-        async def denied(coro):
-            try:
-                await coro
-            except Unsupported:
-                return
-            raise AssertionError("push mutation or read escaped its grant")
 
         with scope():
             assert await table.select_data_by_uid("startup-uid", "sr") is None

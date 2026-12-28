@@ -1,12 +1,14 @@
 """Exercise plugin-supplied tools in the current process, without a model or server."""
 
 import asyncio
-from dataclasses import asdict
-from datetime import datetime, timezone
 import hashlib
 import re
+from dataclasses import asdict
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from contracts.support.worker_cases import denied, denied_call, refused
 
 
 async def guarded_calls():
@@ -360,7 +362,6 @@ async def verify_tool_shutdown(runtime, sdk_tools):
     from gsuid_core.ai_core.models import ToolContext
     from gsuid_core.bot import Bot
     from gsuid_core.models import Event, Message
-    from port_errors import Unsupported
     from target_transport import command_reply
 
     guarded = register.execute_guarded_tool
@@ -376,11 +377,8 @@ async def verify_tool_shutdown(runtime, sdk_tools):
         return Message("text", "second")
 
     for level in ("user", "master"):
-        try:
+        with refused():
             await guarded("local", ctx, body, approval=level)
-        except Unsupported:
-            continue
-        raise AssertionError("tool approval bypassed")
     assert not bot.messages
     with command_reply(dict(conversation_kind="group", actor_id="caller", group_id="local",
                             adapter_id="example", message_id="m"), ordered=True) as route:
@@ -409,21 +407,12 @@ async def verify_tool_shutdown(runtime, sdk_tools):
     await check_extensions()
     await check_agents()
     for operation in (agent_errors.is_agent_error_text, interaction_scaffold.extract_message_body):
-        try:
-            operation("late")
-        except Unsupported:
-            continue
-        raise AssertionError("retired message callback accepted")
+        denied_call(operation, "late")
     if capability:
-        try:
+        with refused():
             await capability.prepare_model_request(ctx, None)
-        except Unsupported:
-            pass
-        else:
-            raise AssertionError("retired SDK callback accepted")
-    for operation in (pending, guarded("old", ctx, body), render_chart_spec(None, "line")):
-        try:
-            await operation
-        except Unsupported:
-            continue
-        raise AssertionError("retired callback accepted")
+    await denied(
+        pending,
+        guarded("old", ctx, body),
+        render_chart_spec(None, "line"),
+    )

@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 
+from contracts.support.worker_cases import denied_call as denied
 from contracts.support.worker_cases import compare_worker
 
 
@@ -153,16 +154,6 @@ def common():
     active[0].finalize_trace(tid)
     active[1].finalize_trace(tid, 204)
     return result
-
-
-def denied(operation, *args):
-    from port_errors import Unsupported
-
-    try:
-        operation(*args)
-    except Unsupported:
-        return
-    raise AssertionError("trace privilege was extended")
 
 
 def install(data, source):

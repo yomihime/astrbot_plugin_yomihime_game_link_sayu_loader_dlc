@@ -8,29 +8,21 @@ Each source requires its own successful login.
 
 import ast
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import replace
 import hashlib
-import json
-from pathlib import Path
 import secrets
 import socket
-import subprocess
-import sys
-import tempfile
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-import aiohttp
-from aiohttp import web
-
 from contracts.cli import case_command
-from contracts.mys.mys_exchange_arguments_contract import Arguments
+from contracts.support.host_fixture import private_text
+from contracts.mys.mys_exchange_arguments_contract import Arguments, compare_exchange
 from contracts.mys.mys_package_session_fixture import ACCOUNT, UID
-from contracts.mys.mys_reference_contract import sha
-from contracts.mys.mys_reference_oracle import fingerprint, TICKET, TICKET_CN
-from contracts.delivery.player_delivery_contract import add_core_archive_options, check, offline_worker, private_text
+from contracts.mys.mys_reference_contract import TICKET, TICKET_CN, fingerprint
+from contracts.mys.player import digest as sha
 
 BASE_BLOB = "040b26008d0c1b57797a4d9770baa2bef8d05db8"
 BUSINESS_CODES = {
@@ -43,6 +35,7 @@ BUSINESS_CODES = {
 
 
 def native_transport(project, reference, peers, notifications):
+    import aiohttp
     """Install the pinned _mys_request body; route transport exclusively to the two peers."""
     code = (reference / "gsuid_core/utils/api/mys/base_request.py").read_bytes()
     assert (
@@ -180,6 +173,8 @@ class Regions(Arguments):
         )
 
     def configure(self, zone):
+        from aiohttp import web
+
         def setup(app, peer):
             self.live_origins[zone].configure(app, peer)
 
@@ -212,6 +207,7 @@ class Regions(Arguments):
 
     @asynccontextmanager
     async def external_peer(self, policy):
+        import aiohttp
         from tests.fixtures.player_delivery import player_peer
         from tests.fixtures.player_exchange import LiveIssuer
 
@@ -407,29 +403,4 @@ class Regions(Arguments):
 
 
 def run_case(parser):
-    if sys.argv[1:2] == ["--worker-child"]:
-        return offline_worker(*sys.argv[2:])
-    parser.paths("package", "core", "native", "reference-source", "output")
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--profile", required=True, choices=("genshin", "starrail"))
-    add_core_archive_options(parser)
-    args = parser.parse_args()
-    args.v2 = False
-    args.native_python, args.kind, args.territory, args.source = (
-        None,
-        "ticket",
-        "cn",
-        "sayu_player_cn",
-    )
-    head = subprocess.check_output(
-        ["git", "-C", str(args.core), "rev-parse", "HEAD"], text=True
-    ).strip()
-    assert head == args.core_commit
-    subprocess.run(["git", "-C", str(args.core), "diff", "--quiet", "HEAD"], check=True)
-    with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
-        root = Path(tmp)
-        report = asyncio.run(check(args, root, Regions(args, root)))
-    report["core_commit"] = head
-    report["core_archive_sha256"] = args.core_archive_sha256
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
+    compare_exchange(parser, Regions, regional=True)

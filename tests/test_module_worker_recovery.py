@@ -1,7 +1,6 @@
 """Real worker subprocesses record requests before replying on the framed pipe."""
 
 import asyncio
-import base64
 import hashlib
 import json
 import os
@@ -11,7 +10,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 
 from contracts.support.runtime_fixture import MODULE, adapter
@@ -117,6 +116,27 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def request(self, label):
         return self.module.exchange({"text": label})
 
+    def delay(self, phase):
+        gate = self.data / f"delay-{phase}"
+        gate.touch()
+        self.addCleanup(gate.unlink, missing_ok=True)
+        return gate
+
+    async def assert_cancelled(self, task):
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    async def assert_reaped(self, stopping, original, folder):
+        await self.assert_cancelled(asyncio.wait_for(stopping, 3))
+        self.assertIsNotNone(original.returncode)
+        self.assertFalse(folder.exists())
+
+    def query_handler(self):
+        sdk = self.adapter.ygl
+        sdk.ResultStatus = SimpleNamespace(SUCCESS="success")
+        sdk.CapabilityResult = lambda kind, status, doc, **kwargs: (status, doc)
+        return self.module.handlers().capabilities["query"]
+
     async def test_repeated_start_cancellation_does_not_orphan_the_new_child(self):
         await self.module.stop()
         spawned, release = asyncio.Event(), asyncio.Event()
@@ -156,8 +176,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_cancelled_during_shutdown_and_again_while_reaping(self):
         original = self.module.process
         folder = Path(self.module.generation.name)
-        gate = self.data / "delay-stop"
-        gate.touch()
+        gate = self.delay("stop")
         draining, release = asyncio.Event(), asyncio.Event()
         read = original.stdout.read
 
@@ -177,10 +196,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(stopping.done())
                 self.assertTrue(folder.exists())
                 release.set()
-                with self.assertRaises(asyncio.CancelledError):
-                    await asyncio.wait_for(stopping, 3)
-                self.assertIsNotNone(original.returncode)
-                self.assertFalse(folder.exists())
+                await self.assert_reaped(stopping, original, folder)
             finally:
                 release.set()
                 gate.unlink()
@@ -213,10 +229,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             self.assertFalse(task.done())
             release.set()
-            with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(stopping, 3)
-            self.assertIsNotNone(original.returncode)
-            self.assertFalse(folder.exists())
+            await self.assert_reaped(stopping, original, folder)
         finally:
             release.set()
             self.module.tasks.discard(task)
@@ -225,18 +238,14 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_stop_while_worker_is_retiring(self):
         original = self.module.process
         folder = Path(self.module.generation.name)
-        gate = self.data / "delay-stop"
-        gate.touch()
+        gate = self.delay("stop")
         self.module._retire_for_recycle(original)
         try:
             await self.wait_for("stopping")
             stopping = asyncio.create_task(self.module.stop())
             await asyncio.sleep(0)
             stopping.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(stopping, 3)
-            self.assertIsNotNone(original.returncode)
-            self.assertFalse(folder.exists())
+            await self.assert_reaped(stopping, original, folder)
             self.assertIsNone(self.module.retiring)
         finally:
             gate.unlink()
@@ -248,8 +257,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_recycle_waits_for_active_exchange_and_retires_exactly_once(self):
         process = self.module.process
-        gate = self.data / "delay-reply"
-        gate.touch()
+        gate = self.delay("reply")
         pending = asyncio.create_task(self.request("in-flight"))
         await self.wait_for("in-flight")
         process.recycle_marker.touch()
@@ -280,8 +288,6 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.records("boot"), [process.pid, self.module.process.pid])
 
     async def test_anonymous_frames_and_cancellation(self):
-        from unittest.mock import AsyncMock
-
         self.module.key = "waves"
         source = AsyncMock(
             return_value=SimpleNamespace(
@@ -337,8 +343,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         pending = asyncio.create_task(invoke("anonymous-cancel"))
         await asyncio.wait_for(started.wait(), 2)
         pending.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await pending
+        await self.assert_cancelled(pending)
         self.assertTrue(cancelled.is_set())
         await self.request("ready")
         self.assertEqual(len(self.records("anonymous-cancel")), 1)
@@ -354,15 +359,9 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(source.await_count, 5)
 
     async def test_command_uses_callers_deadline(self):
-        from unittest.mock import AsyncMock
-
-        sdk = self.adapter.ygl
-        sdk.ResultStatus = SimpleNamespace(SUCCESS="success")
-        sdk.CapabilityResult = lambda kind, status, doc, **kwargs: (status, doc)
-        command = self.module.handlers().capabilities["query"]
+        command = self.query_handler()
         process = self.module.process
-        gate = self.data / "delay-reply"
-        gate.touch()
+        gate = self.delay("reply")
         loop = asyncio.get_running_loop()
         clock = loop.time
         with patch.object(command, "document", AsyncMock(return_value="delivered")):
@@ -390,8 +389,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         hello = await self.request("identity")
         self.assertEqual(hello["pid"], first.pid)
         self.assertEqual(Path(hello["prefix"]), Path(sys.prefix))
-        gate = self.data / "delay-reply"
-        gate.touch()
+        gate = self.delay("reply")
         task = asyncio.create_task(self.request("broker"))
         tree = self.data / "broker-tree"
         async with asyncio.timeout(5):
@@ -422,46 +420,6 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(new["pid"], first.pid)
         self.assertEqual(new["pid"], self.module.process.pid)
 
-    async def test_private_account_handler_needs_observed_conversation_kind(self):
-        for profile in ("genshin", "starrail", "waves"):
-            module = self.adapter.Module(profile, None)
-            handlers = module.handlers().capabilities
-            self.assertTrue(handlers["account"].private)
-            self.assertEqual(handlers["account"].capability_id, "account")
-            self.assertEqual(handlers["query"].private, profile == "waves")
-            for kind, expected in [
-                (None, ""),
-                ("unknown", ""),
-                ("direct", "direct"),
-                ("group", "group"),
-            ]:
-                event = module.event(
-                    SimpleNamespace(conversation_kind=kind, conversation_id="room"),
-                    True,
-                )
-                self.assertEqual(event["conversation_kind"], expected)
-                self.assertEqual(bool(event["group_id"]), kind == "group")
-
-    async def test_only_root_commands_project_the_receiving_bot(self):
-        module = self.adapter.Module("waves", None)
-        ctx = SimpleNamespace(origin="command", actor_id="sender", adapter_id="test:adapter")
-        original = module.event(ctx)
-        self.assertNotIn("bot_self_id", original)
-        for receiver in ("first", "second"):
-            ctx.bot_self_id = receiver
-            self.assertEqual(module.event(ctx), {**original, "bot_self_id": receiver})
-        ctx.parent_id = "previous"
-        self.assertEqual(module.event(ctx), original)
-        ctx.parent_id = None
-        ctx.origin = "llm_tool"
-        self.assertEqual(module.event(ctx), original)
-        ctx.origin = "command"
-        ctx.bot_self_id = None
-        self.assertEqual(module.event(ctx), original)
-        ctx.bot_self_id = object()
-        with self.assertRaises(ValueError):
-            module.event(ctx)
-
     async def test_stop_during_recovery_hello_reaps_replacement(self):
         (self.data / "delay-start").touch()
         with self.assertRaises(EOFError):
@@ -470,8 +428,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         pending = asyncio.create_task(self.request("pending"))
         await asyncio.sleep(0)
         await asyncio.wait_for(self.module.stop(), 5)
-        with self.assertRaises(asyncio.CancelledError):
-            await pending
+        await self.assert_cancelled(pending)
         self.assertIsNone(self.module.process)
         self.assertEqual(len(self.records("boot")), 2)
         self.assertEqual(self.records("pending"), [])
@@ -506,12 +463,9 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "capability_id": "account",
             "event": self.module.event(ctx, True),
         }
-        with self.assertRaises(sdk.AccessDenied):
-            await self.module.exchange({**req, "event": {}}, owner_context=ctx)
-        with self.assertRaises(sdk.AccessDenied):
-            await self.module.exchange(
-                {**req, "capability_id": "direct"}, owner_context=ctx
-            )
+        for change in ({"event": {}}, {"capability_id": "direct"}):
+            with self.subTest(change=change), self.assertRaises(sdk.AccessDenied):
+                await self.module.exchange(req | change, owner_context=ctx)
         self.assertFalse(
             (await self.module.exchange({**req, "owner_action": True}))["owner"]
         )
@@ -545,8 +499,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         pending = asyncio.create_task(self.module.exchange(request, owner_context=view))
         await asyncio.wait_for(entered.wait(), 5)
         pending.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await pending
+        await self.assert_cancelled(pending)
         self.assertIsNotNone(original.returncode)
         self.assertNotEqual((await self.request("fresh"))["pid"], original.pid)
         self.assertEqual(len(self.records("prompt-pending")), 1)
@@ -568,52 +521,15 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await port.reply(valid)
 
-    async def test_owner_image_descriptor_omits_raw_account_arguments(self):
-        sdk = self.adapter.ygl
-        sdk.CacheVisibility = SimpleNamespace(USER="user")
-        sdk.cards = SimpleNamespace(
-            Asset=lambda *args: args, Image=lambda *args, **kw: args
-        )
-        sdk.ImageBlock = lambda *args: args
-        sdk.DisplayDocument = lambda *args, **kw: (args, kw)
-        ctx = object()
-        stored = []
-
-        async def store(mime, raw, *, visibility, ttl_seconds):
-            stored.append((mime, visibility))
-            return SimpleNamespace(asset_id="private-image")
-
-        async def bind(view):
-            return SimpleNamespace(
-                invocation=view, resources=SimpleNamespace(store=store)
-            )
-
-        self.module.services = SimpleNamespace(scopes=SimpleNamespace(bind=bind))
-        # The output adapter validates the PNG signature. Use a complete 1x1 PNG.
-        data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlWW9sAAAAASUVORK5CYII="
-        self.assertTrue(base64.b64decode(data).startswith(b"\x89PNG"))
-        doc = (
-            await self.module.handlers()
-            .capabilities["account"]
-            .document(
-                ctx, "private-input-marker", [{"image": data}], sdk.Privacy.PRIVATE
-            )
-        )
-        self.assertNotIn("private-input-marker", repr(doc))
-        self.assertIn("账户操作结果", repr(doc))
-        self.assertEqual(stored, [("image/png", "user")])
-
     async def test_queue_and_owner_proof_cancellation_leave_process_intact(self):
         original = self.module.process
-        gate = self.data / "delay-reply"
-        gate.touch()
+        gate = self.delay("reply")
         active = asyncio.create_task(self.request("active"))
         await self.wait_for("active")
         queued = asyncio.create_task(self.request("queued"))
         await asyncio.sleep(0)
         queued.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await queued
+        await self.assert_cancelled(queued)
         gate.unlink()
         self.assertEqual((await active)["pid"], original.pid)
         binding = asyncio.Event()
@@ -628,16 +544,14 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         await binding.wait()
         waiting.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await waiting
+        await self.assert_cancelled(waiting)
         self.assertEqual((await self.request("next"))["pid"], original.pid)
         self.assertEqual(self.records("queued") + self.records("owner"), [])
         self.assertEqual(self.records("boot"), [original.pid])
 
     async def parked(self):
         original = self.module.process
-        gate = self.data / "delay-reply"
-        gate.touch()
+        gate = self.delay("reply")
         prepared = asyncio.Event()
         workers = []
         read = self.adapter.read_frame
@@ -676,8 +590,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_reaps_parked_interpreter_without_activation(self):
         pending, original, spare, gate = await self.parked()
         await asyncio.wait_for(self.module.stop(), 5)
-        with self.assertRaises(asyncio.CancelledError):
-            await pending
+        await self.assert_cancelled(pending)
         self.assertIsNotNone(original.returncode)
         self.assertIsNotNone(spare.returncode)
         self.assertFalse(self.records("activated"))
@@ -706,8 +619,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.records("activated"))
             finally:
                 release.set()
-            with self.assertRaises(asyncio.CancelledError):
-                await pending
+            await self.assert_cancelled(pending)
         gate.unlink()
         self.assertEqual((await self.request("new"))["pid"], spare.pid)
         self.assertIsNotNone(original.returncode)
@@ -718,7 +630,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_indeterminate_delivery_recovers_without_replay(self):
         for label, exc in (("exit", EOFError), ("bad", ValueError)):
             original = self.module.process
-            with self.assertRaises(exc):
+            with self.subTest(failure=label), self.assertRaises(exc):
                 await asyncio.wait_for(self.request(label), 5)
             next_reply = await asyncio.wait_for(self.request("next-" + label), 5)
             self.assertNotEqual(next_reply["pid"], original.pid)
@@ -784,21 +696,17 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_after_write_and_cancel_while_restoring(self):
         first = self.module.process
-        reply = self.data / "delay-reply"
-        reply.touch()
-        startup = self.data / "delay-start"
-        startup.touch()
+        reply = self.delay("reply")
+        startup = self.delay("start")
         active = asyncio.create_task(self.request("written"))
         await self.wait_for("written")
         active.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await active
+        await self.assert_cancelled(active)
         await self.wait_for("boot", 2)
         unsent = asyncio.create_task(self.request("unsent"))
         await asyncio.sleep(0)
         unsent.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await unsent
+        await self.assert_cancelled(unsent)
         reply.unlink()
         startup.unlink()
         result = await asyncio.wait_for(self.request("survivor"), 5)
@@ -807,12 +715,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.records("unsent"), [])
 
     async def test_cached_handler_accepts_new_invocation_after_reenable(self):
-        from unittest.mock import AsyncMock
-
-        sdk = self.adapter.ygl
-        sdk.ResultStatus = SimpleNamespace(SUCCESS="success")
-        sdk.CapabilityResult = lambda kind, status, doc, **kwargs: (status, doc)
-        command = self.module.handlers().capabilities["query"]
+        command = self.query_handler()
         context = SimpleNamespace(origin="command", actor_id="actor", adapter_id="local")
         first = self.module.process
         with patch.object(command, "document", AsyncMock(return_value="delivered")):
@@ -820,7 +723,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 await command.invoke(context, {"text": "first"}), ("success", "delivered")
             )
             await self.module.stop()
-            with self.assertRaises(sdk.ServiceUnavailable):
+            with self.assertRaises(self.adapter.ygl.ServiceUnavailable):
                 await command.invoke(context, {"text": "while-disabled"})
             await self.module.start()
             second = self.module.process
@@ -836,8 +739,7 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         command = self.module.handlers().capabilities["query"]
         revision = self.module.revision
         original = self.module.process
-        gate = self.data / "delay-reply"
-        gate.touch()
+        gate = self.delay("reply")
         active = asyncio.create_task(self.request("written"))
         await self.wait_for("written")
         queued = asyncio.create_task(self.request("queued"))
@@ -845,12 +747,10 @@ class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertIn(queued_command, self.module.tasks)
         await self.module.stop()
-        with self.assertRaises(asyncio.CancelledError):
-            await active
+        await self.assert_cancelled(active)
         with self.assertRaises(self.adapter.ygl.ServiceUnavailable):
             await queued
-        with self.assertRaises(asyncio.CancelledError):
-            await queued_command
+        await self.assert_cancelled(queued_command)
         with self.assertRaises(self.adapter.ygl.ServiceUnavailable):
             await self.request("after")
         self.assertEqual(len(self.records("boot")), 1)

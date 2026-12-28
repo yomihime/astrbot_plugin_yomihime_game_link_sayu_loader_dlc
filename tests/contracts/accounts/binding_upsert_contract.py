@@ -5,58 +5,36 @@ processes for writes, boundary checks and reopens.
 """
 
 import asyncio
-from contextlib import nullcontext
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
+from contextlib import nullcontext
+from hashlib import sha256
+from pathlib import Path
 from unittest.mock import patch
 
-from contracts.cli import observe_child
-from contracts.support import reference as current_reference
-from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
-
+from contracts.accounts.binding_snapshot_contract import native_table, observe_phases, setup_bindings
+from contracts.support.reference import select_reference
+from contracts.support.native_contract import offline
 
 OWNERS = (("a", "x"), ("b", "x"), ("a", "y"))
 
 
 async def exercise(side, phase, worker):
     sys.addaudithook(offline)
-    home = Path.cwd()
     if side == "native":
-        sys.path.insert(0, str(home))
-        from gsuid_core.utils.database import base_models
-        from gsuid_core.utils.database.models import GsBind
-
-        await base_models.init_database()
-        async with base_models.engine.begin() as conn:
-            await conn.run_sync(GsBind.__table__.create, checkfirst=True)
+        base_models, GsBind = await native_table("GsBind", True)
 
         def scope(pair, write=True, *, private=True, account=True):
             return nullcontext()
     else:
-        sys.path.insert(0, str(worker))
+        runtime = await setup_bindings(worker)
         from plugin_bindings import binding_scope
-        from plugin_runtime import PluginRuntime
-        from sayu_compat import install
-        from service_settings import management_scope
-
-        data = home / "data"
-        data.mkdir(exist_ok=True)
-        install("Example", "ex", data, source_root=home)
-        runtime = PluginRuntime(data)
-        runtime.install(home, "Example")
-        with management_scope(writable=True):
-            async with runtime.orm.startup():
-                await runtime.orm.migrate()
         from gsuid_core.utils.database.models import GsBind
 
         def scope(pair, write=True, *, private=True, account=True):
-            return binding_scope(
-                *pair, private, writable=write, account_records=account
-            )
+            return binding_scope(*pair, private, writable=write, account_records=account)
 
     from sqlalchemy import inspect
 
@@ -81,11 +59,13 @@ async def exercise(side, phase, worker):
 
     cases = {}
 
-    async def failure(label, items, fields=("uid",), index=("id",)):
+    async def failure(label, items, fields=("uid",), index=("id",), *, expected=None):
         try:
             await put(items, fields, index)
         except Exception as e:
             cases[label] = type(e).__name__
+            if expected:
+                assert cases[label] == expected, label
         else:
             raise AssertionError("unexpected upsert success: " + label)
 
@@ -141,15 +121,14 @@ async def exercise(side, phase, worker):
                 "sr_uid": "last",
             }
             stable = await rows()
-            await failure("unknown_update_field", [obj(uid="bad")], ["missing"])
-            await failure("empty_update_fields", [obj(uid="bad")], [])
-            await failure(
-                "nonunique_index", [obj(uid="bad")], index=["user_id", "bot_id"]
-            )
-            await failure(
-                "unknown_index", [obj(uid="bad")], index=["unknown_index"]
-            )
-            assert await rows() == stable
+            for label, fields, index, error in (
+                ("unknown_update_field", ["missing"], ["id"], "KeyError"),
+                ("empty_update_fields", [], ["id"], "ValueError"),
+                ("nonunique_index", ["uid"], ["user_id", "bot_id"], "OperationalError"),
+                ("unknown_index", ["uid"], ["unknown_index"], "OperationalError"),
+            ):
+                await failure(label, [obj(uid="bad")], fields, index, expected=error if side == "native" else None)
+                assert await rows() == stable
             # Malformed primary key cannot be stored as a SQLite INTEGER PRIMARY KEY.
             # Every test object below belongs to the same owner and adapter.
             invalid = obj(id="bad-id", uid="invalid")
@@ -167,45 +146,22 @@ async def exercise(side, phase, worker):
             ]
             cases["chunk_rows"] = 400
             if side == "native":
-                assert {
-                    k: cases[k]
-                    for k in (
-                        "unknown_update_field",
-                        "empty_update_fields",
-                        "nonunique_index",
-                        "unknown_index",
-                        "first_chunk",
-                        "second_chunk",
-                    )
-                } == {
-                    "unknown_update_field": "KeyError",
-                    "empty_update_fields": "ValueError",
-                    "nonunique_index": "OperationalError",
-                    "unknown_index": "OperationalError",
-                    "first_chunk": "IntegrityError",
-                    "second_chunk": "IntegrityError",
-                }
+                assert cases["first_chunk"] == cases["second_chunk"] == "IntegrityError"
 
         if side == "loader":
             stable = await rows()
             for owner in OWNERS[1:]:
-                with scope(owner):
-                    try:
-                        await put([obj(uid="unrelated")])
-                    except (NotImplementedError, PermissionError):
-                        pass
-                    else:
-                        raise AssertionError("mismatched declared owner was accepted")
-                with scope(OWNERS[0]):
-                    other_row = next(
-                        r for r in initial if (r["user_id"], r["bot_id"]) == owner
-                    )
-                    try:
-                        await put([obj(id=other_row["id"], uid="unrelated")])
-                    except (NotImplementedError, PermissionError):
-                        pass
-                    else:
-                        raise AssertionError("foreign physical row was accepted")
+                other_row = next(r for r in initial if (r["user_id"], r["bot_id"]) == owner)
+                for caller, fields, reason in (
+                    (owner, {}, "mismatched declared owner"),
+                    (OWNERS[0], {"id": other_row["id"]}, "foreign physical row"),
+                ):
+                    with scope(caller):
+                        try:
+                            await put([obj(uid="unrelated", **fields)])
+                        except (NotImplementedError, PermissionError):
+                            continue
+                        raise AssertionError(f"{reason} was accepted")
             assert await rows() == stable
             cases["foreign_owner_and_adapter_denials"] = 4
         # Backup records can carry SQLModel's explicit null primary key.
@@ -344,7 +300,7 @@ async def exercise(side, phase, worker):
                     ("clear_group", [obj(id=first_id)], ["group_id"]),
                     ("insert_with_group", [obj(uid="new", group_id="other")], ["uid"]),
                 ):
-                    await failure(label, items, fields)
+                    await failure(label, items, fields, expected="MissingPort")
                 ignored = obj(id=first_id, group_id="ignored", uid=stable[0]["uid"])
                 assert await put([ignored]) is None
             for label, flags in (
@@ -353,26 +309,17 @@ async def exercise(side, phase, worker):
                 ("group_channel", dict(private=False)),
             ):
                 with scope(OWNERS[0], **flags):
-                    await failure(label, [obj(id=first_id, uid="rejected")])
+                    await failure(label, [obj(id=first_id, uid="rejected")], expected="MissingPort")
             with scope(OWNERS[0]):
                 async with base_models.engine.begin():
-                    await failure("outer_transaction", [obj(uid="nested")])
-                await failure("explicit_fresh_id", [obj(id=new_id, uid="explicit")])
-            for label in (
-                "replace_group",
-                "clear_group",
-                "insert_with_group",
-                "read_only",
-                "management_without_account",
-                "group_channel",
-                "outer_transaction",
-                "explicit_fresh_id",
-            ):
-                assert cases[label] == "MissingPort", label
+                    await failure("outer_transaction", [obj(uid="nested")], expected="MissingPort")
+                await failure("explicit_fresh_id", [obj(id=new_id, uid="explicit")], expected="MissingPort")
             assert await rows() == stable
     after = await rows()
     if side == "native":
         await base_models.engine.dispose()
+    else:
+        await runtime.stop()
     return {
         "pid": os.getpid(),
         "before_count": len(before),
@@ -396,43 +343,14 @@ def run_case(parser):
     if args.child:
         result = asyncio.run(exercise(args.child, args.phase, worker))
     else:
-        result = {
-            "reference": current_reference.COMMIT if args.current else REFERENCE_COMMIT,
-            "worker": args.worker_sha256,
-        }
+        reference, checkout, verify = select_reference(args.current)
+        result = {"reference": reference, "worker": args.worker_sha256}
         with tempfile.TemporaryDirectory(prefix="binding-upsert-") as tmp:
             root = Path(tmp)
-            if args.current:
-                verify, checkout = current_reference.copy_reference, current_reference.REFERENCE
-            else:
-                verify = copy_reference
-                checkout = Path(__file__).resolve().parents[3] / ".sayu-local/reference"
             result["reference_verification"] = verify(args.reference or checkout, root / "native")
-            (root / "loader").mkdir()
-            for side in ("native", "loader"):
-                phases = []
-                for phase in phase_names:
-                    exe = (
-                        args.loader_python.resolve()
-                        if side == "loader"
-                        else sys.executable
-                    )
-                    output = root / f"{side}-{phase}.json"
-                    env = {
-                        k: v
-                        for k, v in os.environ.items()
-                        if k.upper() in {"WINDIR", "SYSTEMROOT", "LANG"}
-                    }
-                    env.update(
-                        TMP=str(root / side),
-                        TEMP=str(root / side),
-                        TMPDIR=str(root / side),
-                    )
-                    phases.append({"phase": phase, **observe_child(
-                        exe, "--child", side, "--phase", phase, "--worker", worker,
-                        "--worker-sha256", args.worker_sha256, "--loader-python", exe,
-                        output=output, cwd=root / side, timeout=120, env=env,
-                    )})
+            for side, phases in observe_phases(
+                args, root, worker, phase_names, selector="--child", timeout=120, verified=True,
+            ):
                 first, second, boundaries, final_read = phases
                 assert first["pid"] != second["pid"]
                 assert (

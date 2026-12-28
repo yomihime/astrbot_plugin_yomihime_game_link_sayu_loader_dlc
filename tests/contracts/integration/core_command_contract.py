@@ -13,16 +13,16 @@ from pathlib import Path
 import secrets
 import sys
 import tempfile
-import time
 from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
 from contracts.cli import current_command
-from contracts.delivery.player_delivery_contract import (
-    ROOT, check, check_command_frames, command_port, private_text,
-)
+from contracts.delivery.player_delivery_contract import ROOT, check
 from contracts.mys.mys_package_session_fixture import ACCOUNT, COOKIE, UID
+from contracts.support.host_fixture import (
+    check_command_frames, command_port, module_switch, private_text, single_route,
+)
 
 
 COMMAND = "sr停云别名列表"
@@ -63,48 +63,24 @@ async def verify(args, work):
     import tests
     import yomihime_game_link_sdk as sdk
     from tests.host.test_astrbot_runtime import _Event, _IdleTransport
-    from tests.services.test_admin_operations import _MessagePort, _Renderer
+    from tests.services.test_admin_operations import _Renderer
     from ygl_test_subject.adapters.astrbot.runtime import _AstrBotMessageIngress, _MessageReceipts
-    from ygl_test_subject.core.contracts.administration import AdminOperation
-    from ygl_test_subject.extensions.hot_update_protocol import (
-        b05_manifest_bytes, parse_package_manifest, parse_release,
-    )
-    from ygl_test_subject.extensions.disk_manifest import parse_manifest
     from ygl_test_subject.infrastructure.secret_codec import AESGCMSecretCodec
     from ygl_test_subject.services.core_runtime import CoreRuntime
     from ygl_test_subject.services.module_services import InvocationServiceBinder
 
     assert Path(tests.__file__).resolve().is_relative_to(args.core)
     assert Path(sdk.__file__).resolve().is_relative_to(args.core)
-    assert digest(args.package) == args.sha256
-    with ZipFile(args.package) as z:
-        members = parse_release(z.read("release.json"))["files"]
-        assert all(sha256(z.read(m["path"])).hexdigest() == m["sha256"] for m in members)
-        manifest = json.loads(b05_manifest_bytes(parse_package_manifest(
-            z.read("packages/sayu_loader/yomihime.manifest.json"), host_install=True
-        )))
-        z.extractall(work / "package")
-    sys.path.insert(0, str(work / "package/packages"))
-    sys.modules["sayu_loader._api_v2"] = sdk
+    profile = work / "profile"
+    binding, route, extension, member_count = single_route(args, work, sdk, "starrail", "receiver_module")
     from sayu_loader.sayu import module as loader
 
-    binding = loader.WORKERS["starrail"]
-    assert digest(Path(binding[1])) == binding[2] and digest(Path(binding[3])) == binding[4]
-    profile = work / "profile"
-    loader.WORKERS["starrail"] = (*binding[:-1], str(profile))
+    assert route == "sayusr"
     with ZipFile(binding[3]) as upstream:
         source, = [p for p in upstream.namelist() if p.endswith("/starrailuid_alias/__init__.py")]
         source_digest = sha256(upstream.read(source)).hexdigest()
 
     owner = "sayu_loader/sayusr"
-    extension = work / "extensions/sayu_loader"
-    extension.mkdir(parents=True)
-    spec, = (row for row in manifest["modules"] if row["route"] == "sayusr")
-    manifest["modules"], manifest["module_order"] = [spec], [spec["module_id"]]
-    spec["factory_entry"] = "receiver_module:Factory"
-    disk_manifest = json.dumps(manifest).encode()
-    parse_manifest(disk_manifest)
-    (extension / "yomihime.manifest.json").write_bytes(disk_manifest)
     (extension / "receiver_module.py").write_text(
         "from sayu_loader.sayu.module import StarRailFactory as Factory\n", encoding="utf8"
     )
@@ -119,10 +95,7 @@ async def verify(args, work):
     transport = _IdleTransport()
     key = secrets.token_bytes(32)
     typed = hasattr(sdk, "CommandReply")
-    if typed:
-        context, port, cards = command_port(ingress, lambda: core.accepting)
-    else:
-        context, port, cards = None, _MessagePort(), None
+    context, port, cards = command_port(ingress, lambda: core.accepting)
     core = CoreRuntime(database=work / "core.sqlite", extension_root=work / "extensions",
                        file_root=work / "files", secret_root=work / "secret",
                        secret_codec=AESGCMSecretCodec(SimpleNamespace(get_key=lambda: key)),
@@ -163,16 +136,8 @@ async def verify(args, work):
         stack.enter_context(patch.object(loader.Module, "exchange", capture))
         await core.start()
         stack.push_async_callback(core.close, timeout=15)
-        admin = core.admin_authorization.register_source("fixture", resources=core.admin_operations.module_resources(),
-                                                         operations={AdminOperation.SET_ENABLED})
-        target = object()
-        grant = admin.issue(subject="fixture", request=target, expiry=time.time()+60,
-                            operations=admin.operations, resources=admin.resources, live=lambda x: x is target)
-        try:
-            await core.admin_operations.set_enabled(None, owner, True,
-                expected_registry_revision=core.registry.snapshot().revision, authorization=grant)
-        finally:
-            admin.end(grant)
+        change = module_switch(core, "fixture")
+        await change(owner, True)
         for receiver in ("synthetic-bot-a", "synthetic-bot-b", None):
             event = _Event("FriendMessage", context=context, message="/ygl sayusr direct " + COMMAND)
             event.platform, event.sender, event.conversation = "test-adapter", "synthetic-actor", "synthetic-dialog"
@@ -212,7 +177,7 @@ async def verify(args, work):
     files = ("adapters/astrbot/runtime.py", "services/core_runtime.py", "services/module_services.py",
              "core/context_issuer.py", "core/contracts/contexts.py", "yomihime_game_link_sdk/contexts.py",
              "yomihime_game_link_sdk/version.py")
-    return dict(package=args.sha256, worker=binding[2], snapshot=binding[4], members=len(members),
+    return dict(package=args.sha256, worker=binding[2], snapshot=binding[4], members=member_count,
                 core_source_sha256={name: digest(args.core / name) for name in files}, cases=rows)
 
 
