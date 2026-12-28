@@ -37,6 +37,24 @@ class PluginProfiles(unittest.TestCase):
             (ROOT / "packages/sayu_loader/yomihime.manifest.json").read_bytes()
         )
 
+    def test_dashboard_logo_is_in_the_release_inventory(self):
+        from build_local import assemble_payload
+
+        self.register("notes")
+        locks, manifest = select_profiles(self.root, self.manifest, plugins=["notes"])
+        payload = assemble_payload({}, registry(locks, manifest), manifest, locks, True)
+        logo = payload["logo.png"]
+        self.assertEqual(logo, (ROOT / "logo.png").read_bytes())
+        self.assertEqual(logo[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(int.from_bytes(logo[16:20], "big"), 256)
+        self.assertEqual(int.from_bytes(logo[20:24], "big"), 256)
+        self.assertEqual(logo[25], 6)  # RGBA
+        inventory = json.loads(payload["release.json"])["files"]
+        self.assertIn(
+            {"path": "logo.png", "size": len(logo), "sha256": hashlib.sha256(logo).hexdigest()},
+            inventory,
+        )
+
     def test_process_index_requires_runtime_confirmation_and_covers_duplicate_names(self):
         from build_local import process_candidates
 

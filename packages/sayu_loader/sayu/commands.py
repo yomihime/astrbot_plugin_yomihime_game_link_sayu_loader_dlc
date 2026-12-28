@@ -36,6 +36,13 @@ def text_blocks(parts, subject):
             blocks.extend(ygl.TextBlock(line) for line in lines[start:])
             break
         end = min(start + 51, len(lines))
+        # Older Core renderers accept empty table cells but reject an empty
+        # TextBlock. Leave a nonblank header for the next run when possible.
+        if end < len(lines) and not lines[end].strip():
+            for split in range(end - 1, start, -1):
+                if lines[split].strip():
+                    end = split
+                    break
         blocks.append(
             ygl.TableBlock(
                 (lines[start],), tuple((line,) for line in lines[start + 1 : end])

@@ -243,8 +243,13 @@ async def check(core, cases, list_commands=False, font_fixture=None):
             for body in (
                 assignments,
                 "\n".join(f"line {i}" if i % 4 else "" for i in range(1, 140)),
+                "row\n" * 51 + "\n  \nlast",
             ):
                 doc = await public.document(None, "test", [{"text": body}], privacy)
+                assert all(
+                    not isinstance(block, sdk.TextBlock) or block.text.strip()
+                    for block in doc.ordered_blocks
+                )
                 assert await rendered_text(doc) == body
         with patch.object(
             public.module,

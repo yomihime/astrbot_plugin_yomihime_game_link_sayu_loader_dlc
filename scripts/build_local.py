@@ -280,6 +280,7 @@ def assemble_payload(workers, definitions, manifest, locks, offline, *, service_
         for name in (
             "LICENSE",
             "__init__.py",
+            "logo.png",
             "main.py",
             "metadata.yaml",
             "ygl-plugin.json",
