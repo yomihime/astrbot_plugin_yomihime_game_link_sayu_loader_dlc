@@ -1,7 +1,6 @@
 """Compare the pinned public reader with its frozen SDK/worker request path."""
 
 import argparse
-import ast
 import asyncio
 from contextlib import nullcontext
 import importlib
@@ -18,6 +17,7 @@ if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
+from contracts.support.runtime_fixture import worker_bindings
 from contracts.services.minigg_catalog_contract import ResponsePipe, digest
 from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline
 
@@ -32,11 +32,6 @@ CASES = (
     ("get_hakush_weapon_data", (11101,), b'null'),
     ("get_hakush_char_list", (), b'{'),
 )
-
-
-def worker_bindings(archive):
-    source = archive.read("packages/sayu_loader/sayu/runtime.py").decode("utf8")
-    return ast.literal_eval(source.split("=", 1)[1].strip())
 
 
 async def exercise(profile, root, package, core):

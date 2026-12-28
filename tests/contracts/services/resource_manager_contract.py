@@ -1,19 +1,14 @@
 """Compare offline async media registration and scoped resource retrieval."""
 
 import asyncio
+import sys
 from hashlib import sha256
 from pathlib import Path
-import sys
 from threading import get_ident
 from unittest import TestCase
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/services/resource_manager_contract.py"):
@@ -22,9 +17,9 @@ def probes(script="tests/contracts/services/resource_manager_contract.py"):
 
 
 async def check_manager():
-    from PIL import Image
     from gsuid_core.utils.image import image_io
     from gsuid_core.utils.resource_manager import ResourceManager, ResourceNotFoundError
+    from PIL import Image
 
     cache = ResourceManager()
     cache._max_total_bytes = 6
@@ -83,9 +78,9 @@ async def check_manager():
 
 
 async def isolation(runtime, event):
-    from PIL import Image
     from gsuid_core import _media_scope
     from gsuid_core.utils.resource_manager import RM, ResourceNotFoundError
+    from PIL import Image
     from port_errors import Unsupported
 
     raises = TestCase().assertRaises
@@ -151,7 +146,3 @@ async def exercise(side, worker):
     except Unsupported:
         return result
     raise AssertionError("retired RM accepted a write")
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

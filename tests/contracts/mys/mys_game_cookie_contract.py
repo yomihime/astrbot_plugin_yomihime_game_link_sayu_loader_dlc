@@ -6,23 +6,28 @@ the resulting --native report and both sealed archives.
 
 import argparse
 import asyncio
-from functools import partial
-from hashlib import sha256
 import json
-from pathlib import Path
 import runpy
 import shutil
 import sys
 import tempfile
+from functools import partial
+from hashlib import sha256
+from pathlib import Path
 
 if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
+from contracts.delivery.player_delivery_contract import (
+    ROOT,
+    add_core_archive_options,
+    check,
+    private_text,
+)
 from contracts.mys import mys_package_session_fixture as session
-from contracts.support.reference import COMMIT, verified_cases
 from contracts.mys.mys_role_card_contract import application_constants
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check, private_text
+from contracts.support.reference import COMMIT, verified_cases
 
 PLUGIN = ROOT / "tests/player_fixture/exchange_arguments.py"
 ACCOUNT = session.ACCOUNT
@@ -164,12 +169,12 @@ class GameCookie:
                     matched=[label for label, _, _ in CASES], denied=4, reopened=True)
 
 
-def main():
+def compare_game_token(case, native_run, description):
     if "--mode" in sys.argv:
         if "--current" not in sys.argv:
             raise ValueError("game token comparisons require --current")
-        return native()
-    parser = argparse.ArgumentParser(description=__doc__)
+        return native_run()
+    parser = argparse.ArgumentParser(description=description)
     add_core_archive_options(parser)
     for name in ("core", "native", "package", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
@@ -177,14 +182,14 @@ def main():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
     args = parser.parse_args()
-    args.source = GameCookie.initial_login_source
+    args.source = case.initial_login_source
     with tempfile.TemporaryDirectory(dir=ROOT / ".sayu-local") as folder:
         root = Path(folder)
-        report = asyncio.run(check(args, root, GameCookie(args, root)))
-    report.update(reference=GameCookie.native_reference, core=args.core_commit, core_archive=args.core_archive_sha256,
+        report = asyncio.run(check(args, root, case(args, root)))
+    report.update(reference=case.native_reference, core=args.core_commit, core_archive=args.core_archive_sha256,
                   native_sha256=sha256(args.native.read_bytes()).hexdigest())
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
 
 
 if __name__ == "__main__":
-    main()
+    compare_game_token(GameCookie, native, __doc__)

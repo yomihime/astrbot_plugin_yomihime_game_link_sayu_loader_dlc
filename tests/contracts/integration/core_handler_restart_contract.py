@@ -13,7 +13,7 @@ if not __package__:
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.mys.mys_package_session_fixture import ACCOUNT, COOKIE, UID
-from contracts.delivery.player_delivery_contract import ROOT, check
+from contracts.delivery.player_delivery_contract import ROOT, check, private_text
 
 
 @contextmanager
@@ -44,9 +44,6 @@ class Scenario:
     overseas = True
     payload = {}
 
-    def __init__(self, expect_cached_rejection):
-        self.expect_cached_rejection = expect_cached_rejection
-
     def test_plugin(self, generation):
         return generation / "source"
 
@@ -55,8 +52,7 @@ class Scenario:
         with observe_handler(before):
             initial = await command("sr绑定UID " + UID)
         assert initial.status.value == "success" and len(before) == 1
-        assert any(f"绑定UID{UID}成功" in block.text for block in initial.document.ordered_blocks
-                   if block.kind == "text")
+        assert f"绑定UID{UID}成功" in private_text(initial)
         assert (await command("fixture-revoke")).status.value == "success"
         await enable(False)
         with observe_handler(disabled):
@@ -74,12 +70,8 @@ class Scenario:
         assert len(after) == 1
         assert after[0][0] is before[0][0] and after[0][1] is before[0][1]
         assert after[0][2] > before[0][2]
-        if self.expect_cached_rejection:
-            assert result.status.value == "error" and result.error.code.value == "unknown"
-        else:
-            assert result.status.value == "success"
-            assert any(f"删除UID{UID}成功" in block.text for block in result.document.ordered_blocks
-                       if block.kind == "text")
+        assert result.status.value == "success"
+        assert f"删除UID{UID}成功" in private_text(result)
         return dict(package=digest, worker=binding[2], snapshot=binding[4],
                     initial_bind="success", disabled_invocations=len(disabled),
                     disabled_result="PermissionError: module is disabled", same_handler=True, same_module=True,
@@ -94,12 +86,10 @@ def main():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--native", type=Path, required=True, help="original Star Rail session receipt")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--expect-cached-rejection", action="store_true",
-                        help="verify the historical failure on a known affected candidate")
     args = parser.parse_args()
     args.profile, args.source = "starrail", "sayu_player_os"
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
-        result = asyncio.run(check(args, Path(folder), Scenario(args.expect_cached_rejection)))
+        result = asyncio.run(check(args, Path(folder), Scenario()))
     args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
 
 

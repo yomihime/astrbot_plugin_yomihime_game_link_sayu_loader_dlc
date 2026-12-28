@@ -1,22 +1,16 @@
 """Compare pinned web providers with in-memory HTTP and MCP transports."""
 
+import json
+import sys
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from importlib import import_module
-import json
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
-
+from contracts.support.native_contract import offline
 
 PROVIDERS = {
     "AnySearch": "AnySearchError anysearch_search_configured anysearch_fetch_markdown",
@@ -226,7 +220,3 @@ async def exercise(side, worker):
         await runtime.stop()
     await failure(parallel.parallel_search(""), Unsupported)
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

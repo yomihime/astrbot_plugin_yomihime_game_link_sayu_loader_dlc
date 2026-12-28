@@ -19,7 +19,7 @@ from contracts.messaging.command_fixture import mounted, packaged_fixture  # noq
 from contracts.support.reference import REFERENCE, copy_reference  # noqa: E402
 from contracts.support.native_contract import offline as deny_network  # noqa: E402
 from contracts.integration.paired_dispatch_contract import loopback, sha  # noqa: E402
-from contracts.support.paired_worker import isolated_env  # noqa: E402
+from contracts.paired import isolated_env  # noqa: E402
 from contracts.support.runtime_fixture import sample_plugins  # noqa: E402
 
 

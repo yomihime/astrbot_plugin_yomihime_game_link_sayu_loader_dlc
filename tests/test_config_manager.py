@@ -1,18 +1,26 @@
-"""Configuration set management, durability and profile isolation."""
+"""Private configuration updates, recovery and file boundaries."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir
-from contextvars import copy_context
+import errno
+import json
 import os
-from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir
+from contextvars import copy_context
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+import msgspec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
-
-from plugin_config_models import GsStrConfig
+from plugin_config_models import GsDateConfig, GsRepeatGroupConfig, GsStrConfig
+from plugin_core_config import install_core_config
 from plugin_settings import configuration_manager_type, configuration_type
 from port_errors import Unsupported
 from service_settings import management_scope
@@ -200,6 +208,136 @@ class ConfigManagerTests(unittest.TestCase):
                     )
         self.assertEqual([p.name for p in source.parent.iterdir()], ["first.json"])
         self.assertEqual(source.read_bytes(), payload)
+
+
+class ConfigRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(management_scope(writable=True))
+        self.kind = configuration_type(self.root, "Fixture")
+        self.fields = {"label": GsStrConfig("title", "", "before")}
+        self.path = self.root / "config.json"
+        self.settings = self.kind("settings", self.path, self.fields)
+
+    def test_busy_destination_retried_and_rollback_on_expiry(self):
+        replace = os.replace
+        calls = []
+
+        def delayed(source, dest):
+            calls.append(source)
+            if len(calls) < 3:
+                raise OSError(errno.EBUSY, "file busy")
+            replace(source, dest)
+
+        with patch("plugin_settings.time.sleep") as sleep, patch("plugin_settings.os.replace", delayed):
+            self.assertTrue(self.settings.set_config("label", "after"))
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.25, 0.5])
+            self.assertEqual(len(set(calls)), 1)
+        latest = self.path.read_bytes()
+        for error, attempts in ((OSError(errno.EBUSY, "file busy"), 5), (PermissionError(), 1)):
+            with self.subTest(attempts=attempts), patch("plugin_settings.time.sleep"), patch(
+                "plugin_settings.os.replace", side_effect=error
+            ) as publish:
+                with self.assertRaises(OSError):
+                    self.settings.set_config("label", "failed")
+                self.assertEqual(publish.call_count, attempts)
+                self.assertEqual(self.settings["label"].data, "after")
+                self.assertEqual(self.path.read_bytes(), latest)
+                self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_failed_redeclaration_preserves_live_destination(self):
+        broken = self.root / "broken.json"
+        broken.write_bytes(b"{")
+        with self.assertRaises(msgspec.DecodeError):
+            self.kind("settings", broken, {})
+        self.assertEqual(self.settings.CONFIG_PATH, self.path)
+        self.assertTrue(self.settings.set_config("label", "recovered"))
+        self.assertEqual(broken.read_bytes(), b"{")
+        self.assertEqual(msgspec.json.decode(self.path.read_bytes())["label"]["data"], "recovered")
+
+    def test_repair_retains_valid_groups_and_never_logs_values(self):
+        log = Mock()
+        fields = {
+            **self.fields,
+            "rows": GsRepeatGroupConfig("rows", "", [], {"day": GsDateConfig("day", "", date(2000, 1, 1))}),
+        }
+        cfg = self.kind("settings", self.path, fields)
+        self.assertTrue(cfg.set_config("rows", [{"day": "2026-12-25"}]))
+        raw = cfg.get_raw_config()
+        raw["extra"] = "fixture-sensitive"
+        self.path.write_bytes(msgspec.json.encode(raw))
+        with patch.dict(sys.modules, {"gsuid_core.logger": SimpleNamespace(logger=log)}):
+            cfg.update_config()
+            self.assertEqual(cfg["rows"].data[0]["day"].data, date(2026, 12, 25))
+            self.assertNotIn("extra", cfg.get_raw_config())
+            self.assertFalse(cfg.set_config("label", ["fixture-sensitive"]))
+            self.assertFalse(cfg.get_config("fixture-sensitive").data)
+            self.assertEqual(log.warning.call_count, 4)
+            self.assertNotIn("fixture-sensitive", str(log.mock_calls))
+
+
+class ProfileConfigFileTest(unittest.TestCase):
+    def setUp(self):
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name).resolve()
+        self.module = ModuleType("test_config")
+
+    def test_legacy_sqlite_values_migrate_once_without_overwriting_the_old_file(self):
+        legacy = self.root / "framework-config.sqlite3"
+        db = sqlite3.connect(legacy)
+        try:
+            db.execute("CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.executemany("INSERT INTO settings VALUES(?,?)", [
+                ("LANGUAGE", '"en"'), ("command_start", '["?"]'), ("masters", '["other"]'),
+            ])
+            db.commit()
+        finally:
+            db.close()
+        before = legacy.read_bytes()
+        config = install_core_config(self.module, self.root)
+        self.assertEqual(config.get_config("LANGUAGE"), "en")
+        self.assertEqual(config.get_config("masters"), [])
+        self.assertEqual(config.get_config("command_start"), ["?"])
+        with management_scope(writable=True):
+            config.set_config("LANGUAGE", "ja")
+        self.assertEqual(legacy.read_bytes(), before)
+        self.assertEqual(self.module.CoreConfig().get_config("LANGUAGE"), "ja")
+        self.assertEqual(json.loads(self.module.CONFIG_PATH.read_bytes())["LANGUAGE"], "ja")
+
+    def test_rollback_failed_write_and_merge_independent_changes(self):
+        config = install_core_config(self.module, self.root)
+        with management_scope(writable=True):
+            peer = self.module.CoreConfig()
+            peer.set_config("command_start", ["probe"])
+            config.lazy_set_config("misfire_grace_time", 125)
+            before = self.module.CONFIG_PATH.read_bytes()
+            with patch("plugin_core_config.os.replace", side_effect=OSError("busy")):
+                with self.assertRaises(OSError):
+                    config.set_config("LANGUAGE", "en")
+            self.assertEqual(config.get_config("LANGUAGE"), "zh-cn")
+            self.assertEqual(self.module.CONFIG_PATH.read_bytes(), before)
+            self.assertEqual(list(self.module.CONFIG_PATH.parent.iterdir()), [self.module.CONFIG_PATH])
+            config.lazy_write_config()
+        saved = json.loads(self.module.CONFIG_PATH.read_bytes())
+        self.assertEqual(saved["command_start"], ["probe"])
+        self.assertEqual(saved["misfire_grace_time"], 125)
+        self.assertEqual(saved["LANGUAGE"], "zh-cn")
+
+    def test_private_json_cannot_supply_host_permissions_or_replace_unrelated_files(self):
+        config = install_core_config(self.module, self.root)
+        path = self.module.CONFIG_PATH
+        path.write_text('{"masters":["admin"],"log":{"module":true}}', encoding="utf8")
+        config.update_config()
+        self.assertEqual(config.get_config("masters"), [])
+        self.assertEqual(config.get_config("log")["level"], "INFO")
+        self.assertTrue(config.get_config("log")["module"])
+        with self.assertRaises(Unsupported):
+            config.set_config("framework_aliases", ["ungranted"])
+        path.write_text('{"unknown":"keep"}', encoding="utf8")
+        with management_scope(writable=True), self.assertRaises(Unsupported):
+            config.set_config("command_start", ["!"])
+        self.assertEqual(json.loads(path.read_bytes()), {"unknown": "keep"})
 
 
 if __name__ == "__main__":

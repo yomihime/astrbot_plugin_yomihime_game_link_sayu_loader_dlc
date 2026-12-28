@@ -299,7 +299,7 @@ async def run_phase(work, phase, *, configure_master=True, single_file=False):
 
 def run_reference(args, work):
     from contracts.support import reference as current_reference
-    from contracts.support.paired_worker import isolated_env
+    from contracts.paired import isolated_env
 
     sources = current_reference.copy_reference(args.reference, work)
     plugins = work / "gsuid_core/plugins"

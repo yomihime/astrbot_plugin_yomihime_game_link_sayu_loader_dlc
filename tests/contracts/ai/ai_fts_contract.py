@@ -1,28 +1,23 @@
 """Compare native FTS5 reconciliation, artifact demotion and private store access."""
 
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-import sys
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 
 @asynccontextmanager
 async def reference():
-    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-    from gsuid_core.utils.database import base_models as db
     from gsuid_core.ai_core.planning import outputs_fts as fts
     from gsuid_core.ai_core.planning.models import AIAgentArtifact
     from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord
+    from gsuid_core.utils.database import base_models as db
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -44,7 +39,9 @@ async def reference():
 async def observe(folder):
     from gsuid_core.ai_core.planning import outputs_fts as fts
     from gsuid_core.ai_core.planning.models import AIAgentArtifact as Artifact
-    from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord as Record
+    from gsuid_core.ai_core.planning.tool_output_store import (
+        AIToolOutputRecord as Record,
+    )
 
     folder.mkdir(parents=True)
     path = folder / "file.md"
@@ -93,8 +90,8 @@ async def boundaries(store, folder):
     from gsuid_core.ai_core.planning.runtime import PlanRunContext
     from gsuid_core.ai_core.planning.workspace import put_artifact
     from plugin_bindings import binding_scope
-    from target_transport import private_command_reply
     from port_errors import Unsupported
+    from target_transport import private_command_reply
 
     query = dict(kind="artifact", keyword="previous", include_body=True)
     with raises(Unsupported):
@@ -142,8 +139,8 @@ async def exercise(side, worker):
             return await observe(folder)
     sys.path.insert(0, str(worker))
     from plugin_ai.planning import workspace
-    from plugin_runtime import PluginRuntime
     from plugin_bindings import binding_scope
+    from plugin_runtime import PluginRuntime
     from sayu_compat import install
     from service_settings import management_scope
 
@@ -168,7 +165,3 @@ async def exercise(side, worker):
     with binding_scope("reader", "example", True, writable=True), raises(Unsupported):
         store.status()
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

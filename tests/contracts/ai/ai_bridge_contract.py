@@ -1,17 +1,12 @@
 """Compare local AI catalog buffering, argument validation and tool wire data."""
 
-from inspect import signature
 import json
-from pathlib import Path
 import sys
+from inspect import signature
+from pathlib import Path
 from types import SimpleNamespace
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_bridge_contract.py"):
@@ -61,7 +56,7 @@ def validation(bridge):
 
 
 def arguments(bridge):
-    from gscore_sdk.wire.catalog import ToolSpec, ToolParamSpec
+    from gscore_sdk.wire.catalog import ToolParamSpec, ToolSpec
 
     params = [ToolParamSpec("a"), ToolParamSpec("b", kind="keyword_only"), ToolParamSpec("c")]
     tool = ToolSpec("sample", "fixture", "", params=params)
@@ -179,7 +174,8 @@ def decoded_context(loader):
     from gscore_sdk.wire.codec import event_to_wire
     from gscore_sdk.wire.messages import Event
     from gscore_sdk.wire.rpc_frames import ToolContextDTO
-    from gsuid_core.runtime_bridge import worker_proxies as worker, worker_shim as shim
+    from gsuid_core.runtime_bridge import worker_proxies as worker
+    from gsuid_core.runtime_bridge import worker_shim as shim
 
     event = Event(user_id="author", text="例")
     dto = ToolContextDTO(ev=event_to_wire(event), has_bot=True, allow_user_outbound=False,
@@ -225,7 +221,9 @@ def decoded_context(loader):
 
 async def worker_bindings():
     import asyncio
-    from gsuid_core.runtime_bridge import worker_proxies as worker, worker_shim as shim
+
+    from gsuid_core.runtime_bridge import worker_proxies as worker
+    from gsuid_core.runtime_bridge import worker_shim as shim
 
     def current():
         plan = shim.get_worker_plan_ctx()
@@ -261,9 +259,8 @@ async def worker_bindings():
 
 
 async def check(loader):
-    from gsuid_core.runtime_bridge import ai_bridge as bridge
-
     from contracts.ai.ai_channel_contract import probes as channel_probes
+    from gsuid_core.runtime_bridge import ai_bridge as bridge
 
     names = probes()[0][2].split() + channel_probes()[0][2].split()
     assert set(bridge.__all__) == {name for name in names if "." not in name}
@@ -291,7 +288,8 @@ async def exercise(side, worker):
     try:
         with management_scope(writable=True):
             report = await check(True)
-        from gsuid_core.runtime_bridge import ai_bridge as bridge, worker_proxies, worker_shim
+        from gsuid_core.runtime_bridge import ai_bridge as bridge
+        from gsuid_core.runtime_bridge import worker_proxies, worker_shim
     finally:
         await runtime.stop()
     for call in (bridge.pending_ai_catalog_store.list_plugins, lambda: bridge.serialize_tool_context(None),
@@ -302,7 +300,3 @@ async def exercise(side, worker):
             continue
         raise AssertionError("retired AI bridge remained callable")
     return report
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

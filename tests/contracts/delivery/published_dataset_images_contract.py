@@ -6,7 +6,6 @@ The receipt records public_dataset/public_avatar calls, their URLs and byte dige
 """
 
 import argparse
-import ast
 import asyncio
 from hashlib import sha256
 import json
@@ -23,6 +22,7 @@ from PIL import Image, ImageChops
 if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+
 
 def compare_pixels(native, delivered):
     # Run with the profile's pinned Pillow build. The original renderer fixes
@@ -64,6 +64,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--pixels"]:
     sys.exit(0)
 
 
+from contracts.support.runtime_fixture import worker_bindings
 from contracts.delivery.catalog_contract_peer import peer  # noqa: E402
 from contracts.delivery.catalog_dataset_cases import DatasetCase  # noqa: E402
 from contracts.delivery.catalog_delivery_contract import check_core  # noqa: E402
@@ -145,8 +146,7 @@ def main():
     args.core = args.core.resolve()
     assert sha256(args.package.read_bytes()).hexdigest() == args.sha256
     with ZipFile(args.package) as archive:
-        tree = ast.parse(archive.read("packages/sayu_loader/sayu/runtime.py"))
-        binding = ast.literal_eval(tree.body[0].value)["genshin"]
+        binding = worker_bindings(archive)["genshin"]
     native = json.loads(args.native.read_bytes())
     assert (
         native["snapshot"] == binding[4]

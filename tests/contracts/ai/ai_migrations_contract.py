@@ -1,20 +1,15 @@
 """Compare GsCore's foreground memory migrations on disposable private tables."""
 
 import asyncio
-from contextlib import closing, nullcontext
 import json
-from pathlib import Path
 import sqlite3
 import sys
+from contextlib import closing, nullcontext
+from pathlib import Path
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.ai_timeline_contract import route  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.ai.ai_timeline_contract import route
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_migrations_contract.py"):
@@ -33,7 +28,11 @@ def probes(script="tests/contracts/ai/ai_migrations_contract.py"):
 async def cases(native, maker):
     from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.memory import group_profile
-    from gsuid_core.ai_core.memory.database import AIMemEntity, AIMemEpisode, AIMemThread
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEntity,
+        AIMemEpisode,
+        AIMemThread,
+    )
     from gsuid_core.ai_core.migrations import memory_alias_cleanup_v1 as alias
     from gsuid_core.ai_core.migrations import memory_entity_grounding_v1 as ground
     from gsuid_core.ai_core.migrations import memory_nondestructive_v2_1 as repair
@@ -124,7 +123,7 @@ async def cases(native, maker):
 
 
 async def rejected_work(maker):
-    from gsuid_core.ai_core.memory.database import AIMemEntity, AIMemEdge
+    from gsuid_core.ai_core.memory.database import AIMemEdge, AIMemEntity
     from gsuid_core.ai_core.migrations import memory_entity_grounding_v1 as ground
     from gsuid_core.ai_core.migrations import memory_nondestructive_v2_1 as repair
     from plugin_ai.migrations import audit_path, backup_path
@@ -186,7 +185,10 @@ async def exercise(side, worker):
             return identity_session(write=True)
 
     try:
-        from gsuid_core.ai_core.memory.database import bulk_ops, mem_episode_entity_mentions
+        from gsuid_core.ai_core.memory.database import (
+            bulk_ops,
+            mem_episode_entity_mentions,
+        )
         from gsuid_core.ai_core.migrations import memory_entity_grounding_v1 as ground
         from gsuid_core.ai_core.migrations import memory_nondestructive_v2_1 as repair
         from gsuid_core.ai_core.state_store.models import AIPersistentState
@@ -220,7 +222,3 @@ async def exercise(side, worker):
             await db.engine.dispose()
         else:
             await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

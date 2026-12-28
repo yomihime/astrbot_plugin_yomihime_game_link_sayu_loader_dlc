@@ -1,18 +1,12 @@
 """Exercise the pinned catalog, RPC frames and private reverse calls without a model."""
 
-from contextlib import AsyncExitStack
 import json
-from pathlib import Path
 import sys
+from contextlib import AsyncExitStack
+from pathlib import Path
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
-
+from contracts.support.native_contract import offline
 
 PLUGIN = "LocalTools"
 
@@ -28,7 +22,8 @@ def probes(script="tests/contracts/ai/ai_channel_contract.py"):
 
 
 async def segments():
-    from gsuid_core.runtime_bridge import spool, supervisor_catalog as catalog
+    from gsuid_core.runtime_bridge import spool
+    from gsuid_core.runtime_bridge import supervisor_catalog as catalog
 
     ref = await spool.write_spool_blob(PLUGIN, 1, b"first")
     extra = await spool.write_spool_blob(PLUGIN, 2, b"unused")
@@ -94,15 +89,16 @@ class Endpoint:
 
 
 async def catalog(loader):
-    from pydantic_ai import RunContext
-    from pydantic_ai.usage import RunUsage
+    from gscore_sdk.wire.rpc_frames import HostAiServiceReq, SyncKnowledgeReq
     from gsuid_core.ai_core import register
     from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.models import ToolContext
     from gsuid_core.models import Event
-    from gsuid_core.runtime_bridge import ai_bridge as bridge, spool
+    from gsuid_core.runtime_bridge import ai_bridge as bridge
+    from gsuid_core.runtime_bridge import spool
     from gsuid_core.sv import SV
-    from gscore_sdk.wire.rpc_frames import HostAiServiceReq, SyncKnowledgeReq
+    from pydantic_ai import RunContext
+    from pydantic_ai.usage import RunUsage
 
     actual = sample()
     endpoint = Endpoint()
@@ -152,9 +148,11 @@ async def catalog(loader):
 
 
 async def loader_boundaries(ctx):
-    from gscore_sdk.wire import catalog as c, rpc_frames as wire
+    from gscore_sdk.wire import catalog as c
+    from gscore_sdk.wire import rpc_frames as wire
     from gsuid_core.ai_core import register
-    from gsuid_core.runtime_bridge import ai_bridge as bridge, spool
+    from gsuid_core.runtime_bridge import ai_bridge as bridge
+    from gsuid_core.runtime_bridge import spool
     from port_errors import Unsupported
     from service_settings import management_scope
 
@@ -213,8 +211,8 @@ async def loader_boundaries(ctx):
 
 async def artifacts():
     from gscore_sdk.wire.rpc_frames import HostAiServiceReq
-    from gsuid_core.runtime_bridge.ai_bridge import handle_host_ai_service_rpc
     from gsuid_core.ai_core.planning.models import AIAgentArtifact
+    from gsuid_core.runtime_bridge.ai_bridge import handle_host_ai_service_rpc
 
     async def put(**params):
         return await handle_host_ai_service_rpc(
@@ -236,12 +234,15 @@ async def knowledge():
     from gsuid_core.ai_core.rag.knowledge import sync_knowledge
 
     assert sync_knowledge.__module__ == "gsuid_core.ai_core.rag.knowledge"
-    from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
-    from gsuid_core.ai_core.rag.embedding_registry import EmbeddingProviderEntry, register_embedding_provider
-    from gsuid_core.ai_core.rag.qlocal import LocalQdrant
-    from gsuid_core.runtime_bridge import ai_bridge as bridge
     from gscore_sdk.wire.catalog import EntitySpec
     from gscore_sdk.wire.rpc_frames import HostAiServiceReq, SyncKnowledgeReq
+    from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
+    from gsuid_core.ai_core.rag.embedding_registry import (
+        EmbeddingProviderEntry,
+        register_embedding_provider,
+    )
+    from gsuid_core.ai_core.rag.qlocal import LocalQdrant
+    from gsuid_core.runtime_bridge import ai_bridge as bridge
 
     class Count(EmbeddingProvider):
         @property
@@ -285,10 +286,10 @@ async def exercise(side, worker):
     sys.path.insert(0, str(worker if loader else Path.cwd()))
     async with AsyncExitStack() as stack:
         if loader:
+            from plugin_bindings import binding_scope
             from plugin_runtime import PluginRuntime
             from sayu_compat import install
             from service_settings import management_scope
-            from plugin_bindings import binding_scope
 
             data = Path.cwd() / "data"
             install(PLUGIN, "", data, source_root=Path.cwd(), runtime_mode="package")
@@ -299,8 +300,8 @@ async def exercise(side, worker):
             async with runtime.orm.startup():
                 await runtime.orm.migrate()
         else:
-            from gsuid_core.ai_core.configs.ai_config import ai_config
             from contracts.ai.ai_planning_contract import native_database
+            from gsuid_core.ai_core.configs.ai_config import ai_config
 
             # Initialize the real provider interfaces before testing a gate
             # change. Starting the reference with AI off installs its shell.
@@ -311,7 +312,3 @@ async def exercise(side, worker):
             stack.enter_context(binding_scope("reader", "local", True, writable=True))
         report.update(artifacts=await artifacts(), knowledge=await knowledge())
         return report
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

@@ -1,20 +1,15 @@
 """Compare native scope filtering, isolated journal migration and federated SQL recall."""
 
+import asyncio
+import sys
+import time
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-import asyncio
-import sys
-import time
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_federation_contract.py"):
@@ -49,7 +44,7 @@ def probes(script="tests/contracts/ai/ai_federation_contract.py"):
 
 async def journal():
     from gsuid_core.ai_core.configs.ai_config import ai_config
-    from gsuid_core.ai_core.journal import storage, manager
+    from gsuid_core.ai_core.journal import manager, storage
     from gsuid_core.ai_core.migrations import cross_group_isolation_v1 as migration
     from gsuid_core.ai_core.state_store import state_get_value
 
@@ -120,7 +115,10 @@ async def recall():
 async def delegation(ev):
     from gsuid_core.ai_core import agent_node
     from gsuid_core.ai_core.capability_agents import runner
-    from gsuid_core.ai_core.context_assembly import history_line_is_assistant, suffix_allowed_blocks
+    from gsuid_core.ai_core.context_assembly import (
+        history_line_is_assistant,
+        suffix_allowed_blocks,
+    )
     from gsuid_core.ai_core.control.lines import THREAD_SENT_MARK
 
     assert history_line_is_assistant("ok " + THREAD_SENT_MARK) and not history_line_is_assistant("ok")
@@ -158,11 +156,15 @@ async def delegation(ev):
 async def self_memory():
     from gsuid_core.ai_core import self_cognition as memory
     from gsuid_core.ai_core.buildin_tools.self_info import query_self_episodes
-    from gsuid_core.ai_core.buildin_tools.subagent import looks_like_incomplete_subagent_delivery
+    from gsuid_core.ai_core.buildin_tools.subagent import (
+        looks_like_incomplete_subagent_delivery,
+    )
     from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.database.models import UserFavorability as Score
     from gsuid_core.ai_core.memory.database import AIMemEpisode
-    from gsuid_core.ai_core.memory.database.preference import AIMemPreference as Preference
+    from gsuid_core.ai_core.memory.database.preference import (
+        AIMemPreference as Preference,
+    )
     from gsuid_core.ai_core.memory.scope import self_scope_read_keys
     from gsuid_core.ai_core.migrations import persona_scope_v1 as migration
     from gsuid_core.ai_core.models import ToolContext
@@ -246,8 +248,13 @@ async def boundaries():
         before = time.time()
         assert before <= migration.get_isolation_watermark_ts() <= time.time()
         assert not await state_get_value("system:migrations", "cross_group_isolation_v1")
-        from gsuid_core.ai_core.migrations.persona_scope_v1 import get_legacy_owner_persona
-        from gsuid_core.ai_core.self_cognition import load_speaker_preference_tail, retrieve_self_episodes
+        from gsuid_core.ai_core.migrations.persona_scope_v1 import (
+            get_legacy_owner_persona,
+        )
+        from gsuid_core.ai_core.self_cognition import (
+            load_speaker_preference_tail,
+            retrieve_self_episodes,
+        )
 
         assert not get_legacy_owner_persona()
         assert not await retrieve_self_episodes("bot", "Reader")
@@ -266,10 +273,10 @@ async def exercise(side, worker):
         await db.init_database()
     else:
         import game_profile
-        from plugin_runtime import PluginRuntime
         from plugin_bindings import binding_scope
-        from service_settings import management_scope
+        from plugin_runtime import PluginRuntime
         from sayu_compat import install
+        from service_settings import management_scope
 
         data = Path.cwd() / "data"
         assert game_profile.OFFLINE and game_profile.LOCAL_AI_TOOLS
@@ -277,10 +284,13 @@ async def exercise(side, worker):
         runtime = PluginRuntime(data)
         runtime.install(Path.cwd(), game_profile.PACKAGE)
     try:
-        from gsuid_core.ai_core.database.outbound import OutboundAudit
         from gsuid_core.ai_core.database.models import UserFavorability
+        from gsuid_core.ai_core.database.outbound import OutboundAudit
         from gsuid_core.ai_core.memory.database.models import (
-            AIMemEpisode, AIMemEntity, AIMemThread, AIMemEdge,
+            AIMemEdge,
+            AIMemEntity,
+            AIMemEpisode,
+            AIMemThread,
         )
         from gsuid_core.ai_core.memory.database.preference import AIMemPreference
         from gsuid_core.ai_core.state_store.models import AIPersistentState
@@ -306,7 +316,3 @@ async def exercise(side, worker):
             await db.engine.dispose()
         else:
             await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

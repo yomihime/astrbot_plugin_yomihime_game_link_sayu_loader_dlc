@@ -1,22 +1,17 @@
 """Compare private memory drawers, participants, entity edits and FTS repair offline."""
 
 import asyncio
+import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from inspect import iscoroutinefunction, signature
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 SCOPE = "user_global:101"
 START = datetime(2025, 3, 1, 8)
@@ -38,8 +33,13 @@ class Clock(datetime):
 
 
 async def seed(maker):
-    from gsuid_core.ai_core.memory.database import AIMemEdge, AIMemEpisode, AIMemEntity, AIMemThread
-    from gsuid_core.ai_core.memory.database import mem_episode_entity_mentions
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEdge,
+        AIMemEntity,
+        AIMemEpisode,
+        AIMemThread,
+        mem_episode_entity_mentions,
+    )
     from gsuid_core.utils.database.models import CoreUser
 
     await CoreUser.insert_user("a", "101", None, "Local", "/api/local")
@@ -176,7 +176,12 @@ async def index_rollback(api, maker):
 
 async def inconsistent_links(api, maker):
     """A legacy edge, mention or secondary reference may cross private scopes."""
-    from gsuid_core.ai_core.memory.database import AIMemEntity, AIMemEdge, AIMemThread, mem_episode_entity_mentions
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEdge,
+        AIMemEntity,
+        AIMemThread,
+        mem_episode_entity_mentions,
+    )
     from port_errors import Unsupported
     from sqlmodel import select
 
@@ -211,7 +216,12 @@ async def inconsistent_links(api, maker):
 async def boundaries(api, maker):
     from contracts.ai.ai_timeline_contract import route
     from gsuid_core import ai_core
-    from gsuid_core.ai_core.memory.database import AIMemEntity, AIMemEpisode, AIMemThread, fts
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEntity,
+        AIMemEpisode,
+        AIMemThread,
+        fts,
+    )
     from gsuid_core.ai_core.rag import base
     from plugin_bindings import binding_scope
     from port_errors import Unsupported
@@ -304,7 +314,10 @@ async def exercise(side, worker):
             return identity_session(write=True)
 
     try:
-        from gsuid_core.ai_core.memory.database import bulk_ops, mem_episode_entity_mentions
+        from gsuid_core.ai_core.memory.database import (
+            bulk_ops,
+            mem_episode_entity_mentions,
+        )
         from gsuid_core.webconsole import ai_memory_curation as api
 
         if native:
@@ -336,7 +349,3 @@ async def exercise(side, worker):
         with binding_scope("101", "a", True), raises(Unsupported):
             await api.batch_entity_edge_counts([])
     return report
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

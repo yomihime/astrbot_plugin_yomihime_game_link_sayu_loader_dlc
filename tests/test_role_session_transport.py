@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from test_module_worker_recovery import adapter
+from contracts.support.runtime_fixture import adapter
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,5 @@
 """Offline SDK boundary for the unchanged Waves account handler in the package contract."""
 
-import ast
 import asyncio
 from contextlib import contextmanager
 from hashlib import sha256
@@ -11,6 +10,8 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
+
+from contracts.support.runtime_fixture import worker_bindings
 
 
 class OfflineReads:
@@ -23,12 +24,7 @@ class OfflineReads:
                 raise ValueError("frozen host package digest mismatch")
             with ZipFile(root) as z:
                 data = z.read(manifest)
-                bindings = ast.literal_eval(
-                    z.read("packages/sayu_loader/sayu/runtime.py")
-                    .decode()
-                    .split("=", 1)[1]
-                    .strip()
-                )
+                bindings = worker_bindings(z)
                 if bindings["waves"][2] != worker_hash:
                     raise ValueError(
                         "worker does not belong to the frozen host package"
@@ -54,19 +50,17 @@ class OfflineReads:
         self.module_id = manifest.global_module_id("sayuww")
         rules = import_module("sayu_loader.sayu.anonymous_sources")
         expected = {key: rule[0] for key, rule in rules.SOURCES["sayuww"].items()}
-        # Older sealed packages contain only the three IP sources.
         expected.update(
-            (row.source, row.host) for row in getattr(rules, "DATASETS", {}).values()
+            (row.source, row.host) for row in rules.DATASETS.values()
             if row.route == "sayuww"
         )
+        expected[rules.HAKUSH_SOURCE] = rules.HAKUSH_HOST
         public = {src.source_id: src.host for src in declarations if not src.authorization_only}
         protected = {src.source_id: src.host for src in declarations if src.authorization_only}
         assert public == expected
         roles = {c.capability_id for c in module.capabilities if "sayu_waves_roles" in c.required_sources}
-        assert (roles, protected) in (
-            (set(), {}),  # historical package with local account operations only
-            ({"account_remote"}, {"sayu_waves_roles": "api.kurobbs.com"}),
-        )
+        assert roles == {"account_remote"}
+        assert protected == {"sayu_waves_roles": "api.kurobbs.com"}
         assert all(src.max_redirects == 0 and src.credential_ref is None for src in declarations)
         self.count = 0
         self.calls = []

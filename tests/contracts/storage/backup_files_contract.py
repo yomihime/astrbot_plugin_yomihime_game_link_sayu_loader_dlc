@@ -2,15 +2,15 @@
 
 import argparse
 import asyncio
-from contextlib import nullcontext
-from datetime import date, timedelta
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
+from datetime import date, timedelta
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -19,12 +19,25 @@ if not __package__:
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.storage.backup_archive_cases import (
-    assert_invalid, common_cases, denied as forbidden_archive, loader_cases, make_zip, retire_while_packing,
+    assert_invalid,
+    common_cases,
+    loader_cases,
+    make_zip,
+    retire_while_packing,
+    tree_cases,
 )
-from contracts.storage.backup_upload_cases import denied_async, guards, pieces, retention, uploads
-from contracts.storage.backup_tree_cases import tree_cases
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from contracts.storage.backup_archive_cases import (
+    denied as forbidden_archive,
+)
+from contracts.storage.backup_upload_cases import (
+    denied_async,
+    guards,
+    pieces,
+    retention,
+    uploads,
+)
 from contracts.support.native_contract import offline  # noqa: E402
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
 
 
 def cleanup(clear, root):
@@ -45,8 +58,8 @@ def cleanup(clear, root):
 
 
 def metadata():
-    from gsuid_core.utils.backup.restore import validate_entry_name
     from gsuid_core.utils.backup import zip_manifest as manifest
+    from gsuid_core.utils.backup.restore import validate_entry_name
 
     names = (
         "a/b.txt", "dir/sub/", "中文目录/文件.txt", "a\\b", "x" * 255,
@@ -269,7 +282,8 @@ async def exercise(worker, *, links=False):
         await denied(source, directory)
         forbidden(lambda: stats.dir_stats(folder))
         forbidden(stats.clear_dir_stats_cache)
-        from gsuid_core.utils.backup import backup_core as retired, backup_files, restore
+        from gsuid_core.utils.backup import backup_core as retired
+        from gsuid_core.utils.backup import backup_files, restore
 
         sayu_compat.install("Example", "eg", data, source_root=plugin.parent, runtime_mode="package")
         fresh = PluginRuntime(data)

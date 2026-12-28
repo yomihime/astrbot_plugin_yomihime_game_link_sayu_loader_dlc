@@ -517,7 +517,7 @@ async def plugin_session_policy(mode, scope, reopen):
     return observed
 
 
-async def exercise(mode, archive, legacy, selection_phase=None):
+async def exercise(mode, archive, selection_phase=None):
     sys.addaudithook(offline)
     work = Path.cwd()
     source = work / "gsuid_core/plugins" if mode == "native" else work / "plugins"
@@ -684,19 +684,15 @@ async def exercise(mode, archive, legacy, selection_phase=None):
         await denied(GsCache.insert_cache_data(first, uid="999"))
         await denied(GsCache.insert_cache_data(first, uid=uid, id=123))
         await denied(GsCache.full_insert_data(cookie=first, uid=uid))
-        if legacy:
-            await denied(GsCache.delete_error_cache(GsUser))
-            await denied(GsCache.delete_all_cache(GsUser))
-        else:
-            assert await GsCache.delete_error_cache(GsUser)
-            assert await GsCache.select_cache_cookie(uid, None) == second
-            assert await GsCache.select_cache_cookie(sr, "sr") == first
-            assert await GsCache.delete_all_cache(GsUser)
-            assert await GsCache.select_cache_cookie(uid, None) is None
-            assert await GsCache.select_cache_cookie(sr, "sr") is None
-            # Recreate the two cache entries for the independent read-denial cases.
-            assert await GsCache.insert_cache_data(second, uid=uid)
-            assert await GsCache.insert_cache_data(first, sr_uid=sr)
+        assert await GsCache.delete_error_cache(GsUser)
+        assert await GsCache.select_cache_cookie(uid, None) == second
+        assert await GsCache.select_cache_cookie(sr, "sr") == first
+        assert await GsCache.delete_all_cache(GsUser)
+        assert await GsCache.select_cache_cookie(uid, None) is None
+        assert await GsCache.select_cache_cookie(sr, "sr") is None
+        # Recreate the two cache entries for the independent read-denial cases.
+        assert await GsCache.insert_cache_data(second, uid=uid)
+        assert await GsCache.insert_cache_data(first, sr_uid=sr)
         assert await GsCache.select_cache_cookie(uid, None) == second
         assert await GsCache.select_cache_cookie(sr, "sr") == first
         await denied(asyncio.create_task(GsCache.select_cache_cookie(uid, None)))
@@ -725,7 +721,7 @@ async def exercise(mode, archive, legacy, selection_phase=None):
     with sqlite3.connect(db_path) as db:
         assert dict(db.execute("SELECT cookie,status FROM gsuser")) == {
             first: "invalid",
-            second: "limit30" if legacy else None,
+            second: None,
         }
         db.execute("INSERT INTO gscache(uid,cookie) VALUES(?,?)", ("999", first))
         db.execute(
@@ -739,7 +735,7 @@ async def exercise(mode, archive, legacy, selection_phase=None):
         assert await GsCache.refresh_cache("999")
         assert await GsCache.select_cache_cookie("999", None) is None
     result["owner_adapter_account_and_maintenance_grants"] = True
-    result["maintenance"] = "legacy_denial" if legacy else "owner_cache_cleared_and_limit_reset"
+    result["maintenance"] = "owner_cache_cleared_and_limit_reset"
     result["denied_misfiled_account_and_orphan_read_owner_can_evict"] = True
     result["denied_constructor_stale_scope_and_foreign_task"] = True
     # Simulate an older existing owner file with user rows but no cache table.
@@ -769,13 +765,12 @@ def main():
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--child", choices=("native", "loader"))
     parser.add_argument("--worker", type=Path)
-    parser.add_argument("--expect-legacy", action="store_true", help="Require the old Loader maintenance refusal")
     parser.add_argument("--selection-only", action="store_true", help="compare session selection, cache and reopen")
     parser.add_argument("--selection-phase", choices=("write", "reopen"), help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, required=True)
     opts = parser.parse_args()
     if opts.child:
-        report = asyncio.run(exercise(opts.child, opts.worker, opts.expect_legacy, opts.selection_phase))
+        report = asyncio.run(exercise(opts.child, opts.worker, opts.selection_phase))
     else:
         reference = opts.reference.resolve()
         with tempfile.TemporaryDirectory() as dirname:
@@ -807,7 +802,6 @@ def main():
                     str(Path(__file__).resolve()),
                     "--child",
                     mode,
-                    *(["--expect-legacy"] if opts.expect_legacy else []),
                     "--worker",
                     str(archive),
                     "--output",

@@ -1,8 +1,7 @@
 """Exercise the pinned SQLite binding upsert and the same calls on a sealed worker.
 
 The hashed worker and native reference each get a new directory and fresh
-processes for writes, boundary checks and reopens. Use --expect-legacy only to
-require the historical missing method.
+processes for writes, boundary checks and reopens.
 """
 
 import argparse
@@ -28,7 +27,7 @@ from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, 
 OWNERS = (("a", "x"), ("b", "x"), ("a", "y"))
 
 
-async def exercise(side, phase, worker, legacy):
+async def exercise(side, phase, worker):
     sys.addaudithook(offline)
     home = Path.cwd()
     if side == "native":
@@ -106,100 +105,93 @@ async def exercise(side, phase, worker, legacy):
         initial = await rows()
         assert len(initial) == 3
         ident = initial[0]["id"]
-        historical = legacy and side == "loader"
         with scope(OWNERS[0]):
-            if historical:
-                await failure("empty", [])
-                await failure("new", [obj(uid="new")])
-                await failure("existing", [obj(id=ident, uid="change")])
-                assert set(cases.values()) == {"NotImplementedError"}
-            else:
-                assert await put([], ["not-a-field"], ["not-an-index"]) is None
-                item = obj(uid="new")
-                assert inspect(item).transient
-                assert await put([item, item]) is None
-                assert inspect(item).transient and item.id is None
-                assert await put([item]) is None
-                created = await rows()
-                assert [r["uid"] for r in created[3:]] == ["new"] * 3
-                cases["repeat_transient"] = {
-                    "inserts": 3,
-                    "object_id": item.id,
-                    "transient": True,
-                }
-                specified = obj(
-                    id=ident, uid="next", sr_uid="ignored", group_id="ignored"
+            assert await put([], ["not-a-field"], ["not-an-index"]) is None
+            item = obj(uid="new")
+            assert inspect(item).transient
+            assert await put([item, item]) is None
+            assert inspect(item).transient and item.id is None
+            assert await put([item]) is None
+            created = await rows()
+            assert [r["uid"] for r in created[3:]] == ["new"] * 3
+            cases["repeat_transient"] = {
+                "inserts": 3,
+                "object_id": item.id,
+                "transient": True,
+            }
+            specified = obj(
+                id=ident, uid="next", sr_uid="ignored", group_id="ignored"
+            )
+            assert await put([specified]) is None
+            after = await rows()
+            assert after[0] == {**initial[0], "uid": "next"}
+            assert after[1:3] == initial[1:] and inspect(specified).transient
+            assert await put([obj(id=ident)], ["uid"]) is None
+            assert (await rows())[0] == {**initial[0], "uid": None}
+            assert await put([obj(id=ident, uid="reset")]) is None
+            assert await put([obj(id=ident, uid=None)]) is None
+            assert (await rows())[0] == {**initial[0], "uid": None}
+            cases["excluded_omitted_and_null"] = True
+            # Both objects conflict with the same id within one executemany.
+            assert (
+                await put(
+                    [obj(id=ident, sr_uid="first"), obj(id=ident, sr_uid="last")],
+                    ["sr_uid"],
                 )
-                assert await put([specified]) is None
-                after = await rows()
-                assert after[0] == {**initial[0], "uid": "next"}
-                assert after[1:3] == initial[1:] and inspect(specified).transient
-                assert await put([obj(id=ident)], ["uid"]) is None
-                assert (await rows())[0] == {**initial[0], "uid": None}
-                assert await put([obj(id=ident, uid="reset")]) is None
-                assert await put([obj(id=ident, uid=None)]) is None
-                assert (await rows())[0] == {**initial[0], "uid": None}
-                cases["excluded_omitted_and_null"] = True
-                # Both objects conflict with the same id within one executemany.
-                assert (
-                    await put(
-                        [obj(id=ident, sr_uid="first"), obj(id=ident, sr_uid="last")],
-                        ["sr_uid"],
+                is None
+            )
+            assert (await rows())[0] == {
+                **initial[0],
+                "uid": None,
+                "sr_uid": "last",
+            }
+            stable = await rows()
+            await failure("unknown_update_field", [obj(uid="bad")], ["missing"])
+            await failure("empty_update_fields", [obj(uid="bad")], [])
+            await failure(
+                "nonunique_index", [obj(uid="bad")], index=["user_id", "bot_id"]
+            )
+            await failure(
+                "unknown_index", [obj(uid="bad")], index=["unknown_index"]
+            )
+            assert await rows() == stable
+            # Malformed primary key cannot be stored as a SQLite INTEGER PRIMARY KEY.
+            # Every test object below belongs to the same owner and adapter.
+            invalid = obj(id="bad-id", uid="invalid")
+            await failure("first_chunk", [obj(uid="rolled-back"), invalid])
+            assert await rows() == stable
+            await failure(
+                "second_chunk",
+                [obj(uid="chunk-" + str(i)) for i in range(400)]
+                + [obj(uid="rolled-back"), invalid],
+            )
+            final = await rows()
+            assert final[: len(stable)] == stable
+            assert [r["uid"] for r in final[len(stable) :]] == [
+                "chunk-" + str(i) for i in range(400)
+            ]
+            cases["chunk_rows"] = 400
+            if side == "native":
+                assert {
+                    k: cases[k]
+                    for k in (
+                        "unknown_update_field",
+                        "empty_update_fields",
+                        "nonunique_index",
+                        "unknown_index",
+                        "first_chunk",
+                        "second_chunk",
                     )
-                    is None
-                )
-                assert (await rows())[0] == {
-                    **initial[0],
-                    "uid": None,
-                    "sr_uid": "last",
+                } == {
+                    "unknown_update_field": "KeyError",
+                    "empty_update_fields": "ValueError",
+                    "nonunique_index": "OperationalError",
+                    "unknown_index": "OperationalError",
+                    "first_chunk": "IntegrityError",
+                    "second_chunk": "IntegrityError",
                 }
-                stable = await rows()
-                await failure("unknown_update_field", [obj(uid="bad")], ["missing"])
-                await failure("empty_update_fields", [obj(uid="bad")], [])
-                await failure(
-                    "nonunique_index", [obj(uid="bad")], index=["user_id", "bot_id"]
-                )
-                await failure(
-                    "unknown_index", [obj(uid="bad")], index=["unknown_index"]
-                )
-                assert await rows() == stable
-                # Malformed primary key cannot be stored as a SQLite INTEGER PRIMARY KEY.
-                # Every test object below belongs to the same owner and adapter.
-                invalid = obj(id="bad-id", uid="invalid")
-                await failure("first_chunk", [obj(uid="rolled-back"), invalid])
-                assert await rows() == stable
-                await failure(
-                    "second_chunk",
-                    [obj(uid="chunk-" + str(i)) for i in range(400)]
-                    + [obj(uid="rolled-back"), invalid],
-                )
-                final = await rows()
-                assert final[: len(stable)] == stable
-                assert [r["uid"] for r in final[len(stable) :]] == [
-                    "chunk-" + str(i) for i in range(400)
-                ]
-                cases["chunk_rows"] = 400
-                if side == "native":
-                    assert {
-                        k: cases[k]
-                        for k in (
-                            "unknown_update_field",
-                            "empty_update_fields",
-                            "nonunique_index",
-                            "unknown_index",
-                            "first_chunk",
-                            "second_chunk",
-                        )
-                    } == {
-                        "unknown_update_field": "KeyError",
-                        "empty_update_fields": "ValueError",
-                        "nonunique_index": "OperationalError",
-                        "unknown_index": "OperationalError",
-                        "first_chunk": "IntegrityError",
-                        "second_chunk": "IntegrityError",
-                    }
 
-        if side == "loader" and not historical:
+        if side == "loader":
             stable = await rows()
             for owner in OWNERS[1:]:
                 with scope(owner):
@@ -221,31 +213,30 @@ async def exercise(side, phase, worker, legacy):
                         raise AssertionError("foreign physical row was accepted")
             assert await rows() == stable
             cases["foreign_owner_and_adapter_denials"] = 4
-        if not legacy:
-            # Backup records can carry SQLModel's explicit null primary key.
-            # Read them back through the same game columns used by the callers.
-            owner = ("import-reader", "adapter")
-            uids = (("100000001", "800000002"), ("100000003", "800000004"))
-            with scope(owner, write=False):
-                for uid, sr_uid in uids:
-                    values = obj(owner, uid=uid, sr_uid=sr_uid).model_dump()
-                    assert values["id"] is None
-                    assert await GsBind.full_insert_data(**values) == 0
-                records = await GsBind.select_data_list(*owner)
-                assert records and len(records) == 2
-                assert 0 < records[0].id < records[1].id
-                assert [(row.uid, row.sr_uid) for row in records] == list(uids)
-                selected = [
-                    await GsBind.get_uid_by_game(*owner, game)
-                    for game in (None, "sr")
-                ]
-                assert selected == list(uids[0])
-                cases["full_insert_unassigned_id"] = {
-                    "allocated_ids": [row.id for row in records],
-                    "selected": selected,
-                }
+        # Backup records can carry SQLModel's explicit null primary key.
+        # Read them back through the same game columns used by the callers.
+        owner = ("import-reader", "adapter")
+        uids = (("100000001", "800000002"), ("100000003", "800000004"))
+        with scope(owner, write=False):
+            for uid, sr_uid in uids:
+                values = obj(owner, uid=uid, sr_uid=sr_uid).model_dump()
+                assert values["id"] is None
+                assert await GsBind.full_insert_data(**values) == 0
+            records = await GsBind.select_data_list(*owner)
+            assert records and len(records) == 2
+            assert 0 < records[0].id < records[1].id
+            assert [(row.uid, row.sr_uid) for row in records] == list(uids)
+            selected = [
+                await GsBind.get_uid_by_game(*owner, game)
+                for game in (None, "sr")
+            ]
+            assert selected == list(uids[0])
+            cases["full_insert_unassigned_id"] = {
+                "allocated_ids": [row.id for row in records],
+                "selected": selected,
+            }
 
-    if phase == "boundaries" and not (legacy and side == "loader"):
+    if phase == "boundaries":
         with scope(OWNERS[0]):
             # SQLite also accepts an omitted conflict target and the mapped
             # table's id column, beyond the reference annotation List[str].
@@ -404,7 +395,6 @@ def main():
     parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--worker-sha256", required=True)
     parser.add_argument("--loader-python", type=Path, required=True)
-    parser.add_argument("--expect-legacy", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--child", choices=("native", "loader"))
     phase_names = ("write", "reopen", "boundaries", "final_reopen")
@@ -413,14 +403,11 @@ def main():
     worker = args.worker.resolve()
     assert sha256(worker.read_bytes()).hexdigest() == args.worker_sha256
     if args.child:
-        result = asyncio.run(
-            exercise(args.child, args.phase, worker, args.expect_legacy)
-        )
+        result = asyncio.run(exercise(args.child, args.phase, worker))
     else:
         result = {
             "reference": current_reference.COMMIT if args.current else REFERENCE_COMMIT,
             "worker": args.worker_sha256,
-            "expect_legacy": args.expect_legacy,
         }
         with tempfile.TemporaryDirectory(prefix="binding-upsert-") as tmp:
             root = Path(tmp)
@@ -469,7 +456,6 @@ def main():
                             exe,
                             "--output",
                             output,
-                            *(["--expect-legacy"] if args.expect_legacy else []),
                         ],
                         cwd=root / side,
                         env=env,
@@ -491,19 +477,18 @@ def main():
                     == final_read["after_rows_sha256"]
                 )
                 result[side] = phases
-            if not args.expect_legacy:
-                assert (
-                    result["native"][0]["after_rows_sha256"]
-                    == result["loader"][0]["after_rows_sha256"]
-                )
-                for label, observed in result["native"][0]["cases"].items():
-                    assert result["loader"][0]["cases"][label] == observed, label
-                assert (
-                    result["native"][2]["cases"]["same_group_and_new_null_group_sha256"]
-                    == result["loader"][2]["cases"][
-                        "same_group_and_new_null_group_sha256"
-                    ]
-                )
+            assert (
+                result["native"][0]["after_rows_sha256"]
+                == result["loader"][0]["after_rows_sha256"]
+            )
+            for label, observed in result["native"][0]["cases"].items():
+                assert result["loader"][0]["cases"][label] == observed, label
+            assert (
+                result["native"][2]["cases"]["same_group_and_new_null_group_sha256"]
+                == result["loader"][2]["cases"][
+                    "same_group_and_new_null_group_sha256"
+                ]
+            )
     args.output.write_text(json.dumps(result, indent=2), encoding="utf8")
 
 

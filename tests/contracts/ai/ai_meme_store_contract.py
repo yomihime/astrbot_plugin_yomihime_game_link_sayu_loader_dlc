@@ -1,19 +1,14 @@
 """Compare private meme metadata, pack membership and term matching using real SQLite."""
 
 import asyncio
+import sys
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-import sys
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_meme_store_contract.py"):
@@ -97,7 +92,8 @@ async def records():
 
 async def packs():
     from gsuid_core.ai_core.meme.database_model import AiMemeRecord as Record
-    from gsuid_core.ai_core.meme.pack_model import DEFAULT_PACK_ID, PackStore as Packs
+    from gsuid_core.ai_core.meme.pack_model import DEFAULT_PACK_ID
+    from gsuid_core.ai_core.meme.pack_model import PackStore as Packs
     from gsuid_core.ai_core.persona.store import write_source
     from gsuid_core.ai_core.resource import PERSONA_PATH
 
@@ -152,7 +148,8 @@ async def packs():
 
 async def observe():
     from gsuid_core.ai_core.meme.database_model import AiMemeKnowledge as Terms
-    from gsuid_core.ai_core.meme.pack_model import AiMemePackMigration as Migration, PackStore
+    from gsuid_core.ai_core.meme.pack_model import AiMemePackMigration as Migration
+    from gsuid_core.ai_core.meme.pack_model import PackStore
 
     assert not await Migration.has_at_least(3)
     await Migration.mark(3)
@@ -173,12 +170,13 @@ async def observe():
 
 
 async def boundaries(group_term_id):
+    from gsuid_core.ai_core.meme.database_model import AiMemeKnowledge as Terms
+    from gsuid_core.ai_core.meme.database_model import AiMemeRecord as Record
+    from gsuid_core.ai_core.meme.pack_model import PackStore as Packs
+    from gsuid_core.utils.database.base_models import with_session
     from plugin_bindings import binding_scope
     from port_errors import Unsupported
     from service_settings import management_scope
-    from gsuid_core.ai_core.meme.database_model import AiMemeRecord as Record, AiMemeKnowledge as Terms
-    from gsuid_core.ai_core.meme.pack_model import PackStore as Packs
-    from gsuid_core.utils.database.base_models import with_session
     from sqlalchemy.exc import IntegrityError
 
     @with_session
@@ -225,11 +223,15 @@ async def boundaries(group_term_id):
 
 async def upgrade(runtime):
     """The first authorized write must preserve existing persona bindings."""
+    from gsuid_core.ai_core.meme.database_model import AiMemeRecord
+    from gsuid_core.ai_core.meme.pack_model import (
+        AiMemePack,
+        AiPersonaMemeBind,
+        PackStore,
+    )
+    from plugin_bindings import binding_scope
     from sqlalchemy import create_engine, inspect
     from sqlalchemy.engine import URL
-    from gsuid_core.ai_core.meme.pack_model import AiMemePack, AiPersonaMemeBind, PackStore
-    from gsuid_core.ai_core.meme.database_model import AiMemeRecord
-    from plugin_bindings import binding_scope
 
     path = runtime.orm.partition_path("ai-persona", ("example", "legacy"))
     engine = create_engine(URL.create("sqlite", database=str(path)))
@@ -256,9 +258,10 @@ async def in_library(side, worker, observe, after=None, *, with_cognition=False)
     root = Path.cwd()
     if side == "native":
         sys.path.insert(0, str(root))
-        from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+        from gsuid_core.ai_core.meme import database_model as records
+        from gsuid_core.ai_core.meme import pack_model as packs
         from gsuid_core.utils.database import base_models as db
-        from gsuid_core.ai_core.meme import database_model as records, pack_model as packs
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         try:
@@ -279,12 +282,12 @@ async def in_library(side, worker, observe, after=None, *, with_cognition=False)
 
     sys.path.insert(0, str(worker))
     import game_profile
+    from plugin_bindings import binding_scope
     from plugin_runtime import PluginRuntime
+    from port_errors import Unsupported
     from sayu_compat import install
     from service_settings import management_scope
-    from plugin_bindings import binding_scope
     from target_transport import command_reply
-    from port_errors import Unsupported
 
     data = root / "data"
     name = game_profile.PACKAGE
@@ -316,7 +319,3 @@ async def exercise(side, worker):
         await upgrade(runtime)
 
     return await in_library(side, worker, observe, checks)
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

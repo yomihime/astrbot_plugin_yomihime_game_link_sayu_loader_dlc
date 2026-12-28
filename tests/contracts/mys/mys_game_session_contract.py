@@ -1,28 +1,32 @@
 """Compare a signed account profile and session with native game-token POST results."""
 
-import argparse
-import asyncio
-from functools import partial
-from hashlib import sha256
 import json
-from pathlib import Path
 import re
 import runpy
 import secrets
 import sys
-import tempfile
+from functools import partial
+from pathlib import Path
 
 if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from contracts.mys import mys_package_session_fixture as session
-from contracts.mys.mys_passport_contract import URL as PASSPORT_URL
+from contracts.delivery.player_delivery_contract import (
+    private_text,
+)
 from contracts.mys import mys_game_cookie_contract as direct
-from contracts.mys.mys_game_cookie_contract import ACCOUNT, PLUGIN, GameCookie, command_text, digest
+from contracts.mys import mys_package_session_fixture as session
+from contracts.mys.mys_game_cookie_contract import (
+    ACCOUNT,
+    PLUGIN,
+    GameCookie,
+    command_text,
+    digest,
+)
+from contracts.mys.mys_passport_contract import URL as PASSPORT_URL
 from contracts.mys.mys_reference_contract import registered_fixture_device
 from contracts.mys.mys_role_card_contract import application_constants
-from contracts.delivery.player_delivery_contract import ROOT, add_core_archive_options, check, private_text
 
 ENDPOINT = "https://passport-api.mihoyo.com/account/ma-cn-session/app/getTokenByGameToken"
 CASES = (("first", "start"), ("reopen", "start"), ("rejected", "expired"), ("next", "again"))
@@ -156,8 +160,8 @@ class GameSession(GameCookie):
         return dict(exchange_path="/private-exchange", bind_cookie_application=True, exchange_profile=profile, account_headers=application)
 
     def external_peer(self, policy):
-        from tests.fixtures.player_exchange import LiveIssuer
         from tests.fixtures.player_delivery import player_peer
+        from tests.fixtures.player_exchange import LiveIssuer
 
         def issue(kind, selector, claims):
             if kind == "cookie":
@@ -273,27 +277,5 @@ class GameSession(GameCookie):
                     shared_cookie_grant=True, direct_reopened_without_resubmission=True)
 
 
-def main():
-    if "--mode" in sys.argv:
-        if "--current" not in sys.argv:
-            raise ValueError("game token comparisons require --current")
-        return native()
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_core_archive_options(parser)
-    for name in ("core", "native", "package", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--core-commit", required=True)
-    parser.add_argument("--sha256", required=True)
-    parser.add_argument("--profile", choices=("genshin", "starrail"), required=True)
-    args = parser.parse_args()
-    args.source = GameSession.initial_login_source
-    with tempfile.TemporaryDirectory(dir=ROOT / ".sayu-local") as folder:
-        root = Path(folder)
-        report = asyncio.run(check(args, root, GameSession(args, root)))
-    report.update(reference=GameCookie.native_reference, core=args.core_commit, core_archive=args.core_archive_sha256,
-                  native_sha256=sha256(args.native.read_bytes()).hexdigest())
-    args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
-
-
 if __name__ == "__main__":
-    main()
+    direct.compare_game_token(GameSession, native, __doc__)

@@ -1,20 +1,19 @@
 """Compare the native kit catalog, local slot lifecycle and context rendering."""
 
+import sys
 from contextlib import ExitStack
 from pathlib import Path
-import sys
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 async def statistics_events(manager, loader):
-    from gsuid_core.ai_core.statistics.error_events import append_error_event, events_dir, read_error_events
+    from gsuid_core.ai_core.statistics.error_events import (
+        append_error_event,
+        events_dir,
+        read_error_events,
+    )
 
     manager.record_error("read", "first\n  item")
     today = manager._today
@@ -25,6 +24,7 @@ async def statistics_events(manager, loader):
     assert result == [("read", "first item"), ("unknown", "second")]
     if loader:
         from unittest import TestCase
+
         from plugin_bindings import binding_scope
         from port_errors import Unsupported
 
@@ -70,8 +70,9 @@ async def observe(loader):
         assert len(catalog) == len(kits.KIT_SLOTS)
         from gsuid_core.ai_core.kits import evidence, favorability, memory, scaffold
         from gsuid_core.ai_core.memory.retrieval.prompt_render import MemoryContext
+        from gsuid_core.ai_core.persona import placeholder_preview as preview
+        from gsuid_core.ai_core.persona import save_persona
         from gsuid_core.ai_core.statistics import statistics_manager
-        from gsuid_core.ai_core.persona import placeholder_preview as preview, save_persona
 
         await save_persona("pilot", "Read local notes.")
         example = preview.active_placeholder_preview()
@@ -180,7 +181,3 @@ async def exercise(side, worker):
     except Unsupported:
         return result
     raise AssertionError("retired kit registered hooks")
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

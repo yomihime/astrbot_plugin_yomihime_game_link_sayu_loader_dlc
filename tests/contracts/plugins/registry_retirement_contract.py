@@ -1,17 +1,12 @@
 """Compare native in-process detachment with two private worker generations."""
 
 import asyncio
-from pathlib import Path
 import sys
+from pathlib import Path
 from unittest import TestCase
 from weakref import ref
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 PLUGIN = "LifeProbe"
 FIXTURE = """
@@ -127,7 +122,3 @@ async def exercise(side, worker):
         results.append({"events": unit.events, "initialized": command.is_initialized})
         previous = command
     return {"generations": results}
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

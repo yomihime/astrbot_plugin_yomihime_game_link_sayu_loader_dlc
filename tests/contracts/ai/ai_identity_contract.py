@@ -1,13 +1,11 @@
 """Offline comparison of pinned identity tools with disposable owner-private tables."""
 
-import argparse
 import ast
 import asyncio
-from contextlib import asynccontextmanager, chdir
+import sys
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-import sys
-import tempfile
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -19,10 +17,11 @@ if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
+from contracts.ai.archive import compare_storage  # noqa: E402
+from contracts.storage.orm_retention_contract import raises  # noqa: E402
+from contracts.support.native_contract import offline  # noqa: E402
 from sayu_build.ai.identity import source  # noqa: E402
 from sayu_build.ai.store import source as store_source  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
 
 GROUP = "group:room"
 
@@ -42,8 +41,8 @@ def message(*, group="room", role="member"):
 async def oracle():
     """Load original algorithms and SQL on in-memory SQLite, without Core startup."""
     from gsuid_core.ai_core.state_store.models import AIPersistentState
-    from gsuid_core.utils.database.models import CoreUser
     from gsuid_core.utils.database import base_models as base
+    from gsuid_core.utils.database.models import CoreUser
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -320,15 +319,4 @@ async def run(worker, root, loader_only):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--loader-only", action="store_true")
-    args = parser.parse_args()
-    archive = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with (tempfile.TemporaryDirectory(dir=args.work.resolve()) as folder, chdir(folder),
-          patch.object(tempfile, "tempdir", folder)):
-        asyncio.run(run(archive, Path(folder), args.loader_only))
-    print("Passed private identity and group authorization checks",
-          "(worker only)" if args.loader_only else "(including native comparison)")
+    compare_storage(run, __doc__, "Passed private identity and group authorization checks")

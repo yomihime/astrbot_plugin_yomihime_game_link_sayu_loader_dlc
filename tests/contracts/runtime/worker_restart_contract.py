@@ -59,7 +59,7 @@ def events(root):
 
 async def loader(root, worker, digest):
     sys.path.insert(0, str(ROOT / "tests"))
-    from test_module_worker_recovery import adapter
+    from contracts.support.runtime_fixture import adapter
 
     data, source = root / "profile", root / "source.zip"
     with ZipFile(source, "w") as bundle:

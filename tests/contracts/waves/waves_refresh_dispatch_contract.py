@@ -12,18 +12,15 @@ The SDK run uses a loopback issuer. Both runs use empty private databases.
 """
 
 import argparse
-import ast
 import asyncio
 from contextlib import closing
 from dataclasses import replace
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
-from zipfile import ZipFile
 
 if not __package__:
     _root = Path(__file__).resolve().parents[3]
@@ -222,7 +219,7 @@ def native_control():
 
 def main():
     from contracts.delivery.player_delivery_contract import check
-    from contracts.waves.waves_role_list_contract import PUBLISHER_AGENT, Scenario as RoleList
+    from contracts.waves.waves_role_list_contract import PUBLISHER_AGENT, Scenario as RoleList, snapshot_region
     from contracts.accounts import upstream_account_contract as native
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -231,19 +228,7 @@ def main():
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
     args.profile, args.source = "waves", "sayu_waves_roles"
-    assert sha256(args.package.read_bytes()).hexdigest() == args.sha256
-    with ZipFile(args.package) as z:
-        b = ast.literal_eval(
-            ast.parse(z.read("packages/sayu_loader/sayu/runtime.py")).body[0].value
-        )["waves"]
-    assert sha256(Path(b[3]).read_bytes()).hexdigest() == b[4]
-    with ZipFile(b[3]) as z:
-        src = ast.parse(z.read("XutheringWavesUID/XutheringWavesUID/utils/api/api.py"))
-    selected_region = next(
-        ast.literal_eval(n.value)
-        for n in src.body
-        if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "SERVER_ID"
-    )
+    selected_region = snapshot_region(args.package, args.sha256)
 
     class Scenario(RoleList):
         worker_script = __file__

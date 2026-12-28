@@ -1,21 +1,16 @@
 """Compare private cognition snapshots and natural-key restoration on offline SQLite."""
 
 import asyncio
+import sys
 from contextlib import nullcontext
 from inspect import signature
 from pathlib import Path
-import sys
 from typing import get_type_hints
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.ai_fts_contract import reference  # noqa: E402
-from contracts.ai.ai_timeline_contract import route  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.ai.ai_fts_contract import reference
+from contracts.ai.ai_timeline_contract import route
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 SCOPE = "user_global:101"
 
@@ -53,8 +48,13 @@ def attachment():
 
 
 async def observe(native):
-    from gsuid_core.ai_core.cognition.nodes import AICogAttachment as Att, AICogNode as Node, CogKind
-    from gsuid_core.ai_core.cognition.nodes import CogAttachmentDict, attachment_to_dict
+    from gsuid_core.ai_core.cognition.nodes import AICogAttachment as Att
+    from gsuid_core.ai_core.cognition.nodes import AICogNode as Node
+    from gsuid_core.ai_core.cognition.nodes import (
+        CogAttachmentDict,
+        CogKind,
+        attachment_to_dict,
+    )
 
     assert tuple(signature(Node.restore_exported).parameters) == ("nodes", "edges", "attachments")
     assert get_type_hints(Node.restore_exported)["return"] is int
@@ -109,7 +109,10 @@ async def observe(native):
 
 
 async def boundaries():
-    from gsuid_core.ai_core.cognition.nodes import AICogAttachment as Att, AICogEdge as Edge, AICogNode as Node, CogKind
+    from gsuid_core.ai_core.cognition.nodes import AICogAttachment as Att
+    from gsuid_core.ai_core.cognition.nodes import AICogEdge as Edge
+    from gsuid_core.ai_core.cognition.nodes import AICogNode as Node
+    from gsuid_core.ai_core.cognition.nodes import CogKind
     from plugin_ai.store import state_session
     from plugin_bindings import binding_scope
     from port_errors import Unsupported
@@ -192,7 +195,11 @@ async def exercise(side, worker):
     if side == "native":
         sys.path.insert(0, str(root))
         async with reference():
-            from gsuid_core.ai_core.cognition.nodes import AICogNode, AICogEdge, AICogAttachment
+            from gsuid_core.ai_core.cognition.nodes import (
+                AICogAttachment,
+                AICogEdge,
+                AICogNode,
+            )
             from gsuid_core.utils.database import base_models as db
 
             async with db.engine.begin() as conn:
@@ -219,7 +226,3 @@ async def exercise(side, worker):
         return report
     finally:
         await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

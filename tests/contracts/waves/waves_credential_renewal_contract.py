@@ -1,12 +1,12 @@
-"""Compare fixed Waves renewal against the frozen 48 model and controlled publisher.
+"""Compare Waves renewal with a controlled publisher and the pinned native handler.
 
-Run with --profile waves --mode native, or --mode loader --expect-legacy
+Run with --profile waves --mode native, or --mode loader --local-model
 --worker ARCHIVE --worker-sha256 SHA --public-http-core CORE
 --public-http-package PACKAGE --public-http-sha256 SHA. Both use --output FILE.
 This stage observes the original API and persistence in real callback scopes.
-The aiohttp boundary is a synthetic publisher; it does not issue host grants.
-Use --local-model for a later worker to require rejection without a host
-receipt. Use --core CORE --package ZIP --sha256 SHA --native ACCOUNT_ORACLE
+The synthetic publisher at the aiohttp boundary cannot issue host grants.
+The Loader must reject a write without a host receipt.
+Use --core CORE --package ZIP --sha256 SHA --native ACCOUNT_ORACLE
 --output FILE to verify protected delivery on a loopback publisher.
 """
 
@@ -32,7 +32,6 @@ original_child = contract.child
 OLD = "synthetic-renewal-before"
 NEW = "synthetic-renewal-after"
 PATH = "/aki/roleBox/requestToken"
-FROZEN48_WAVES = "5548c0c649147380a9f714ae1569e9d3aad3875c35ad0daecfc5c0d8af533870"
 
 
 def rows(work):
@@ -54,10 +53,7 @@ def rows(work):
 
 async def child(key, mode, work, libraries, stack, lifecycle, *options):
     assert key == "waves"
-    no_receipt = (
-        mode == "loader"
-        and sha256((work / "worker.pyz").read_bytes()).hexdigest() != FROZEN48_WAVES
-    )
+    no_receipt = mode == "loader"
     original = getattr(contract, mode)
     cases, wire = {}, {}
     current = None
@@ -327,7 +323,7 @@ def check_publisher():
     from tempfile import TemporaryDirectory
 
     from contracts.delivery.player_delivery_contract import add_paired_options, check
-    from contracts.waves.waves_role_list_contract import PUBLISHER_AGENT, Scenario as RoleList
+    from contracts.waves.waves_role_list_contract import PUBLISHER_AGENT, Scenario as RoleList, snapshot_region
 
     parser = argparse.ArgumentParser()
     add_paired_options(parser)
@@ -496,28 +492,7 @@ def check_publisher():
         prefix="waves-session-", dir=args.output.resolve().parent
     ) as tmp:
         scenario = Scenario(Path(tmp), json.loads(args.native.read_bytes()))
-        from zipfile import ZipFile
-        import ast
-
-        with ZipFile(args.package) as package:
-            bindings = ast.literal_eval(
-                ast.parse(package.read("packages/sayu_loader/sayu/runtime.py"))
-                .body[0]
-                .value
-            )
-        source = Path(bindings["waves"][3])
-        assert sha256(source.read_bytes()).hexdigest() == bindings["waves"][4]
-        with ZipFile(source) as game:
-            module = ast.parse(
-                game.read("XutheringWavesUID/XutheringWavesUID/utils/api/api.py")
-            )
-        scenario.region = next(
-            ast.literal_eval(node.value)
-            for node in module.body
-            if isinstance(node, ast.Assign)
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "SERVER_ID"
-        )
+        scenario.region = snapshot_region(args.package, args.sha256)
         report = asyncio.run(check(args, Path(tmp), scenario))
     report.update(core=args.core_commit, core_archive_sha256=args.core_archive_sha256)
     args.output.write_text(json.dumps(report, indent=2), encoding="utf8")
@@ -557,11 +532,7 @@ elif __name__ == "__main__":
     ):
         if "--worker-sha256" not in sys.argv:
             raise SystemExit("provide the exact worker and its digest")
-        if "--expect-legacy" in sys.argv:
-            if sys.argv[sys.argv.index("--worker-sha256") + 1] != FROZEN48_WAVES:
-                raise SystemExit("--expect-legacy requires the frozen 48 worker")
-            sys.argv.remove("--expect-legacy")
-        elif "--local-model" in sys.argv:
+        if "--local-model" in sys.argv:
             sys.argv.remove("--local-model")
         else:
             raise SystemExit(

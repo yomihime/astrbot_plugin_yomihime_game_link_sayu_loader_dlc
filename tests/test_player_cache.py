@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from packages.sayu_loader.sayu import player_sources
-from test_module_worker_recovery import adapter
+from contracts.support.runtime_fixture import adapter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
 sys.modules.setdefault("player_sources", player_sources)

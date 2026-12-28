@@ -1,19 +1,14 @@
 """Compare real provider objects and protected tool calls, with all network I/O denied."""
 
 import asyncio
-from contextlib import nullcontext
 import json
-from pathlib import Path
 import sys
+from contextlib import nullcontext
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def configure(provider, name, **settings):
@@ -29,11 +24,11 @@ def configure(provider, name, **settings):
 async def local_request():
     """Supply only the upstream HTTP response. Exercise the actual model and SDK."""
     import httpx2
+    from gsuid_core.ai_core.configs.openai_wire import RecoveringOpenAIChatModel
     from openai import AsyncOpenAI
     from pydantic_ai.messages import ModelRequest, UserPromptPart
     from pydantic_ai.models import ModelRequestParameters
     from pydantic_ai.providers.openai import OpenAIProvider
-    from gsuid_core.ai_core.configs.openai_wire import RecoveringOpenAIChatModel
 
     calls = []
 
@@ -71,7 +66,10 @@ async def prepare(loader):
     from gsuid_core.ai_core.configs import models
     from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.gate import AIDisabledError
-    from gsuid_core.ai_core.planning.workspace import is_protected_host_path, validate_raw_path_syntax
+    from gsuid_core.ai_core.planning.workspace import (
+        is_protected_host_path,
+        validate_raw_path_syntax,
+    )
 
     assert ai_config.set_config("enable", True)
     assert ai_config.set_config("high_level_provider_config_name", "openai++local")
@@ -219,11 +217,11 @@ async def provider_config(loader):
 
 
 async def tool(loader):
-    from pydantic_ai import RunContext
-    from pydantic_ai.usage import RunUsage
     from gsuid_core.ai_core.buildin_tools.scheduler import schedule_task
     from gsuid_core.ai_core.models import ToolContext
     from gsuid_core.models import Event
+    from pydantic_ai import RunContext
+    from pydantic_ai.usage import RunUsage
 
     event = Event("local", "receiver", "message", "direct", None, "reader", {}, 6)
     ctx = RunContext(deps=ToolContext(bot=None, ev=event), model=None, usage=RunUsage())
@@ -282,7 +280,3 @@ async def exercise(side, worker):
     with TestCase().assertRaises(Unsupported):
         models.get_model_for_task("high")
     return dict(models=result, providers=providers, wire=wire, task=task)
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

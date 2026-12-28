@@ -1,17 +1,12 @@
 """Compare manual task transitions and stored templates in isolated databases."""
 
+import sys
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
-import sys
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.ai_planning_contract import native_database, refused  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.ai.ai_planning_contract import native_database, refused
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_task_state_contract.py"):
@@ -55,7 +50,8 @@ def triggers():
 
 async def decisions(loader):
     from gsuid_core.ai_core.planning import kanban as k
-    from gsuid_core.ai_core.planning.models import AIAgentTask as Task, AIAgentTaskLog as Log
+    from gsuid_core.ai_core.planning.models import AIAgentTask as Task
+    from gsuid_core.ai_core.planning.models import AIAgentTaskLog as Log
 
     root, children = await k.create_kanban_tree(
         **OWNER, goal="核对", subtasks=[dict(description="复核"), dict(description="签收")]
@@ -99,7 +95,8 @@ async def decisions(loader):
 
 async def recovery(loader):
     from gsuid_core.ai_core.planning import kanban as k
-    from gsuid_core.ai_core.planning.models import AIAgentTask as Task, AIAgentTaskLog as Log
+    from gsuid_core.ai_core.planning.models import AIAgentTask as Task
+    from gsuid_core.ai_core.planning.models import AIAgentTaskLog as Log
 
     root, (stale, live) = await k.create_kanban_tree(
         **OWNER, goal="汇总", subtasks=[dict(description="重试"), dict(description="进行中")]
@@ -149,8 +146,10 @@ async def paused_templates(loader):
 
 
 async def templates(loader):
-    from gsuid_core.ai_core.planning import kanban as k, recurring
-    from gsuid_core.ai_core.planning.models import AIAgentTask as Task, classify_task_node_role
+    from gsuid_core.ai_core.planning import kanban as k
+    from gsuid_core.ai_core.planning import recurring
+    from gsuid_core.ai_core.planning.models import AIAgentTask as Task
+    from gsuid_core.ai_core.planning.models import classify_task_node_role
 
     # Import existing rows only. No scheduler is started in either process.
     root = Task(**OWNER, goal="模板", recurring_trigger="interval:120", recurring_status="armed")
@@ -214,10 +213,10 @@ async def exercise(side, worker):
     sys.path.insert(0, str(worker if loader else Path.cwd()))
     async with AsyncExitStack() as stack:
         if loader:
+            from plugin_bindings import binding_scope
             from plugin_runtime import PluginRuntime
             from sayu_compat import install
             from service_settings import management_scope
-            from plugin_bindings import binding_scope
 
             data = Path.cwd() / "data"
             install("LocalTools", "", data, source_root=Path.cwd(), runtime_mode="package")
@@ -233,7 +232,3 @@ async def exercise(side, worker):
         return dict(triggers=triggers(), decisions=await decisions(loader),
                     recovery=await recovery(loader), templates=await templates(loader),
                     paused=await paused_templates(loader))
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

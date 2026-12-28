@@ -1,17 +1,12 @@
 """Compare SDK and legacy AI declarations in one offline plugin registry."""
 
+import sys
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
-import sys
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 PLUGIN = "LocalTools"
 
@@ -95,9 +90,9 @@ async def probe(source, loader, retained):
         assert register.find_tool_base("sdk_sum") is None
         return dict(report, tools="PydanticAI unavailable")
 
+    from gsuid_core.ai_core.models import ToolContext
     from pydantic_ai import RunContext
     from pydantic_ai.usage import RunUsage
-    from gsuid_core.ai_core.models import ToolContext
 
     @register.on_ai_register
     async def delayed():
@@ -171,6 +166,9 @@ async def probe(source, loader, retained):
     ]))
 
 
+OPTIONAL_DEPENDENCIES = {"tools": ("pydantic_ai", "PydanticAI unavailable")}
+
+
 async def exercise(side, worker):
     sys.addaudithook(offline)
     root = Path.cwd()
@@ -202,7 +200,3 @@ async def exercise(side, worker):
             with TestCase().assertRaises(Unsupported):
                 await call
     return report
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__, optional={"tools": ("pydantic_ai", "PydanticAI unavailable")})

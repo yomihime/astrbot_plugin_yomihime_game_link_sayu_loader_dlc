@@ -1,4 +1,8 @@
-"""Compare profile-local bindings with the same operations in a temporary native DB."""
+"""Compare binding writes and reopens in temporary native and Loader databases.
+
+Use --current for the current worker. The older pin has a different GsBind
+declaration and column set, and requires its corresponding worker.
+"""
 
 import argparse
 import asyncio
@@ -526,21 +530,28 @@ async def binding_edges_probe(mode, phase, model):
     return result
 
 
-def binding_type_probe(row):
+def binding_type_probe(row, *, current):
     from gsuid_core.utils.database import base_models, models
     from sqlalchemy import inspect
 
     model = models.GsBind
     names = ("Bind", "BaseModel", "BaseBotIDModel", "BaseIDModel")
     bases = tuple(getattr(base_models, name) for name in names)
-    assert tuple(getattr(models, name) for name in names) == bases
+    if current:
+        # The current pin resolves GsBind through the provider module.
+        from gsuid_core.utils.database import _legacy_mihoyo_models as provider
+
+        assert provider.GsBind is model and provider.Bind is base_models.Bind
+        assert tuple(getattr(models, name) for name in names[1:]) == bases[1:]
+    else:
+        assert tuple(getattr(models, name) for name in names) == bases
     assert tuple(cls for cls in model.__mro__ if cls in bases) == bases
     assert all(issubclass(model, base) and isinstance(row, base) for base in bases)
     assert type(row) is model and inspect(row).mapper is inspect(model)
     return [model.__module__, model.__qualname__, inspect(model).local_table.name, *names]
 
 
-async def batch_probe(mode, phase, model, expect_unavailable):
+async def batch_probe(mode, phase, model):
     from sqlalchemy import inspect
     from sqlalchemy.exc import InvalidRequestError
     from sqlalchemy.orm.exc import StaleDataError, UnmappedInstanceError
@@ -559,13 +570,6 @@ async def batch_probe(mode, phase, model, expect_unavailable):
         return [(r.id, r.uid, r.group_id) for r in (await model.select_data_list(user, bot) or [])]
 
     with scope(account_records=True):
-        if mode == "loader" and expect_unavailable:
-            try:
-                await model.batch_insert_data([new("legacy")])
-            except NotImplementedError:
-                assert not await snapshot()
-                return {"status": "unavailable", "count": 0}
-            raise AssertionError("the selected worker provides batch inserts")
         if phase == "write":
             assert await model.batch_insert_data([]) is None
             rows = [new(str(i)) for i in range(401)]
@@ -928,7 +932,11 @@ async def distinct_bindings(mode, phase, model):
     return result
 
 
-async def probe(mode, phase, worker, expect_batch_unavailable=False, role_updates=False, role_upserts=False, only_role_upserts=False, only_distinct=False, only_filtered_updates=False):
+async def probe(
+    mode, phase, worker, role_updates=False, role_upserts=False,
+    only_role_upserts=False, only_distinct=False, only_filtered_updates=False,
+    *, current=False,
+):
     from contracts.support.native_contract import offline
 
     sys.addaudithook(offline)
@@ -1011,7 +1019,7 @@ async def probe(mode, phase, worker, expect_batch_unavailable=False, role_update
         result["implicit_adapter"] = (await GsBind.select_data(ACTOR)).group_id
         row = await GsBind.select_data(ACTOR, BOT)
         assert isinstance(row, GsBind)
-        result["public_model"] = binding_type_probe(row)
+        result["public_model"] = binding_type_probe(row, current=current)
         if mode == "loader":
             await binding_storage_probe(runtime, GsBind)
         result["materialized_row"] = row.model_dump()
@@ -1071,11 +1079,13 @@ async def probe(mode, phase, worker, expect_batch_unavailable=False, role_update
     result["uid_insert_group"] = await uid_insert_group_probe(mode, phase, GsBind)
     result["binding_edges"] = await binding_edges_probe(mode, phase, GsBind)
     result["filtered_update"] = await filtered_update_probe(mode, phase, GsBind)
+    # The batch receipt includes physical row IDs. Take it before optional
+    # cross-owner writes change the next SQLite ID in different stores.
+    result["batch"] = await batch_probe(mode, phase, GsBind)
     if role_updates:
         result["role_update"] = await role_update_probe(mode, phase, GsBind)
     if role_upserts:
         result["role_upsert"] = await role_upsert_probe(mode, phase, GsBind)
-    result["batch"] = await batch_probe(mode, phase, GsBind, expect_batch_unavailable)
     return result
 
 
@@ -1091,24 +1101,24 @@ def main():
     parser.add_argument("--only-role-upserts", action="store_true", help="run just the role upsert cases, including reopen")
     parser.add_argument("--only-distinct", action="store_true", help="compare distinct binding columns and SQLAlchemy rows")
     parser.add_argument("--role-updates", action="store_true", help="compare updates addressed by game and role, including collisions across owners")
-    parser.add_argument("--expect-batch-unavailable", action="store_true",
-                        help="verify the historical worker rejects owner-scoped batch inserts")
     parser.add_argument("--mode", choices=["native", "loader"], help=argparse.SUPPRESS)
     parser.add_argument("--phase", choices=["write", "reopen"], help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.only_filtered_updates and (args.only_distinct or args.only_role_upserts or args.role_updates
-                                       or args.role_upserts or args.expect_batch_unavailable):
+                                       or args.role_upserts):
         parser.error("--only-filtered-updates cannot be combined with other binding checks")
-    if args.only_distinct and (args.only_role_upserts or args.role_updates or args.role_upserts or args.expect_batch_unavailable):
+    if args.only_distinct and (args.only_role_upserts or args.role_updates or args.role_upserts):
         parser.error("--only-distinct cannot be combined with other binding checks")
     if args.only_role_upserts:
-        if args.role_updates or args.expect_batch_unavailable:
+        if args.role_updates:
             parser.error("--only-role-upserts cannot be combined with other binding checks")
         args.role_upserts = True
-    if args.expect_batch_unavailable and not args.worker:
-        parser.error("historical comparison requires an explicit --worker")
     if args.mode:
-        result = asyncio.run(probe(args.mode, args.phase, args.worker, args.expect_batch_unavailable, args.role_updates, args.role_upserts, args.only_role_upserts, args.only_distinct, args.only_filtered_updates))
+        result = asyncio.run(probe(
+            args.mode, args.phase, args.worker, args.role_updates, args.role_upserts,
+            args.only_role_upserts, args.only_distinct, args.only_filtered_updates,
+            current=args.current,
+        ))
     else:
         if args.current:
             from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference
@@ -1150,7 +1160,7 @@ def main():
                         phase,
                         "--output",
                         str(log),
-                        *(["--expect-batch-unavailable"] if args.expect_batch_unavailable else []),
+                        *(["--current"] if args.current else []),
                         *(["--role-updates"] if args.role_updates else []),
                         *(["--role-upserts"] if args.role_upserts else []),
                         *(["--only-role-upserts"] if args.only_role_upserts else []),
@@ -1172,10 +1182,6 @@ def main():
             result["list_without_adapter"] = {
                 mode: [phase.pop("list_without_adapter") for phase in result[mode]]
                 for mode in ("native", "loader")
-            }
-        if args.expect_batch_unavailable:
-            result["historical_batch"] = {
-                mode: [phase.pop("batch") for phase in result[mode]] for mode in ("native", "loader")
             }
         for enabled, label in ((args.role_updates, "role_update"), (args.role_upserts, "role_upsert")):
             if enabled:

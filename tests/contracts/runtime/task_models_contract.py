@@ -1,21 +1,20 @@
 """Compare task graphs against the pinned native API using private provider templates."""
 
+import sys
 from dataclasses import replace
 from pathlib import Path
-import sys
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 async def observe(owner):
     from gsuid_core.ai_core import resource, session_logger
-    from gsuid_core.ai_core.agent_node import AgentNode, register_agent_node, unregister_agent_node
+    from gsuid_core.ai_core.agent_node import (
+        AgentNode,
+        register_agent_node,
+        unregister_agent_node,
+    )
     from gsuid_core.ai_core.configs import models
     from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.configs.provider_config_manager import provider_manager
@@ -115,7 +114,8 @@ async def exercise(side, worker):
         routes = list(app.routes)
         with management_scope(writable=True):
             result = await observe(game_profile.PACKAGE)
-        from gsuid_core.webconsole import ai_task_models_api as api, provider_config_api as slots
+        from gsuid_core.webconsole import ai_task_models_api as api
+        from gsuid_core.webconsole import provider_config_api as slots
 
         assert app.routes == routes
         with management_scope():
@@ -141,7 +141,3 @@ async def exercise(side, worker):
     with TestCase().assertRaises(Unsupported):
         await api.get_ai_task_models()
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

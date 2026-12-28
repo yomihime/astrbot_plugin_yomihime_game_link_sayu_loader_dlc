@@ -21,6 +21,7 @@ if not __package__:
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from build_local import ROOT, ROOT_NAME
+from contracts.support.runtime_fixture import command_scope
 
 
 @asynccontextmanager
@@ -147,16 +148,6 @@ async def check(core, cases, list_commands=False, font_fixture=None):
         handlers = {}
         contexts = {}
 
-        def command_scope(view):
-            async def command_input():
-                return sdk.CommandInput(message_ref=view.invocation_id)
-
-            return SimpleNamespace(
-                invocation=view,
-                message=SimpleNamespace(command_input=command_input),
-                http=SimpleNamespace(),
-            )
-
         def reply_parts(result):
             assert result.document is None
             (frame,) = result.command_reply.frames
@@ -182,7 +173,7 @@ async def check(core, cases, list_commands=False, font_fixture=None):
             async def bind(view):
                 if view is not context:
                     raise sdk.AccessDenied()
-                return command_scope(view)
+                return command_scope(sdk, view)
 
             instance = await getattr(
                 importlib.import_module("sayu_loader." + mod), factory
@@ -345,7 +336,7 @@ async def check(core, cases, list_commands=False, font_fixture=None):
             capability_id="direct",
             conversation_kind=sdk.InvocationConversationKind.DIRECT,
         )
-        bound = AsyncMock(return_value=command_scope(issued))
+        bound = AsyncMock(return_value=command_scope(sdk, issued))
         with patch.object(
             genshin, "services", SimpleNamespace(scopes=SimpleNamespace(bind=bound))
         ):

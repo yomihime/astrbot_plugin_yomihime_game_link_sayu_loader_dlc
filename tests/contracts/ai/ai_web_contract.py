@@ -1,20 +1,15 @@
 """Compare pinned web parsing, request policy and search scheduling offline."""
 
+import json
+import sys
 from dataclasses import asdict
 from importlib.util import find_spec
-import json
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_web_contract.py"):
@@ -177,7 +172,8 @@ async def policy(s):
 
 
 async def check(loader):
-    from gsuid_core.ai_core import gate, web_http as h
+    from gsuid_core.ai_core import gate
+    from gsuid_core.ai_core import web_http as h
     from gsuid_core.ai_core.web_search import search as s
     from gsuid_core.ai_core.web_search.date_utils import normalize_published_date
 
@@ -201,6 +197,9 @@ async def check(loader):
                 dispatch=await dispatch(s), httpx2=await classify_http_error(h))
 
 
+OPTIONAL_DEPENDENCIES = {"httpx2": ("httpx2", "unavailable")}
+
+
 async def exercise(side, worker):
     sys.addaudithook(offline)
     if side == "native":
@@ -208,8 +207,8 @@ async def exercise(side, worker):
         return await check(False)
     sys.path.insert(0, str(worker))
     from plugin_runtime import PluginRuntime
-    from sayu_compat import install
     from port_errors import Unsupported
+    from sayu_compat import install
 
     data = Path.cwd() / "data"
     install("fixture", "", data)
@@ -223,7 +222,3 @@ async def exercise(side, worker):
     with TestCase().assertRaises(Unsupported):
         search._note_provider_err("A")
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__, optional={"httpx2": ("httpx2", "unavailable")})

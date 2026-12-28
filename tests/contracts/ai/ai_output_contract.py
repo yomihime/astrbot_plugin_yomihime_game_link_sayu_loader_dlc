@@ -1,22 +1,17 @@
 """Compare native FileOS writes, cognition, pagination and cleanup on private offline SQLite."""
 
 import asyncio
+import re
+import sys
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-import re
-import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.ai_fts_contract import reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.ai.ai_fts_contract import reference
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_output_contract.py"):
@@ -69,9 +64,17 @@ async def search_body(keyword):
 async def web_result(ev):
     from gsuid_core.ai_core import web_search
     from gsuid_core.ai_core.buildin_tools.web_search import web_search_tool
-    from gsuid_core.ai_core.cognition.nodes import AICogNode, AICogEdge, AICogAttachment, CogKind, CogEdgeKind
+    from gsuid_core.ai_core.cognition.nodes import (
+        AICogAttachment,
+        AICogEdge,
+        AICogNode,
+        CogEdgeKind,
+        CogKind,
+    )
     from gsuid_core.ai_core.models import ToolContext
-    from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord as Record
+    from gsuid_core.ai_core.planning.tool_output_store import (
+        AIToolOutputRecord as Record,
+    )
 
     ctx = SimpleNamespace(deps=ToolContext(ev=ev, extra={"task_id": "task", "root_task_id": "web"}))
     query = "海湾路线"
@@ -96,10 +99,11 @@ async def web_result(ev):
 
 
 async def observe(native):
-    from gsuid_core.ai_core.planning import tool_output_helper as helper, tool_output_store as store
-    from gsuid_core.ai_core.planning import runtime, outputs_fts
-    from gsuid_core.ai_core.planning.models import AIAgentTask
     from gsuid_core.ai_core.cognition.nodes import AICogNode, CogKind
+    from gsuid_core.ai_core.planning import outputs_fts, runtime
+    from gsuid_core.ai_core.planning import tool_output_helper as helper
+    from gsuid_core.ai_core.planning import tool_output_store as store
+    from gsuid_core.ai_core.planning.models import AIAgentTask
 
     Record = store.AIToolOutputRecord
     ev = event()
@@ -124,7 +128,8 @@ async def observe(native):
     assert store.load_payload_text(payload_inline=None, payload_path=rec.payload_path) == (clean, None)
     assert set(await search_body("末尾凭据")) == {card.id, distinct.id}
     assert not await search_body("abcdefgh12345")
-    from gsuid_core.ai_core.cognition import CogKind as SearchKind, CogScope, search_cognition
+    from gsuid_core.ai_core.cognition import CogKind as SearchKind
+    from gsuid_core.ai_core.cognition import CogScope, search_cognition
 
     scope = CogScope(user_id=ev.user_id, bot_id=ev.bot_id, bot_self_id=ev.bot_self_id)
     assert rec.summary.strip()
@@ -207,7 +212,8 @@ async def vectors():
 async def boundaries(rid):
     from gsuid_core.ai_core.cognition.hub import maybe_attach_web_record
     from gsuid_core.ai_core.cognition.nodes import AICogNode, CogKind
-    from gsuid_core.ai_core.planning import tool_output_helper as helper, tool_output_store as store
+    from gsuid_core.ai_core.planning import tool_output_helper as helper
+    from gsuid_core.ai_core.planning import tool_output_store as store
     from gsuid_core.ai_core.rag import base
     from plugin_ai.planning import workspace
     from plugin_bindings import binding_scope
@@ -273,7 +279,8 @@ async def boundaries(rid):
 
 
 async def collision(args):
-    from gsuid_core.ai_core.planning import tool_output_helper as helper, tool_output_store as store
+    from gsuid_core.ai_core.planning import tool_output_helper as helper
+    from gsuid_core.ai_core.planning import tool_output_store as store
 
     Record = store.AIToolOutputRecord
     card = await helper.persist_tool_return(*args)
@@ -307,7 +314,11 @@ async def exercise(side, worker):
     if side == "native":
         sys.path.insert(0, str(root))
         async with reference() as folder:
-            from gsuid_core.ai_core.cognition.nodes import AICogNode, AICogEdge, AICogAttachment
+            from gsuid_core.ai_core.cognition.nodes import (
+                AICogAttachment,
+                AICogEdge,
+                AICogNode,
+            )
             from gsuid_core.ai_core.planning import tool_output_helper as helper
             from gsuid_core.ai_core.planning.models import AIAgentTask
             from gsuid_core.utils.database import base_models as db
@@ -319,8 +330,8 @@ async def exercise(side, worker):
                 report, _ = await observe(True)
             return report
     sys.path.insert(0, str(worker))
-    from plugin_runtime import PluginRuntime
     from plugin_bindings import binding_scope
+    from plugin_runtime import PluginRuntime
     from sayu_compat import install
     from service_settings import management_scope
 
@@ -338,7 +349,3 @@ async def exercise(side, worker):
         return report
     finally:
         await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

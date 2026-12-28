@@ -1,21 +1,16 @@
 """Compare WebConsole's local job snapshots, actions and in-process missing results."""
 
 import asyncio
+import sys
 from contextvars import ContextVar
 from datetime import datetime
 from inspect import signature
 from pathlib import Path
-import sys
 from typing import get_args
 from unittest import TestCase
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/runtime/scheduler_api_contract.py"):
@@ -186,7 +181,3 @@ async def exercise(side, worker):
         await scheduler_api.run_scheduler_job(None, "weekly")
     assert not runtime.scheduler.running
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

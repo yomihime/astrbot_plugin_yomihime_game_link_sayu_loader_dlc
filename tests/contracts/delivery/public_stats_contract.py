@@ -36,6 +36,7 @@ if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
+from contracts.support.runtime_fixture import worker_bindings
 from contracts.services.minigg_catalog_contract import ResponsePipe, digest  # noqa: E402
 from contracts.support.native_contract import offline  # noqa: E402
 
@@ -168,9 +169,7 @@ async def check(args, temp):
             if name.startswith("packages/") and name.endswith(".py"):
                 z.extract(name, temp)
         raw = z.read("packages/sayu_loader/yomihime.manifest.json")
-        binding = ast.literal_eval(
-            z.read("packages/sayu_loader/sayu/runtime.py").decode().split("=", 1)[1]
-        )[args.profile]
+        binding = worker_bindings(z)[args.profile]
     worker, snapshot = Path(binding[1]), Path(binding[3])
     lock = json.loads((Path(__file__).resolve().parents[3] / "profiles/lock.json").read_bytes())[args.profile]
     assert digest(worker) == binding[2]

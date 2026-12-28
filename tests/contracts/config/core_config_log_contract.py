@@ -2,24 +2,30 @@
 
 import argparse
 import asyncio
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
-from io import StringIO
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
 from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[3]
 if not __package__:
     sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
-from contracts.config.config_log_checks import history_cases, locale_cases, private_history_cases, setting_cases  # noqa: E402
-from contracts.config.log_processor_cases import private_cases, processor_cases  # noqa: E402
+from contracts.config.config_log_checks import (  # noqa: E402
+    history_cases,
+    locale_cases,
+    private_cases,
+    private_history_cases,
+    processor_cases,
+    setting_cases,
+)
 from contracts.support.native_contract import offline  # noqa: E402
+from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
 
 
 async def exception_probe(log):
@@ -169,9 +175,9 @@ async def observe(mode, worker):
     work = Path.cwd()
     if mode == "native":
         sys.path.insert(0, str(work))
-        from gsuid_core.config import CONFIG_DEFAULT, CoreConfig, core_config
         from gsuid_core import logger as log
-        from gsuid_core.logger import logger, log_history
+        from gsuid_core.config import CONFIG_DEFAULT, CoreConfig, core_config
+        from gsuid_core.logger import log_history, logger
         from gsuid_core.models import Event, Message
 
         rebuild, ctx = CoreConfig, nullcontext
@@ -184,7 +190,8 @@ async def observe(mode, worker):
         from service_settings import management_scope
 
         sayu_compat.install("LogFixture", "fixture", work / "data", source_root=work)
-        from gsuid_core import config as module, logger as log
+        from gsuid_core import config as module
+        from gsuid_core import logger as log
 
         core_config = module.core_config
         rebuild = module.CoreConfig

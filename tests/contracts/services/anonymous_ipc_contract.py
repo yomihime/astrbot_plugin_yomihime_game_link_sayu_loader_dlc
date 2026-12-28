@@ -1,4 +1,8 @@
-"""Exercise an exact DLC archive's normal worker IPC with an offline SDK source."""
+"""Exercise a --public-resources-only Waves worker with an offline SDK source.
+
+The broker is fenced and the issuer response is synthetic. The GET must go
+through the SDK source and stop working when the invocation is revoked.
+"""
 
 import argparse
 import asyncio
@@ -17,6 +21,7 @@ from zipfile import ZipFile
 if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
+
 
 def worker_main(archive, source, data):
     """Run the sealed worker unchanged. Fence its broker and replace the remote Kuro POST."""
@@ -60,6 +65,7 @@ def worker_main(archive, source, data):
 
 async def check(package, digest, core):
     from contracts.services.anonymous_account_fixture import OfflineReads
+    from contracts.support.runtime_fixture import command_scope
 
     if sha256(package.read_bytes()).hexdigest() != digest:
         raise ValueError("package digest mismatch")
@@ -106,8 +112,8 @@ async def check(package, digest, core):
         async def check_active():
             require_active()
 
-        bound = SimpleNamespace(
-            invocation=context,
+        bound = command_scope(
+            sdk, context,
             http=fixture.bound(fixture.http, require_active, check_active),
         )
 
@@ -147,10 +153,9 @@ async def check(package, digest, core):
                     "private_image": True,
                 }
                 response = await module.exchange(request, owner_context=context)
-                assert "parts" in response, (response.get("error"), hits)
-                assert [part.get("text") for part in response["parts"]] == [
-                    "fixture token rejected"
-                ]
+                assert response == {"frames": [[{"text": "fixture token rejected"}]]}, (
+                    response.get("error"), hits
+                )
                 assert hits == [["GET", "event.kurobbs.com", "/event/ip"]]
                 active = False
                 try:

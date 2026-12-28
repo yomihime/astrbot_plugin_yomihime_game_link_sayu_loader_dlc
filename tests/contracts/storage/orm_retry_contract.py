@@ -1,19 +1,14 @@
 """Compare decorated SQLite retries on a private plugin database."""
 
 import asyncio
-from contextlib import ExitStack
-from pathlib import Path
 import sqlite3
 import sys
+from contextlib import ExitStack
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 raises = TestCase().assertRaises
 
@@ -194,7 +189,3 @@ async def exercise(side, worker):
         return result
     finally:
         await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

@@ -2,17 +2,12 @@
 
 import asyncio
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_http_runs_contract.py"):
@@ -89,7 +84,8 @@ async def lifecycle(api, sid, other, loader):
 
 async def personas(api, event, other):
     from gsuid_core.ai_core import ai_router
-    from gsuid_core.ai_core.persona import PERSONA_PATH, Persona, persona_config_manager as manager
+    from gsuid_core.ai_core.persona import PERSONA_PATH, Persona
+    from gsuid_core.ai_core.persona import persona_config_manager as manager
     from gsuid_core.ai_core.session_registry import get_ai_session_registry
 
     sid = event.session_id
@@ -135,7 +131,8 @@ async def personas(api, event, other):
 async def observe(loader):
     from gsuid_core.ai_core import hooks
     from gsuid_core.ai_core.configs.ai_config import ai_config
-    from gsuid_core.ai_core.http_agent import protocol, runtime as api
+    from gsuid_core.ai_core.http_agent import protocol
+    from gsuid_core.ai_core.http_agent import runtime as api
     from gsuid_core.message_history import get_history_manager
 
     ev = await protocol.build_http_agent_event(key=KEY, client_session="a", text="  hello  ", images=[])
@@ -213,7 +210,8 @@ async def exercise(side, worker):
     runtime = PluginRuntime(data)
     runtime.install(root, game_profile.PACKAGE)
     try:
-        from gsuid_core.ai_core.http_agent import protocol, runtime as api
+        from gsuid_core.ai_core.http_agent import protocol
+        from gsuid_core.ai_core.http_agent import runtime as api
         from gsuid_core.ai_core.persona.config import persona_config_manager
 
         sid = protocol.session_id_for_key(KEY, "a")
@@ -229,7 +227,3 @@ async def exercise(side, worker):
     with binding_scope("reader", "test", True, preferences=True), raises(Unsupported):
         api.get_http_persona_override(sid)
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

@@ -1,16 +1,11 @@
 """Compare same-name entry selection and explicit subpackage imports."""
 
+import sys
 from contextlib import nullcontext
 from pathlib import Path
-import sys
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/services/service_discovery_contract.py"):
@@ -91,7 +86,3 @@ async def exercise(side, worker):
             assert str(root) not in sys.path and "discovery_peer" not in sys.modules
             with management_scope(writable=True), TestCase().assertRaises(Unsupported):
                 gss.load_dir_plugins(root, "plugins")
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

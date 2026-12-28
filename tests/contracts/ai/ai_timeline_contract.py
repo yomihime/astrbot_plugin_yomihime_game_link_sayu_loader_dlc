@@ -1,15 +1,13 @@
 """Offline differential checks for private per-user timeline, preferences and scoped deletion."""
 
-import argparse
 import ast
 import asyncio
-from contextlib import asynccontextmanager, chdir, closing
+import sqlite3
+import sys
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta
 from itertools import count
 from pathlib import Path
-import sqlite3
-import sys
-import tempfile
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -17,6 +15,7 @@ if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
+from contracts.ai.archive import compare_storage  # noqa: E402
 from contracts.support.native_contract import offline  # noqa: E402
 
 SCOPE = "user_global:101"
@@ -52,16 +51,16 @@ def probes(script="tests/contracts/ai/ai_timeline_contract.py"):
 @asynccontextmanager
 async def oracle():
     """Use original SQL and tool bodies. Observe external index handoffs without starting those services."""
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    from sqlalchemy.orm import registry
-    from sqlmodel import SQLModel
-    from sayu_build.ai.identity import source as identity_source
-    from sayu_build.ai.timeline import source
     from gsuid_core import pool
     from gsuid_core.ai_core.journal import storage
     from gsuid_core.ai_core.memory import privacy
     from gsuid_core.utils.database import base_models as base
     from plugin_ai.cognition import resolve_user_group_scopes
+    from sayu_build.ai.identity import source as identity_source
+    from sayu_build.ai.timeline import source
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.orm import registry
+    from sqlmodel import SQLModel
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -152,6 +151,7 @@ def context(actor="101"):
 
 async def cases(api):
     from dataclasses import astuple
+
     from contracts.storage.orm_retention_contract import raises
     from target_transport import command_reply
 
@@ -231,10 +231,10 @@ async def cases(api):
 
 async def legacy(api, runtime):
     """Only the first granted write may add new AI tables to an existing owner file."""
-    from sqlalchemy import create_engine
-    from sqlalchemy.engine import URL
     from contracts.storage.orm_retention_contract import raises
     from plugin_bindings import binding_scope
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import URL
 
     def tables(path):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -347,7 +347,12 @@ async def run(worker, root, loader_only):
         runtime.install(root, "probe")
         try:
             from gsuid_core.ai_core import buildin_tools, journal, memory, turn_pipeline
-            from gsuid_core.ai_core.memory.database import AIMemPreference, clear_ops, models, session_split
+            from gsuid_core.ai_core.memory.database import (
+                AIMemPreference,
+                clear_ops,
+                models,
+                session_split,
+            )
 
             assert "aimempreference" not in SQLModel.metadata.tables
             with management_scope(writable=True):
@@ -383,15 +388,4 @@ async def run(worker, root, loader_only):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--loader-only", action="store_true")
-    args = parser.parse_args()
-    archive = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with (tempfile.TemporaryDirectory(dir=args.work.resolve()) as folder, chdir(folder),
-          patch.object(tempfile, "tempdir", folder)):
-        asyncio.run(run(archive, Path(folder), args.loader_only))
-    print("Passed private timeline, preference and scoped deletion checks",
-          "(worker only)" if args.loader_only else "(including native comparison)")
+    compare_storage(run, __doc__, "Passed private timeline, preference and scoped deletion checks")

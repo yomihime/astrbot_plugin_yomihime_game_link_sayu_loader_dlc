@@ -1,12 +1,19 @@
+"""Adapter events, command dispatch and isolated diagnostics."""
+
 import asyncio
 import base64
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "worker")]
 import sayu_compat as host
+from contracts.config.adapter_log_contract import observe
+from plugin_adapter_log import GsLogger, WebSocketDisconnect, WebSocketState
 
 
 class PortsTests(unittest.TestCase):
@@ -208,6 +215,7 @@ class PortsTests(unittest.TestCase):
 
     def test_thread_port_resolves_coroutines_on_another_thread(self):
         import threading
+
         from gsuid_core.pool import to_thread
 
         @to_thread
@@ -235,3 +243,58 @@ class PortsTests(unittest.TestCase):
         self.assertEqual(host.get_plugin_available_prefix("Example"), "ex")
         with self.assertRaises(ValueError):
             host.get_plugin_available_prefix("another")
+
+
+class AdapterLogTests(unittest.TestCase):
+    def test_frames_reconnect_and_disconnect(self):
+        result = asyncio.run(
+            observe(
+                host.Bot,
+                host.Event,
+                GsLogger,
+                WebSocketState.CONNECTED,
+                WebSocketDisconnect(1006),
+            )
+        )
+        self.assertEqual(len(set(result["wire_sha256"])), 5)
+        self.assertEqual(
+            result["errors"],
+            {
+                "closed_before_send": [None, 0, False],
+                "disconnect": [None, 1, True],
+                "closed_during_send": [None, 1, True],
+                "asgi_close": [None, 1, True],
+                "connected_runtime_error": ["RuntimeError", 1, False],
+                "other_io_error": ["OSError", 1, False],
+            },
+        )
+
+    def test_handler_logs_remain_severity_only_across_dispatch_and_reinstall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host.install("Example", "ex", root)
+            from gsuid_core.gs_logger import GsLogger as PublicLogger
+            from gsuid_core.logger import logger
+
+            old_logger = host.Bot(None, host.Event()).logger
+            self.assertIsInstance(old_logger, PublicLogger)
+            before = list(logger._diagnostics.recent)
+            marker = "synthetic-log-only-marker"
+            service = host.SV("example")
+
+            @service.on_fullmatch("test")
+            async def handle(bot, ev):
+                await bot.logger.warning({"recipient": marker})
+                await bot.send("reply")
+
+            captured = StringIO()
+            with redirect_stdout(captured), redirect_stderr(captured):
+                parts = asyncio.run(host.dispatch("test"))
+            self.assertEqual(parts, [{"text": "reply"}])
+            self.assertEqual(host.adapter_log_counts(), {"WARNING": 1})
+            self.assertEqual(list(logger._diagnostics.recent), before)
+            self.assertNotIn(marker, captured.getvalue())
+            self.assertNotIn(marker, repr(vars(old_logger.bot)))
+            host.install("Example", "ex", root)
+            asyncio.run(old_logger.success("previous generation"))
+            self.assertEqual(host.adapter_log_counts(), {})

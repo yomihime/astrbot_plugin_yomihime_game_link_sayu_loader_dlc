@@ -16,6 +16,25 @@ from contracts.inventory.contract_inventory import (
 
 
 class ContractInventoryTests(unittest.TestCase):
+    def test_all_paired_cases_are_reachable_without_importing_their_sdks(self):
+        from contracts.paired import CASES, FULL_DEPENDENCIES, LOCAL_TOOLS, SDK_PLUGIN
+
+        found = {}
+        for path in (ROOT / "tests/contracts").glob("*/*_contract.py"):
+            source = path.read_text(encoding="utf-8")
+            if "__main__" in source or "async def exercise(" not in source:
+                continue
+            for node in ast.parse(source).body:
+                if not isinstance(node, ast.AsyncFunctionDef) or node.name != "exercise":
+                    continue
+                if node.args.args and node.args.args[0].arg == "side":
+                    name = path.stem.removesuffix("_contract")
+                    self.assertNotIn(name, found)
+                    found[name] = path.parent.name
+        self.assertEqual(CASES, found)
+        self.assertLessEqual(FULL_DEPENDENCIES | LOCAL_TOOLS | SDK_PLUGIN, CASES.keys())
+        self.assertTrue(LOCAL_TOOLS.isdisjoint(SDK_PLUGIN))
+
     def test_probe_schema_and_aliases_come_from_the_selected_reference(self):
         from contracts.mys.schemas import MODULES
 

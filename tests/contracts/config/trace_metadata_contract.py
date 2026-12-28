@@ -2,17 +2,17 @@
 
 import argparse
 import asyncio
-from contextlib import nullcontext
-from dataclasses import asdict, replace
-from datetime import date
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
+from dataclasses import asdict, replace
+from datetime import date
+from hashlib import sha256
+from pathlib import Path
 
 if not __package__:
     _root = Path(__file__).resolve().parents[3]
@@ -62,7 +62,9 @@ def contexts(idx):
 
 
 def common():
-    from gsuid_core import logger as log, http_trace_archive as http, trace_archive as command
+    from gsuid_core import http_trace_archive as http
+    from gsuid_core import logger as log
+    from gsuid_core import trace_archive as command
 
     result = {}
     today = date.today().isoformat()
@@ -169,8 +171,8 @@ def denied(operation, *args):
 
 
 def install(data, source):
-    from sayu_compat import install as install_api
     from plugin_runtime import PluginRuntime
+    from sayu_compat import install as install_api
 
     install_api("Example", "ex", data, source_root=source, runtime_mode="package")
     runtime = PluginRuntime(data)
@@ -221,11 +223,17 @@ def check_links(data, shard, command, tid):
 
 
 async def restrictions(runtime, data, source, links):
-    from contracts.config.trace_http_checks import check_middleware_boundaries
-    from contracts.config.trace_log_checks import handler_boundaries
-    from gsuid_core import logger as log, day_jsonl_store as day, http_trace_archive as http, trace_archive as command
+    from gsuid_core import day_jsonl_store as day
+    from gsuid_core import http_trace_archive as http
+    from gsuid_core import logger as log
+    from gsuid_core import trace_archive as command
     from plugin_bindings import binding_scope
     from service_settings import management_scope
+
+    from contracts.config.trace_checks import (
+        check_middleware_boundaries,
+        handler_boundaries,
+    )
 
     ctx, req = contexts(6)
     tid = ctx.trace_id
@@ -352,9 +360,8 @@ async def restrictions(runtime, data, source, links):
 
 
 async def observe(worker, links):
+    from contracts.config.trace_checks import handler_cases, middleware_checks
     from contracts.support.native_contract import offline
-    from contracts.config.trace_http_checks import middleware_checks
-    from contracts.config.trace_log_checks import handler_cases
 
     sys.addaudithook(offline)
     work = Path.cwd()

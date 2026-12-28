@@ -1,16 +1,14 @@
 """Compare quote resolution, local audit rows and idempotent reservations without sending messages."""
 
-import argparse
 import ast
 import asyncio
-from contextlib import asynccontextmanager, chdir
+import sys
+import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
 from importlib.util import find_spec
 from pathlib import Path
-import sys
-import tempfile
-import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -23,8 +21,9 @@ if not __package__:
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.ai.ai_journal_contract import PREFIX, reference  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.ai.archive import compare_storage  # noqa: E402
 from contracts.storage.orm_retention_contract import raises  # noqa: E402
+from contracts.support.native_contract import offline  # noqa: E402
 
 NOW = int(time.time())
 CLOCK = SimpleNamespace(time=lambda: NOW)
@@ -43,8 +42,8 @@ def event(*, actor="101", adapter="a", group="room", reply="", reply_id=""):
 @asynccontextmanager
 async def oracle(root):
     """Keep the native query and transaction bodies on an independent in-memory database."""
-    from gsuid_core.utils.database import base_models as base
     import jieba
+    from gsuid_core.utils.database import base_models as base
 
     db = create_async_engine("sqlite+aiosqlite:///:memory:")
     maker = async_sessionmaker(db, expire_on_commit=False)
@@ -261,7 +260,7 @@ async def cases(api, records):
 
 
 async def artifact_cases(out):
-    from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentArtifact
+    from gsuid_core.ai_core.planning.models import AIAgentArtifact, AIAgentTask
 
     assert not (await out.lookup_res_owner("other")).found
     assert not (await out.lookup_res_owner("res_missing")).found
@@ -370,7 +369,11 @@ async def run(worker, root, loader_only):
         try:
             from gsuid_core.ai_core import database, outbound
             from gsuid_core.ai_core.database import outbound as tables
-            from gsuid_core.ai_core.memory.retrieval import relevance, lexical_query, event_time
+            from gsuid_core.ai_core.memory.retrieval import (
+                event_time,
+                lexical_query,
+                relevance,
+            )
 
             assert {"aiautonomyactivity", "deliveryledger", "outboundaudit"}.isdisjoint(SQLModel.metadata.tables)
             assert database.DeliveryLedger is tables.DeliveryLedger and database.OutboundAudit is tables.OutboundAudit
@@ -410,15 +413,4 @@ async def run(worker, root, loader_only):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--loader-only", action="store_true")
-    args = parser.parse_args()
-    archive = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with (tempfile.TemporaryDirectory(dir=args.work.resolve()) as folder, chdir(folder),
-          patch.object(tempfile, "tempdir", folder)):
-        asyncio.run(run(archive, Path(folder), args.loader_only))
-    print("Passed owner-scoped quote resolution, audit, delivery deduplication and activity checks",
-          "(worker only)" if args.loader_only else "(including native comparison)")
+    compare_storage(run, __doc__, "Passed owner-scoped quote resolution, audit, delivery deduplication and activity checks")

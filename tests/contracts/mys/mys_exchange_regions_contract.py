@@ -3,8 +3,7 @@
 The native API and its HTTP retry loop are taken from verified reference blobs.
 The native transport forwards the synthetic ticket query to a test origin;
 its device and proof headers stay inside the fixture.
-Use --expect-single-issuer for the historical Core that accepts one issuer per
-module. In default mode each source requires its own successful login.
+Each source requires its own successful login.
 """
 
 import argparse
@@ -136,12 +135,7 @@ def native_transport(project, reference, peers, notifications):
     project._mys_request = MethodType(env["_mys_request"], project)
 
 
-def check_composition(root, peers):
-    from tests.services.test_admin_operations import _Renderer, _MessagePort
-    from ygl_test_subject.infrastructure.http_transport import AioHttpTransport
-    from ygl_test_subject.services.core_runtime import CoreRuntime
-    from yomihime_game_link_sdk import DisplayLimits
-
+def check_issuers(peers):
     issuers = tuple(p.config for p in peers.values())
     assert (
         len({i.policy.source_id for i in issuers})
@@ -152,31 +146,6 @@ def check_composition(root, peers):
         len({i.policy.module_id for i in issuers}) == 1
         and len({i.issuer for i in issuers}) == 2
     )
-    try:
-        CoreRuntime(
-            database=root / "dual.sqlite",
-            extension_root=root / "extensions",
-            file_root=root / "dual-files",
-            secret_root=root / "dual-secrets",
-            secret_codec=None,
-            renderer=_Renderer(),
-            display_limits=DisplayLimits(2, 4096),
-            message_port=_MessagePort(),
-            http_transport=AioHttpTransport(),
-            host_ingress_validator=lambda *_: False,
-            admin_context_validator=lambda *_: False,
-            config_principal_id="fixture",
-            identity_namespace="fixture",
-            player_issuers=issuers,
-            player_read_policies=tuple(i.policy for i in issuers),
-        )
-    except ValueError as exc:
-        if str(exc) == "player issuer needs one approved module policy":
-            return str(exc)
-        raise
-    raise AssertionError(
-        "Core accepted both issuers; exercise the newly available authorization flow"
-    )
 
 
 class Regions(Arguments):
@@ -186,8 +155,7 @@ class Regions(Arguments):
         self.inputs = {key: secrets.token_hex(24) for key in BUSINESS_CODES}
         self.by_digest = {sha(value): key for key, value in self.inputs.items()}
         self.native_visits = []
-        self.legacy = args.expect_single_issuer
-        self.initial_login_source = None if self.legacy else "sayu_player_cn"
+        self.initial_login_source = "sayu_player_cn"
         self.sessions = {"cn": self.session, "os": "ygls1_" + secrets.token_hex(32)}
 
     def confirm(self, peer, session):
@@ -279,9 +247,7 @@ class Regions(Arguments):
                         configure_app=self.configure(zone),
                     )
                 )
-            self.approved_peers = (
-                (self.peers["cn"],) if self.legacy else tuple(self.peers.values())
-            )
+            self.approved_peers = tuple(self.peers.values())
             origins = {
                 (urlsplit(p.config.issuer).hostname, urlsplit(p.config.issuer).port)
                 for p in self.peers.values()
@@ -311,9 +277,7 @@ class Regions(Arguments):
 
         native_results = {}
         native_projections = {}
-        boundary = (
-            check_composition(self.desired_root, self.peers) if self.legacy else None
-        )
+        check_issuers(self.peers)
         notices = []
         project = self.native_exchange.project
         native_transport(project, self.reference_root, self.peers, notices)
@@ -385,28 +349,18 @@ class Regions(Arguments):
                 and not missing["partner_actions"]["os"]
             )
             observed["missing_os"] = missing
-            if not self.legacy:
-                await login(os_id)
+            await login(os_id)
             # Expected origin sequence, independently observed remote submissions,
             # and whether the original method's complete return should be delivered.
-            denied_os = (
-                [[cn_id, -101], [os_id, "player_read_unavailable"]],
-                ["cn"],
-                False,
-            )
             checks = {
                 "cn_ok": ([[cn_id, 0]], ["cn"], True),
                 "unconfirmed": ([[cn_id, "player_exchange_unknown"]], ["cn"], False),
             }
             for case in ("os_ok", "both_refuse"):
                 checks[case] = (
-                    denied_os
-                    if self.legacy
-                    else (
-                        [[cn_id, -101], [os_id, BUSINESS_CODES[case][1]]],
-                        ["cn", "os"],
-                        True,
-                    )
+                    [[cn_id, -101], [os_id, BUSINESS_CODES[case][1]]],
+                    ["cn", "os"],
+                    True,
                 )
             for case, (calls, submissions, delivered) in checks.items():
                 self.live_origins["cn"].unconfirmed = case == "unconfirmed"
@@ -452,10 +406,7 @@ class Regions(Arguments):
             profile=self.game,
             pinned_native=native_results,
             sdk_results=observed,
-            dual_issuer_composition_error=boundary,
-            dual_issuer_business_comparison="unavailable"
-            if self.legacy
-            else "confirmed",
+            dual_issuer_business_comparison="confirmed",
         )
 
 
@@ -468,11 +419,6 @@ def main():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--core-commit", required=True)
     parser.add_argument("--profile", required=True, choices=("genshin", "starrail"))
-    parser.add_argument(
-        "--expect-single-issuer",
-        action="store_true",
-        help="Assert the historical Core composition refusal",
-    )
     add_core_archive_options(parser)
     args = parser.parse_args()
     args.v2 = False

@@ -1,21 +1,29 @@
-"""Run the configured publisher with the real process-wide worker write guard."""
+"""Exercise publication and storage guards in fresh Python processes."""
 
-from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import errno
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import Mock, patch
+
+
+def run_guard(case):
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(
+            [sys.executable, "-IB", __file__, case, directory], check=True, cwd=directory
+        )
+
 
 WORKER = Path(__file__).resolve().parents[1] / "worker"
 
 
-def exercise(directory):
+def exercise_publication(directory):
     sys.path.insert(0, str(WORKER))
     import worker_storage as storage
 
@@ -139,14 +147,64 @@ def exercise(directory):
 
 class PublicationTests(unittest.TestCase):
     def test_guarded_exclusive_publication(self):
-        with tempfile.TemporaryDirectory() as work:
-            subprocess.run(
-                [sys.executable, "-IB", __file__, work], check=True, cwd=work
-            )
+        run_guard("publication")
+
+
+def exercise_storage(root):
+    import sqlite3
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
+    from worker_storage import install_write_guard
+
+    generation = root / "generation"
+    profile = root / "profile"
+    for path in (generation, profile):
+        path.mkdir()
+    installed = generation / "worker.pyz"
+    external = root / "original-dependency"
+    installed.write_bytes(b"worker")
+    external.write_bytes(b"old")
+    install_write_guard(generation, profile)
+    for action in (
+        lambda: external.write_bytes(b"new"),
+        lambda: installed.write_bytes(b"new"),
+        lambda: sqlite3.connect((root / "shared.db").as_uri(), uri=True),
+    ):
+        try:
+            action()
+        except PermissionError:
+            continue
+        raise AssertionError("mutation outside private storage succeeded")
+    assert external.read_bytes() == b"old" and installed.read_bytes() == b"worker"
+    assert not (root / "shared.db").exists()
+    db = profile / "private.db"
+    connection = sqlite3.connect(db.as_uri(), uri=True)
+    try:
+        connection.execute("CREATE TABLE observations (value TEXT)")
+        connection.execute("INSERT INTO observations VALUES ('persisted')")
+        connection.commit()
+    finally:
+        connection.close()
+    connection = sqlite3.connect(db)
+    try:
+        assert connection.execute("SELECT value FROM observations").fetchone() == (
+            "persisted",
+        )
+    finally:
+        connection.close()
+    scratch = generation / "copy"
+    scratch.mkdir()
+    scratch.rmdir()
+
+
+class StorageTest(unittest.TestCase):
+    def test_generation_and_private_database(self):
+        run_guard("storage")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2:
-        exercise(Path(sys.argv[1]))
+    if len(sys.argv) == 3 and sys.argv[1] in ("publication", "storage"):
+        check = exercise_publication if sys.argv[1] == "publication" else exercise_storage
+        check(Path(sys.argv[2]))
     else:
         unittest.main()

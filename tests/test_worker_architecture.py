@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
 sys.path.insert(0, str(ROOT / "tests"))
 import worker_architecture as architecture  # noqa: E402
-from test_module_worker_recovery import adapter  # noqa: E402
+from contracts.support.runtime_fixture import adapter  # noqa: E402
 
 
 class WindowsArchitectureTests(unittest.TestCase):

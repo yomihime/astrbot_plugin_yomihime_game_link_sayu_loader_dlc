@@ -1,17 +1,12 @@
 """Compare local rendering settings and the effective plugin and service switches."""
 
+import sys
 from inspect import signature
 from pathlib import Path
-import sys
 from unittest import TestCase
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 OWNER = "SdkProbe"
 GROUPS = ("发送图片", "图片生成", "按钮和MD配置")
@@ -215,7 +210,3 @@ async def exercise(side, worker):
         with TestCase().assertRaises(Unsupported):
             await plugins_api.update_plugin_service_field(None, OWNER, "enabled", False)
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

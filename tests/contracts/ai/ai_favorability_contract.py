@@ -1,18 +1,13 @@
 """Compare private relationship maintenance, including pre-unique-index rows."""
 
 import asyncio
-from contextlib import closing, nullcontext
-from pathlib import Path
 import sqlite3
 import sys
+from contextlib import closing, nullcontext
+from pathlib import Path
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_favorability_contract.py"):
@@ -143,7 +138,3 @@ async def exercise(side, worker):
             await db.engine.dispose()
         else:
             await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

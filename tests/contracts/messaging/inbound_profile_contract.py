@@ -1,16 +1,11 @@
 """Compare verified direct sender observations with the native inbound flush."""
 
+import sys
 from contextlib import nullcontext
 from pathlib import Path
-import sys
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 async def exercise(side, worker):
@@ -135,7 +130,3 @@ async def exercise(side, worker):
             await db.engine.dispose()
         else:
             await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

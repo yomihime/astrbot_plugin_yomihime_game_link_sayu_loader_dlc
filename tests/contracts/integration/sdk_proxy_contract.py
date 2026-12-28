@@ -2,16 +2,11 @@
 
 import asyncio
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 PLUGIN = "FieldBook"
 
@@ -28,7 +23,12 @@ def probes(script="tests/contracts/integration/sdk_proxy_contract.py"):
 
 
 def group():
-    from gscore_sdk.wire.catalog import ButtonConfigSpec, ButtonStatusRowSpec, ConfigFieldSpec, ConfigGroupSpec
+    from gscore_sdk.wire.catalog import (
+        ButtonConfigSpec,
+        ButtonStatusRowSpec,
+        ConfigFieldSpec,
+        ConfigGroupSpec,
+    )
     from gsuid_core.data_store import get_res_path
 
     def field(name, kind, value, **metadata):
@@ -237,7 +237,3 @@ async def exercise(side, worker):
         await runtime.stop()
     stopped()
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

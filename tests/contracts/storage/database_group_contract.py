@@ -1,21 +1,15 @@
 """Compare native SQLite group counts, write batches and transaction boundaries."""
 
 import asyncio
+import sys
 from contextlib import contextmanager
 from pathlib import Path
-import sys
 from unittest.mock import patch
 
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
-
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
 
 
 class InterruptedBatch(Exception):
@@ -155,7 +149,3 @@ async def exercise(side, worker):
         return result
     finally:
         await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

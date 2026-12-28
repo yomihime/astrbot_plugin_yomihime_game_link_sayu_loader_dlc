@@ -18,7 +18,7 @@ from contracts.messaging.command_fixture import mounted, verified_manifest  # no
 from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
 from contracts.support.native_contract import offline  # noqa: E402
 from contracts.integration.paired_dispatch_contract import loopback, sha  # noqa: E402
-from contracts.support.paired_worker import isolated_env  # noqa: E402
+from contracts.paired import isolated_env  # noqa: E402
 from contracts.plugins.sdk_plugin_contract import native_messages  # noqa: E402
 
 PLUGINS = {"notebook": "Notebook", "reader": "Reader"}

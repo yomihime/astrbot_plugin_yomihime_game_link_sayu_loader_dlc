@@ -1,19 +1,14 @@
 """Compare one SDK plugin on the native event queue and packaged Loader dispatcher."""
 
 import asyncio
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
-from contracts.plugins.sdk_plugin_contract import PLUGIN, identity, normalize  # noqa: E402
+from contracts.plugins.sdk_plugin_contract import PLUGIN, identity, normalize
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/messaging/sdk_triggers_contract.py"):
@@ -221,7 +216,3 @@ async def exercise(side, worker):
     entry.write_bytes((Path(__file__).resolve().parents[3] / "tests/sdk_triggers_fixture.py").read_bytes())
     sys.path.insert(0, str(worker if side == "loader" else Path.cwd()))
     return await (loader(source) if side == "loader" else native())
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

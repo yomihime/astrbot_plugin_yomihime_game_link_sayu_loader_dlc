@@ -15,7 +15,7 @@ if not __package__:
 from contracts.support.native_contract import offline
 
 
-async def verify(worker, *, baseline):
+async def verify(worker):
     sys.addaudithook(offline)
     sys.path.insert(0, str(worker))
     from sqlalchemy import text
@@ -68,8 +68,7 @@ async def verify(worker, *, baseline):
             @on_core_start()
             async def hook():
                 await asyncio.wait_for(both.wait(), timeout=2)
-                if not baseline:
-                    detached_checks.append(await asyncio.create_task(denied_read()))
+                detached_checks.append(await asyncio.create_task(denied_read()))
                 await save(None, label)
                 finished.append(label)
 
@@ -83,47 +82,44 @@ async def verify(worker, *, baseline):
                 assert sorted(finished) == ["start-a", "start-b"] and not runtime.hook_errors
                 assert await grace(None) == "grace completed"
                 assert await read(None) == ["budget-grace", "start-a", "start-b"]
-                if not baseline:
-                    assert detached_checks == [True, True]
+                assert detached_checks == [True, True]
 
         # Run before creating owner databases. Reconciling existing files on startup exit
         # takes the same writer held by the deliberately suspended hook below.
-        if not baseline:
-            # Native hook dispatch may return on the first failing sibling.
-            # The sibling's pending transaction must still obey the root lifespan.
-            from plugin_runtime import Hook
+        # Native hook dispatch may return on the first failing sibling.
+        # The sibling's pending transaction must still obey the root lifespan.
+        from plugin_runtime import Hook
 
-            inserted = asyncio.Event()
-            leave = asyncio.Event()
-            rejected = asyncio.Event()
+        inserted = asyncio.Event()
+        leave = asyncio.Event()
+        rejected = asyncio.Event()
 
-            @base.with_session
-            async def remaining_write(cls, session):
-                await save(None, "late-startup")
-                inserted.set()
-                await leave.wait()
+        @base.with_session
+        async def remaining_write(cls, session):
+            await save(None, "late-startup")
+            inserted.set()
+            await leave.wait()
 
-            async def blocked_hook():
-                try:
-                    await remaining_write(None)
-                except Unsupported:
-                    rejected.set()
+        async def blocked_hook():
+            try:
+                await remaining_write(None)
+            except Unsupported:
+                rejected.set()
 
-            async def failed_hook():
-                await inserted.wait()
-                raise ValueError("synthetic hook failure")
+        async def failed_hook():
+            await inserted.wait()
+            raise ValueError("synthetic hook failure")
 
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    hooks = {Hook(0, blocked_hook), Hook(0, failed_hook)}
-                    await runtime.run_hooks("fixture_failure", hooks)
-                    assert runtime.hook_errors["fixture_failure"] == "ValueError"
-            leave.set()
-            await asyncio.wait_for(rejected.wait(), timeout=5)
-            with management_scope(writable=True):
-                async with runtime.orm.startup():
-                    assert await read(None) == ["budget-grace", "start-a", "start-b"]
-
+        with management_scope(writable=True):
+            async with runtime.orm.startup():
+                hooks = {Hook(0, blocked_hook), Hook(0, failed_hook)}
+                await runtime.run_hooks("fixture_failure", hooks)
+                assert runtime.hook_errors["fixture_failure"] == "ValueError"
+        leave.set()
+        await asyncio.wait_for(rejected.wait(), timeout=5)
+        with management_scope(writable=True):
+            async with runtime.orm.startup():
+                assert await read(None) == ["budget-grace", "start-a", "start-b"]
 
         with owner("first"):
             assert await grace(None) == "grace completed"
@@ -144,11 +140,10 @@ async def verify(worker, *, baseline):
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 handled.set()
-                if not baseline:
-                    try:
-                        await session.execute(text("SELECT label FROM probe"))
-                    except Unsupported:
-                        revoked.set()
+                try:
+                    await session.execute(text("SELECT label FROM probe"))
+                except Unsupported:
+                    revoked.set()
                 return "handled"
 
         async def dispatch(actor, outer_write):
@@ -168,7 +163,7 @@ async def verify(worker, *, baseline):
             else:
                 raise AssertionError("caller cancellation was lost")
             assert handled.is_set()
-            assert baseline or revoked.is_set()
+            assert revoked.is_set()
 
         await cancel_write("first", False)
         with owner("first"):
@@ -182,21 +177,20 @@ async def verify(worker, *, baseline):
             assert await read(None) == sorted(["after-cancel", *expected])
         with owner("other"):
             assert await read(None) == []
-        if not baseline:
-            # An earlier outer DML keeps both writes pending until cancellation.
-            await cancel_write("rollback", True)
-            with owner("rollback"):
-                assert await read(None) == []
+        # An earlier outer DML keeps both writes pending until cancellation.
+        await cancel_write("rollback", True)
+        with owner("rollback"):
+            assert await read(None) == []
         return {
             "registered_hooks": sorted(finished),
             "startup_budget_grace": True,
             "owner_budget_grace": True,
             "owner_isolation": True,
-            "isolated_hook_children_denied": None if baseline else len(detached_checks),
-            "retired_startup_transaction_rolled_back": None if baseline else True,
+            "isolated_hook_children_denied": len(detached_checks),
+            "retired_startup_transaction_rolled_back": True,
             "external_cancel_pending_persisted": "pending" in after_cancel,
-            "external_cancel_outer_and_nested_rolled_back": None if baseline else True,
-            "external_cancel_cleanup_read_rejected": None if baseline else revoked.is_set(),
+            "external_cancel_outer_and_nested_rolled_back": True,
+            "external_cancel_cleanup_read_rejected": revoked.is_set(),
             "reopen_after_cancel": True,
         }
 
@@ -206,10 +200,9 @@ if __name__ == "__main__":
     p.add_argument("--worker", required=True, type=Path)
     p.add_argument("--sha256", required=True)
     p.add_argument("--output", required=True, type=Path)
-    p.add_argument("--baseline", action="store_true", help="Run ordinary behavior controls on historical archives.")
     args = p.parse_args()
     digest = hashlib.sha256(args.worker.read_bytes()).hexdigest()
     if digest != args.sha256:
         p.error("worker SHA-256 mismatch")
-    receipt = asyncio.run(verify(args.worker.resolve(), baseline=args.baseline))
+    receipt = asyncio.run(verify(args.worker.resolve()))
     args.output.write_text(json.dumps(dict(worker_sha256=digest, **receipt), indent=2), encoding="utf-8")

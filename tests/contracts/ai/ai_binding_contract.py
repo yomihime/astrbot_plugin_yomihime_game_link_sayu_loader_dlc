@@ -1,24 +1,22 @@
 """Compare binding discovery, active UID selection and generation ownership."""
 
 import asyncio
+import sys
 from contextlib import nullcontext
 from pathlib import Path
-import sys
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 PLUGIN = "OwnerProbe"
 SOURCE = Path(__file__).resolve().parents[3] / "tests/orm_fixture" / PLUGIN / "__init__.py"
 
 
 async def observe(roster, loader):
-    from gsuid_core.ai_core.autonomy.observer import collect_bound_uids, iter_bind_tables
+    from gsuid_core.ai_core.autonomy.observer import (
+        collect_bound_uids,
+        iter_bind_tables,
+    )
     from gsuid_core.utils.database.models import GsBind
 
     def scope(actor="reader", adapter="local", **flags):
@@ -128,7 +126,10 @@ async def exercise(side, worker):
     await rejected()
     runtime, current = await start()
     try:
-        from gsuid_core.ai_core.autonomy.observer import collect_bound_uids, iter_bind_tables
+        from gsuid_core.ai_core.autonomy.observer import (
+            collect_bound_uids,
+            iter_bind_tables,
+        )
 
         await rejected()
         assert current in iter_bind_tables() and {roster, GsBind}.isdisjoint(iter_bind_tables())
@@ -139,7 +140,3 @@ async def exercise(side, worker):
         return result
     finally:
         await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

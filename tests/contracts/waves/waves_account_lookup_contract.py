@@ -2,7 +2,6 @@
 
 Use the upstream_account_contract.py CLI for --profile waves --mode native/loader.
 For the worker pass --worker and --worker-sha256. Run compare NATIVE.json LOADER.json.
-For the frozen 42 baseline add --expect-legacy-game-id-gap to compare.
 All publisher access is disabled. Only synthetic owners and role rows are seeded.
 """
 
@@ -183,18 +182,17 @@ def expected_result(case, marker):
     return [*case["owner"], marker]
 
 
-def compare(native, loader, *, legacy_gap=False):
+def compare(native, loader):
     assert native["snapshot"] == loader["snapshot"] and native["commit"] == loader["commit"]
     assert loader["worker_origin"] == "frozen"
     known_migration = {("exact", 3): "legacy", ("exact", 0): None, ("uid", 2): "pgr", ("uid", 9): None}
-    for side, receipt in (("native", native), ("loader", loader)):
+    for receipt in (native, loader):
         phases = receipt["phases"]
         assert [p["phase"] for p in phases] == [1, 2] and phases[0]["pid"] != phases[1]["pid"]
         saved = {"/".join(owner): [[marker, game] for _, game, marker, _ in ROWS] for owner in OWNERS}
         assert phases[0]["before_start"] == phases[0]["after_start"] == {}
         assert phases[0]["after_stop"] == phases[1]["before_start"] == saved
-        migrated = side == "native" or not legacy_gap
-        after = {owner: [[marker, 3 if migrated and game == 0 else game] for marker, game in rows]
+        after = {owner: [[marker, 3 if game == 0 else game] for marker, game in rows]
                  for owner, rows in saved.items()}
         assert phases[1]["after_start"] == phases[1]["after_stop"] == after
         for phase in phases:
@@ -203,22 +201,16 @@ def compare(native, loader, *, legacy_gap=False):
             for i, case in enumerate(phase["cases"]):
                 field, value, game, marker = LOOKUPS[i % len(LOOKUPS)]
                 assert (case["field"], case["value"], case["game_id"]) == (field, value, game)
-                if phase["phase"] == 2 and migrated and value == PRIMARY_ROLE:
+                if phase["phase"] == 2 and value == PRIMARY_ROLE:
                     marker = known_migration.get((field, game), marker)
                 assert case["result"] == expected_result(case, marker), (phase["phase"], case)
-    count = differences = 0
+    count = 0
     for left, right in zip(native["phases"], loader["phases"], strict=True):
         assert right["denied"] == {"error": "Unsupported"}
         for a, b in zip(left["cases"], right["cases"], strict=True):
             count += 1
-            if a == b:
-                continue
-            assert legacy_gap and left["phase"] == 2 and a["value"] == PRIMARY_ROLE
-            assert (a["field"], a["game_id"]) in known_migration
-            assert {k: v for k, v in a.items() if k != "result"} == {k: v for k, v in b.items() if k != "result"}
-            differences += 1
-    assert differences == (len(OWNERS) * len(known_migration) if legacy_gap else 0)
-    print(f"{count - differences}/{count} matched; {differences} legacy-game migration differences")
+            assert a == b, (left["phase"], a["field"], a["game_id"])
+    print(f"{count} Waves user lookups matched")
 
 
 if __name__ == "__main__":
@@ -228,10 +220,8 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("native", type=Path)
         parser.add_argument("loader", type=Path)
-        parser.add_argument("--expect-legacy-game-id-gap", action="store_true")
         args = parser.parse_args(sys.argv[2:])
-        compare(json.loads(args.native.read_bytes()), json.loads(args.loader.read_bytes()),
-                legacy_gap=args.expect_legacy_game_id_gap)
+        compare(json.loads(args.native.read_bytes()), json.loads(args.loader.read_bytes()))
     elif "--child" in sys.argv and PHASE not in os.environ:
         generations(script=__file__, phase_env=PHASE, count=2)
     else:

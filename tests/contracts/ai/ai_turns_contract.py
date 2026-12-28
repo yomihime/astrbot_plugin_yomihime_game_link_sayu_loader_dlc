@@ -1,21 +1,16 @@
 """Compare native turn decisions, tool receipts and command replies offline."""
 
+import json
+import sys
 from contextlib import AsyncExitStack
 from dataclasses import asdict
 from datetime import datetime
-import json
 from pathlib import Path
-import sys
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.ai_planning_contract import native_database  # noqa: E402
-from contracts.ai.ai_proactive_contract import event  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.ai.ai_planning_contract import native_database
+from contracts.ai.ai_proactive_contract import event
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_turns_contract.py"):
@@ -66,7 +61,14 @@ async def budget(ev, loader):
 async def inputs(loader):
     from gsuid_core.ai_core import turn_pipeline as p
     from gsuid_core.ai_core.agent_run import support as s
-    from pydantic_ai.messages import ImageUrl, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
+    from pydantic_ai.messages import (
+        ImageUrl,
+        ModelRequest,
+        ModelResponse,
+        ToolCallPart,
+        ToolReturnPart,
+        UserPromptPart,
+    )
 
     ev, messages = event(), ["question"]
     now = datetime(2024, 2, 29, 10, 20, 30)
@@ -109,9 +111,15 @@ async def inputs(loader):
 
 
 async def receipts(ev, runtime):
-    from contracts.ai.ai_content_cases import ReplySink, command
-    from gsuid_core.ai_core import turn_pipeline as p, outbound
-    from gsuid_core.ai_core.agent_run import DeliveryGuard, ToolCircuitBreaker, RunOnceState, support as s
+    from contracts.ai.ai_media_contract import ReplySink, command
+    from gsuid_core.ai_core import outbound
+    from gsuid_core.ai_core import turn_pipeline as p
+    from gsuid_core.ai_core.agent_run import (
+        DeliveryGuard,
+        RunOnceState,
+        ToolCircuitBreaker,
+    )
+    from gsuid_core.ai_core.agent_run import support as s
     from gsuid_core.ai_core.models import ToolContext
     from gsuid_core.ai_core.session_logger import AISessionLogger
     from pydantic_ai.messages import ModelRequest, ToolReturnPart
@@ -188,10 +196,10 @@ async def exercise(side, worker):
     sys.path.insert(0, str(worker if side == "loader" else Path.cwd()))
     async with AsyncExitStack() as stack:
         if side == "loader":
+            from plugin_bindings import binding_scope
             from plugin_runtime import PluginRuntime
             from sayu_compat import install
             from service_settings import management_scope
-            from plugin_bindings import binding_scope
 
             data = Path.cwd() / "data"
             install("LocalTools", "", data, source_root=Path.cwd(), runtime_mode="package")
@@ -206,7 +214,3 @@ async def exercise(side, worker):
             await stack.enter_async_context(native_database())
         return dict(inputs=await inputs(bool(runtime)), budget=await budget(event(), bool(runtime)),
                     receipts=await receipts(event(), runtime))
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

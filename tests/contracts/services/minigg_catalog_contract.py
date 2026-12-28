@@ -1,11 +1,10 @@
 """Compare pinned native MiniGG HTTP shapes with a sealed catalog IPC round trip.
 
-Use the reference interpreter for its library dependencies. HTTP replies are synthetic:
-this comparison checks both API surfaces, not availability of the publisher.
+Use the reference interpreter and a catalog-enabled package built without
+--offline. All HTTP responses are synthetic.
 """
 
 import argparse
-import ast
 import asyncio
 import hashlib
 import importlib
@@ -21,6 +20,7 @@ if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
+from contracts.support.runtime_fixture import worker_bindings
 from contracts.support.native_contract import copy_reference, offline
 
 
@@ -104,11 +104,7 @@ async def check(work, package, core):
         oracle = await exercise(native, work / "native-cache")
 
     with ZipFile(package) as archive:
-        runtime = ast.literal_eval(
-            archive.read("packages/sayu_loader/sayu/runtime.py")
-            .decode()
-            .split("=", 1)[1]
-        )
+        runtime = worker_bindings(archive)
         path, expected = runtime["genshin"][1:3]
         worker = Path(path)
         assert digest(worker) == expected

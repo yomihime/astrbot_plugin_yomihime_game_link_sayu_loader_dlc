@@ -1,24 +1,19 @@
 """Offline differential for GsCore memory stores, vector retrieval, and local ranking."""
 
-import argparse
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
+import sys
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
-from hashlib import sha256
-import json
 from pathlib import Path
-import subprocess
-import sys
-import tempfile
-from uuid import UUID
 from unittest.mock import patch
+from uuid import UUID
 
 if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from contracts.support.reference import COMMIT, REFERENCE, copy_reference  # noqa: E402
+from contracts.ai.archive import compare_archive, refused  # noqa: E402
 from contracts.support.native_contract import offline  # noqa: E402
 
 
@@ -54,12 +49,11 @@ EPISODE, ENTITY, EDGE, TARGET = (str(UUID(int=i)) for i in range(1, 5))
 
 @asynccontextmanager
 async def native_database():
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    from gsuid_core.ai_core.memory.database import fts, models
-    from gsuid_core.ai_core.memory.database import AIMemPreference
+    from gsuid_core.ai_core.memory.database import AIMemPreference, fts, models
     from gsuid_core.ai_core.state_store.models import AIPersistentState
-    from gsuid_core.utils.database.models import CoreUser
     from gsuid_core.utils.database import base_models as db
+    from gsuid_core.utils.database.models import CoreUser
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -75,17 +69,6 @@ async def native_database():
         await engine.dispose()
 
 
-@contextmanager
-def refused():
-    from port_errors import Unsupported
-
-    try:
-        yield
-    except Unsupported:
-        return
-    raise AssertionError("retrieval outlived the caller's authority")
-
-
 async def write_points():
     from gsuid_core.ai_core.memory import vector
 
@@ -95,7 +78,7 @@ async def write_points():
 
 
 async def query_points():
-    from gsuid_core.ai_core.memory import vector, retrieval
+    from gsuid_core.ai_core.memory import retrieval, vector
 
     return dict(episodes=await vector.search_episodes("甲", [SCOPE]),
                 entities=await vector.search_entities("甲", [SCOPE]),
@@ -105,10 +88,10 @@ async def query_points():
 
 async def disabled():
     from gsuid_core.ai_core import rag
-    from gsuid_core.ai_core.rag import reranker
-    from gsuid_core.ai_core.memory import vector, retrieval
+    from gsuid_core.ai_core.memory import retrieval, vector
     from gsuid_core.ai_core.memory.retrieval import dual_route as route
     from gsuid_core.ai_core.memory.vector import ops
+    from gsuid_core.ai_core.rag import reranker
 
     exports = {}
     for mod in (rag, vector, retrieval, route):
@@ -184,9 +167,12 @@ async def local_vectors(unclosed=None):
     from gsuid_core.ai_core.memory import vector
     from gsuid_core.ai_core.memory.vector import ops
     from gsuid_core.ai_core.rag import base
-    from gsuid_core.ai_core.rag.qlocal import LocalQdrant
     from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
-    from gsuid_core.ai_core.rag.embedding_registry import EmbeddingProviderEntry, register_embedding_provider
+    from gsuid_core.ai_core.rag.embedding_registry import (
+        EmbeddingProviderEntry,
+        register_embedding_provider,
+    )
+    from gsuid_core.ai_core.rag.qlocal import LocalQdrant
 
     class Count(EmbeddingProvider):
         @property
@@ -258,9 +244,9 @@ async def observe(kind, archive, sdk):
                 result["vectors"] = await local_vectors()
             return result
 
+    from plugin_bindings import binding_scope
     from plugin_runtime import PluginRuntime
     from sayu_compat import install
-    from plugin_bindings import binding_scope
     from service_settings import management_scope
 
     data = Path.cwd() / "data"
@@ -269,8 +255,8 @@ async def observe(kind, archive, sdk):
     runtime.install(Path.cwd(), "fixture")
     unclosed = []
     try:
-        from plugin_ai.identity import identity_session
         from gsuid_core.ai_core.memory.retrieval import dual_route as route
+        from plugin_ai.identity import identity_session
 
         result = dict(disabled=await disabled())
         with refused():
@@ -298,40 +284,5 @@ async def observe(kind, archive, sdk):
     return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--archive", type=Path, required=True)
-    parser.add_argument("--archive-sha256", required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, default=REFERENCE)
-    parser.add_argument("--child", choices=("native", "loader"))
-    parser.add_argument("--local-vectors", action="store_true")
-    args = parser.parse_args()
-    archive = args.archive.resolve()
-    digest = sha256(archive.read_bytes()).hexdigest()
-    if digest != args.archive_sha256:
-        parser.error("archive hash mismatch")
-    if args.child:
-        report = asyncio.run(observe(args.child, archive, args.local_vectors))
-    else:
-        report = {"reference": COMMIT, "worker_sha256": digest}
-        with tempfile.TemporaryDirectory() as workspace:
-            root = Path(workspace)
-            copy_reference(args.reference.resolve(), root / "native")
-            (root / "loader").mkdir()
-            for kind, exe in (("native", sys.executable), ("loader", args.loader_python.resolve())):
-                output = root / (kind + ".json")
-                subprocess.run(
-                    [str(exe), "-IB", "-X", "utf8", __file__, "--child", kind, "--archive", str(archive),
-                     "--archive-sha256", digest, "--output", str(output), *(["--local-vectors"] if args.local_vectors else [])],
-                    cwd=root / kind, check=True, timeout=120,
-                )
-                report[kind] = json.loads(output.read_bytes())
-        for section, value in report["native"].items():
-            assert value == report["loader"][section], section
-    args.output.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-
-
 if __name__ == "__main__":
-    main()
+    compare_archive(__file__, observe, __doc__, switch="--local-vectors")

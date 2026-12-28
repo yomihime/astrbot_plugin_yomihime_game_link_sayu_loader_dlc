@@ -1,19 +1,29 @@
+"""Targeted frames and ordering, including spacing between replies."""
+
 import asyncio
-from io import BytesIO
 import sys
 import unittest
+from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
+import sayu_compat as host
 from sayu_compat import Bot, Event, Message, MessageSegment, UnsupportedMessage
-from target_transport import BoundTarget
+from target_transport import BoundTarget, command_reply
 
 
 class TargetTransportTest(unittest.IsolatedAsyncioTestCase):
     async def test_only_confirmed_followup_can_change_the_owner_message_id(self):
         from copy import deepcopy
-        from target_transport import confirm_followup, current_reply, private_command_reply, require_private_reply
+
+        from target_transport import (
+            confirm_followup,
+            current_reply,
+            private_command_reply,
+            require_private_reply,
+        )
 
         identity = dict(actor_id="owner", adapter_id="adapter", bot_self_id="bot",
                         conversation_kind="direct", message_id="initial")
@@ -39,6 +49,7 @@ class TargetTransportTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_followup_may_only_quote_the_original_group_command(self):
         from copy import copy
+
         from sayu_api.replies import FrameEncoder
         from target_transport import command_reply, confirm_followup
 
@@ -69,6 +80,7 @@ class TargetTransportTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_file_prefix_does_not_bypass_command_attachment_checks(self):
         import base64
+
         from sayu_api.replies import FrameEncoder
         from target_transport import command_reply
 
@@ -251,3 +263,66 @@ class TargetTransportTest(unittest.IsolatedAsyncioTestCase):
             await bot.receive_mutiply_resp(timeout=0.01)
         with self.assertRaises(UnsupportedMessage):
             await Bot(None, Event()).receive_resp("question")
+
+
+class ReplySpacingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = self.enterContext(TemporaryDirectory())
+        host.install("Spacing", "sp", folder, runtime_mode="package")
+
+    def bind(self):
+        event = dict(actor_id="actor", adapter_id="adapter", conversation_kind="direct", message_id="msg")
+        self.route = self.enterContext(command_reply(event, ordered=True))
+        self.bot = host.Bot(None, host.command_event("read", **event))
+        self.bot._dispatched = True
+        self.bot._reply_route = self.route
+
+    async def test_separators_are_real_parts_and_count_toward_both_limits(self):
+        self.bind()
+        parts = ["title", "\r\n", "  ", "body", "\t"]
+        await self.bot.send([host.MessageSegment.text(s) for s in parts])
+        expected = [[{"text": value} for value in parts]]
+        self.assertEqual(self.route.frames, expected)
+        for invalid in ([" " * (16384 - len("".join(parts)))], ["\n"] * (32 - len(parts))):
+            with self.assertRaises(host.UnsupportedMessage):
+                await self.bot.send([host.MessageSegment.text("x"), *invalid])
+        self.assertEqual(self.route.frames, expected)
+        await self.bot.send("next")
+        self.assertEqual(self.route.frames[-1], [{"text": "next"}])
+
+    async def test_check_each_frame_after_forward_policy(self):
+        from gsuid_core import bot
+
+        self.bind()
+        for mode in ("允许", "全部拆成单独消息"):
+            bot.enable_forward = mode
+            with self.assertRaises(host.UnsupportedMessage):
+                await self.bot.send(["one", "\t", "two"])
+        with self.assertRaises(host.UnsupportedMessage):
+            await self.bot.send(" \n")
+        self.assertEqual(self.route.frames, [])
+        bot.enable_forward = "合并为一条消息"
+        await self.bot.send(["one", "\t", "two"])
+        self.assertEqual(self.route.frames, [[{"text": s} for s in ("one", "\n", "\t", "\n", "two")]])
+
+    async def test_split_limit_precedes_direct_cleanup_and_size_filtering(self):
+        from gsuid_core import bot
+        from plugin_notifications import prepare_notice
+
+        self.bind()
+        m = host.MessageSegment
+        node = m.node([m.at("actor"), m.text("one"), m.image_size((2, 3)), m.text("two")])
+        for mode, items in (("1", []), ("2", ["one"]), ("3", ["one"]), ("全部拆成单独消息", ["one", "two"])):
+            with self.subTest(mode=mode):
+                bot.enable_forward = mode
+                before = len(self.route.frames)
+                await self.bot.send(node)
+                expected = [[{"text": value}] for value in items]
+                self.assertEqual(self.route.frames[before:], expected)
+                if items:
+                    notice = await prepare_notice(node, "adapter", "receiver", "direct")
+                    self.assertEqual(notice.frames, expected)
+                else:
+                    with self.assertRaises(host.UnsupportedMessage):
+                        await prepare_notice(node, "adapter", "receiver", "direct")
+        self.assertEqual([item.type for item in node.data], ["at", "text", "image_size", "text"])

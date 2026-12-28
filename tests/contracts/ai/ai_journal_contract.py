@@ -1,14 +1,12 @@
 """Offline differential for owner-specific journals, relationships and managed personas."""
 
-import argparse
 import ast
 import asyncio
-from contextlib import asynccontextmanager, chdir
-from dataclasses import asdict
 import json
-from pathlib import Path
 import sys
-import tempfile
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -20,11 +18,12 @@ if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
+from contracts.ai.archive import compare_storage  # noqa: E402
+from contracts.storage.orm_retention_contract import raises  # noqa: E402
+from contracts.support.native_contract import offline  # noqa: E402
 from sayu_build.ai import package as ai_assets  # noqa: E402
 from sayu_build.ai.journal import source  # noqa: E402
 from sayu_build.ai.journal_prompts import templates  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
 
 KEY = ("101", "a", "pilot")
 PREFIX = "gsuid_core.ai_core."
@@ -231,7 +230,10 @@ async def cases(api):
 
 async def persona_lifecycle(api):
     from gsuid_core.ai_core import persona
-    from gsuid_core.ai_core.interaction_scaffold import build_turn_graph, scaffold_hints_from_graph
+    from gsuid_core.ai_core.interaction_scaffold import (
+        build_turn_graph,
+        scaffold_hints_from_graph,
+    )
     from gsuid_core.ai_core.meme.pack_model import PackStore
     from gsuid_core.ai_core.persona.config_rules import EMPTY_CHANNEL_DEPLOYMENT
     from port_errors import Unsupported
@@ -347,9 +349,15 @@ async def run(worker, root, loader_only):
         runtime = PluginRuntime(data)
         runtime.install(root, "probe")
         try:
-            from gsuid_core.ai_core import classifier, journal, persona, relationship, prompt_group
+            from gsuid_core.ai_core import (
+                classifier,
+                journal,
+                persona,
+                prompt_group,
+                relationship,
+            )
             from gsuid_core.ai_core.database import UserFavorability
-            from gsuid_core.ai_core.journal import storage, sanitizer, dream
+            from gsuid_core.ai_core.journal import dream, sanitizer, storage
             from gsuid_core.ai_core.prompt_group import catalog, store
             from gsuid_core.ai_core.relationship import engine
 
@@ -400,15 +408,4 @@ async def run(worker, root, loader_only):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--loader-only", action="store_true")
-    args = parser.parse_args()
-    archive = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with (tempfile.TemporaryDirectory(dir=args.work.resolve()) as folder, chdir(folder),
-          patch.object(tempfile, "tempdir", folder)):
-        asyncio.run(run(archive, Path(folder), args.loader_only))
-    print("Passed private journal, persona, prompt, classifier and relationship checks",
-          "(worker only)" if args.loader_only else "(including native comparison)")
+    compare_storage(run, __doc__, "Passed private journal, persona, prompt, classifier and relationship checks")

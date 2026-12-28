@@ -1,22 +1,17 @@
 """Compare scoped memory SQL, relationships, private timestamps and FTS rollback offline."""
 
 import asyncio
+import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from itertools import count
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 SCOPE = "user_global:101"
 START = datetime(2025, 1, 1, 12)
@@ -132,8 +127,15 @@ def edge(eid, scope=SCOPE, *, offset=0, **fields):
 
 
 async def seed(maker):
-    from gsuid_core.ai_core.memory.database import AIMemEpisode, AIMemEntity, AIMemThread, fts
-    from gsuid_core.ai_core.memory.database import mem_episode_entity_mentions as mentions
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEntity,
+        AIMemEpisode,
+        AIMemThread,
+        fts,
+    )
+    from gsuid_core.ai_core.memory.database import (
+        mem_episode_entity_mentions as mentions,
+    )
 
     async with maker() as sql:
         episodes = [AIMemEpisode(id=eid, qdrant_id=eid, scope_key=SCOPE, speaker_ids=["101"], content=content,
@@ -156,7 +158,8 @@ async def seed(maker):
 
 
 async def entities(maker):
-    from gsuid_core.ai_core.memory.database import AIMemEntity as Entity, bulk_ops, models
+    from gsuid_core.ai_core.memory.database import AIMemEntity as Entity
+    from gsuid_core.ai_core.memory.database import bulk_ops, models
 
     assert (await Entity.find_existing(SCOPE, "Violet")).id == "violet"
     assert await Entity.find_existing(SCOPE, "Unseen") is None
@@ -202,8 +205,14 @@ async def entities(maker):
 
 
 async def graph(maker):
-    from gsuid_core.ai_core.memory.database import AIMemEpisode, AIMemEdge, AIMemThread, AIMemEntity
-    from gsuid_core.ai_core.memory.database import bulk_ops, fts
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEdge,
+        AIMemEntity,
+        AIMemEpisode,
+        AIMemThread,
+        bulk_ops,
+        fts,
+    )
 
     report = dict(assigned=await AIMemEpisode.assign_thread("next", "thread"),
                   missing=await AIMemEpisode.assign_thread("missing", "thread"),
@@ -246,7 +255,9 @@ async def graph(maker):
 async def boundaries():
     from contracts.ai.ai_timeline_contract import route
     from gsuid_core.ai_core.memory import privacy
-    from gsuid_core.ai_core.memory.database import AIMemEpisode as Episode, AIMemEntity as Entity, AIMemEdge as Edge
+    from gsuid_core.ai_core.memory.database import AIMemEdge as Edge
+    from gsuid_core.ai_core.memory.database import AIMemEntity as Entity
+    from gsuid_core.ai_core.memory.database import AIMemEpisode as Episode
     from gsuid_core.ai_core.memory.database import AIMemThread, fts, models
     from plugin_ai.identity import identity_session
     from plugin_bindings import binding_scope
@@ -375,7 +386,11 @@ async def exercise(side, worker):
             return identity_session(write=True)
 
     try:
-        from gsuid_core.ai_core.memory.database import AIMemEdge, bulk_ops, mem_episode_entity_mentions
+        from gsuid_core.ai_core.memory.database import (
+            AIMemEdge,
+            bulk_ops,
+            mem_episode_entity_mentions,
+        )
 
         if native:
             async with db.engine.begin() as conn:
@@ -404,7 +419,3 @@ async def exercise(side, worker):
         with raises(Unsupported):
             await AIMemEdge.touch_accessed([])
     return report
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

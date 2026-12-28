@@ -433,7 +433,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker-child"]:
         from contracts.mys.mys_reference_contract import main as base_main
 
-        # Reuse the frozen50 hash-only dictionary-return trace. Capture the
+        # Reuse the hash-only trace for dictionary results. Capture the
         # original package's explicit integer business result as well.
         original_profile = sys.setprofile
 

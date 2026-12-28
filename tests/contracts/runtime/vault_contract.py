@@ -17,7 +17,7 @@ if not __package__:
 
 from build_local import digest, worker_archive  # noqa: E402
 from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import isolated_env  # noqa: E402
+from contracts.paired import isolated_env  # noqa: E402
 from sayu_build.plugin_profiles import enable_mcp_vaults, local_module  # noqa: E402
 
 

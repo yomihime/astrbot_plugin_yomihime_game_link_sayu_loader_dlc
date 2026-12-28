@@ -1,18 +1,13 @@
 """Run one unchanged SDK plugin through registration, delivery, storage and shutdown."""
 
 import asyncio
-from base64 import b64decode
 import json
-from pathlib import Path
 import sys
+from base64 import b64decode
+from pathlib import Path
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 PLUGIN = "SdkProbe"
 INPUTS = [("alice", "zzcount first"), ("bob", "zzadd second"), ("alice", "zzcount third"), ("alice", "zzquote")]
@@ -79,12 +74,12 @@ async def native_messages(inputs=INPUTS, *, group_last=True):
 
 async def loader_messages():
     import game_profile
-    from port_errors import Unsupported
-    from sayu_compat import dispatch
-    from sayu_api.delivery import delivery_scope
-    from target_transport import current_reply
     from gsuid_core.utils.database.bind import core_db
+    from port_errors import Unsupported
+    from sayu_api.delivery import delivery_scope
+    from sayu_compat import dispatch
     from sqlalchemy import select
+    from target_transport import current_reply
 
     unit = sys.modules["plugins." + PLUGIN]
 
@@ -172,7 +167,11 @@ def catalog(unit):
 
 
 def remove_registration():
-    from gscore_sdk.plugin import get_local_meta_service, get_registered_sdk_plugins, unregister_sdk_plugin
+    from gscore_sdk.plugin import (
+        get_local_meta_service,
+        get_registered_sdk_plugins,
+        unregister_sdk_plugin,
+    )
     from gsuid_core.aps import scheduler
     from gsuid_core.utils.plugins_config.gs_config import all_config_list
 
@@ -359,7 +358,7 @@ if not Path(__file__).with_name('retry').exists():
     with management_scope(writable=True):
         await runtime.start(source, PLUGIN)
     try:
-        from gscore_sdk.plugin import get_registered_sdk_plugins, get_local_meta_service
+        from gscore_sdk.plugin import get_local_meta_service, get_registered_sdk_plugins
         from gsuid_core.aps import scheduler
         from gsuid_core.gss import gss
         from gsuid_core.sv import SL, config_plugins
@@ -448,7 +447,10 @@ async def loader(source):
         with management_scope(writable=True):
             await runtime.start(source, PLUGIN)
         try:
-            from gscore_sdk.plugin import get_local_meta_service, set_active_worker_backend
+            from gscore_sdk.plugin import (
+                get_local_meta_service,
+                set_active_worker_backend,
+            )
             from gsuid_core.utils.plugins_config.gs_config import all_config_list
 
             unit = sys.modules["plugins." + PLUGIN]
@@ -499,7 +501,3 @@ async def exercise(side, worker):
     entry.write_bytes((Path(__file__).resolve().parents[3] / "tests/sdk_plugin_fixture.py").read_bytes())
     sys.path.insert(0, str(worker if side == "loader" else Path.cwd()))
     return await (loader if side == "loader" else native)(source)
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

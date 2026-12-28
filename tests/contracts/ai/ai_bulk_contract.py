@@ -1,19 +1,14 @@
 """Offline comparison of scoped GsCore memory exports, counts and chunked SQL deletion."""
 
 import asyncio
+import sys
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
-import sys
 from typing import get_args
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 SCOPE = "user_global:101"
 STAMP = datetime(2025, 3, 1, 12)
@@ -28,8 +23,15 @@ def probes(script="tests/contracts/ai/ai_bulk_contract.py"):
 
 
 async def seed(maker):
-    from gsuid_core.ai_core.memory.database import AIMemEpisode, AIMemEntity, AIMemEdge, AIMemThread, AIMemPreference
-    from gsuid_core.ai_core.memory.database import mem_episode_entity_mentions, fts
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEdge,
+        AIMemEntity,
+        AIMemEpisode,
+        AIMemPreference,
+        AIMemThread,
+        fts,
+        mem_episode_entity_mentions,
+    )
 
     async with maker() as sql:
         rows = [AIMemEpisode(id=f"e{i:04d}", qdrant_id=f"q{i:04d}", scope_key=SCOPE, content=f"101: Journey {i}",
@@ -49,7 +51,12 @@ async def seed(maker):
 
 
 async def compare_rows():
-    from gsuid_core.ai_core.memory.database import AIMemEpisode, bulk_ops as api, fts, mem_episode_entity_mentions
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEpisode,
+        fts,
+        mem_episode_entity_mentions,
+    )
+    from gsuid_core.ai_core.memory.database import bulk_ops as api
     from pydantic import JsonValue
 
     keys = [SCOPE]
@@ -93,7 +100,8 @@ async def compare_rows():
 
 
 async def rollback():
-    from gsuid_core.ai_core.memory.database import AIMemEpisode, bulk_ops as api, fts
+    from gsuid_core.ai_core.memory.database import AIMemEpisode, fts
+    from gsuid_core.ai_core.memory.database import bulk_ops as api
 
     ep = await AIMemEpisode.create_episode(SCOPE, "101: Journey", ["101"], STAMP)
     progress = []
@@ -116,10 +124,10 @@ async def rollback():
 async def command_queries(expected):
     from types import SimpleNamespace
 
+    from contracts.storage.orm_retention_contract import raises
     from gsuid_core.ai_core.cognition.nodes import AICogNode, CogKind
     from gsuid_core.ai_core.memory.database import bulk_ops as api
     from gsuid_core.sv import SV
-    from contracts.storage.orm_retention_contract import raises
     from port_errors import Unsupported
     from sayu_api.delivery import delivery_scope
     from sayu_compat import dispatch
@@ -149,8 +157,9 @@ async def command_queries(expected):
 
 async def boundaries():
     from contracts.ai.ai_timeline_contract import route
-    from gsuid_core.ai_core.memory.database import AIMemEpisode, bulk_ops as api, fts
     from contracts.storage.orm_retention_contract import raises
+    from gsuid_core.ai_core.memory.database import AIMemEpisode, fts
+    from gsuid_core.ai_core.memory.database import bulk_ops as api
     from plugin_bindings import binding_scope
     from port_errors import Unsupported
     from target_transport import command_reply
@@ -209,9 +218,15 @@ async def boundaries():
 
 async def inconsistent_backup():
     """Legacy links may point outside their episode's group, even within one owner file."""
-    from gsuid_core.ai_core.memory.database import AIMemEpisode, AIMemEntity, AIMemEdge, bulk_ops as api
-    from gsuid_core.ai_core.memory.database import mem_episode_entity_mentions as link, fts
     from contracts.storage.orm_retention_contract import raises
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEdge,
+        AIMemEntity,
+        AIMemEpisode,
+        fts,
+    )
+    from gsuid_core.ai_core.memory.database import bulk_ops as api
+    from gsuid_core.ai_core.memory.database import mem_episode_entity_mentions as link
     from plugin_ai.identity import identity_session
     from plugin_bindings import binding_scope
     from port_errors import Unsupported
@@ -266,7 +281,8 @@ async def exercise(side, worker):
 
     try:
         from gsuid_core.ai_core.cognition.nodes import AICogNode, CogKind
-        from gsuid_core.ai_core.memory.database import bulk_ops as api, mem_episode_entity_mentions
+        from gsuid_core.ai_core.memory.database import bulk_ops as api
+        from gsuid_core.ai_core.memory.database import mem_episode_entity_mentions
 
         if native:
             async with db.engine.begin() as conn:
@@ -302,7 +318,3 @@ async def exercise(side, worker):
         with raises(Unsupported):
             api.empty_counts()
     return report
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

@@ -1,14 +1,9 @@
 """Compare the pinned AST checker and Loader views on synthetic private plugins."""
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 PLUGIN = "RuntimeProbe"
 SINGLE = "StandaloneProbe"
@@ -26,8 +21,12 @@ def _denied(func, *args, **kwargs):
 
 async def probe(plugin_name):
     from gsuid_core.data_store import get_res_path
-    from gsuid_core.runtime_bridge import isolation_check as checker, state
-    from gsuid_core.runtime_bridge.supervisor import PluginSupervisor, get_plugin_supervisor
+    from gsuid_core.runtime_bridge import isolation_check as checker
+    from gsuid_core.runtime_bridge import state
+    from gsuid_core.runtime_bridge.supervisor import (
+        PluginSupervisor,
+        get_plugin_supervisor,
+    )
 
     supervisor = get_plugin_supervisor()
     supervisor.set_force_in_process(True)
@@ -142,7 +141,8 @@ async def _loader(root, *, single):
     runtime = PluginRuntime(data)
     with management_scope(writable=True):
         runtime.install(source, name)
-    from gsuid_core.runtime_bridge import isolation_check as checker, state
+    from gsuid_core.runtime_bridge import isolation_check as checker
+    from gsuid_core.runtime_bridge import state
     from gsuid_core.runtime_bridge.supervisor import get_plugin_supervisor
 
     try:
@@ -204,7 +204,3 @@ async def exercise(side, worker):
     result = await _loader(root / "directory", single=False)
     result["single"] = await _loader(root / "single", single=True)
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

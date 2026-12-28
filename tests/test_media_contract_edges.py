@@ -1,25 +1,28 @@
-"""Only a live publisher grant can reuse an attachment during conversion."""
+"""Conversion of published attachments and web image references."""
 
 import asyncio
-from io import BytesIO
 import json
-from pathlib import Path
 import sys
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
+from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "worker"), str(ROOT / "packages")]
-from anonymous_http import read_scope  # noqa: E402
-from linked_media_reader import bind_document  # noqa: E402
-from plugin_image_fetch import install_image_fetch  # noqa: E402
-from plugin_segments import _encode_image_b64_sync, _linked_image  # noqa: E402
-from port_errors import Unsupported  # noqa: E402
-from sayu_loader.sayu import media_sources  # noqa: E402
+from anonymous_http import read_scope
+from linked_media_reader import bind_document
+from plugin_image_fetch import install_image_fetch
+from plugin_segments import _encode_image_b64_sync, _linked_image
+from plugin_web_images import ResourceImages
+from port_errors import Unsupported
+from sayu_loader.sayu import media_sources
 
 
 class LinkedImageTests(unittest.IsolatedAsyncioTestCase):
@@ -56,3 +59,69 @@ class LinkedImageTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(read.await_count, count)
             self.assertFalse(segment.URL_MAP)
             self.assertFalse(list(Path(data).iterdir()))
+
+
+class WebImages(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.assets = self.root / "resources"
+        self.temp = self.assets / "IMAGE_TEMP"
+        self.temp.mkdir(parents=True)
+        self.allowed = True
+        self.images = ResourceImages(self.assets, self.temp, lambda: None, self.authorize)
+        self.addAsyncCleanup(self.images.close)
+        self.file = self.temp / "frame.jpg"
+        Image.new("RGBA", (5, 6), "blue").save(self.file, format="PNG")
+
+    def authorize(self):
+        if not self.allowed:
+            raise Unsupported("management authority required")
+
+    async def test_fallback_transcoding_scope_and_retirement(self):
+        primary = self.file.with_suffix("")
+        (path, data, mime), _ = self.images.read(primary, self.file)
+        self.assertEqual((path, mime), (self.file, "image/jpeg"))
+        with Image.open(BytesIO(data)) as img:
+            self.assertEqual((img.format, img.size), ("JPEG", (5, 6)))
+        self.assertIsNone(self.images.read(primary))
+        gif = self.temp / "frame.gif"
+        Image.new("P", (5, 6)).save(gif)
+        self.assertEqual(self.images.read(gif)[0], (gif, gif.read_bytes(), "image/gif"))
+        with self.assertRaises(Unsupported):
+            self.images.read(primary, self.root / "private")
+        self.allowed = False
+        with self.assertRaises(Unsupported):
+            self.images.read(gif)
+        self.allowed = True
+        await self.images.close()
+        with self.assertRaises(Unsupported):
+            self.images.read(gif)
+
+    async def test_expiry_only_consumes_the_version_read_from_the_temporary_directory(self):
+        _, version = self.images.read(self.file)
+        self.images.schedule(self.file, version, 0)
+        self.file.write_bytes(b"replacement")
+        await asyncio.gather(*self.images._pending)
+        self.assertEqual(self.file.read_bytes(), b"replacement")
+        with self.assertRaises(Unsupported):
+            await self.images.delete(self.assets / "saved.jpg", 0)
+        await self.images.delete(self.file, 0)
+        self.assertFalse(self.file.exists())
+
+    async def test_shutdown_cancels_delayed_cleanup(self):
+        _, version = self.images.read(self.file)
+        self.images.schedule(self.file, version, 90)
+        pending = list(self.images._pending)
+        await self.images.close()
+        self.assertTrue(pending and all(t.cancelled() for t in pending))
+        self.assertTrue(self.file.exists())
+
+    async def test_disguised_files_are_not_forwarded_as_gifs(self):
+        disguised = self.temp / "frame.gif"
+        disguised.write_bytes(b"not an image")
+        with self.assertRaises(UnidentifiedImageError):
+            self.images.read(disguised)
+        disguised.write_bytes(self.file.read_bytes())
+        self.assertEqual(self.images.read(disguised)[0][2], "image/jpeg")
+        with self.assertRaises(Unsupported):
+            self.images.read(self.temp / ".." / self.temp.name / disguised.name)

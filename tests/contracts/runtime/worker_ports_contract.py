@@ -1,17 +1,12 @@
 """Compare the explicit worker channel, message frames, catalog and media RPC."""
 
 import asyncio
-from hashlib import sha256
 import json
-from pathlib import Path
 import sys
+from hashlib import sha256
+from pathlib import Path
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/runtime/worker_ports_contract.py"):
@@ -53,7 +48,10 @@ class Channel:
         from gscore_sdk.wire import rpc_frames as wire
         from gscore_sdk.wire.codec import event_to_wire
         from gscore_sdk.wire.messages import Event
-        from gsuid_core.runtime_bridge.rm_rpc_host import handle_rm_async_rpc, handle_rm_batch_flush_rpc
+        from gsuid_core.runtime_bridge.rm_rpc_host import (
+            handle_rm_async_rpc,
+            handle_rm_batch_flush_rpc,
+        )
 
         if isinstance(frame, wire.RmBatchFlushReq):
             self.media.append([[item.kind, bool(item.blob)] for item in frame.items])
@@ -101,7 +99,8 @@ class Channel:
 
 
 def build_state():
-    from gsuid_core.runtime_bridge import spool, worker_shim as shim
+    from gsuid_core.runtime_bridge import spool
+    from gsuid_core.runtime_bridge import worker_shim as shim
 
     channel = Channel()
     state = shim.WorkerRuntimeState(
@@ -114,6 +113,7 @@ def build_state():
 
 async def catalog(state):
     from types import ModuleType
+
     from gsuid_core.runtime_bridge import worker_shim as shim
     from gsuid_core.server import core_start_def, on_core_start
 
@@ -188,11 +188,10 @@ async def messages(state):
 
 
 async def media(state):
+    from gscore_sdk.runtime.protocol import RmBackendProtocol, RuntimeBackend
     from gscore_sdk.wire import rpc_frames as wire
     from gsuid_core.runtime_bridge import spool
     from gsuid_core.utils.resource_manager import RM, ResourceNotFoundError
-
-    from gscore_sdk.runtime.protocol import RmBackendProtocol, RuntimeBackend
 
     proxy = state.rm_proxy
     large = b"p" * (spool.SPOOL_THRESHOLD_BYTES + 1)
@@ -246,6 +245,7 @@ async def media(state):
 
 async def denied(*operations):
     import inspect
+
     from port_errors import Unsupported
 
     for operation in operations:
@@ -262,7 +262,7 @@ async def isolation(state):
     from gscore_sdk.wire import rpc_frames as wire
     from gsuid_core.runtime_bridge import spool
     from gsuid_core.utils.resource_manager import RM
-    from plugin_bindings import binding_scope, _current
+    from plugin_bindings import _current, binding_scope
 
     with binding_scope("first", "adapter", True, writable=True):
         own = build_state()
@@ -341,7 +341,3 @@ async def exercise(side, worker):
         await denied(lambda: bot.send("late"), state.flush_logs, lambda: pack(payload), lambda: register(payload))
         assert not state.spool_dir.exists()
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

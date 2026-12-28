@@ -1,8 +1,7 @@
 """Compare the pinned Waves startup hook on a legacy SQLite table and private owner stores.
 
 Run with the native reference interpreter and pass the frozen Waves worker, its
-SHA-256 and --loader-python. Use --expect-legacy-gap only for the recorded
-pre-reconciliation worker. The default requires repaired existing stores.
+SHA-256 and --loader-python. Existing stores must migrate without losing rows.
 """
 
 import argparse
@@ -24,7 +23,6 @@ if not __package__:
 from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
 from contracts.storage.orm_contract import PLUGIN, ROOT, load_models  # noqa: E402
 
-BASELINE_WORKER = "060e898ebf0ad2716aa738bbfbbbb720f579c5a65f3740ec1b90161aea0a06b2"
 OLD_COLUMNS = ["id", "user_id"]
 NEW_COLUMNS = [*OLD_COLUMNS, "lang"]
 
@@ -142,7 +140,7 @@ async def loader_case(source, worker):
     }
 
 
-def verify(native, loader, legacy):
+def verify(native, loader):
     assert (
         native["before_hook"]
         == loader["before_hook"]
@@ -158,12 +156,12 @@ def verify(native, loader, legacy):
     assert (
         loader["empty"] == loader["owners"]["new"] == {**native["after"], "owners": []}
     )
-    expected = {"error": "owner_schema_mismatch"} if legacy else native["value"]
+    expected = native["value"]
     assert loader["first"] == expected and loader["values"]["new"] == ""
     for name in ("old", "stale"):
         assert loader["values"][name] == expected
         assert loader["owners"][name] == {
-            "columns": OLD_COLUMNS if legacy else NEW_COLUMNS,
+            "columns": NEW_COLUMNS,
             "owners": [name],
             "new_table": True,
         }
@@ -173,8 +171,6 @@ def run(args, work):
     worker = args.worker.resolve()
     if sha256(worker.read_bytes()).hexdigest() != args.worker_sha256:
         raise ValueError("worker digest mismatch")
-    if args.expect_legacy_gap and args.worker_sha256 != BASELINE_WORKER:
-        raise ValueError("legacy comparison requires the recorded baseline worker")
     lock = json.loads((ROOT / "profiles/lock.json").read_bytes())["waves"]
     digest = lock["snapshot_sha256"]
     snapshot = ROOT / f".sayu-local/runtime/{PLUGIN}-{digest}.zip"
@@ -217,15 +213,13 @@ def run(args, work):
             timeout=120,
         )
         results[side] = json.loads(receipt.read_bytes())
-    verify(results["native"], results["loader"], args.expect_legacy_gap)
+    verify(results["native"], results["loader"])
     return {
         "reference": REFERENCE_COMMIT,
         "reference_files": copied,
         "snapshot_sha256": digest,
         "worker_sha256": args.worker_sha256,
-        "outcome": "confirmed_legacy_gap"
-        if args.expect_legacy_gap
-        else "matched_native",
+        "outcome": "matched_native",
         **results,
     }
 
@@ -238,7 +232,6 @@ def main():
         "--reference", type=Path, default=ROOT / ".sayu-local/reference"
     )
     parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--expect-legacy-gap", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--side", choices=("native", "loader"), help=argparse.SUPPRESS)
     parser.add_argument("--source", type=Path, help=argparse.SUPPRESS)

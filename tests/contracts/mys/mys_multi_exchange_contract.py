@@ -26,6 +26,7 @@ if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
+from contracts.support.runtime_fixture import worker_bindings
 from contracts.mys.mys_domestic_enrollment_contract import check_role_index, counts, role_response, run_native, sha
 from contracts.media.image_contract_fixture import pixel_signature, set_image_quality
 from contracts.mys.mys_native_enrollment import (
@@ -1150,17 +1151,13 @@ async def check_pair(args, root, values):
 
 
 def binding_for(args):
-    import ast
     from zipfile import ZipFile
 
     with args.package.open("rb") as source:
         assert hashlib.file_digest(source, "sha256").hexdigest() == args.sha256
         source.seek(0)
         with ZipFile(source) as archive:
-            definitions = ast.parse(
-                archive.read("packages/sayu_loader/sayu/runtime.py")
-            )
-            mapping = ast.literal_eval(definitions.body[0].value)
+            mapping = worker_bindings(archive)
     return mapping[args.profile]
 
 

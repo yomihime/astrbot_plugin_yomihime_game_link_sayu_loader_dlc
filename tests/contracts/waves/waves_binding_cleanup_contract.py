@@ -1,12 +1,12 @@
 """Check upstream Waves unbinding and associated stamina-row cleanup across restarts.
 
-Run with the reference interpreter and a sealed DLC --package/--sha256. The
-external transport is offline. Import legacy rows between stopped processes
-only if the frozen worker cannot create them through the upstream method.
+Run with the reference interpreter and a sealed DLC --package/--sha256.
+Use --current for the reference with the standalone SDK.
+Both sides create their own rows. Add --exercise-updates to verify writes and
+reads around cleanup and reopening. The external transport is offline.
 """
 
 import argparse
-import ast
 from contextlib import closing
 from hashlib import sha256
 import json
@@ -23,17 +23,17 @@ if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
+from contracts.support.runtime_fixture import worker_bindings
 from contracts.accounts import upstream_account_contract as contract
 from contracts.mys.fixture_role_ids import PRIMARY_ROLE, SECOND_BINDING_ROLE
+from contracts.support import reference as current_reference
 from contracts.support.native_contract import copy_reference
 from contracts.waves.waves_owner_preference_contract import OWNERS, offline_startup
 
 
 ROLES = (PRIMARY_ROLE, SECOND_BINDING_ROLE)
 PHASE = "SAYU_BINDING_CLEANUP_PHASE"
-BASELINE_WORKER = "27705eb115ccfc3c3c09cba25ee2016379122317a1a711df381fc19c0c3d9f2e"
-EMPTY_FLOW = "SAYU_EMPTY_STAMINA_FLOW"
-BASELINE_CREATION = "4bcee38c5cda82ca6324fae04ee58c9cf75ff607bf0e26002fbad6b84335dd4c"
+EXERCISE_UPDATES = "SAYU_STAMINA_UPDATES"
 
 
 def read(path):
@@ -83,42 +83,9 @@ def business_state(state):
     return state["binds"], state["rows"]
 
 
-def import_native_rows(native, loader):
-    # Only the disposable databases created by the unmodified native method.
-    # Copy by actual owner/adapter between processes; do not touch bindings.
-    sources = {}
-    for _, db in databases(native):
-        db.row_factory = sqlite3.Row
-        for row in db.execute("SELECT * FROM WavesStaminaRecord ORDER BY id"):
-            values = dict(row)
-            sources.setdefault((values["user_id"], values["bot_id"]), []).append(values)
-            assert not values["user_email"] and values["uid"] in ROLES
-    assert set(sources) == set(OWNERS)
-    assert all(len(v) == len(ROLES) for v in sources.values())
-    copied = []
-    for p, db in databases(loader):
-        owners = db.execute("SELECT user_id,bot_id FROM WavesBind").fetchall()
-        if not owners:
-            continue
-        owner, = owners
-        assert owner in sources and owner not in copied
-        with closing(sqlite3.connect(p)) as writer, writer:
-            assert writer.execute("SELECT count(*) FROM WavesStaminaRecord").fetchone() == (0,)
-            for row in sources[owner]:
-                keys = list(row)
-                assert all(k.isidentifier() for k in keys)
-                writer.execute(f'INSERT INTO WavesStaminaRecord ({",".join(keys)}) '
-                               f'VALUES ({",".join("?" for _ in keys)})', tuple(row.values()))
-        copied.append(owner)
-    assert set(copied) == set(OWNERS)
-    native_state, loader_state = snapshot(native), snapshot(loader)
-    assert business_state(native_state) == business_state(loader_state)
-    assert native_state["full_row_fingerprints"]["WavesStaminaRecord"] == loader_state["full_row_fingerprints"]["WavesStaminaRecord"]
-
-
 async def child(key, mode, work, libraries, stack, lifecycle, *_):
     phase = int(os.environ[PHASE])
-    empty_flow = os.environ.get(EMPTY_FLOW) == "1"
+    exercise_updates = os.environ.get(EXERCISE_UPDATES) == "1"
     if mode == "native":
         runpy.run_path(str(contract.ROOT / "worker/worker_storage.py"))["install_write_guard"](work, work / "data")
     else:
@@ -151,7 +118,7 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
             argument = ev.text.strip()
             update = argument.startswith("update ")
             role = argument.removeprefix("update ").strip()
-            assert role in ROLES and (empty_flow or not update)
+            assert role in ROLES and (exercise_updates or not update)
             try:
                 result = await model.upsert_stamina_query(
                     ev.user_id, ev.bot_id, "again" if update else "fixture", role,
@@ -163,7 +130,7 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
 
         @fixture.on_fullmatch("localrecordread", prefix=False, block=True)
         async def read_records(bot, ev):
-            assert empty_flow and phase in (2, 3) and (ev.user_id, ev.bot_id) in OWNERS
+            assert exercise_updates and phase in (2, 3) and (ev.user_id, ev.bot_id) in OWNERS
             rows = await model.select_data_list(ev.user_id, ev.bot_id)
             values = sorted([r.uid, r.mr_query_time, r.mr_value, r.is_ck_valid, r.bot_self_id]
                             for r in rows or [])
@@ -202,12 +169,12 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
                 for role in ROLES:
                     await call("bind", owner, "ww绑定" + role)
                     await call("persist", owner, "localrecordfixture " + role)
-            if empty_flow:
+            if exercise_updates:
                 for owner in OWNERS:
                     for role in ROLES:
                         await call("update", owner, "localrecordfixture update " + role)
         elif phase == 2:
-            if empty_flow:
+            if exercise_updates:
                 for owner in OWNERS:
                     await call("read", owner, "localrecordread")
             await call("single", OWNERS[0], "ww删除" + ROLES[0])
@@ -215,7 +182,7 @@ async def child(key, mode, work, libraries, stack, lifecycle, *_):
             await call("all", OWNERS[0], "ww删除全部特征码")
         else:
             await call("view", OWNERS[0], "ww查看")
-            if empty_flow:
+            if exercise_updates:
                 for owner in OWNERS:
                     await call("read", owner, "localrecordread")
     return {"phase": phase, "pid": os.getpid(), "before": before, "after": snapshot(work),
@@ -226,28 +193,22 @@ def run(args, root):
     package = args.package.resolve()
     assert sha256(package.read_bytes()).hexdigest() == args.sha256
     with ZipFile(package) as archive:
-        exe, worker, digest, source, source_sha, _ = ast.literal_eval(
-            archive.read("packages/sayu_loader/sayu/runtime.py").decode().split("=", 1)[1]
-        )["waves"]
+        exe, worker, digest, source, source_sha, _ = worker_bindings(archive)["waves"]
     assert sha256(Path(worker).read_bytes()).hexdigest() == digest
     assert sha256(Path(source).read_bytes()).hexdigest() == source_sha == contract.LOCK["waves"]["snapshot_sha256"]
-    baseline = args.expect_legacy_gap
-    empty_flow = args.require_native_creation or args.expect_creation_gap
-    if baseline:
-        assert digest == BASELINE_WORKER
-    if args.expect_creation_gap:
-        assert digest == BASELINE_CREATION
     libs = (Path(exe).parent.parent / "Lib/site-packages" if os.name == "nt"
             else next((Path(exe).parent.parent / "lib").glob("python*/site-packages")))
     results = {key: [] for key in ("native", "loader")}
-    seeded_from_native = False
     for phase in (1, 2, 3):
         for side in results:
             work = root / side
             if phase == 1:
                 work.mkdir()
                 if side == "native":
-                    reference = copy_reference(contract.LOCAL / "reference", work)
+                    if args.current:
+                        reference = current_reference.copy_reference(current_reference.REFERENCE, work)
+                    else:
+                        reference = copy_reference(contract.LOCAL / "reference", work)
                 else:
                     (work / "worker.pyz").write_bytes(Path(worker).read_bytes())
                 with ZipFile(source) as archive:
@@ -258,40 +219,35 @@ def run(args, root):
             env.update({k: str(work / "home") for k in
                         ("HOME", "USERPROFILE", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME")})
             env[PHASE] = str(phase)
-            if empty_flow:
-                env[EMPTY_FLOW] = "1"
+            if args.exercise_updates:
+                env[EXERCISE_UPDATES] = "1"
             out = work / f"phase-{phase}.json"
             subprocess.run([sys.executable if side == "native" else exe, "-IB", "-X", "utf8", __file__,
                             "--child", "--profile", "waves", "--mode", side, "--libraries", str(libs),
+                            *(["--current"] if args.current else []),
                             "--output", str(out)], cwd=work, env=env, check=True, timeout=180)
             results[side].append(read(out))
         if phase == 1:
             native, loader = (results[side][0]["after"] for side in ("native", "loader"))
             assert len(native["rows"]) == 6 and loader["binds"] == native["binds"]
-            if not loader["rows"] and not empty_flow:
-                import_native_rows(root / "native", root / "loader")
-                seeded_from_native = True
-            elif not args.expect_creation_gap:
-                assert business_state(loader) == business_state(native)
+            assert business_state(loader) == business_state(native)
     native, loader = results.values()
-    if empty_flow:
-        assert not seeded_from_native
-        for side, phases in results.items():
-            gap = side == "loader" and args.expect_creation_gap
+    if args.exercise_updates:
+        for phases in results.values():
             assert not phases[0]["before"]["rows"] and not phases[0]["before"]["binds"]
             creates = [c for c in phases[0]["cases"] if c["case"] == "persist"]
             updates = [c for c in phases[0]["cases"] if c["case"] == "update"]
             assert len(creates) == len(updates) == 6
-            expected_reply = [{"text": '"Unsupported"' if gap else "true"}]
+            expected_reply = [{"text": "true"}]
             assert all(c["parts"] == expected_reply for c in [*creates, *updates])
-            assert [len(c["state"]["rows"]) for c in creates] == ([0] * 6 if gap else list(range(1, 7)))
+            assert [len(c["state"]["rows"]) for c in creates] == list(range(1, 7))
             for i, update in enumerate(updates):
                 previous = creates[-1] if not i else updates[i - 1]
                 before = {tuple(row[:3]): row[3:] for row in previous["state"]["stamina_row_keys"]}
                 after = {tuple(row[:3]): row[3:] for row in update["state"]["stamina_row_keys"]}
                 assert before.keys() == after.keys()
                 changed = [key for key in before if before[key] != after[key]]
-                assert changed == ([] if gap else [(*OWNERS[i // 2], ROLES[i % 2])])
+                assert changed == [(*OWNERS[i // 2], ROLES[i % 2])]
                 assert all(before[k][0] == after[k][0] for k in before)
             assert phases[1]["before"] == phases[0]["after"]
             for phase in phases[1:]:
@@ -299,12 +255,8 @@ def run(args, root):
                 assert len(reads) == len(OWNERS)
                 values = sorted([uid, 1244, i + 31, False, "again"] for i, uid in enumerate(ROLES))
                 for owner, parts in zip(OWNERS, reads, strict=True):
-                    expected = [] if gap or phase["phase"] == 3 and owner == OWNERS[0] else values
+                    expected = [] if phase["phase"] == 3 and owner == OWNERS[0] else values
                     assert json.loads(parts[0]["text"]) == expected
-        if args.expect_creation_gap:
-            assert all(not c["state"]["rows"] for p in loader for c in p["cases"])
-            return {"package": args.sha256, "worker": digest, "source": source_sha, "reference": reference,
-                    "outcome": "confirmed_creation_gap", "synthetic_legacy_rows_imported": False, **results}
         for a, b in zip(native, loader, strict=True):
             for x, y in zip(a["cases"], b["cases"], strict=True):
                 # Physical IDs are local to each DB. Every other stored field,
@@ -335,22 +287,15 @@ def run(args, root):
                 actual = record["state"]["full_row_fingerprints"][table]
                 assert [r for r in actual if tuple(r[:2]) != OWNERS[0]] == expected
     assert all(not c["handler_exceptions"] and not c["caught_cleanup"] for c in native[1]["cases"])
-    if baseline:
-        assert seeded_from_native and [len(c["state"]["rows"]) for c in loader[1]["cases"]] == [6, 6, 6]
-        assert all(c["parts"] == [{"text": '"Unsupported"'}] for c in loader[0]["cases"] if c["case"] == "persist")
-        assert [c["handler_exceptions"] for c in loader[1]["cases"]] == [
-            [["delete_by_uid", "DatabaseError"]], [], [["delete_by_user", "DatabaseError"]]
-        ]
-        assert [c["caught_cleanup"] for c in loader[1]["cases"]] == [["delete_uid"], [], ["send_waves_bind_uid_msg"]]
-    else:
-        assert all(business_state(a["state"]) == business_state(b["state"]) for a,b in zip(native[1]["cases"], loader[1]["cases"], strict=True))
-        assert all(not c["handler_exceptions"] and not c["caught_cleanup"] for c in loader[1]["cases"])
+    assert all(business_state(a["state"]) == business_state(b["state"]) for a,b in zip(native[1]["cases"], loader[1]["cases"], strict=True))
+    assert all(not c["handler_exceptions"] and not c["caught_cleanup"] for c in loader[1]["cases"])
     creation = {
         side: [c["parts"][0]["text"] for c in phases[0]["cases"] if c["case"] == "persist"]
         for side, phases in results.items()
     }
     return {"package": args.sha256, "worker": digest, "source": source_sha, "reference": reference,
-            "creation_results": creation, "synthetic_legacy_rows_imported": seeded_from_native, **results}
+            "reference_commit": current_reference.COMMIT if args.current else contract.REFERENCE_COMMIT,
+            "creation_results": creation, **results}
 
 
 if __name__ == "__main__":
@@ -361,10 +306,8 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--package", type=Path, required=True)
         parser.add_argument("--sha256", required=True)
-        group = parser.add_mutually_exclusive_group()
-        group.add_argument("--expect-legacy-gap", action="store_true")
-        group.add_argument("--expect-creation-gap", action="store_true", help="Confirm the frozen-45 empty-DB baseline.")
-        group.add_argument("--require-native-creation", action="store_true", help="Require genuine creation on both sides with no row imports.")
+        parser.add_argument("--current", action="store_true", help="Use the current verified native core and SDK.")
+        parser.add_argument("--exercise-updates", action="store_true", help="Also update and read back every stamina record.")
         parser.add_argument("--output", type=Path, required=True)
         args = parser.parse_args()
         with TemporaryDirectory(dir=contract.LOCAL) as tmp:

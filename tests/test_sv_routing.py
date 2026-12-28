@@ -1,12 +1,12 @@
-"""Authorized routing settings affect future registrations in the active profile."""
+"""Service routing and trigger tables across worker generations."""
 
-from contextvars import copy_context
-from copy import copy
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from contextvars import copy_context
+from copy import copy
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
 import sayu_compat as loader
@@ -53,8 +53,8 @@ class RoutingTests(unittest.TestCase):
             prefixes.append("another")
 
     def test_prefix_serialization_and_routing_use_authorized_values(self):
-        from gsuid_core.sv import get_plugin_prefixs
         from gsuid_core.config import plugin_config_store
+        from gsuid_core.sv import get_plugin_prefixs
 
         items = get_plugin_prefixs(plugin_name="sample")
         self.assertIsInstance(items, list)
@@ -208,3 +208,112 @@ class TriggerTableTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(get_trigger_index().owner_of(candidate))
         self.service.on_fullmatch("run", prefix=False)(self.reply)
         self.assertIs(get_trigger_index().owner_of(self.table["run"]), self.service)
+
+
+class TriggerGenerationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.install()
+
+    def install(self):
+        loader.install("Probe", "probe", self.root, runtime_mode="package")
+
+    async def test_missing_plugin_prefixes_follow_active_language(self):
+        from unittest.mock import patch
+
+        from gsuid_core import i18n, sv
+
+        with patch.object(i18n, "t", return_value="translated error") as translate:
+            for query in (sv.get_plugin_prefix, sv.get_plugin_prefixs, sv.get_plugin_force_prefix,
+                          sv.get_plugin_force_prefixs, sv.get_plugin_available_prefix):
+                with self.assertRaises(ValueError) as raised:
+                    query("absent")
+                translate.assert_called_with("插件{plugin_name}不存在!", plugin_name="absent")
+                self.assertEqual(str(raised.exception), "translated error")
+
+    async def test_saved_constructors_and_version_helpers_retire(self):
+        from gsuid_core import sv, trigger
+
+        owner = loader.Plugins("Probe")
+        self.assertIs(type(owner), sv.Plugins)
+        self.assertIs(type(loader.SV("first")), sv.SV)
+        self.install()
+        from gsuid_core import sv as fresh
+        from gsuid_core import trigger as current
+
+        before = current.registry_version()
+        for operation in (
+            lambda: sv.SV("late"),
+            lambda: sv.Plugins("Probe"),
+            lambda: sv.modify_func(self.install),
+            trigger.registry_version,
+            trigger.bump_registry_version,
+        ):
+            with self.assertRaises(Unsupported):
+                operation()
+        self.assertEqual(current.registry_version(), before)
+        self.assertEqual(fresh.SL.lst, {})
+        self.assertEqual(fresh.SL.plugins, {})
+        self.assertIs(type(fresh.SV("second").plugins), fresh.Plugins)
+
+    async def test_cached_callback_cannot_switch_service_permissions(self):
+        from gsuid_core.sv import SV
+        from gsuid_core.trigger_index import get_trigger_index, reset_trigger_index
+
+        restricted = SV("restricted", pm=1)
+        ordinary = SV("ordinary")
+
+        @restricted.on_fullmatch("settings")
+        async def restricted_action(bot, event):
+            self.fail("cross-service callback")
+
+        trigger = restricted.TL["fullmatch"]["settings"]
+        index = get_trigger_index()
+        trigger.sv = ordinary
+        self.assertIs(index.owner_of(trigger), restricted)
+        for _ in range(2):
+            with self.assertRaises(loader.NoMatch):
+                await loader.dispatch("settings", conversation_kind="direct")
+            reset_trigger_index()
+
+    async def test_listener_changes_apply_to_next_message(self):
+        from gsuid_core.sv import SV
+
+        service = SV("mutable")
+
+        async def next_handler(bot, event):
+            await bot.send("new")
+
+        @service.on_message("observe", block=True)
+        async def observe(bot, event):
+            service.TL["command"]["go"].func = next_handler
+            await bot.send("observe")
+
+        @service.on_command("go")
+        async def original(bot, event):
+            await bot.send("original")
+
+        for label in ("original", "new"):
+            self.assertEqual(await loader.dispatch("go"), [{"text": "observe"}, {"text": label}])
+
+    async def test_block_selects_callbacks_before_priority_queue_delivery(self):
+        from gsuid_core.sv import SV
+
+        service = SV("overlap")
+
+        async def send(bot, event):
+            await bot.send(event.command)
+
+        service.on_message("observe")(send)
+        service.on_fullmatch("go now")(send)
+        service.on_command("go")(send)
+        service.on_prefix("g", block=True)(send)
+        service.on_keyword("now")(send)
+
+        # Equal user priorities in _Bot produce a different dequeue order.
+        self.assertEqual(
+            await loader.dispatch("go now"),
+            [{"text": label} for label in ("observe", "go", "go now", "g")],
+        )

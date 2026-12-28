@@ -1,13 +1,10 @@
 """Compare pinned AI storage with the packaged worker without starting AI or Core."""
 
-import argparse
 import ast
 import asyncio
-from contextlib import chdir
 import json
-from pathlib import Path
 import sys
-import tempfile
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from weakref import ref
@@ -20,9 +17,10 @@ if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
-from sayu_build.ai.store import source  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
+from contracts.ai.archive import compare_storage  # noqa: E402
 from contracts.storage.orm_retention_contract import raises  # noqa: E402
+from contracts.support.native_contract import offline  # noqa: E402
+from sayu_build.ai.store import source  # noqa: E402
 
 
 def context(actor="101"):
@@ -281,14 +279,4 @@ async def run(worker, root, loader_only):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", required=True, type=Path)
-    parser.add_argument("--work", required=True, type=Path)
-    parser.add_argument("--loader-only", action="store_true")
-    args = parser.parse_args()
-    archive = args.worker.resolve()
-    args.work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=args.work.resolve()) as folder, chdir(folder):
-        asyncio.run(run(archive, Path(folder), args.loader_only))
-    print("Passed AI state, records, scheduled rows, statistics and isolation",
-          "(worker only)" if args.loader_only else "(including native comparison)")
+    compare_storage(run, __doc__, "Passed AI state, records, scheduled rows, statistics and isolation")

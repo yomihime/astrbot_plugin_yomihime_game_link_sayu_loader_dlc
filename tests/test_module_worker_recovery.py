@@ -3,25 +3,19 @@
 import asyncio
 import base64
 import hashlib
-import importlib.util
 import json
 import os
-from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
 import threading
-from types import ModuleType, SimpleNamespace
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from contracts.support.runtime_fixture import MODULE, adapter
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
-from contracts.support.runtime_fixture import sample_plugins  # noqa: E402
-
-
-MODULE = ROOT / "packages/sayu_loader/sayu/module.py"
 WORKER = """
 import json,os,sys,time
 from pathlib import Path
@@ -80,44 +74,6 @@ if (data/'delay-stop').exists():
     record('stopping')
     gate('delay-stop')
 """
-
-
-def adapter(binding):
-    # Import the production adapter with only the SDK symbols resolved at import.
-    package = ModuleType("recovery_fixture")
-    sdk = package._api_v2 = ModuleType("recovery_fixture._api_v2")
-    sdk.ServiceUnavailable = type("Unavailable", (RuntimeError,), {})
-    sdk.AccessDenied = type("AccessDenied", (RuntimeError,), {})
-    sdk.InvalidInvocation = type("InvalidInvocation", (RuntimeError,), {})
-    sdk.HttpRequest = lambda source, path, **fields: SimpleNamespace(
-        source_id=source, path=path, **fields
-    )
-    sdk.SourceHttpError = type("SourceHttpError", (RuntimeError,), {})
-    sdk.Privacy = SimpleNamespace(PRIVATE="private", PUBLIC="public")
-    sdk.ErrorCode = SimpleNamespace(NOT_FOUND=1, UNSUPPORTED=2, UPSTREAM_ERROR=3)
-    sdk.ModuleHandlers = lambda capabilities, *_: SimpleNamespace(
-        capabilities=capabilities
-    )
-    runtime = ModuleType("recovery_fixture.sayu.runtime")
-    runtime.WORKERS = {"probe": binding}
-    runtime.PLUGINS = sample_plugins()
-    runtime.PLUGINS["probe"] = ("ProbeFactory", {"query": "public", "account": "owner"})
-    spec = importlib.util.spec_from_file_location(
-        "recovery_fixture.sayu.module", MODULE
-    )
-    subpackage = ModuleType("recovery_fixture.sayu")
-    subpackage.__path__ = [str(MODULE.parent)]
-    target = importlib.util.module_from_spec(spec)
-    with patch.dict(
-        sys.modules,
-        {
-            package.__name__: package,
-            subpackage.__name__: subpackage,
-            runtime.__name__: runtime,
-        },
-    ):
-        spec.loader.exec_module(target)
-    return target
 
 
 class WorkerRecoveryTests(unittest.IsolatedAsyncioTestCase):

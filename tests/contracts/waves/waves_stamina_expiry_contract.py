@@ -1,7 +1,7 @@
 """Run the unchanged Waves stamina command across publisher-side session expiration.
 
 Native: --profile waves --mode native --current --output FILE. SDK: --current --native ENROLLMENT_ORACLE
---core CORE --package ZIP --sha256 SHA --output FILE [--expect-frozen49].
+--core CORE --package ZIP --sha256 SHA --output FILE.
 An optional --assets JSON maps public resource-relative paths to [local file,SHA256].
 The account and stamina databases start empty on both sides.
 Use --images DIR to retain the two synthetic cards. For a matched Windows font
@@ -14,7 +14,6 @@ bot stored by the original handler before and after reopening its database.
 """
 
 import argparse
-import ast
 import asyncio
 import base64
 from contextlib import asynccontextmanager, closing
@@ -32,7 +31,6 @@ import threading
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import urlsplit
-from zipfile import ZipFile
 
 if not __package__:
     _root = Path(__file__).resolve().parents[3]
@@ -40,7 +38,7 @@ if not __package__:
 
 from contracts.accounts import upstream_account_contract as native
 from contracts.delivery.player_delivery_contract import add_core_archive_options, check, offline_worker
-from contracts.waves.waves_role_list_contract import Scenario as RoleList, PUBLISHER_AGENT
+from contracts.waves.waves_role_list_contract import Scenario as RoleList, PUBLISHER_AGENT, snapshot_region
 from contracts.waves.waves_refresh_dispatch_contract import stored
 
 PREFIX = "/aki/roleBox/akiBox/"
@@ -49,7 +47,6 @@ REFRESH = PREFIX + "refreshData"
 BASE = PREFIX + "baseData"
 DAILY = "/gamer/widget/game3/getData"
 SESSION = "/aki/roleBox/requestToken"
-FROZEN49 = "603c8a6f083df3912b4f3f909e0f72058b6edbd81d5dca7de2fb518e0d7d3f9d"
 RECEIVER = "fixture"
 
 
@@ -414,7 +411,6 @@ def run_sdk():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("core", "native", "package", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--expect-frozen49", action="store_true")
     parser.add_argument("--current", action="store_true", help="Require the current reference on both sides")
     parser.add_argument("--check-receiver", action="store_true")
     parser.add_argument("--check-delivery", action="store_true")
@@ -422,7 +418,6 @@ def run_sdk():
     add_core_archive_options(parser)
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
-    assert not args.expect_frozen49 or args.sha256 == FROZEN49
     def core_revision():
         git = ["git", "-C", str(args.core)]
         revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
@@ -433,18 +428,7 @@ def run_sdk():
 
     revision = core_revision()
     args.profile, args.source = "waves", "sayu_waves_roles"
-    with ZipFile(args.package) as z:
-        binding = ast.literal_eval(
-            ast.parse(z.read("packages/sayu_loader/sayu/runtime.py")).body[0].value
-        )["waves"]
-    assert sha256(Path(binding[3]).read_bytes()).hexdigest() == binding[4]
-    with ZipFile(binding[3]) as z:
-        tree = ast.parse(z.read("XutheringWavesUID/XutheringWavesUID/utils/api/api.py"))
-    region = next(
-        ast.literal_eval(n.value)
-        for n in tree.body
-        if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "SERVER_ID"
-    )
+    region = snapshot_region(args.package, args.sha256)
 
     from contracts.support.reference import COMMIT, verified_cases
     from contracts.support.native_contract import REFERENCE_COMMIT
@@ -477,23 +461,19 @@ def run_sdk():
         def player_policy(self, owner):
             pol = super().player_policy(owner)
             changes = {"session_path": SESSION}
-            if not args.expect_frozen49:
-                from ygl_test_subject.services.player_resources import (
-                    PlayerResourceForm,
-                )
+            from ygl_test_subject.services.player_resources import (
+                PlayerResourceForm,
+            )
 
-                changes["resources"] = tuple(
-                    PlayerResourceForm(*s) for s in form_specs()
-                )
+            changes["resources"] = tuple(
+                PlayerResourceForm(*s) for s in form_specs()
+            )
             return replace(pol, path=SESSION, delivery=replace(pol.delivery, **changes))
 
         def external_peer(self, policy):
             from tests.fixtures.player_delivery import player_peer
 
-            if args.expect_frozen49:
-                from tests.fixtures.player_session import RoleSessionPeer as Parent
-            else:
-                from tests.fixtures.player_resource import ResourcePeer as Parent
+            from tests.fixtures.player_resource import ResourcePeer as Parent
 
             class Peer(Parent):
                 expected_host = "api.kurobbs.com"
@@ -604,17 +584,14 @@ def run_sdk():
         report["core_archive_sha256"] = args.core_archive_sha256
     args.output.write_text(json.dumps(report, indent=2), "utf8")
     for stage, row in report["facts"].items():
-        if args.expect_frozen49:
-            assert not row["paths"] and not row["rotated"] and row["stamina"] == []
-        else:
-            require_order(row["paths"], stage == "expired")
-            assert (
-                row["rotated"] == (stage == "expired")
-                and row["persisted"]
-                and row["stamina"] == [47]
-            )
-            if report["assets"]:
-                assert row["blocks"] == ["image"] and row["status"] == "success"
+        require_order(row["paths"], stage == "expired")
+        assert (
+            row["rotated"] == (stage == "expired")
+            and row["persisted"]
+            and row["stamina"] == [47]
+        )
+        if report["assets"]:
+            assert row["blocks"] == ["image"] and row["status"] == "success"
 
 
 def compare(native_path, sdk_path, *, equal_pixels=False, check_receiver=False, check_delivery=False):

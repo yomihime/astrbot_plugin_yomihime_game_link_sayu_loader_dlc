@@ -1,24 +1,19 @@
 """Compare scoped thread recall, archived dialogue and knowledge pagination offline."""
 
 import asyncio
+import sys
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import timedelta, timezone
 from importlib.util import find_spec
 from pathlib import Path
-import sys
 from unittest.mock import patch
 from uuid import UUID
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.ai_memory_writes_contract import SCOPE, START, edge  # noqa: E402
-from contracts.ai.ai_timeline_contract import context, route  # noqa: E402
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.ai.ai_memory_writes_contract import SCOPE, START, edge
+from contracts.ai.ai_timeline_contract import context, route
+from contracts.storage.orm_retention_contract import raises
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_thread_handles_contract.py"):
@@ -35,8 +30,8 @@ def probes(script="tests/contracts/ai/ai_thread_handles_contract.py"):
 
 
 async def seed(maker):
-    from gsuid_core.ai_core.memory.database import AIMemEpisode, AIMemThread
     from gsuid_core.ai_core.database.models import AIKnowledgeChunk
+    from gsuid_core.ai_core.memory.database import AIMemEpisode, AIMemThread
 
     async with maker() as sql:
         sql.add(AIMemThread(id="story", scope_key=SCOPE, title="Violet", aliases=["小紫"], summary="旅行",
@@ -93,12 +88,22 @@ async def local_vectors(maker):
         return "sdk unavailable"
     from gsuid_core.ai_core.memory import vector
     from gsuid_core.ai_core.memory.database import AIMemEpisode
-    from gsuid_core.ai_core.memory.retrieval.thread_recall import recall_thread_candidates
+    from gsuid_core.ai_core.memory.retrieval.thread_recall import (
+        recall_thread_candidates,
+    )
     from gsuid_core.ai_core.rag import base
     from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
-    from gsuid_core.ai_core.rag.embedding_registry import EmbeddingProviderEntry, register_embedding_provider
+    from gsuid_core.ai_core.rag.embedding_registry import (
+        EmbeddingProviderEntry,
+        register_embedding_provider,
+    )
     from gsuid_core.ai_core.rag.qlocal import LocalQdrant
-    from gsuid_core.ai_core.rag.qmodels import Distance, Modifier, SparseVectorParams, VectorParams
+    from gsuid_core.ai_core.rag.qmodels import (
+        Distance,
+        Modifier,
+        SparseVectorParams,
+        VectorParams,
+    )
 
     class Count(EmbeddingProvider):
         @property
@@ -249,6 +254,9 @@ async def boundaries(maker):
         assert [ep["id"] for ep in selected] == ["public"]
 
 
+OPTIONAL_DEPENDENCIES = {"vectors": ("qdrant_client", "sdk unavailable")}
+
+
 async def exercise(side, worker):
     sys.addaudithook(offline)
     native = side == "native"
@@ -301,7 +309,3 @@ async def exercise(side, worker):
             await db.engine.dispose()
         else:
             await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__, optional={"vectors": ("qdrant_client", "sdk unavailable")})

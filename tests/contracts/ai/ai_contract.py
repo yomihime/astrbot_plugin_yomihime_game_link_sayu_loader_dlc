@@ -1,40 +1,49 @@
 """Compare plugin AI declarations, local trigger replay and helpers without a model."""
 
-import argparse
 import asyncio
-from contextlib import nullcontext
-from dataclasses import asdict, fields
-import hashlib
 import json
-from pathlib import Path
 import random
 import re
-import subprocess
 import sys
-import tempfile
+from contextlib import nullcontext
+from dataclasses import asdict, fields
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 if not __package__:
     sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
+from build_local import worker_archive  # noqa: E402
+from contracts.ai.ai_agent_checks import agent_checks  # noqa: E402
+from contracts.ai.ai_extension_checks import extension_checks  # noqa: E402
 from contracts.ai.ai_local_checks import (  # noqa: E402
-    control_directives, display_times, embedding_scores, local_content, local_profiles, local_scope, mcp_declarations,
-    multimodal_formats, protocol_content,
+    control_directives,
+    display_times,
+    embedding_scores,
+    local_content,
+    local_profiles,
+    local_scope,
+    mcp_declarations,
+    multimodal_formats,
+    protocol_content,
 )
 from contracts.ai.ai_message_checks import message_checks  # noqa: E402
-from contracts.ai.ai_gate_checks import gate_checks, provider_checks  # noqa: E402
-from contracts.ai.ai_extension_checks import extension_checks  # noqa: E402
-from contracts.ai.ai_agent_checks import agent_checks  # noqa: E402
-from contracts.ai.ai_service_checks import service_checks  # noqa: E402
-from contracts.ai.ai_skill_checks import guide_exports, skill_checks  # noqa: E402
+from contracts.ai.ai_registry_checks import (  # noqa: E402
+    gate_checks,
+    guide_exports,
+    provider_checks,
+    service_checks,
+    skill_checks,
+)
 from contracts.ai.ai_tool_checks import tool_checks, verify_tool_shutdown  # noqa: E402
-from build_local import worker_archive  # noqa: E402
-from contracts.support.reference import COMMIT as REFERENCE_COMMIT, REFERENCE, copy_reference  # noqa: E402
+from contracts.ai.archive import compare_archive  # noqa: E402
 from contracts.support.native_contract import offline  # noqa: E402
 
 
 def model_settings():
-    from gsuid_core.ai_core.configs import models, provider_config_manager as providers, task_kinds as tasks
+    from gsuid_core.ai_core.configs import models
+    from gsuid_core.ai_core.configs import provider_config_manager as providers
+    from gsuid_core.ai_core.configs import task_kinds as tasks
     from gsuid_core.ai_core.configs.ai_config import ai_config
 
     name = "fixture"
@@ -117,7 +126,9 @@ async def provider_routing(sdk_tools):
     """Use real private configs and the request gates, without a model client."""
     from gsuid_core.ai_core.configs import provider_config_manager as providers
     from gsuid_core.ai_core.configs.provider_router import (
-        ProviderRouter, looks_like_provider_failure, priority_for_create_by,
+        ProviderRouter,
+        looks_like_provider_failure,
+        priority_for_create_by,
     )
     from gsuid_core.ai_core.quota_guard import QuotaBreaker, classify_provider_error
 
@@ -180,11 +191,15 @@ async def provider_routing(sdk_tools):
 async def local_declarations():
     sys.path.insert(0, str(ROOT / "tests/ai_fixture/plugins"))
     import fixture
-    from gsuid_core.ai_core import agent_node as nodes, trigger_bridge as bridge
+    from gsuid_core.ai_core import agent_node as nodes
+    from gsuid_core.ai_core import trigger_bridge as bridge
     from gsuid_core.ai_core.agent_node import registry
+    from gsuid_core.ai_core.mcp import format_mcp_tool_id, parse_mcp_tool_id
     from gsuid_core.ai_core.memory import ScopeType, make_scope_key, memory_config
-    from gsuid_core.ai_core.memory.scope import self_scope_key, scope_key_for_conversation
-    from gsuid_core.ai_core.mcp import parse_mcp_tool_id, format_mcp_tool_id
+    from gsuid_core.ai_core.memory.scope import (
+        scope_key_for_conversation,
+        self_scope_key,
+    )
     from gsuid_core.models import Event, Message
 
     sent = []
@@ -311,14 +326,13 @@ async def observe(kind, archive, sdk_tools=False):
         runtime = PluginRuntime(data)
         runtime.install(Path.cwd(), "fixture")
         from service_settings import management_scope
+    from gsuid_core.ai_core import register, resource
     from gsuid_core.ai_core.configs.ai_config import ai_config
-    from gsuid_core.ai_core.models import KnowledgePoint, ImageEntity, ToolContext
-    from gsuid_core.ai_core import register
-    from gsuid_core.ai_core import resource
-    from gsuid_core.data_store import AI_CORE_PATH
-    from gsuid_core.utils.api.mys.tools import md5, random_hex, random_text
+    from gsuid_core.ai_core.models import ImageEntity, KnowledgePoint, ToolContext
     from gsuid_core.ai_core.rag import query_knowledge
     from gsuid_core.ai_core.rag.knowledge import sync_knowledge
+    from gsuid_core.data_store import AI_CORE_PATH
+    from gsuid_core.utils.api.mys.tools import md5, random_hex, random_text
 
     flag = ai_config.get_config("enable")
     assert flag.data is False
@@ -424,11 +438,16 @@ async def observe(kind, archive, sdk_tools=False):
     if kind == "loader":
         from importlib import import_module
 
-        from gsuid_core.ai_core import agent_node as nodes, trigger_bridge as bridge
-        from gsuid_core.ai_core import capability_agents as agents, mcp, time_display
-        from gsuid_core.ai_core.rag.embedding.local import LocalEmbeddingProvider, resolve_fastembed_model_spec
-        from gsuid_core.ai_core.mcp.mcp_tools_config import mcp_tools_config
+        from gsuid_core.ai_core import agent_node as nodes
+        from gsuid_core.ai_core import capability_agents as agents
+        from gsuid_core.ai_core import mcp, time_display
+        from gsuid_core.ai_core import trigger_bridge as bridge
         from gsuid_core.ai_core.configs import models, task_kinds
+        from gsuid_core.ai_core.mcp.mcp_tools_config import mcp_tools_config
+        from gsuid_core.ai_core.rag.embedding.local import (
+            LocalEmbeddingProvider,
+            resolve_fastembed_model_spec,
+        )
         from port_errors import Unsupported
 
         for attempt in (
@@ -465,8 +484,12 @@ async def observe(kind, archive, sdk_tools=False):
         assert mcp.get_mcp_server() is None and not mcp.get_mcp_server_status()["running"]
         assert isinstance(mcp.mcp_config_manager, mcp.MCPConfigManager)
         catalogue = mcp.mcp_config_manager
-        from gsuid_core.ai_core.capability_agents.persistence import save_mcp_overlay, delete_mcp_overlay
         from unittest import TestCase
+
+        from gsuid_core.ai_core.capability_agents.persistence import (
+            delete_mcp_overlay,
+            save_mcp_overlay,
+        )
 
         with TestCase().assertRaises(Unsupported):
             save_mcp_overlay("mcp_books", {"display_name": "fixture"})
@@ -569,73 +592,10 @@ async def observe(kind, archive, sdk_tools=False):
     return observation
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--loader-python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--sdk-tools", action="store_true",
-                        help="Also exercise real PydanticAI tool schemas without creating a model.")
-    parser.add_argument(
-        "--reference", type=Path, default=REFERENCE
-    )
-    parser.add_argument("--child", choices=("loader", "native"))
-    parser.add_argument("--archive", type=Path)
-    parser.add_argument("--archive-sha256")
-    args = parser.parse_args()
-    if args.child:
-        result = asyncio.run(observe(args.child, args.archive, args.sdk_tools))
-    else:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            manifest = copy_reference(args.reference.resolve(), root / "native")
-            (root / "loader").mkdir()
-            if args.archive:
-                archive = args.archive.resolve()
-                if hashlib.sha256(archive.read_bytes()).hexdigest() != args.archive_sha256:
-                    parser.error("worker archive does not match the supplied SHA-256")
-            else:
-                archive = root / "worker.pyz"
-                archive.write_bytes(
-                    worker_archive(
-                        json.loads((ROOT / "profiles/lock.json").read_bytes())["waves"]
-                    )
-                )
-            result = {
-                "reference": REFERENCE_COMMIT,
-                "manifest": manifest,
-                "worker_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-            }
-            for kind, exe in (
-                ("native", sys.executable),
-                ("loader", args.loader_python.resolve()),
-            ):
-                output = root / (kind + ".json")
-                subprocess.run(
-                    [
-                        str(exe),
-                        "-IB",
-                        "-X",
-                        "utf8",
-                        __file__,
-                        "--child",
-                        kind,
-                        *(["--sdk-tools"] if args.sdk_tools else []),
-                        "--archive",
-                        str(archive),
-                        "--output",
-                        str(output),
-                    ],
-                    cwd=root / kind,
-                    check=True,
-                    timeout=90,
-                )
-                result[kind] = json.loads(output.read_bytes())
-    args.output.write_text(
-        json.dumps(result, indent=2, ensure_ascii=False), encoding="utf8"
-    )
-    if not args.child and result["native"] != result["loader"]:
-        raise SystemExit("disabled native and Loader observations differ")
+def build_default():
+    lock = json.loads((ROOT / "profiles/lock.json").read_bytes())
+    return worker_archive(lock["waves"])
 
 
 if __name__ == "__main__":
-    main()
+    compare_archive(__file__, observe, __doc__, build=build_default)

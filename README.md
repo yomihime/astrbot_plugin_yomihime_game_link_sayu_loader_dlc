@@ -91,6 +91,7 @@ py -3.12 scripts/build_local.py --profile starrail --profile genshin --profile w
 - `packages/sayu_loader/` 对接 YGL，`worker/` 实现插件进程内的兼容接口。新增运行文件时同步更新 [打包清单](scripts/sayu_build/inputs.toml)。清单区分宿主、worker 和两端共用的文件。插件快照、上游资源和二进制文件保持原始字节。
 - `scripts/prepare.py` 与 `scripts/build_local.py` 是准备和构建入口，内部工具位于 `scripts/sayu_build/`。构建不需要测试目录。
 - 使用装有 [星铁样本锁定依赖](profiles/starrail-requirements.txt) 的独立 Python 3.12 环境，在仓库根目录运行 `python -B -m unittest discover -s tests`。原生对照与集成工具在 `tests/contracts/`，例如 `python tests/contracts/integration/check_local.py --help`。原生对照另用隔离环境。
+- 在隔离的原生环境运行 `python -IB tests/contracts/paired.py list` 可查看成对测试和所需的 worker。使用 `python -IB tests/contracts/paired.py run <用例> --worker <pyz> --worker-sha256 <摘要> --loader-python <解释器> --output <结果文件>` 对比两端。标为 `full` 的用例需要完整 SDK 依赖。原生源码、游戏快照与测试输出都保留在本机。
 
 ## 许可
 

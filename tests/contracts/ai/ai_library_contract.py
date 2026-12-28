@@ -1,19 +1,12 @@
 """Compare original library, image pick, persona import/export and deployment handling."""
 
-from io import BytesIO
 import json
-from pathlib import Path
-import sys
+from io import BytesIO
 from unittest import TestCase
 from zipfile import ZipFile
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.ai.ai_meme_store_contract import in_library  # noqa: E402
-from contracts.storage.orm_retention_contract import raises  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.ai.ai_meme_store_contract import in_library
+from contracts.storage.orm_retention_contract import raises
 
 
 def probes(script="tests/contracts/ai/ai_library_contract.py"):
@@ -55,7 +48,12 @@ def packed(files):
 async def library(loader):
     from gsuid_core.ai_core.meme.filter import MemeFilter
     from gsuid_core.ai_core.meme.library import (
-        MemeLibrary as Library, get_folder_path, get_memes_base_path, write_member_payloads,
+        MemeLibrary as Library,
+    )
+    from gsuid_core.ai_core.meme.library import (
+        get_folder_path,
+        get_memes_base_path,
+        write_member_payloads,
     )
     from gsuid_core.ai_core.meme.pack_model import PackStore
     from gsuid_core.ai_core.meme.selector import pick
@@ -90,9 +88,12 @@ async def library(loader):
     match, = await Library.search_by_text("微笑", folder="common")
     assert match.meme_id == mid
     assert not await Library.search_by_text("微笑", folder="inbox")
-    from gsuid_core.ai_core.cognition import CogScope, CogKind, search_cognition
-    from gsuid_core.ai_core.buildin_tools.meme_tools import search_meme, record_meme
-    from gsuid_core.ai_core.meme.pack_migrate import migrate_pack_sql, finish_pack_payload
+    from gsuid_core.ai_core.buildin_tools.meme_tools import record_meme, search_meme
+    from gsuid_core.ai_core.cognition import CogKind, CogScope, search_cognition
+    from gsuid_core.ai_core.meme.pack_migrate import (
+        finish_pack_payload,
+        migrate_pack_sql,
+    )
     from gsuid_core.ai_core.meme.pack_model import AiMemePackMigration
     from gsuid_core.models import Event
 
@@ -143,10 +144,11 @@ async def library(loader):
 
 
 async def file_boundaries(mid, data, path):
-    from gsuid_core.ai_core.meme.library import MemeLibrary as Library, get_folder_path
+    from gsuid_core.ai_core.meme.library import MemeLibrary as Library
+    from gsuid_core.ai_core.meme.library import get_folder_path
     from plugin_bindings import binding_scope
-    from service_settings import management_scope
     from port_errors import Unsupported
+    from service_settings import management_scope
 
     with management_scope(writable=False):
         with raises(Unsupported):
@@ -163,7 +165,8 @@ async def file_boundaries(mid, data, path):
 
 async def bundle(loader):
     from gsuid_core.ai_core.meme.library import MemeLibrary as Library
-    from gsuid_core.ai_core.persona import bundle as api, store, Persona
+    from gsuid_core.ai_core.persona import Persona, store
+    from gsuid_core.ai_core.persona import bundle as api
     from gsuid_core.ai_core.persona.config import persona_config_manager as manager
 
     root = store.PERSONA_REPO_PATH / "upload"
@@ -213,8 +216,8 @@ async def bundle(loader):
 async def archive_boundaries(api, store, name, path, data):
     from gsuid_core.utils.zip_safe import UnsafeArchiveError
     from plugin_bindings import binding_scope
-    from service_settings import management_scope
     from port_errors import Unsupported
+    from service_settings import management_scope
 
     denied = store.PERSONA_REPO_PATH / "denied"
     with management_scope(writable=False):
@@ -236,7 +239,3 @@ async def exercise(side, worker):
         return {"library": await library(side == "loader"), "bundle": await bundle(side == "loader")}
 
     return await in_library(side, worker, observe, with_cognition=True)
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

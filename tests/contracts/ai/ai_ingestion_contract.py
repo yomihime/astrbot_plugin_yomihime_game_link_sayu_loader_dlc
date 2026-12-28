@@ -1,20 +1,15 @@
 """Compare private knowledge mounts and disabled-AI observation windows on disposable SQLite."""
 
 import asyncio
+import sys
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 SCOPE = "user_global:101"
 START = datetime(2025, 2, 1, 12, tzinfo=timezone.utc)
@@ -46,8 +41,14 @@ def probes(script="tests/contracts/ai/ai_ingestion_contract.py"):
 
 
 async def seed(native):
-    from gsuid_core.ai_core.cognition.nodes import AICogNode, AICogAttachment, AICogEdge
-    from gsuid_core.ai_core.memory.database import AIMemThread, AIMemEntity, AIMemEpisode, AIMemEdge, AIMemPreference
+    from gsuid_core.ai_core.cognition.nodes import AICogAttachment, AICogEdge, AICogNode
+    from gsuid_core.ai_core.memory.database import (
+        AIMemEdge,
+        AIMemEntity,
+        AIMemEpisode,
+        AIMemPreference,
+        AIMemThread,
+    )
 
     if native:
         from gsuid_core.ai_core.database.models import AIKnowledgeChunk
@@ -127,8 +128,8 @@ def observation(i, content="a new observation", **kwargs):
 async def windows():
     from gsuid_core.ai_core.agent_run.budget_ctx import get_budget_scope_context
     from gsuid_core.ai_core.memory import ingestion as api
-    from gsuid_core.ai_core.memory.database import AIMemEpisode, AIMemEntity
-    from gsuid_core.ai_core.memory.ingestion import worker, window_router, algebra
+    from gsuid_core.ai_core.memory.database import AIMemEntity, AIMemEpisode
+    from gsuid_core.ai_core.memory.ingestion import algebra, window_router, worker
 
     records = [observation(0, "A new observation", reply_preview="hello", at_targets=("101",)),
                observation(300, "replace command arguments", command_hit=True), observation(601, "Last observation")]
@@ -171,11 +172,16 @@ async def windows():
 
 
 async def denied():
+    from contracts.storage.orm_retention_contract import raises
     from gsuid_core.ai_core import cognition
-    from gsuid_core.ai_core.cognition.nodes import AICogAttachment, AICogEdge, AICogNode, CogEdgeKind
+    from gsuid_core.ai_core.cognition.nodes import (
+        AICogAttachment,
+        AICogEdge,
+        AICogNode,
+        CogEdgeKind,
+    )
     from gsuid_core.ai_core.memory import ingestion as api
     from gsuid_core.ai_core.memory.database import AIMemEpisode
-    from contracts.storage.orm_retention_contract import raises
     from plugin_bindings import binding_scope
     from port_errors import Unsupported
     from sayu_api.delivery import delivery_scope
@@ -302,7 +308,3 @@ async def exercise(side, worker):
         with raises(Unsupported):
             await cognition.run_cognition_mount()
     return report
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

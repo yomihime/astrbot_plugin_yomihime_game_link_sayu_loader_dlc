@@ -7,7 +7,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from test_module_worker_recovery import MODULE, adapter
+from contracts.support.runtime_fixture import MODULE, adapter
 
 
 def load_plugins(definitions):

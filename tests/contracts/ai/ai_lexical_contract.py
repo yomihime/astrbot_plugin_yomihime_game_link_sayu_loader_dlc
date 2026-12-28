@@ -1,22 +1,16 @@
 """Compare pinned episode FTS5, lexical recall and private transaction boundaries offline."""
 
 import asyncio
+import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from itertools import count
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
-
+from contracts.support.native_contract import offline
 
 SCOPE = "user_global:101"
 WHEN = datetime(2025, 2, 1, 12)
@@ -124,10 +118,10 @@ async def batch(maker):
 
 async def boundaries(runtime):
     from contracts.ai.ai_timeline_contract import route
+    from contracts.storage.orm_retention_contract import raises
     from gsuid_core.ai_core.memory import clear_group_memories
     from gsuid_core.ai_core.memory.database import AIMemEpisode, fts
     from gsuid_core.ai_core.memory.retrieval import lexical
-    from contracts.storage.orm_retention_contract import raises
     from plugin_ai.identity import identity_session
     from plugin_bindings import binding_scope
     from port_errors import Unsupported
@@ -272,7 +266,3 @@ async def exercise(side, worker):
         with raises(Unsupported):
             lexical.memory_scope_key(**WHO)
     return report
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

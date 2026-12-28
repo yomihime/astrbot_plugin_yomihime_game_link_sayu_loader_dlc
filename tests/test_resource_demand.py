@@ -1,39 +1,29 @@
 import asyncio
+import json
+import os
+import sys
 from collections import Counter
 from hashlib import sha256
 from io import BytesIO
-import json
-import os
-from time import monotonic
 from pathlib import Path
-import sys
-from tempfile import TemporaryDirectory
 from threading import Event
-from types import SimpleNamespace
+from time import monotonic
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import Mock, patch
 
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
-from plugin_downloads import Downloads  # noqa: E402
-from port_errors import Unsupported  # noqa: E402
-from resource_demand import ResourcePath, ResourceReads, install_read_audit  # noqa: E402
 import resource_demand  # noqa: E402
-
-
-def listing(entries):
-    return (
-        "<pre>"
-        + "".join(f'<a href="{n}">{n}</a> time {s}\n' for n, s in entries)
-        + "</pre>"
-    ).encode()
+from contracts.support.resource_fixture import DemandFixture, listing
+from port_errors import Unsupported  # noqa: E402
 
 
 class CheckedMirrorConnections(TestCase):
     def test_reuse_requires_same_host_current_public_peer_and_complete_response(self):
         import socket
         from http.client import IncompleteRead
+
         import plugin_public_http as public
 
         host = "mirror.example.org"
@@ -87,46 +77,7 @@ class CheckedMirrorConnections(TestCase):
             conn.close.assert_called_once()
 
 
-class DemandTest(IsolatedAsyncioTestCase):
-    def setUp(self):
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name).resolve()
-        self.base = "https://fixture.example.org"
-        self.index = self.base + "/Fixture/wiki/art/"
-        self.port = Downloads(root, plugin="Fixture", bulk_mirrors=(self.base,))
-        self.local = ResourcePath(root / "resources/Fixture/published")
-        self.profile = SimpleNamespace(
-            PACKAGE="Fixture", STATIC_RESOURCE_DIRECTORIES=("wiki/art", "hash")
-        )
-        self.wire = {}
-        self.calls = Counter()
-        self.reads = ResourceReads(
-            self.port, self.profile, SimpleNamespace(read_before=self.read)
-        )
-        self.port.mirror.demand = self.reads
-        self.addCleanup(self.reads.join)
-        self.addCleanup(self.reads.close)
-        install_read_audit()
-
-    def read(self, url, limit, deadline):
-        self.calls[url] += 1
-        result = self.wire[url]
-        if callable(result):
-            result = result()
-        if isinstance(result, Exception):
-            raise result
-        return result if isinstance(result, tuple) else (200, [], result)
-
-    async def declare(self, folders=None):
-        async def unavailable(url, limit):
-            return 404, b""
-
-        with patch.object(self.port, "_read", unavailable):
-            await self.port.mirror.download_all_file(
-                "Fixture", folders or {"wiki/art": self.local}, URL=self.base
-            )
-
+class DemandTest(DemandFixture, IsolatedAsyncioTestCase):
     async def test_real_read_and_path_probe_verify_index_without_exposing_local_names(
         self,
     ):

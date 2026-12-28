@@ -1,21 +1,16 @@
 """Compare native SQL validation, wire values and a caller-owned SQLite channel."""
 
 import asyncio
-from contextlib import closing
 import datetime
-from decimal import Decimal
-from pathlib import Path
 import sqlite3
 import sys
-from unittest import TestCase
 import uuid
+from contextlib import closing
+from decimal import Decimal
+from pathlib import Path
+from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 raises = TestCase().assertRaises
 
@@ -205,7 +200,8 @@ async def exercise(side, worker):
         runtime.install(Path.cwd(), "fixture")
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
         try:
-            from gsuid_core.runtime_bridge import db_rpc_host as host, db_rpc_worker as api
+            from gsuid_core.runtime_bridge import db_rpc_host as host
+            from gsuid_core.runtime_bridge import db_rpc_worker as api
 
             channel = Channel(db)
             result = dict(codecs=codecs(host), client=await client(api, channel))
@@ -246,7 +242,3 @@ async def exercise(side, worker):
             assert len(channel.frames) == frames
             await engine.dispose()
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

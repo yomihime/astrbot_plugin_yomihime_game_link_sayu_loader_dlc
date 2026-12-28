@@ -1,17 +1,12 @@
 """Compare offline request attribution, retry settings and learned provider profiles."""
 
+import sys
 from dataclasses import asdict, dataclass
 from importlib.util import find_spec
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_wire_contract.py"):
@@ -31,8 +26,8 @@ def probes(script="tests/contracts/ai/ai_wire_contract.py"):
 
 
 async def capture():
-    from httpx2 import Request
     from gsuid_core.ai_core import request_effort as effort
+    from httpx2 import Request
 
     bodies = [
         {"reasoning_effort": "high"},
@@ -69,7 +64,8 @@ class Parameters:
 
 
 async def check(loader):
-    from gsuid_core.ai_core.configs import anthropic_wire as ant, openai_wire as oa
+    from gsuid_core.ai_core.configs import anthropic_wire as ant
+    from gsuid_core.ai_core.configs import openai_wire as oa
 
     if loader:
         assert not hasattr(oa, "AutoUsageOpenAIChatModel")
@@ -128,6 +124,9 @@ async def check(loader):
     return dict(capture=await capture(), attempts=attempts, anthropic=revised, profiles=profiles)
 
 
+OPTIONAL_DEPENDENCIES = {"profiles": ("pydantic_ai", "sdk unavailable")}
+
+
 async def exercise(side, worker):
     sys.addaudithook(offline)
     if side == "native":
@@ -145,7 +144,3 @@ async def exercise(side, worker):
         return await check(True)
     finally:
         await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__, optional={"profiles": ("pydantic_ai", "sdk unavailable")})

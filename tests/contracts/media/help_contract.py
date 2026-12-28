@@ -2,30 +2,36 @@
 
 import argparse
 import asyncio
-from hashlib import sha256
-from io import BytesIO
 import json
-from pathlib import Path
 import random
 import subprocess
 import sys
 import tempfile
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 if not __package__:
     sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
 
 from build_local import worker_archive  # noqa: E402
-from contracts.support import reference as current_reference  # noqa: E402
 from sayu_build.help import HASHES  # noqa: E402
+
 from contracts.media.image_contract_fixture import set_image_quality  # noqa: E402
-from contracts.support.native_contract import REFERENCE_COMMIT, copy_reference, offline  # noqa: E402
+from contracts.support import reference as current_reference  # noqa: E402
+from contracts.support.native_contract import (  # noqa: E402
+    REFERENCE_COMMIT,
+    copy_reference,
+    offline,
+)
 
 
 def observe_icons(work, mode):
-    from PIL import Image
     from gsuid_core.help import (
         draw_new_plugin_help as modern,
+    )
+    from gsuid_core.help import (
         draw_plugin_help as classic,
     )
     from gsuid_core.help.utils import (
@@ -34,6 +40,7 @@ def observe_icons(work, mode):
         plugins_help,
         register_help,
     )
+    from PIL import Image
 
     def pixels(image):
         with image:
@@ -133,7 +140,7 @@ async def observe(mode, archive, image_quality=False, current=False):
 
     result = {"models": [sorted(t.__required_keys__) for t in (PluginHelp, PluginSV)]}
     if current:
-        from contracts.media.help_public_fixture import observe_public_help
+        from contracts.media.help_fixture import observe_public_help
 
         result["public"] = await observe_public_help()
         result["icons"] = observe_icons(work, mode)
@@ -199,7 +206,7 @@ async def observe(mode, archive, image_quality=False, current=False):
 
         assert pic_quality == 37
     if current:
-        from contracts.media.help_status_fixture import observe_status
+        from contracts.media.help_fixture import observe_status
 
         result["status"] = await observe_status(runtime, work)
         clean_plugin_help("Fixture")
@@ -212,8 +219,9 @@ async def observe(mode, archive, image_quality=False, current=False):
             from gsuid_core.help.draw_plugin_help import get_icon
             from gsuid_core.status.draw_status import draw_ring
             from gsuid_core.utils.fonts import fonts
-            from contracts.media.help_status_fixture import denied
             from port_errors import Unsupported
+
+            from contracts.media.help_fixture import denied
 
             await runtime.stop()
             await denied(get_help_data())
@@ -236,8 +244,8 @@ async def observe(mode, archive, image_quality=False, current=False):
     if image_quality or current:
         return result
     from bs4 import BeautifulSoup
-    from gsuid_core.utils.api.hhw.request import get_abyss_review
     from gsuid_core.utils import error_reply
+    from gsuid_core.utils.api.hhw.request import get_abyss_review
     from gsuid_core.utils.error_reply import (
         draw_error_img,
         get_error,

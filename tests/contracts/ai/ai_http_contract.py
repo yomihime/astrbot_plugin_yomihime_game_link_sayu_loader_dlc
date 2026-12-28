@@ -1,23 +1,22 @@
 """Compare local HTTP Agent events and capture queues without running a server."""
 
 import asyncio
+import sys
 from contextlib import nullcontext
 from pathlib import Path
-import sys
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 async def observe(loader):
-    from gsuid_core.ai_core.http_agent import config, protocol as p
+    from gsuid_core.ai_core.http_agent import config
+    from gsuid_core.ai_core.http_agent import protocol as p
     from gsuid_core.ai_core.http_agent.capture_bot import CaptureBot
-    from gsuid_core.ai_core.http_agent.runtime import make_capture_bot, register_http_agent_routes
+    from gsuid_core.ai_core.http_agent.runtime import (
+        make_capture_bot,
+        register_http_agent_routes,
+    )
     from gsuid_core.message_history import get_history_manager
     from gsuid_core.models import Message
 
@@ -121,7 +120,3 @@ async def exercise(side, worker):
     with TestCase().assertRaises(Unsupported):
         old.enqueue_text_delta("stopped generation")
     return result
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

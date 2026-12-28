@@ -1,19 +1,14 @@
 """Compare session logs, DM leases, gate decisions and current-command emission."""
 
 import asyncio
+import json
+import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from hashlib import sha256
-import json
 from pathlib import Path
-import sys
 
-ROOT = Path(__file__).resolve().parents[3]
-if not __package__:
-    sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_proactive_contract.py"):
@@ -60,7 +55,7 @@ def event():
 
 @contextmanager
 def command(ev, runtime):
-    from contracts.ai.ai_media_cases import ReplySink
+    from contracts.ai.ai_media_contract import ReplySink
 
     sink = ReplySink()
     if runtime is None:
@@ -122,7 +117,11 @@ def exercise_policy(p, dispatcher, ev):
 
 def exercise_autonomy(ev, dispatcher):
     from gsuid_core.ai_core.autonomy import delivery as d
-    from gsuid_core.ai_core.autonomy.models import AutonomyStepTrace, DeliveryPin, DeliveryPlan
+    from gsuid_core.ai_core.autonomy.models import (
+        AutonomyStepTrace,
+        DeliveryPin,
+        DeliveryPlan,
+    )
     from gsuid_core.ai_core.proactive.dispatcher import make_target_key
 
     steps = [
@@ -175,7 +174,9 @@ def exercise_logs(ev):
 
 async def exercise_router(ev):
     from gsuid_core.ai_core.ai_router import get_ai_session
-    from gsuid_core.ai_core.context_assembly import build_session_system_prompt_with_meta
+    from gsuid_core.ai_core.context_assembly import (
+        build_session_system_prompt_with_meta,
+    )
     from gsuid_core.ai_core.gate import AIDisabledError
 
     text, stamp = await build_session_system_prompt_with_meta(ev, "智能助手", clock_date="2026-01-01")
@@ -252,8 +253,8 @@ async def exercise_dynamic(ev, runtime):
 
 async def observe(runtime):
     from gsuid_core.ai_core import proactive as p
-    from gsuid_core.ai_core.proactive.dispatcher import get_dispatcher
     from gsuid_core.ai_core.database.models import UserFavorability
+    from gsuid_core.ai_core.proactive.dispatcher import get_dispatcher
     from gsuid_core.ai_core.session_logger import AISessionLogger
 
     def caller(actor):
@@ -292,9 +293,11 @@ async def observe(runtime):
         report["reciprocity"] = await p.is_dm_reciprocity_blocked(uid, "智能助手")
         assert report["reciprocity"]
     if runtime:
+        from gsuid_core.ai_core.autonomy.delivery import (
+            ack_autonomy_merge,
+            peek_autonomy_merge,
+        )
         from port_errors import Unsupported
-
-        from gsuid_core.ai_core.autonomy.delivery import ack_autonomy_merge, peek_autonomy_merge
 
         with caller("other"):
             assert p.get_active_dm_lease("other", "test") is None
@@ -322,10 +325,10 @@ async def exercise(side, worker):
     root = Path.cwd()
     if side == "native":
         sys.path.insert(0, str(root))
-        from gsuid_core.utils.database import base_models as base
         from gsuid_core.ai_core.database import models, outbound
         from gsuid_core.ai_core.memory.database.preference import AIMemPreference
         from gsuid_core.ai_core.state_store.models import AIPersistentState
+        from gsuid_core.utils.database import base_models as base
 
         assert base._db_type == "sqlite" and Path(base.db_url).resolve().is_relative_to(root)
         await base.init_database()
@@ -355,7 +358,3 @@ async def exercise(side, worker):
         await runtime.stop()
     assert late._closed and late._file_path.is_file() and late._persist_task.done()
     return report
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

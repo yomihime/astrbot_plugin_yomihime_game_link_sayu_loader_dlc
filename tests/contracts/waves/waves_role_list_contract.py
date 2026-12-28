@@ -7,9 +7,10 @@ the fixed-form integration fixture. No live publisher authorization is used.
 """
 
 import argparse
+import ast
 import asyncio
 from contextlib import closing
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -17,12 +18,14 @@ import sqlite3
 import sys
 import tempfile
 from urllib.parse import urlsplit
+from zipfile import ZipFile
 
 if not __package__:
     _root = Path(__file__).resolve().parents[3]
     sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
 
 from contracts.accounts import upstream_account_contract as original
+from contracts.support.runtime_fixture import worker_bindings
 from contracts.mys.fixture_role_ids import OTHER_ROLE, PRIMARY_ROLE
 from contracts.delivery.player_delivery_contract import add_paired_options, check, offline_worker
 
@@ -34,6 +37,28 @@ PUBLISHER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko)  KuroGameBox/3.5.0"
 )
+
+
+def snapshot_region(package, digest):
+    """Use the publisher region declared by the sealed Waves source."""
+    with package.open("rb") as stream:
+        if file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError("package digest mismatch")
+        stream.seek(0)
+        with ZipFile(stream) as archive:
+            binding = worker_bindings(archive)["waves"]
+    with Path(binding[3]).open("rb") as stream:
+        if file_digest(stream, "sha256").hexdigest() != binding[4]:
+            raise ValueError("Waves snapshot digest mismatch")
+        stream.seek(0)
+        with ZipFile(stream) as game:
+            tree = ast.parse(game.read("XutheringWavesUID/XutheringWavesUID/utils/api/api.py"))
+    (region,) = (
+        ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "SERVER_ID"
+    )
+    return region
 
 
 def native():

@@ -1,17 +1,12 @@
 """Compare private persona deployment, legacy migration and repository markers."""
 
-from dataclasses import asdict
 import json
-from pathlib import Path
 import sys
+from dataclasses import asdict
+from pathlib import Path
 from unittest import TestCase
 
-if not __package__:
-    _root = Path(__file__).resolve().parents[3]
-    sys.path[:0] = [str(_root / "tests"), str(_root / "scripts")]
-
-from contracts.support.native_contract import offline  # noqa: E402
-from contracts.support.paired_worker import compare  # noqa: E402
+from contracts.support.native_contract import offline
 
 
 def probes(script="tests/contracts/ai/ai_persona_contract.py"):
@@ -38,8 +33,8 @@ async def portraits(name, loader):
     from base64 import b64encode
     from io import BytesIO
 
-    from PIL import Image
     from gsuid_core.ai_core.persona import appearance as api
+    from PIL import Image
 
     def png(shade):
         data = BytesIO()
@@ -79,7 +74,10 @@ async def portraits(name, loader):
 
 async def observe(loader):
     from gsuid_core.ai_core.persona import Persona, store
-    from gsuid_core.ai_core.persona.config import PersonaConfigManager, rewrite_config_bytes_with_deployment
+    from gsuid_core.ai_core.persona.config import (
+        PersonaConfigManager,
+        rewrite_config_bytes_with_deployment,
+    )
     from gsuid_core.ai_core.persona.config_rules import AutonomySettings
 
     a, b = "Reader", "Editor"
@@ -132,8 +130,8 @@ async def observe(loader):
     assert store.read_source(a) == record
     assert store.installed_git_personas()[a] == record and store.is_repo_pack("garden")
     if loader:
-        from service_settings import management_scope
         from port_errors import Unsupported
+        from service_settings import management_scope
 
         with management_scope(writable=False):
             for call in (lambda: store.drop_source(a), lambda: store.write_source(a, record),
@@ -175,7 +173,3 @@ async def exercise(side, worker):
             return await observe(True)
     finally:
         await runtime.stop()
-
-
-if __name__ == "__main__":
-    compare(__file__, exercise, __doc__)

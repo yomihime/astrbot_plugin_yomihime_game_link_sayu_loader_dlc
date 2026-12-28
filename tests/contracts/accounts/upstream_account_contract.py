@@ -893,7 +893,7 @@ async def child(
 
 
 def compare(
-    key, native_result, loader_result, *, historical_forward=False,
+    key, native_result, loader_result, *,
     reference=REFERENCE_COMMIT, ordered=False,
 ):
     """Require real state changes and matching content while reporting segment adaptation."""
@@ -923,7 +923,6 @@ def compare(
     unsupported_delivery = {}
     diagnostic_differences = []
     diagnostics_unobserved = []
-    legacy_forward = []
     http_differences = {}
     request_field_differences = {}
     for left, right in zip(native_cases, loader_cases, strict=True):
@@ -996,10 +995,6 @@ def compare(
             if ordered:
                 assert right["ordered_frames"] == [parts], label
                 assert right["plugin_output"] == parts, label
-            elif historical_forward and label not in unsupported_delivery:
-                assert diagnostics is None and len(parts) == 1, label
-                assert right["parts"] == right["plugin_output"] == parts[0]["node"], label
-                legacy_forward.append(label)
             else:
                 assert label in unsupported_delivery, label
                 assert actual == right["plugin_output"], label
@@ -1010,8 +1005,7 @@ def compare(
             "credential_final",
         ):
             assert not left["external_http"] and "<fixture-token>" not in str(parts), label
-        if label not in legacy_forward:
-            assert parts and parts == actual, label
+        assert parts and parts == actual, label
         # The worker sends its reply only after dispatch. Adapter diagnostics
         # were actually emitted during that call and never become chat text.
         if label in diagnostics_unobserved:
@@ -1033,18 +1027,18 @@ def compare(
         "verified": [
             "committed_rows",
             "actor_isolation",
+            "handler_response_content",
         ]
-        + ([] if legacy_forward else ["handler_response_content"])
         + ([] if http_differences or request_field_differences else ["http_requests"]),
         "http_differences": http_differences,
         "request_field_differences": request_field_differences,
         "matched_http_cases": len(labels)
         - len(http_differences.keys() | request_field_differences.keys()),
         "status": "differences" if (
-            unsupported_delivery or diagnostic_differences or diagnostics_unobserved or legacy_forward
+            unsupported_delivery or diagnostic_differences or diagnostics_unobserved
             or http_differences or request_field_differences or known_projection
         ) else "matched",
-        "worker_responses_ready_for_host": len(labels) - len(unsupported_delivery) - len(legacy_forward),
+        "worker_responses_ready_for_host": len(labels) - len(unsupported_delivery),
         "ordered_reply": ordered,
         "lifecycle": {
             name: r["lifecycle"]
@@ -1057,7 +1051,6 @@ def compare(
             None if any(row.get("adapter_diagnostics") is None for row in loader_cases)
             else sum(len(row["adapter_diagnostics"]) for row in loader_cases)
         ),
-        "historical_credential_forward_flattened": legacy_forward,
         "unsupported_delivery": unsupported_delivery,
         "commit": native_result["commit"],
         "worker_sha256": loader_result["worker_sha256"],
@@ -1170,10 +1163,6 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
     )
     parser.add_argument("--current", action="store_true", help="Compare against the 0.13.0 source pin")
     parser.add_argument(
-        "--historical-forward", action="store_true",
-        help="Report the legacy worker's delivered synthetic credential node as a difference.",
-    )
-    parser.add_argument(
         "--mys-session",
         action="store_true",
         help="exercise the native built-in Cookie issuer and ordinary game session query",
@@ -1211,7 +1200,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
     ):
         parser.error("--inventory-card requires an isolated GenshinUID profile")
     if args.ordered_reply and (
-        args.mode not in ("loader", "compare") or args.historical_forward or args.mys_session
+        args.mode not in ("loader", "compare") or args.mys_session
         or args.mys_stored or args.binding_card or args.account_status or args.interactive_export
     ):
         parser.error("--ordered-reply requires an ordinary Loader or comparison run")
@@ -1302,7 +1291,7 @@ def main(*, inherit_path=True, primary_adapter="onebot", child_args=()):
             args.profile,
             json.loads(args.native_result.read_bytes()),
             json.loads(args.loader_result.read_bytes()),
-            historical_forward=args.historical_forward, reference=reference, ordered=args.ordered_reply,
+            reference=reference, ordered=args.ordered_reply,
         )
         exit_code = int(result["status"] != "matched")
     elif args.child:
