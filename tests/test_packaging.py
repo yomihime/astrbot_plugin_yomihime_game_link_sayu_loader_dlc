@@ -17,6 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_local import archive
+from build_release import builder_archive, release_version
 from sayu_build import ai, bundle, reference, syntax
 from sayu_build.environments import prepare_environment, selected
 from sayu_build.snapshot import file_digest, pinned_snapshot, safe_name, write_snapshot
@@ -164,6 +165,23 @@ class SnapshotTest(unittest.TestCase):
 
 
 class PinnedSourceTest(unittest.TestCase):
+    def test_reference_never_replaces_an_existing_checkout(self):
+        checkout = Path(self.enterContext(TemporaryDirectory()))
+        source = checkout / "gsuid_core"
+        source.mkdir()
+        (source / "keep").write_bytes(b"local")
+        with patch.object(reference.subprocess, "run", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "existing reference"):
+                reference.prepare_reference(checkout)
+            (checkout / ".git").mkdir()
+            with patch.object(reference.subprocess, "check_output") as head:
+                head.return_value = "0" * 40
+                with self.assertRaisesRegex(ValueError, "existing reference"):
+                    reference.prepare_reference(checkout)
+                head.return_value = reference.COMMIT + "\n"
+                reference.prepare_reference(checkout)
+        self.assertEqual((source / "keep").read_bytes(), b"local")
+
     def test_ai_sources_require_an_explicit_pin_and_match_the_original_bytes(self):
         checkout = Path(self.enterContext(TemporaryDirectory()))
         source = checkout / "gsuid_core/ai_core/example.py"
@@ -222,6 +240,33 @@ class Helper:
 
 
 class BundleInputsTest(unittest.TestCase):
+    def test_portable_builder_excludes_bound_installs_and_checks_versions(self):
+        with bundle.MANIFEST.open("rb") as stream:
+            inputs = tomllib.load(stream)
+        files = bundle.source_files("host")
+        files.update({name: (ROOT / name).read_bytes() for name in inputs["builder"]})
+        files.update(
+            {"worker/" + name: (ROOT / "worker" / name).read_bytes() for name in inputs["worker"]}
+        )
+        files["scripts/sayu_build/__init__.py"] = b""
+        stray = (
+            ".sayu-local/environment.json",
+            "dist/old.zip",
+            "tests/test_local.py",
+            bundle.SHARED + "runtime.py",
+            "worker/obsolete.py",
+        )
+        with zipfile.ZipFile(
+            BytesIO(archive({**files, **dict.fromkeys(stray, b"private")}))
+        ) as tree:
+            title, blob = builder_archive(tree)
+        self.assertEqual(title, f"sayu-loader-{release_version(files)}-builder")
+        with zipfile.ZipFile(BytesIO(blob)) as kit:
+            self.assertEqual(set(kit.namelist()), {f"{title}/{name}" for name in files})
+        for name, value in (("metadata.yaml", b"version: v0.0.0-dev\n"), ("CHANGELOG.md", b"")):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                release_version({**files, name: value})
+
     def test_read_worker_map_by_name_without_executing_the_runtime(self):
         from contracts.support.runtime_fixture import worker_bindings
 

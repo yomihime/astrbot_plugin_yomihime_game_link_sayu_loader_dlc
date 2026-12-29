@@ -1,4 +1,4 @@
-"""Build a localhost-only YGL candidate and byte-pinned private workers."""
+"""Build an AstrBot install for this machine and its pinned private workers."""
 
 import argparse
 import hashlib

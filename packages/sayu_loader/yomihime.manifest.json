@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "package_id": "sayu_loader",
-  "package_version": "0.2.0",
+  "package_version": "0.1.0",
   "contract_version": "2.0",
   "author": "yomihime",
   "license": "AGPL-3.0-only",
@@ -12,7 +12,7 @@
       "route": "sayusr",
       "category": "game",
       "factory_entry": "sayu.module:StarRailFactory",
-      "module_version": "0.2.0",
+      "module_version": "0.1.0",
       "display": {
         "default_name": "StarRailUID"
       },
@@ -185,7 +185,7 @@
       "route": "sayugs",
       "category": "game",
       "factory_entry": "sayu.module:GenshinFactory",
-      "module_version": "0.2.0",
+      "module_version": "0.1.0",
       "display": {
         "default_name": "GenshinUID"
       },
@@ -535,7 +535,7 @@
       "route": "sayuww",
       "category": "game",
       "factory_entry": "sayu.module:WavesFactory",
-      "module_version": "0.2.0",
+      "module_version": "0.1.0",
       "display": {
         "default_name": "XutheringWavesUID"
       },
@@ -686,7 +686,7 @@
     "sayugs",
     "sayuww"
   ],
-  "release": "0.2.0",
+  "release": "0.1.0",
   "module_contract": {
     "major": 2,
     "minimum_minor": 0

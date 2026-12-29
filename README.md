@@ -2,19 +2,33 @@
 
 把使用 GsCore 接口的 Python 插件接入 [Yomihime Game Link](https://github.com/yomihime/astrbot_plugin_yomihime_game_link)。插件自己注册触发器、执行回调和生成回复。每个路由运行独立常驻进程，依赖、配置和数据库分开。运行时无需启动 GsCore。
 
-## 接入插件
+## 第一次安装
 
-只加载可信源码。独立进程仍有当前系统用户的权限。下面的 Windows 示例在仓库根目录运行，需要 Git 和 Python 3.12。将自己的插件放在 `.sayu-local/Notes`。构建器从固定版本的 GsCore 源码校验并提取接口定义、绘图资源和翻译。
+请下载 `sayu-loader-v0.1.0-builder.zip` 和同名的 `.sha256` 校验文件。核对 SHA-256 后，将构建包解压到 **AstrBot 所在环境的持久目录**。安装包会引用这里的绝对路径，容器部署时也要确保进程能访问相同的解释器和文件。
+
+需要 Git、Python 3.12、AstrBot 4.29.1 或更高版本，并启用 Yomihime Game Link。下面的私聊示例可使用 [YGL Core v0.2.16](https://github.com/yomihime/astrbot_plugin_yomihime_game_link/releases/tag/v0.2.16)。在解压后包含 `scripts/` 的目录内运行以下 PowerShell 命令。如果没有 `py` 启动器，请把 `py -3.12` 换成你的 Python 3.12 解释器。
 
 ```powershell
-git clone --no-checkout https://github.com/Genshin-bots/gsuid_core.git .sayu-local/gs-88a124ae/reference
-git -C .sayu-local/gs-88a124ae/reference -c core.autocrlf=false checkout --detach 88a124ae57ea728d5d836d22106edc453c500680
+py -3.12 scripts/prepare.py --fetch-reference --plugin examples/HelloSayu.py --route hello
+py -3.12 scripts/build_local.py --plugin hello --offline
+```
 
-py -3.12 scripts/prepare.py --plugin .sayu-local/Notes --route notes
+1. 将生成的 `dist/astrbot_plugin_yomihime_game_link_sayu_loader_dlc.zip` 上传到 AstrBot 的插件安装入口。请勿直接上传构建包或 GitHub 源码包。
+2. 启用 DLC，在有权限的私聊中发送 `/ygl hello direct 你好早柚`。示例插件会回复「你好！早柚已收到你的消息。」
+3. 保留当前目录及其隐藏的 `.sayu-local/`。安装包绑定本机路径，移动目录或更换机器后要重新准备并构建。不要对外分发安装包。
+
+首次准备需要访问 GitHub 和 PyPI。`--fetch-reference` 只取固定提交的构建输入，已有相同版本时复用，不会安装或启动 GsCore。依赖装入插件的独立环境。`--offline` 限制插件运行时联网。示例不需要游戏账号，也不会加载游戏样本。
+
+## 接入插件
+
+只加载可信源码。独立进程仍有当前系统用户的权限。将自己的插件 Git 仓库放在 `.sayu-local/Notes`。构建器从固定版本的 GsCore 源码校验并提取接口定义、绘图资源和翻译。
+
+```powershell
+py -3.12 scripts/prepare.py --fetch-reference --plugin .sayu-local/Notes --route notes
 py -3.12 scripts/build_local.py --plugin notes --offline
 ```
 
-通过 AstrBot 插件安装入口上传 `dist/` 中的 ZIP。启用后在私聊发送 `/ygl notes direct <原插件指令>`，保留原指令的前缀和参数。宿主负责授权、排队和超时。Loader 负责进程启停与恢复，已发送而结果未知的请求不会自动重放。
+通过 AstrBot 插件安装入口上传生成的 `dist/astrbot_plugin_yomihime_game_link_sayu_loader_dlc.zip`。启用后在私聊发送 `/ygl notes direct <原插件指令>`，保留原指令的前缀和参数。宿主负责授权、排队和超时。Loader 负责进程启停与恢复，已发送而结果未知的请求不会自动重放。
 
 - `--plugin` 在准备时接收本地 Git 仓库根目录或独立的 `.py` 文件。目录取当前 HEAD 的文件，忽略工作树修改和未跟踪文件。单文件按原始字节保存。导入名默认取目录名或文件名，可用 `--package` 指定。
 - 通用依赖见 [worker-requirements.txt](profiles/worker-requirements.txt)。需要额外依赖时用 `--requirements` 指定完整锁文件，每行一项 `名称==版本`，保留 `gscore-sdk==0.1.2` 和 `structlog==26.1.0`。新旧插件共享独立 SDK 的消息类型。旧环境缺少依赖时重新准备并构建，无需安装 GsCore。
@@ -53,7 +67,7 @@ py -3.12 scripts/build_local.py --plugin notes --offline
 ## 可选样本
 
 ```powershell
-py -3.12 scripts/prepare.py starrail
+py -3.12 scripts/prepare.py starrail --fetch-reference
 py -3.12 scripts/prepare.py genshin
 py -3.12 scripts/prepare.py waves
 py -3.12 scripts/build_local.py --profile starrail --profile genshin --profile waves --offline
@@ -88,6 +102,7 @@ py -3.12 scripts/build_local.py --profile starrail --profile genshin --profile w
 
 ## 代码与构建
 
+- 在开发仓库中运行 `py -3.12 scripts/build_release.py`，从当前 Git 提交生成可分发的构建包和 SHA-256 校验文件。发布包不含测试、虚拟环境、插件快照或本机安装包。版本说明见 [CHANGELOG.md](CHANGELOG.md)。
 - `packages/sayu_loader/` 对接 YGL，`worker/` 实现插件进程内的兼容接口。新增运行文件时同步更新 [打包清单](scripts/sayu_build/inputs.toml)。清单区分宿主、worker 和两端共用的文件。插件快照、上游资源和二进制文件保持原始字节。
 - `scripts/prepare.py` 与 `scripts/build_local.py` 是准备和构建入口，内部工具位于 `scripts/sayu_build/`。构建不需要测试目录。
 - 使用装有 [星铁样本锁定依赖](profiles/starrail-requirements.txt) 的独立 Python 3.12 环境，在仓库根目录运行 `python -B -m unittest discover -s tests`。原生对照另用隔离环境。
