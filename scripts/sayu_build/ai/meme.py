@@ -2,9 +2,12 @@
 
 import ast
 
+from sayu_build.ai import compile_ai, declarations
+from sayu_build.ai.guards import guarded
 from sayu_build.ai.media import MEME_CONFIG, OBSERVER
 from sayu_build.ai.meme_store import storage
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 DIGESTS = {
     "config": MEME_CONFIG,
@@ -38,10 +41,6 @@ _strip_negative_usage_clauses _clean_str _clean_str_list _clean_bool _clean_floa
 }
 
 
-def _find(tree, name):
-    return next(n for n in tree.body if getattr(n, "name", None) == name)
-
-
 def _library(data):
     from sayu_build.ai.retrieval import _BoundCalls
 
@@ -55,12 +54,12 @@ def _library(data):
     tree.body.insert(1, ast.parse("from plugin_ai import meme_files as _files, retrieval as _local").body[0])
     paths = next(n for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "gsuid_core.utils.path_safety")
     tree.body[tree.body.index(paths)] = ast.parse("safe_join = _files.join").body[0]
-    _find(tree, "get_memes_base_path").body = ast.parse("return _files.folder().path").body
+    definition(tree, "get_memes_base_path").body = ast.parse("return _files.folder().path").body
     for name in ("_write_file", "_read_file", "_move_file", "_unlink_file"):
-        _find(tree, name).decorator_list = [ast.parse(
+        definition(tree, name).decorator_list = [ast.parse(
             f"_files.checked_io(write={name != '_read_file'})", mode="eval"
         ).body]
-    library = _find(tree, "MemeLibrary")
+    library = definition(tree, "MemeLibrary")
     for fn in library.body:
         if not isinstance(fn, ast.AsyncFunctionDef):
             continue
@@ -70,12 +69,11 @@ def _library(data):
             check += "\nfrom gsuid_core.utils.path_safety import PathEscapeError"
         if fn.name == "save_prepared":
             check += "\n_files.preflight(prepared, source_user)"
-        offset = int(ast.get_docstring(fn) is not None)
-        fn.body[offset:offset] = ast.parse(check).body
-    purge = _find(library, "purge_memes")
+        prepend(fn, check)
+    purge = definition(library, "purge_memes")
     loop = next(i for i, node in enumerate(purge.body) if isinstance(node, ast.For))
     purge.body[loop:loop] = ast.parse("_files.purge_paths(rows)").body
-    _find(tree, "write_member_payloads").body[1:1] = ast.parse("_files.folder(write=True)").body
+    definition(tree, "write_member_payloads").body[1:1] = ast.parse("_files.folder(write=True)").body
     return ast.unparse(ast.fix_missing_locations(LibraryCalls().visit(tree)))
 
 
@@ -88,41 +86,40 @@ def _pack_migration(data):
     tree.body[tree.body.index(session)] = ast.parse(
         "from plugin_ai import retrieval as _local, meme_store as _store, meme_files as _files"
     ).body[0]
-    run = _find(_find(tree, "_PackSql"), "run")
+    run = definition(definition(tree, "_PackSql"), "run")
     decorator = run.decorator_list.pop()
     if decorator.id != "with_session" or run.args.args.pop(1).arg != "session":
         raise ValueError("unexpected migration session")
     tx = ast.parse("async with _store.transaction(AiMemePack, write=True) as session: pass").body[0]
     tx.body = run.body[1:]
     run.body[1:] = [tx]
-    path = _find(tree, "_file_size").body[0]
+    path = definition(tree, "_file_size").body[0]
     path.value = ast.parse("_files.join(base, relative)", mode="eval").body
     return ast.unparse(ast.fix_missing_locations(_BoundCalls().visit(tree)))
 
 
-def _filter(data, declarations):
+def _filter(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 """, "MemeFilter"))
-    cls = _find(tree, "MemeFilter")
-    evaluate = _find(cls, "_evaluate_filter")
-    check = _find(cls, "check_and_filter")
+    cls = definition(tree, "MemeFilter")
+    evaluate = definition(cls, "_evaluate_filter")
+    check = definition(cls, "check_and_filter")
     cls.body = [evaluate, check]
     # A local rejection proves check_and_filter is False even if the record
     # already exists. A positive verdict requires the host's live quota.
     start = next(i for i, n in enumerate(evaluate.body) if isinstance(n, ast.ImportFrom))
     stop = next(i for i, n in enumerate(evaluate.body) if ast.unparse(n).startswith("today_str ="))
-    evaluate.body = ast.parse("_check_active()").body + evaluate.body[start:stop] + ast.parse(
-        'raise _Unsupported("meme collection requires a host record store and quota")'
-    ).body
+    evaluate.body = ast.parse("_check_active()").body + evaluate.body[start:stop]
+    evaluate.body.extend(unsupported("meme collection requires a host record store and quota"))
     check.body.insert(1, ast.parse("_check_active()").body[0])
     # The image-only profile can prove rejections without an ORM. Full
     # profiles also count actual saved rows. Do not accept a tagging job
     # without an authorized worker to process it.
     full = ast.parse(data)
-    cls = _find(full, "MemeFilter")
-    cls.body.remove(_find(cls, "enqueue"))
+    cls = definition(full, "MemeFilter")
+    cls.body.remove(definition(cls, "enqueue"))
     for fn in cls.body:
         if not isinstance(fn, (ast.AsyncFunctionDef, ast.FunctionDef)):
             continue
@@ -173,21 +170,14 @@ def _open_image(data):
     return image
 """).body
 
-    def prepend(name, source):
-        fn = _find(tree, name)
-        pos = int(ast.get_docstring(fn) is not None)
-        fn.body[pos:pos] = ast.parse(source).body
-
     if thumb:
-        prepend("cached_thumb", "meme_id = (_partition(), meme_id)")
-        prepend("remember_thumb", "_size(data)\nmeme_id = (_partition(), meme_id)")
+        prepend(definition(tree, "cached_thumb"), "meme_id = (_partition(), meme_id)")
+        prepend(definition(tree, "remember_thumb"), "_size(data)\nmeme_id = (_partition(), meme_id)")
         # Unsupported derives from ValueError and must survive thumb_or_none.
-        _find(tree, "thumb_or_none").body[0].handlers.insert(
-            0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()])
-        )
+        propagate_unsupported(definition(tree, "thumb_or_none").body[0])
         return ast.unparse(tree)
 
-    prepare = _find(tree, "prepare_meme_image")
+    prepare = definition(tree, "prepare_meme_image")
     pos = next(i for i, n in enumerate(prepare.body) if isinstance(n, ast.If))
     prepare.body[pos:pos] = ast.parse("""
 if new_size[0] * new_size[1] * _check_frames(image) > MAX_INPUT_PIXELS:
@@ -196,13 +186,13 @@ if new_size[0] * new_size[1] * _check_frames(image) > MAX_INPUT_PIXELS:
     # Preserve the shared LRU budgets, but never return another delivery's
     # bytes or use its outbound fingerprints to suppress a local image.
     for name in ("prepare_outbound_meme_bytes", "evict_outbound_meme_cache"):
-        prepend(name, "if meme_id: meme_id = (_partition(), meme_id)")
-    record = _find(tree, "record_outbound_variant")
-    prepend(record.name, "_size(outbound_bytes)")
+        prepend(definition(tree, name), "if meme_id: meme_id = (_partition(), meme_id)")
+    record = definition(tree, "record_outbound_variant")
+    prepend(record, "_size(outbound_bytes)")
     key = next(n for n in record.body if ast.unparse(n).startswith("key ="))
     key.value = ast.Tuple([ast.parse("_partition()", mode="eval").body, key.value], ast.Load())
-    known = _find(tree, "is_known_outbound_meme")
-    prepend(known.name, "_size(data)\nowner = _partition()")
+    known = definition(tree, "is_known_outbound_meme")
+    prepend(known, "_size(data)\nowner = _partition()")
     lock = next(n for n in known.body if isinstance(n, ast.With))
     lock.body[0].test = ast.parse(
         "any(k[0] == owner for k in _outbound_hash_owners.get(in_hash, ()))", mode="eval"
@@ -210,7 +200,7 @@ if new_size[0] * new_size[1] * _check_frames(image) > MAX_INPUT_PIXELS:
     lock.body[-1].value = ast.parse(
         "[dh for k, (_, dh) in _outbound_variants.items() if k[0] == owner and dh is not None]", mode="eval"
     ).body
-    _find(tree, "clear_outbound_meme_cache").body = ast.parse("""
+    definition(tree, "clear_outbound_meme_cache").body = ast.parse("""
 global _outbound_cache_bytes
 owner = _partition()
 with _outbound_cache_lock:
@@ -224,8 +214,7 @@ with _outbound_cache_lock:
     return ast.unparse(tree)
 
 
-def add_meme_api(files, declarations, guarded):
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
+def add_meme_api(files):
     sources = {name: verified_source(REFERENCE, f"gsuid_core/ai_core/meme/{name}.py", digest)
                for name, digest in DIGESTS.items()}
     tables = storage(sources.pop("pack_model"), sources.pop("database_model"))
@@ -252,8 +241,7 @@ from gsuid_core.utils.plugins_config.gs_config import StringConfig
         elif name == "pack_migrate":
             code = _pack_migration(data)
         elif name == "filter":
-            code = _filter(data, declarations)
+            code = _filter(data)
         else:
             code = _images(data, name == "thumb")
-        files[target] = notice.encode() + guarded(code, path)
-        compile(files[target], path, "exec")
+        files[target] = compile_ai(path, guarded(code, path))

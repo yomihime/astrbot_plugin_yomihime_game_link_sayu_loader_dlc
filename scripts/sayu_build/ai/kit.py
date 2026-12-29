@@ -2,7 +2,10 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import unsupported
 
 
 DIGESTS = {
@@ -36,8 +39,7 @@ LOCAL_FUNCTIONS = {
 }
 
 
-def add_kit_api(files, declarations, guarded):
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
+def add_kit_api(files):
     for kit, digest in DIGESTS.items():
         name = f"kits/{kit}.py"
         source = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
@@ -50,9 +52,8 @@ def add_kit_api(files, declarations, guarded):
             offset = int(ast.get_docstring(node) is not None)
             if kit not in LOCAL_KITS and node.name not in LOCAL_FUNCTIONS.get(kit, ()):
                 reason = f"{name}:{node.name} requires a host AI backend"
-                node.body[offset:] = ast.parse(f"raise _Unsupported({reason!r})").body
+                node.body[offset:] = unsupported(reason)
             elif node not in tree.body or node.name.startswith("_"):
                 node.body[offset:offset] = ast.parse("_check_active()").body
         data = guarded(ast.unparse(tree).encode(), name)
-        compile(data, name, "exec")
-        files["plugin_ai_resources/" + name] = notice.encode() + data
+        files["plugin_ai_resources/" + name] = compile_ai(name, data)

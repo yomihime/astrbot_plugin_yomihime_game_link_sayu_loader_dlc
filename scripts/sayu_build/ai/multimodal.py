@@ -2,7 +2,10 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import NOTICE, declarations
+from sayu_build.ai.guards import guarded
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, propagate_unsupported
 
 
 _SOURCES = {
@@ -37,7 +40,7 @@ def _video_model(tree, raw):
         if isinstance(node, ast.ImportFrom)
         and node.module.split(".", 1)[0] in {"typing_extensions", "openai", "pydantic_ai"}
     ]
-    model = next(node for node in tree.body if getattr(node, "name", "") == "OpenAIChatModelWithVideo")
+    model = definition(tree, "OpenAIChatModelWithVideo")
     tree.body.remove(model)
     branches = _body("""
 from importlib.util import find_spec as _find_spec
@@ -54,11 +57,11 @@ else:
     branches[-1].body = [*imports, model]
     for method in model.body:
         if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            method.body.insert(int(ast.get_docstring(method) is not None), _body("_check_active()")[0])
+            prepend(method, "_check_active()")
     tree.body.extend(branches)
 
 
-def provider_files(raw, name, declarations):
+def provider_files(raw, name):
     """Keep wire formats and inline SDK content, with no implicit upload fallback."""
     prelude = """from __future__ import annotations
 from collections.abc import Mapping
@@ -117,7 +120,7 @@ except ImportError:
     return ast.unparse(tree).encode()
 
 
-def _mcp(utils, client, declarations):
+def _mcp(utils, client):
     prelude = """import base64
 from gsuid_core.logger import logger
 from plugin_ai.multimodal import TemporaryMedia, resolve_image as _resolve_image_to_url
@@ -154,7 +157,7 @@ def _propagate_denials(tree):
     # A missing capability is not a malformed photo or a failed frame.
     for node in ast.walk(tree):
         if isinstance(node, ast.Try) and any(ast.unparse(h.type) == "Exception" for h in node.handlers):
-            node.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(node)
 
 
 def _payload(tree):
@@ -219,10 +222,10 @@ def _inbound(tree):
             statements = [ast.unparse(n) for n in imports]
             if required:
                 statements.append("from pydantic_ai.messages import " + ", ".join(required))
-            pos = int(ast.get_docstring(fn) is not None)
-            fn.body[pos:pos] = _body(
+            prepend(
+                fn,
                 "try:\n    " + "\n    ".join(statements) + "\nexcept ImportError as exc:\n"
-                "    raise _Unsupported('media preparation requires the optional PydanticAI SDK') from exc"
+                "    raise _Unsupported('media preparation requires the optional PydanticAI SDK') from exc",
             )
     _propagate_denials(tree)
 
@@ -230,7 +233,7 @@ def _inbound(tree):
 def _multimodal(raw, name):
     tree = ast.parse(raw)
     if name.endswith("animated_frames.py"):
-        fn = next(n for n in tree.body if getattr(n, "name", "") == "render_animation_sheets")
+        fn = definition(tree, "render_animation_sheets")
         fn.body[1:1] = _body("""
 from gsuid_core import _media_scope
 from plugin_image_io import _check_frames
@@ -238,7 +241,7 @@ _media_scope.size(data)
 """)
         block = fn.body[_at(fn, "try:")]
         block.body[1:1] = _body("_check_frames(image)")
-        block.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+        propagate_unsupported(block)
     elif name.endswith("payload.py"):
         _payload(tree)
     elif name.endswith("inbound_prepare.py"):
@@ -305,7 +308,7 @@ if self._inner is None:
     return ast.unparse(tree).encode()
 
 
-def _web_helpers(raw, declarations):
+def _web_helpers(raw):
     tree = ast.parse(declarations(raw, """import json
 from gsuid_core.logger import logger
 from gsuid_core.i18n import t
@@ -331,22 +334,21 @@ except ImportError as exc:
     return ast.unparse(tree).encode()
 
 
-def add_multimodal_api(files, digests, declarations, guarded):
+def add_multimodal_api(files, digests):
     def read(name):
         digest = _SOURCES.get(name) or digests[name]
         return verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
 
     prefix = "plugin_ai_resources/"
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
     mcp = "mcp/utils.py"
-    code = _mcp(read(mcp), read("mcp/client.py"), declarations)
+    code = _mcp(read(mcp), read("mcp/client.py"))
     files[prefix + mcp] += b"\n" + guarded(code, mcp)
     for name in _SOURCES:
         raw = read(name)
         if name == "web_fetch/__init__.py":
-            files[prefix + name] += b"\n" + _web_helpers(raw, declarations)
+            files[prefix + name] += b"\n" + _web_helpers(raw)
             continue
         code = _url_safety(raw) if name == "web_fetch/url_safety.py" else _multimodal(raw, name)
-        files[prefix + name] = notice.encode() + guarded(code, name)
+        files[prefix + name] = NOTICE + guarded(code, name)
     for name in (*_SOURCES, mcp):
         compile(files[prefix + name], name, "exec")

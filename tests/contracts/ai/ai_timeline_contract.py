@@ -60,8 +60,7 @@ async def oracle():
     from gsuid_core.ai_core.memory import privacy
     from gsuid_core.utils.database import base_models as base
     from plugin_ai.cognition import resolve_user_group_scopes
-    from sayu_build.ai.identity import source as identity_source
-    from sayu_build.ai.timeline import source
+    from sayu_build.ai import identity, read_ai, timeline
     from sqlmodel import SQLModel
 
     async with oracle_database() as (engine, maker, tables, transaction):
@@ -70,7 +69,8 @@ async def oracle():
 
         def load(name):
             module, path = oracle_module(name)
-            tree = ast.parse((identity_source if name == "memory.database.models" else source)(path))
+            pins = identity.DIGESTS if name == "memory.database.models" else timeline.DIGESTS
+            tree = ast.parse(read_ai(pins, path))
             if name in ("memory.database.models", "memory.database.preference"):
                 bind_memory_model(module, tree, Model)
             if name == "turn_pipeline":

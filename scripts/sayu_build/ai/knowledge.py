@@ -3,11 +3,7 @@
 import ast
 
 from sayu_build.ai.store import _models
-
-
-def _prepend(fn, code):
-    pos = int(ast.get_docstring(fn) is not None)
-    fn.body[pos:pos] = ast.parse(code).body
+from sayu_build.syntax import prepend
 
 
 def knowledge_table(tree, code):
@@ -32,7 +28,7 @@ async with _knowledge_session(cls, partition="ai-knowledge") as session:
                 isinstance(stmt, ast.ImportFrom) and stmt.names[0].name == "async_maker"
                 or isinstance(stmt, ast.Expr) and ast.unparse(stmt) == "await cls.ensure_table()"
             )]
-        _prepend(method, "_check_active()")
+        prepend(method, "_check_active()")
         for decorator in method.decorator_list:
             if getattr(decorator, "id", "") == "with_session":
                 decorator.id = "_knowledge_write"
@@ -48,7 +44,7 @@ async with _knowledge_session(cls, partition="ai-knowledge") as session:
     tree.body.extend(table.body)
 
 
-def knowledge(source, declarations):
+def knowledge(source):
     tree = ast.parse(source)
     functions = {fn.name: fn for fn in tree.body if isinstance(fn, ast.AsyncFunctionDef)}
     # Do not let a missing client initialize host embedding services. Check
@@ -66,12 +62,12 @@ def _store(write=False):
         if name.startswith("_") or name in ("sync_knowledge", "iter_export_manual_knowledge"):
             continue
         read_only = name.startswith(("get_", "list_", "query_", "search_", "iter_"))
-        _prepend(fn, f"_store(write={not read_only})")
+        prepend(fn, f"_store(write={not read_only})")
     # Async generators must not hand the next private record to another
     # owner even if the first caller has already materialized the SQL rows.
     export = functions["iter_export_manual_knowledge"]
     loop, = (stmt for stmt in export.body if isinstance(stmt, ast.For))
-    _prepend(export, "_client = _store()")
+    prepend(export, "_client = _store()")
     loop.body[:0] = ast.parse("_local.checked(_client)").body
 
     # Manual knowledge and its embeddings share an actor + route. The
@@ -109,5 +105,5 @@ async def _protect_plugins(ids):
     ).body
     for name, field in (("delete_manual_knowledge_from_db", "entity_id"), ("delete_knowledge_document", "doc_id"),
                         ("update_manual_knowledge_in_db", "entity_id")):
-        _prepend(functions[name], f"await _protect_plugins({{{field}}})")
+        prepend(functions[name], f"await _protect_plugins({{{field}}})")
     return tree

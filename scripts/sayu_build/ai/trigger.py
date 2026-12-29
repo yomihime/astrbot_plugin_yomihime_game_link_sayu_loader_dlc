@@ -2,6 +2,9 @@
 
 import ast
 
+from sayu_build.ai import declarations
+from sayu_build.syntax import prepend, propagate_unsupported
+
 
 def enable_tool_schemas(files):
     """Restore annotation types needed by get_type_hints on enabled tools.
@@ -52,7 +55,7 @@ def enable_tool_schemas(files):
     compile(files[path], path, "exec")
 
 
-def trigger_bridge(data, declarations):
+def trigger_bridge(data):
     bridge = declarations(data, """import contextvars
 import inspect
 import json
@@ -90,7 +93,7 @@ if callable(value):
     raise _Unsupported("a local AI replay cannot call the live bot")
 return value
 """).body
-        method.body.insert(int(ast.get_docstring(method) is not None), ast.parse("_check_active()").body[0])
+        prepend(method, "_check_active()")
 
 
 def _bind_registration(register):
@@ -121,6 +124,4 @@ from gsuid_core.ai_core.register import _TOOL_REGISTRY, ToolBase, _get_plugin_na
                 node.body.insert(node.body.index(attempt), ast.parse(
                     "_authorize_trigger(sv, run_ctx.deps, fake_ev)"
                 ).body[0])
-                attempt.handlers.insert(0, ast.ExceptHandler(
-                    type=ast.Name(id="_Unsupported", ctx=ast.Load()), body=[ast.Raise()]
-                ))
+                propagate_unsupported(attempt)

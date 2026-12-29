@@ -2,7 +2,10 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import prepend
 
 
 _SHA256 = "7e200cd467833b7f166b5eab787d210e10cdb646c9381c598a83eb710d36dae3"
@@ -97,8 +100,7 @@ def _rpc(tree):
             owner = {"handle_host_ai_service_rpc": "plugin_name",
                      "handle_sync_knowledge_rpc": "authenticated_plugin"}.get(node.name)
             if owner:
-                start = int(ast.get_docstring(node) is not None)
-                node.body[start:start] = ast.parse(f"{owner} = _ports.owner({owner})").body
+                prepend(node, f"{owner} = _ports.owner({owner})")
         elif isinstance(node, ast.Call):
             call = ast.unparse(node.func)
             if call == "require_ai_enabled":
@@ -109,7 +111,7 @@ def _rpc(tree):
                 node.func = ast.parse("_artifact_root().resolve", mode="eval").body
 
 
-def add_bridge_api(files, guarded):
+def add_bridge_api(files):
     path = "runtime_bridge/ai_bridge.py"
     tree = ast.parse(verified_source(REFERENCE, "gsuid_core/" + path, _SHA256))
     _catalog(tree)
@@ -121,6 +123,4 @@ from plugin_ai.planning import _root as _artifact_root
 _channel = CatalogChannel(_ports)
 """).body)
     data = guarded(ast.unparse(tree), path)
-    compile(data, path, "exec")
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-    files["runtime_views/ai_bridge.py"] = notice.encode() + data + b"\n"
+    files["runtime_views/ai_bridge.py"] = compile_ai(path, data) + b"\n"

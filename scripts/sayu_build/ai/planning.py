@@ -3,8 +3,10 @@
 import ast
 from copy import deepcopy
 
+from sayu_build.ai import compile_ai, declarations, read_ai
+from sayu_build.ai.guards import guarded
 from sayu_build.ai.store import _models
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 
 DIGESTS = {
@@ -43,35 +45,23 @@ DIGESTS = {
 }
 
 
-def _source(path):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + path, DIGESTS[path])
-
-
-def _get(tree, name):
-    return next(n for n in tree.body if getattr(n, "name", "") == name)
-
-
-def _reject(reason):
-    return ast.parse(f"raise _Unsupported({reason!r})").body
-
-
 def _private_models(data, partition, base):
     tree = ast.parse(data)
     if partition == "ai-planning":
         # Never expose the native payload deletion routines. They unlink
         # arbitrary paths supplied by an ORM row.
         tree.body = [n for n in tree.body if getattr(n, "name", "") != "_purge_artifact_payload"]
-        artifacts = _get(tree, "AIAgentArtifact")
+        artifacts = definition(tree, "AIAgentArtifact")
         artifacts.body = [n for n in artifacts.body if getattr(n, "name", "") not in {
             "delete_expired", "_delete_expired_tx",
         }]
-        create = _get(_get(tree, "AIAgentTask"), "create_task")
+        create = definition(definition(tree, "AIAgentTask"), "create_task")
         create.body[:0] = ast.parse("""
 _check_routing(owner_user_id, scope_key, bot_id, kwargs.get("bot_self_id"), kwargs.get("group_id"))
 _check_fields(kwargs)
 """).body
-        crud = _get(tree, "_PlanCRUD")
-        _get(crud, "update_data_by_data").body[:0] = ast.parse("""
+        crud = definition(tree, "_PlanCRUD")
+        definition(crud, "update_data_by_data").body[:0] = ast.parse("""
 if cls is AIAgentTask:
     if {"owner_user_id", "scope_key", "bot_id", "bot_self_id", "group_id"}.intersection(update_data):
         raise _Unsupported("task ownership cannot be transferred")
@@ -79,7 +69,7 @@ if cls is AIAgentTask:
 if cls is AIAgentArtifact and update_data.get("payload_path"):
     _payload(update_data["payload_path"])
 """).body
-        _get(crud, "batch_insert_data").body[:0] = ast.parse("""
+        definition(crud, "batch_insert_data").body[:0] = ast.parse("""
 rows = list(rows)
 for row in rows:
     if type(row) is not cls:
@@ -108,7 +98,7 @@ _mapped_column = getattr
     _models(tree, partition, base)
     if partition == "ai-planning":
         for name in ("AIAgentTask", "AIAgentTaskLog", "AIAgentArtifact"):
-            _get(tree, name).bases.insert(0, ast.Name("_PlanCRUD"))
+            definition(tree, name).bases.insert(0, ast.Name("_PlanCRUD"))
     return ast.unparse(tree).encode()
 
 
@@ -139,7 +129,7 @@ class _ManualTree(ast.NodeTransformer):
     visit_For = visit_If
 
 
-def _recurring(data, declarations):
+def _recurring(data):
     # Parsing is independent of the scheduler. Retain the public job signatures
     # so unsupported calls fail before any gate registration or state change.
     tree = ast.parse(declarations(data, """import re
@@ -150,7 +140,7 @@ from gsuid_core.i18n import t
         if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith(
             ("register_recurring_", "schedule_", "unschedule_", "restore_")
         ):
-            fn.body = _reject("recurring task execution requires a host scheduler")
+            fn.body = unsupported("recurring task execution requires a host scheduler")
             tree.body.append(fn)
     return ast.unparse(tree).encode()
 
@@ -169,22 +159,22 @@ from plugin_ai.planning import (
     partition_key as _partition, check_filters as _check_filters,
 )
 """).body
-    _get(tree, "_get_or_create_lock").body[:0] = ast.parse("key = (_partition(), key)").body
-    _get(tree, "list_root_tasks").body[:0] = ast.parse(
+    definition(tree, "_get_or_create_lock").body[:0] = ast.parse("key = (_partition(), key)").body
+    definition(tree, "list_root_tasks").body[:0] = ast.parse(
         "_check_filters(owner_user_id, scope_key, bot_id, group_id)"
     ).body
     for name in ("arm_template", "arm_recurring_subtask"):
-        _get(tree, name).body = _reject("recurring templates require a task scheduler")
-    _get(tree, "request_subtask_approval").body = _reject("task approval requests require a host workflow")
+        definition(tree, name).body = unsupported("recurring templates require a task scheduler")
+    definition(tree, "request_subtask_approval").body = unsupported("task approval requests require a host workflow")
     for name, arg in (("clone_tree_for_fire", "template_root"), ("clone_subtask_for_fire", "template")):
-        _get(tree, name).body[1:1] = ast.parse(f"{arg} = await _stored_task({arg})").body
-    approve = _get(tree, "approve_subtask")
+        definition(tree, name).body[1:1] = ast.parse(f"{arg} = await _stored_task({arg})").body
+    approve = definition(tree, "approve_subtask")
     # Validate the persisted waiting state under the same lock as the write.
     # Approval records a decision only. It never resumes an agent or sends a DM.
     locked = ast.parse("async with get_task_node_lock(task.id): await _stored_task(task, approval=True)").body[0]
     locked.body.extend(approve.body[1:])
     approve.body[1:] = [locked]
-    create = _get(tree, "create_kanban_tree")
+    create = definition(tree, "create_kanban_tree")
     index = next(i for i, n in enumerate(create.body) if isinstance(n, ast.Assign) and n.targets[0].id == "routing")
     create.body[index:index] = ast.parse("""
 if recurring_trigger:
@@ -209,11 +199,11 @@ def _needs_scheduler(child, siblings, now):
             and (child.recurring_until is None or child.recurring_until >= now)
             and deps_satisfied_for(child, siblings))
 """).body)
-    _get(tree, "_resume_subtask_locked").body[1:1] = ast.parse("""
+    definition(tree, "_resume_subtask_locked").body[1:1] = ast.parse("""
 if _needs_scheduler(child, siblings, now):
     raise _Unsupported("recurring templates require a task scheduler")
 """).body
-    resume = _get(tree, "resume_task_tree")
+    resume = definition(tree, "resume_task_tree")
     lock = next(n for n in resume.body if isinstance(n, ast.AsyncWith))
     index = next(i for i, n in enumerate(lock.body) if isinstance(n, ast.If) and
                  ast.unparse(n.test) == "root.status != 'paused'")
@@ -224,12 +214,12 @@ if any(_needs_scheduler(c, children, now) for c in children):
     validate = deepcopy(resume)
     validate.name = "_validate_resume"
     lock = next(n for n in validate.body if isinstance(n, ast.AsyncWith))
-    lock.body[index + 1:] = _reject("resumption requires a host task runner")
+    lock.body[index + 1:] = unsupported("resumption requires a host task runner")
     tree.body.append(validate)
     return ast.unparse(tree).encode()
 
 
-def _workspace(data, declarations):
+def _workspace(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 import os, re
 from collections.abc import Sequence
@@ -250,9 +240,9 @@ _PROTECTED_HOST_JSON_SUFFIXES _PROTECTED_HOST_DIR_NAMES _SENSITIVE_DATA_SUBDIRS
 _PROTECTED_DATA_TOP_DIRS _PROTECTED_AI_SUBDIRS _is_inside _is_blocked_env_name
 validate_raw_path_syntax is_protected_host_path
 """))
-    _get(tree, "task_workspace_root").body = ast.parse("return _workspace(root_task_id, task_id)").body
-    _get(tree, "ensure_workspace").body[:0] = ast.parse("_owner(write=True)").body
-    put = _get(tree, "put_artifact")
+    definition(tree, "task_workspace_root").body = ast.parse("return _workspace(root_task_id, task_id)").body
+    definition(tree, "ensure_workspace").body[:0] = ast.parse("_owner(write=True)").body
+    put = definition(tree, "put_artifact")
     # Preserve both file and text registration, with no external path import,
     # no untrusted file copy, and no detached index tasks.
     files = put.body[6]
@@ -267,7 +257,7 @@ if not src.is_file():
                   and getattr(n.value.func, "attr", "") == "write_text")
     target.value.func.value = ast.parse("_payload(target, workspace)", mode="eval").body
     # Keep the native cognition write. The worker has no external search server.
-    remember = _get(tree, "_remember_and_index_artifact")
+    remember = definition(tree, "_remember_and_index_artifact")
     branch = next(n for n in remember.body if isinstance(n, ast.Try))
     index = next(i for i, n in enumerate(branch.body) if isinstance(n, ast.AsyncFunctionDef))
     branch.body[index:] = []
@@ -298,19 +288,19 @@ def _evaluator(data):
     tree = ast.parse(data)
     tree.body.extend(ast.parse("from plugin_ai.planning import register_profile as register_agent_node").body)
     for name in ("record_evaluation", "list_recent_evaluations_for_owner"):
-        fn = _get(tree, name)
+        fn = definition(tree, name)
         key = "result.owner_user_id" if name == "record_evaluation" else "owner_user_id"
         fn.body[:0] = ast.parse(f"""
 if {key} != _partition()[1]:
     raise _Unsupported("evaluation belongs to another owner")
 """).body
-    for n in ast.walk(_get(tree, "evaluate_capability")):
+    for n in ast.walk(definition(tree, "evaluate_capability")):
         if isinstance(n, ast.Try):
-            n.handlers.insert(0, ast.ExceptHandler(type=ast.Name("_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(n)
     return _cache(tree)
 
 
-def _tools(data, declarations):
+def _tools(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 import re, json, time
 from typing import Any, Dict, List, Optional
@@ -348,13 +338,12 @@ pause_my_kanban_tree resume_my_kanban_tree _resolve_root_from_subtask __all__
         if fn.name == "resume_my_kanban_tree":
             fn.body[7].value.value.func.attr = "_validate_resume"
         if stop:
-            fn.body[stop:] = _reject("task evaluation or dispatch requires a host agent runner")
-        i = int(ast.get_docstring(fn) is not None)
-        fn.body[i:i] = ast.parse("if ctx.deps.ev is not None: _check_context(ctx)").body
+            fn.body[stop:] = unsupported("task evaluation or dispatch requires a host agent runner")
+        prepend(fn, "if ctx.deps.ev is not None: _check_context(ctx)")
     return _cache(tree)
 
 
-def _output(data, declarations):
+def _output(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 from pathlib import Path
 from plugin_ai.planning import checked_payload as _payload
@@ -365,7 +354,7 @@ from plugin_ai.planning import checked_payload as _payload
     return ast.unparse(tree).encode()
 
 
-def _profiles(data, declarations):
+def _profiles(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 import json
 from typing import Any, Dict, List, Literal, Optional, TypedDict
@@ -390,28 +379,28 @@ save_mcp_overlay delete_mcp_overlay
 is_user_profile get_profile_source export_all_profiles_as_dto get_profile_as_dto
 save_user_profile delete_user_profile load_user_profiles
 """))
-    _get(tree, "save_mcp_overlay").body[1:] = ast.parse(
+    definition(tree, "save_mcp_overlay").body[1:] = ast.parse(
         "return _overlay.save_overlay(node_id, overlay)"
     ).body
-    _get(tree, "delete_mcp_overlay").body[1:] = ast.parse(
+    definition(tree, "delete_mcp_overlay").body[1:] = ast.parse(
         "return _overlay.delete_overlay(node_id)"
     ).body
-    save = _get(tree, "save_user_profile")
+    save = definition(tree, "save_user_profile")
     save.body[5:-2] = ast.parse("""
 with _profiles.open(path, "w", encoding="utf-8") as stream:
     json.dump(payload, stream, ensure_ascii=False, indent=2)
 """).body
     save.body[1:1] = ast.parse("_profiles._write(_profile_path(node.node_id))").body
-    delete = _get(tree, "delete_user_profile")
+    delete = definition(tree, "delete_user_profile")
     delete.body[1:1] = ast.parse("_profiles._write(_profile_path(node_id))").body
-    load = _get(tree, "load_user_profiles")
+    load = definition(tree, "load_user_profiles")
     load.body[1:1] = ast.parse("_profiles._write(_profile_path('profile'))").body
     loop = next(n for n in load.body if isinstance(n, ast.For))
     loop.body[:0] = ast.parse("path = _profile_path(path.stem)").body
     return ast.unparse(tree).encode()
 
 
-def _delegation(data, declarations):
+def _delegation(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
@@ -422,7 +411,7 @@ try:
 except ModuleNotFoundError:
     pass
 """, "_MAX_WAIT_SEC check_delegation"))
-    fn = _get(tree, "check_delegation")
+    fn = definition(tree, "check_delegation")
     fn.body[1:1] = ast.parse("_check_context(ctx)").body
     # This package has no dispatch worker. Keep the exact receipt for a
     # finished row without a tracked delivery, never claim it was sent.
@@ -453,12 +442,11 @@ from plugin_ai.planning import budget_fields as _fields, budget_owner as _owner
 from plugin_ai.store import owner as _writer
 _ledgers = {}
 """).body
-    cls = _get(tree, "BudgetManager")
+    cls = definition(tree, "BudgetManager")
     for name in ("evaluate", "record_usage_scope"):
-        fn = _get(cls, name)
-        i = int(ast.get_docstring(fn) is not None)
-        fn.body[i:i] = ast.parse(f"_owner(user_id, group_id, bot_id, write={name != 'evaluate'})").body
-    reset = _get(cls, "reset_scope")
+        fn = definition(cls, name)
+        prepend(fn, f"_owner(user_id, group_id, bot_id, write={name != 'evaluate'})")
+    reset = definition(cls, "reset_scope")
     reset.body[1:1] = ast.parse("_writer(write=True)").body
     tree.body[tree.body.index(cls) + 1:tree.body.index(cls) + 1] = ast.parse(
         "_fields(BudgetManager, _ledgers, _active)"
@@ -468,17 +456,18 @@ _ledgers = {}
 
 def _mixin():
     def method(path, name):
-        return next(n for n in ast.walk(ast.parse(_source("agent_run/" + path))) if getattr(n, "name", "") == name)
+        tree = ast.parse(read_ai(DIGESTS, "agent_run/" + path))
+        return definition(tree, name, recursive=True)
 
     run = method("orchestrator.py", "_execute_run_once")
-    run.body[3:] = _reject("model execution requires a host runner")
+    run.body[3:] = unsupported("model execution requires a host runner")
     budget = method("prepare.py", "_run_once_budget_gate")
     # A refused owner check must not be treated as a transient DB failure.
     for n in ast.walk(budget):
         if isinstance(n, ast.Try):
-            n.handlers.insert(0, ast.ExceptHandler(type=ast.Name("_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(n)
         if isinstance(n, ast.If) and "st.bot is not None" in ast.unparse(n.test):
-            n.body = _reject("budget notification requires a host route")
+            n.body = unsupported("budget notification requires a host route")
     for fn in (run, budget):
         fn.body[1:1] = ast.parse("_check_active()").body
     tree = ast.parse("""from __future__ import annotations
@@ -495,54 +484,54 @@ from .state import BUDGET_GATE_PASS
     return ast.unparse(tree).encode()
 
 
-def _run_helpers(files, emit, declarations):
+def _run_helpers(files, emit):
     prefix = "plugin_ai_resources/"
     files[prefix + "thinking.py"] = b"from __future__ import annotations\n" + files[prefix + "thinking.py"]
     files[prefix + "thinking.py"] += b"\n" + declarations(
-        _source("thinking.py"), "from typing import List, Set, Sequence",
+        read_ai(DIGESTS, "thinking.py"), "from typing import List, Set, Sequence",
         "_dedupe_thinking_parts _split_embedded_thinking"
     )
-    emit("agent_run/speech_policy.py", _source("agent_run/speech_policy.py"))
+    emit("agent_run/speech_policy.py", read_ai(DIGESTS, "agent_run/speech_policy.py"))
     emit("agent_run/mixin.py", _mixin())
-    emit("agent_run/__init__.py", _source("agent_run/__init__.py"))
+    emit("agent_run/__init__.py", read_ai(DIGESTS, "agent_run/__init__.py"))
 
 
-def add_planning_api(files, declarations, guarded):
+def add_planning_api(files):
     def emit(path, data):
         key = "plugin_ai_resources/" + path
         files[key.rpartition("/")[0] + "/"] = b""
         body = guarded(data, path)
-        compile(body, path, "exec")
-        files[key] = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n".encode() + body
+        files[key] = compile_ai(path, body)
 
-    profiles = ast.parse(_source("capability_agents/profiles.py"))
+    profiles = ast.parse(read_ai(DIGESTS, "capability_agents/profiles.py"))
     for stmt in profiles.body:
         if isinstance(stmt, ast.ImportFrom) and stmt.module == "gsuid_core.ai_core.agent_node":
             stmt.names = [a for a in stmt.names if a.name != "register_agent_node"]
     profiles.body.extend(ast.parse("from plugin_ai.planning import register_profile as register_agent_node").body)
     emit("capability_agents/profiles.py", ast.unparse(profiles).encode())
-    emit("capability_agents/evaluator.py", _evaluator(_source("capability_agents/evaluator.py")))
+    emit("capability_agents/evaluator.py", _evaluator(read_ai(DIGESTS, "capability_agents/evaluator.py")))
     for path in ("wall_clock.py", "capability_agents/delegation_contracts.py",
                  "planning/context.py", "planning/pocket_planner.py",
                  "planning/resolver.py", "planning/trigger.py", "control/delegation.py"):
-        emit(path, _source(path))
+        emit(path, read_ai(DIGESTS, path))
     for path in ("agent_run/state.py", "agent_run/host.py"):
-        emit(path, _run_types(_source(path)))
-    _run_helpers(files, emit, declarations)
-    emit("budget/models.py", _private_models(_source("budget/models.py"), "ai-budget", "BaseIDModel"))
-    emit("budget/manager.py", _budget(_source("budget/manager.py")))
-    emit("budget/config.py", _source("budget/config.py"))
-    emit("budget/__init__.py", _source("budget/__init__.py"))
-    emit("capability_agents/persistence.py", _profiles(_source("capability_agents/persistence.py"), declarations))
-    emit("planning/models.py", _private_models(_source("planning/models.py"), "ai-planning", "SQLModel"))
-    emit("planning/kanban.py", _kanban(_source("planning/kanban.py")))
-    emit("planning/recurring.py", _recurring(_source("planning/recurring.py"), declarations))
-    emit("planning/workspace.py", _workspace(_source("planning/workspace.py"), declarations))
-    emit("planning/kanban_tools.py", _tools(_source("planning/kanban_tools.py"), declarations))
-    emit("planning/tool_output_store.py", _output(_source("planning/tool_output_store.py"), declarations))
-    emit("planning/kanban_executor.py", declarations(
-        _source("planning/kanban_executor.py"), "from __future__ import annotations", "select_delivery_artifacts"
+        emit(path, _run_types(read_ai(DIGESTS, path)))
+    _run_helpers(files, emit)
+    emit("budget/models.py", _private_models(read_ai(DIGESTS, "budget/models.py"), "ai-budget", "BaseIDModel"))
+    emit("budget/manager.py", _budget(read_ai(DIGESTS, "budget/manager.py")))
+    emit("budget/config.py", read_ai(DIGESTS, "budget/config.py"))
+    emit("budget/__init__.py", read_ai(DIGESTS, "budget/__init__.py"))
+    emit("capability_agents/persistence.py", _profiles(read_ai(DIGESTS, "capability_agents/persistence.py")))
+    emit("planning/models.py", _private_models(read_ai(DIGESTS, "planning/models.py"), "ai-planning", "SQLModel"))
+    emit("planning/kanban.py", _kanban(read_ai(DIGESTS, "planning/kanban.py")))
+    emit("planning/recurring.py", _recurring(read_ai(DIGESTS, "planning/recurring.py")))
+    emit("planning/workspace.py", _workspace(read_ai(DIGESTS, "planning/workspace.py")))
+    emit("planning/kanban_tools.py", _tools(read_ai(DIGESTS, "planning/kanban_tools.py")))
+    emit("planning/tool_output_store.py", _output(read_ai(DIGESTS, "planning/tool_output_store.py")))
+    path = "planning/kanban_executor.py"
+    emit(path, declarations(
+        read_ai(DIGESTS, path), "from __future__ import annotations", "select_delivery_artifacts"
     ))
-    emit("planning/delegation_tools.py", _delegation(_source("buildin_tools/control_tools.py"), declarations))
+    emit("planning/delegation_tools.py", _delegation(read_ai(DIGESTS, "buildin_tools/control_tools.py")))
     control = "plugin_ai_resources/buildin_tools/control_tools.py"
     files[control] = files.get(control, b"") + b"\nfrom ..planning.delegation_tools import check_delegation\n"

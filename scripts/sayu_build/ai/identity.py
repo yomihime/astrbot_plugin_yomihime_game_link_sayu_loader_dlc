@@ -2,7 +2,9 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, read_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.syntax import propagate_unsupported
 
 
 DIGESTS = {
@@ -14,10 +16,6 @@ DIGESTS = {
     "buildin_tools/identity_tools.py": "d43fe3678cd81e136ef30fce01059df51613fc53e9a70f5126f76c000cb85c10",
     "buildin_tools/favorability_manager.py": "24b830d882f70746a8dca2d98e8172c9d9dbb4667bd6752c0c39e29057201a3f",
 }
-
-
-def source(name):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + name, DIGESTS[name])
 
 
 def _database(tree):
@@ -94,7 +92,7 @@ class _PrivateQueries(ast.NodeTransformer):
     def visit_Try(self, node):
         self.generic_visit(node)
         if any(getattr(h.type, "id", "") == "Exception" for h in node.handlers):
-            node.handlers.insert(0, ast.ExceptHandler(ast.Name("_Unsupported", ast.Load()), None, [ast.Raise()]))
+            propagate_unsupported(node)
         return node
 
 
@@ -177,9 +175,9 @@ raise _Unsupported("favorability administration requires a host master grant")
         node.body[start:start] = ast.parse(f"_group_delivery(ctx, write={node.name != 'list_group_members'})").body
 
 
-def add_identity_api(files, guarded):
+def add_identity_api(files):
     for name in DIGESTS:
-        tree = ast.parse(source(name))
+        tree = ast.parse(read_ai(DIGESTS, name))
         if name == "memory/database/models.py":
             _database(tree)
         elif name == "memory/database/__init__.py":
@@ -195,8 +193,6 @@ _register("ai-identity", AIMemEntity, AIMemThread, AIMemEpisode, AIMemEdge, _Ent
         code = ast.unparse(tree).encode()
         if not name.startswith("memory/database/"):
             code = guarded(code, name)
-        compile(code, name, "exec")
         target = "plugin_ai_resources/" + name
         files[target.rpartition("/")[0] + "/"] = b""
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files[target] = notice.encode() + code
+        files[target] = compile_ai(name, code)

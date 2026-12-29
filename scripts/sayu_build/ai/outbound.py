@@ -2,7 +2,9 @@
 
 import ast
 
+from sayu_build.ai import declarations
 from sayu_build.ai.store import _models
+from sayu_build.syntax import definition
 
 
 DIGESTS = {
@@ -11,17 +13,14 @@ DIGESTS = {
 }
 
 
-def _method(tree, name):
-    return next(node for node in ast.walk(tree) if getattr(node, "name", "") == name)
-
-
 def activity(tree, code):
     first = next(i for i, n in enumerate(code) if getattr(n, "name", "") == "AIAutonomyActivity")
     tree.body.extend(ast.parse("from plugin_ai.outbound import check_activity_adapter as _check_adapter").body)
     tree.body.extend(code[first:])
-    model = _method(tree, "AIAutonomyActivity")
-    _method(model, "insert_activity").body[:0] = ast.parse("_check_adapter(bot_id)").body
-    _method(model, "restore_rows").body[1:1] = ast.parse("for row in rows: _check_adapter(row.bot_id)").body
+    model = definition(tree, "AIAutonomyActivity", recursive=True)
+    definition(model, "insert_activity", recursive=True).body[:0] = ast.parse("_check_adapter(bot_id)").body
+    restore = definition(model, "restore_rows", recursive=True)
+    restore.body[1:1] = ast.parse("for row in rows: _check_adapter(row.bot_id)").body
     _models(tree, "ai-activity", "BaseIDModel", private_name="_PrivateActivity")
 
 
@@ -36,10 +35,10 @@ def ledger(tree):
 from plugin_ai.store import state_session as _session
 from plugin_ai.outbound import check_audit_owner as _check_owner
 """).body)
-    _method(tree, "record").body[:0] = ast.parse("_check_owner(owner_user_id)").body
+    definition(tree, "record", recursive=True).body[:0] = ast.parse("_check_owner(owner_user_id)").body
     # The private session already holds the write gate. Retain the native
     # unique key, conflict rollback and re-read in one transaction.
-    claim = _method(tree, "check_and_claim")
+    claim = definition(tree, "check_and_claim", recursive=True)
     block, = [n for n in claim.body if isinstance(n, ast.AsyncWith)]
     block.items[0].context_expr = ast.parse(
         "_session(cls, partition='ai-outbound', write=True)", mode="eval"
@@ -56,7 +55,7 @@ from plugin_ai.outbound import check_audit_owner as _check_owner
 
 def relevance(tree):
     # ASCII tokenization does not use the optional jieba dictionary.
-    method = _method(tree, "extract_query_content_tokens")
+    method = definition(tree, "extract_query_content_tokens", recursive=True)
     imp, = [n for n in method.body if isinstance(n, ast.Import) and n.names[0].name == "jieba"]
     method.body[method.body.index(imp)] = ast.parse("jieba = _segmenter").body[0]
     tree.body.extend(ast.parse("""
@@ -65,7 +64,7 @@ _segmenter = _Segmenter(_check_active)
 """).body)
 
 
-def outbound(data, declarations):
+def outbound(data):
     tree = ast.parse(declarations(data, """from typing import Optional, Sequence, NamedTuple
 from plugin_ai.outbound import check_event as _check_event, event_database as _event_database
 """, """
@@ -74,7 +73,7 @@ ImageClaim ResOwner lookup_res_owner speaker_may_take_res res_owner_refusal try_
 release_image_delivery lookup_group_delivery_hit resolve_artifact_semantic_topic ensure_outbound_topic_from_artifact
 """))
     for name in ("inspect_quote_relation", "resolve_quote"):
-        method = _method(tree, name)
+        method = definition(tree, name, recursive=True)
         # Supplied records are local data. Validate identity only for the
         # path that consults a live delivery's history manager.
         for branch in ast.walk(method):
@@ -85,7 +84,7 @@ release_image_delivery lookup_group_delivery_hit resolve_artifact_semantic_topic
                         break
     writes = {"record_outbound", "try_claim_image_delivery", "release_image_delivery"}
     for name in (*sorted(writes), "lookup_group_delivery_hit", "resolve_quote"):
-        method = _method(tree, name)
+        method = definition(tree, name, recursive=True)
         for call in ast.walk(method):
             if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "_db_ready":
                 call.func.id = "_event_database"

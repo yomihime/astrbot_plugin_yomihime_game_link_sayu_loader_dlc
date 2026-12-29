@@ -18,7 +18,8 @@ from contracts.ai.fixtures import (
     select_side,
 )
 from contracts.support.worker_cases import compare_storage, denied, denied_call, raises, refused
-from sayu_build.ai.store import source
+from sayu_build.ai import read_ai
+from sayu_build.ai.store import DIGESTS
 
 
 def context(actor="101"):
@@ -111,7 +112,7 @@ async def oracle():
     async with oracle_database() as (engine, maker, tables, transaction):
         def load(name, parent=None):
             module, path = oracle_module(name, prefix="_oracle.")
-            tree = ast.parse(source(path))
+            tree = ast.parse(read_ai(DIGESTS, path))
             if parent:
                 class Model(parent, registry=tables):
                     pass

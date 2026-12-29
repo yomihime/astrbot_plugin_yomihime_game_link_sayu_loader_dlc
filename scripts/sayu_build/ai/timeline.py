@@ -2,7 +2,9 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, read_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.syntax import definition, propagate_unsupported, unsupported
 
 
 DIGESTS = {
@@ -14,14 +16,6 @@ DIGESTS = {
     "buildin_tools/life_journal.py": "3d34557b329ef77ed93bbebe71732d5473f3e10db2428b83370ef31da0bb6f21",
     "turn_pipeline.py": "261ab3ecab04efaff282a6ee54117f37e981b79cd2695f8bc557539110d20b1a",
 }
-
-
-def source(name):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + name, DIGESTS[name])
-
-
-def _method(tree, name):
-    return next(node for node in ast.walk(tree) if getattr(node, "name", "") == name)
 
 
 def episode_write(method):
@@ -49,7 +43,7 @@ def _preferences(tree):
 from .models import _MemoryBase
 from plugin_ai.timeline import require_scope as _scope, require_scopes as _scopes
 """).body
-    model = _method(tree, "AIMemPreference")
+    model = definition(tree, "AIMemPreference", recursive=True)
     model.bases = [ast.Name("_MemoryBase", ast.Load())]
     for node in model.body:
         if not isinstance(node, ast.AsyncFunctionDef):
@@ -60,7 +54,7 @@ from plugin_ai.timeline import require_scope as _scope, require_scopes as _scope
                 index = node.body.index(item)
                 node.body[index:index + 1] = item.body
         if node.name == "cleanup_polluted_scopes_in_session":
-            node.body = ast.parse("raise _Unsupported('cross-database maintenance requires the host')").body
+            node.body = unsupported("cross-database maintenance requires the host")
         if node.name == "_upsert_db":
             node.body[:0] = ast.parse("_scope(scope_key, user_id)").body
         if node.name in ("delete_by_scope_keys", "get_active", "count_active"):
@@ -78,7 +72,7 @@ from plugin_ai.timeline import require_scope as _scope, require_scopes as _scope
 """).body)
     for fn in (n for n in tree.body if getattr(n, "name", "").startswith("clear_")):
         attempt, = [n for n in fn.body if isinstance(n, ast.Try)]
-        attempt.handlers.insert(0, ast.ExceptHandler(ast.Name("_Unsupported", ast.Load()), None, [ast.Raise()]))
+        propagate_unsupported(attempt)
         if fn.name == "clear_user_global_memories":
             continue
         attempt.body = [n for n in attempt.body if not (isinstance(n, ast.Expr)
@@ -124,9 +118,9 @@ except ModuleNotFoundError as exc:
                     n.body.insert(2, ast.parse("from plugin_ai.cognition import resolve_user_group_scopes").body[0])
 
 
-def add_timeline_api(files, declarations, guarded):
+def add_timeline_api(files):
     for name in DIGESTS:
-        tree = ast.parse(source(name))
+        tree = ast.parse(read_ai(DIGESTS, name))
         if name == "memory/database/preference.py":
             _preferences(tree)
         elif name == "memory/database/clear_ops.py":
@@ -152,6 +146,4 @@ def __getattr__(name):
 """
             continue
         code = guarded(ast.unparse(tree), name)
-        compile(code, name, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files["plugin_ai_resources/" + name] = notice.encode() + code
+        files["plugin_ai_resources/" + name] = compile_ai(name, code)

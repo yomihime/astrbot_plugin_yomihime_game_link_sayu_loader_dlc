@@ -21,8 +21,9 @@ from contracts.ai.fixtures import (
     select_side,
 )
 from contracts.support.worker_cases import compare_storage, denied, refused
-from sayu_build.ai.identity import source
-from sayu_build.ai.store import source as store_source
+from sayu_build.ai import read_ai
+from sayu_build.ai.identity import DIGESTS as IDENTITY_DIGESTS
+from sayu_build.ai.store import DIGESTS as STORE_DIGESTS
 
 GROUP = "group:room"
 
@@ -51,7 +52,8 @@ async def oracle():
 
         def load(name):
             module, path = oracle_module(name)
-            tree = ast.parse((store_source if name == "state_store.store" else source)(path))
+            pins = STORE_DIGESTS if name == "state_store.store" else IDENTITY_DIGESTS
+            tree = ast.parse(read_ai(pins, path))
             if name == "memory.database.models":
                 # Only the declared types and normal SQL lookups are used.
                 # Keep native methods intact. Do not boot indexers or vector stores.

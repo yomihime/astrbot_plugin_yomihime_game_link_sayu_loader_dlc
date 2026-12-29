@@ -2,6 +2,8 @@
 
 import ast
 
+from sayu_build.syntax import propagate_unsupported
+
 
 def build_bundle(data):
     tree = ast.parse(data)
@@ -19,7 +21,7 @@ def build_bundle(data):
             node.func = ast.parse("_bundle." + operation, mode="eval").body
             node.args.insert(0, path)
         if isinstance(node, ast.Try) and node.handlers:
-            node.handlers.insert(0, ast.ExceptHandler(type=ast.Name("_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(node)
     for node in ast.walk(save):
         if isinstance(node, ast.Assign) and ast.unparse(node.value) == "base / record.file_path":
             node.value = ast.parse("_bundle.meme_files.join(base, record.file_path)", mode="eval").body

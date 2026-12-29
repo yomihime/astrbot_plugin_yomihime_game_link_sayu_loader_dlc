@@ -2,7 +2,9 @@
 
 import ast
 
+from sayu_build.ai import declarations
 from sayu_build.ai import self as self_api
+from sayu_build.syntax import definition, prepend, unsupported
 
 
 DIGESTS = {
@@ -21,13 +23,13 @@ DIGESTS = {
 def limited(data, name, count, reason):
     """Keep native validation and disabled-gate behavior before a backend call."""
     tree = ast.parse(data)
-    function = next(node for node in tree.body if getattr(node, "name", "") == name)
-    function.body[count:] = ast.parse(f"raise _Unsupported({reason!r})").body
+    function = definition(tree, name)
+    function.body[count:] = unsupported(reason)
     return ast.unparse(tree).encode()
 
 
-def _agent(data, declarations):
-    agent = next(node for node in ast.parse(data).body if getattr(node, "name", "") == "GsCoreAIAgent")
+def _agent(data):
+    agent = definition(ast.parse(data), "GsCoreAIAgent")
     agent.bases = []
     keep = set("""
 __init__ is_running last_run_sent_visible_reply last_run_sent_image last_run_tool_outcomes last_run_visible_texts
@@ -41,9 +43,9 @@ _session_affinity_id_for rotate_session_affinity_id run
             continue
         keep.remove(fn.name)
         if fn.name == "run":
-            fn.body[2:] = ast.parse("raise _Unsupported('agent execution requires a host backend')").body
+            fn.body[2:] = unsupported("agent execution requires a host backend")
         elif fn.name == "refresh_model_if_changed":
-            fn.body[2:] = ast.parse("raise _Unsupported('model refresh requires a host backend')").body
+            fn.body[2:] = unsupported("model refresh requires a host backend")
         elif fn.name in ("extract_history", "append_proactive_assistant_turn", "_ensure_system_prompt_in_history"):
             fn.body = [stmt for stmt in fn.body if not isinstance(stmt, ast.ImportFrom)]
             fn.body[1:1] = ast.parse("""
@@ -74,7 +76,7 @@ from plugin_ai import LocalAgentLog as AISessionLogger
     return public + b"\n" + ast.unparse(agent).encode()
 
 
-def _chat(data, declarations):
+def _chat(data):
     chat = declarations(data, """from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
@@ -87,7 +89,7 @@ from .inbox.scheduler import TurnOutcome
 """, """MAX_CONCURRENT_AI_CALLS _ai_semaphore interactive_llm_in_use InteractiveTurnResult
 PassiveChatResult run_passive_interactive_chat handle_inbox_turn""")
     tree = ast.parse(limited(chat, "run_passive_interactive_chat", 2, "interactive chat requires a host backend"))
-    turn = next(n for n in tree.body if getattr(n, "name", "") == "handle_inbox_turn")
+    turn = definition(tree, "handle_inbox_turn")
     # No receipt tools can run when AI is off. Bind and release the inbox turn
     # normally, retaining the original primary event and answered identifiers.
     turn.body[-1:] = ast.parse("""
@@ -123,23 +125,22 @@ if _has_messages:
         if not isinstance(fn, ast.FunctionDef):
             continue
         if any(isinstance(n, ast.Name) and n.id in names for stmt in fn.body for n in ast.walk(stmt)):
-            i = int(ast.get_docstring(fn) is not None)
-            fn.body[i:i] = ast.parse("""
+            prepend(fn, """
 if not _has_messages:
     raise _Unsupported("message history processing requires the plugin's PydanticAI dependency")
-""").body
+""")
     return ast.unparse(tree).encode()
 
 
-def build(name, data, declarations):
+def build(name, data):
     if name in ("history_compact.py", "prefix_probe.py"):
         return _message_helpers(data)
     if name in self_api.DIGESTS:
-        return self_api.build(name, data, declarations)
+        return self_api.build(name, data)
     if name == "gs_agent.py":
-        return _agent(data, declarations)
+        return _agent(data)
     if name == "handle_ai.py":
-        return _chat(data, declarations)
+        return _chat(data)
     if name == "image_understand/understand.py":
         entry = declarations(data, "from __future__ import annotations\nfrom ..gate import require_ai_enabled",
                              "understand_image")
@@ -161,7 +162,7 @@ delegator_persona_ref delegator_persona_name task_system_prompt
 """)
         tree = ast.parse(source)
         self_api.bind_parent_session(tree, "delegator_persona_name")
-        detached = next(n for n in tree.body if getattr(n, "name", "") == "_run_capability_agent_detached")
+        detached = definition(tree, "_run_capability_agent_detached")
         # Preserve missing-node results. A known node would next create an
         # agent. Check that same gate before any search or workspace activity.
         detached.body[3:] = ast.parse("""

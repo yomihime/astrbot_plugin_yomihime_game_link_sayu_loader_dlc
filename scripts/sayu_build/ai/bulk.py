@@ -3,7 +3,7 @@
 import ast
 
 from sayu_build.reference import REFERENCE, verified_source
-from sayu_build.ai.retrieval import _get, _prepend
+from sayu_build.syntax import definition, prepend, unsupported
 
 
 PATH = "memory/database/bulk_ops.py"
@@ -13,9 +13,9 @@ DIGEST = "b4d8bceab97a3fb16a6c8b36c72e282a6aa2a87206eaf771605a044fd0b67660"
 def _delete(tree):
     # Move the pinned ID selection into its corresponding writer transaction.
     # No ID selected outside the writer gate can be reused for a later delete.
-    lookup = _get(tree, "_next_ids")
+    lookup = definition(tree, "_next_ids")
     tree.body.remove(lookup)
-    deletion = _get(tree, "_delete_id_chunk")
+    deletion = definition(tree, "_delete_id_chunk")
     fn = ast.parse("""
 async def _delete_chunk(model, scope_chunk, grant):
     _check_active()
@@ -37,9 +37,9 @@ if model is AIMemEpisode or model is AIMemEntity:
     body.extend(deletion.body[0].body)
     body.extend(ast.parse("return len(ids)").body)
     tree.body[tree.body.index(deletion)] = fn
-    delete = _get(tree, "delete_by_scope_keys")
+    delete = definition(tree, "delete_by_scope_keys")
     delete.body[0] = ast.Expr(ast.Constant("Delete private SQL, mentions and FTS rows in committed chunks."))
-    _prepend(delete, """
+    prepend(delete, """
 grant = _bulk.delivery(write=True)
 scope_keys = _bulk.exact(scope_keys, write=True)
 if not callable(on_progress):
@@ -70,11 +70,11 @@ from gsuid_core.ai_core.memory.vector.ops import build_enriched_edge_payloads_fo
 """).body)
     for name in ("count_shared_preferences", "delete_shared_preferences", "insert_rows", "insert_mentions",
                  "delete_vectors_by_scope_keys", "iter_shared_preferences"):
-        fn = _get(tree, name)
-        fn.body = ast.parse("raise _Unsupported('global reset, import and vector maintenance require the host')").body
+        fn = definition(tree, name)
+        fn.body = unsupported("global reset, import and vector maintenance require the host")
         if name == "iter_shared_preferences":
             fn.body.extend(ast.parse("yield []").body)  # Keep the async-generator interface.
-    _get(tree, "list_scope_keys").body = ast.parse("""
+    definition(tree, "list_scope_keys").body = ast.parse("""
 keys = _bulk.prefixes(prefixes)
 found = set(await _bulk.cognition(keys))
 async with _bulk.snapshot() as session:
@@ -85,8 +85,8 @@ async with _bulk.snapshot() as session:
         found.update((await session.execute(stmt)).scalars())
 return sorted(found)
 """).body
-    counts = _get(tree, "count_by_scope_keys")
-    _prepend(counts, "scope_keys = _bulk.exact(scope_keys)")
+    counts = definition(tree, "count_by_scope_keys")
+    prepend(counts, "scope_keys = _bulk.exact(scope_keys)")
     loop = next(n for n in ast.walk(counts) if isinstance(n, ast.For) and ast.unparse(n.target) == "chunk")
     loop.body[:0] = ast.parse("if include_preferences: await _bulk.check_preferences(session, chunk)").body
     counts.body[-2:-1] = ast.parse("""
@@ -94,8 +94,8 @@ for chunk in _chunks(scope_keys, _SCOPE_CHUNK):
     counts["cog_nodes"] += sum((await _bulk.cognition(chunk)).values())
 """).body
     _delete(tree)
-    cursor = _get(tree, "iter_rows")
-    _prepend(cursor, """
+    cursor = definition(tree, "iter_rows")
+    prepend(cursor, """
 grant = _bulk.delivery()
 _bulk.model_allowed(model)
 scope_keys = _bulk.exact(scope_keys)
@@ -107,12 +107,12 @@ if type(batch) is not int:
     page.body.extend(ast.parse("if model is AIMemEdge: await _bulk.check_edges(session, rows, chunk)").body)
     loop, = [n for n in ast.walk(cursor) if isinstance(n, ast.While)]
     loop.body[:0] = ast.parse("_check_active()\n_bulk.exact(chunk, grant=grant)").body
-    mentions = _get(tree, "list_mentions")
-    _prepend(mentions, "episode_ids = tuple(episode_ids)")
+    mentions = definition(tree, "list_mentions")
+    prepend(mentions, "episode_ids = tuple(episode_ids)")
     loop, = [n for n in ast.walk(mentions) if isinstance(n, ast.For) and ast.unparse(n.target) == "chunk"]
     loop.body[:0] = ast.parse("await _bulk.check_mentions(session, ids=chunk)").body
-    vector = _get(tree, "vector_batch")
-    _prepend(vector, """
+    vector = definition(tree, "vector_batch")
+    prepend(vector, """
 scope_chunk = _bulk.exact(scope_chunk)
 if type(kind) is not str or kind not in VECTOR_KINDS or type(after_id) is not str or type(limit) is not int:
     raise _Unsupported("invalid private vector cursor")

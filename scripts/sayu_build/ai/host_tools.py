@@ -2,7 +2,9 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations, read_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.syntax import propagate_unsupported, unsupported
 
 
 DIGESTS = {
@@ -18,7 +20,7 @@ DIGESTS = {
 }
 
 
-def _executor(data, declarations):
+def _executor(data):
     # AI-disabled GsCore accepts and stores schedules but returns at the
     # master switch on expiry. It neither runs a model nor marks them done.
     tree = ast.parse(declarations(data, """from __future__ import annotations
@@ -49,9 +51,7 @@ _register_pending_task cleanup_completed_tasks
         if fn.name == "execute_scheduled_task":
             gate = next(i for i, n in enumerate(fn.body) if isinstance(n, ast.If)
                         and 'get_config(\'enable\')' in ast.unparse(n.test))
-            fn.body[gate + 1:] = ast.parse(
-                "raise _Unsupported('running AI schedules requires an authorized host backend')"
-            ).body
+            fn.body[gate + 1:] = unsupported("running AI schedules requires an authorized host backend")
         elif fn.name in ("reload_pending_tasks", "cleanup_completed_tasks", "register_restored_task"):
             offset = int(ast.get_docstring(fn) is not None)
             rule = "_owner(write=True)"
@@ -102,11 +102,11 @@ except ModuleNotFoundError as exc:
     return tree
 
 
-def add_host_tools(files, declarations, guarded):
-    for name, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
+def add_host_tools(files):
+    for name in DIGESTS:
+        data = read_ai(DIGESTS, name)
         if name == "scheduled_task/executor.py":
-            tree = _executor(data, declarations)
+            tree = _executor(data)
         elif name.startswith("buildin_tools/"):
             tree = _tool_module(data, name)
         else:
@@ -115,8 +115,6 @@ def add_host_tools(files, declarations, guarded):
             if isinstance(node, ast.Try) and any(
                 getattr(handler.type, "id", None) in ("ValueError", "Exception") for handler in node.handlers
             ):
-                node.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+                propagate_unsupported(node)
         code = guarded(ast.unparse(tree), name)
-        compile(code, name, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files["plugin_ai_resources/" + name] = notice.encode() + code
+        files["plugin_ai_resources/" + name] = compile_ai(name, code)

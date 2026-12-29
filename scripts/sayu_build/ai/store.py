@@ -2,7 +2,9 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, read_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.syntax import prepend, propagate_unsupported
 
 
 DIGESTS = {
@@ -19,10 +21,6 @@ DIGESTS = {
     "statistics/dataclass_models.py": "4631e216349e2c58bcf407239f0081954c586cc30887b87a1831020a17cba544",
     "statistics/price.py": "9e22072c1f5a0218a07dcab36fbf2cc2fd480cb23afcfd61438764a9be8079b4",
 }
-
-
-def source(name):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + name, DIGESTS[name])
 
 
 def _models(tree, partition, base, *, private_name="_PrivateModel"):
@@ -111,8 +109,7 @@ except ModuleNotFoundError as exc:
                 and getattr(part.value.value.func, "id", "") == "_remember_record"
             )]
             write = node.name not in {"state_list", "state_get", "record_list", "record_get", "record_summary"}
-            offset = int(ast.get_docstring(node) is not None)
-            node.body[offset:offset] = ast.parse(f"_check()\n_context(ctx, write={write})").body
+            prepend(node, f"_check()\n_context(ctx, write={write})")
 
 
 def _manager(tree):
@@ -135,9 +132,8 @@ from plugin_ai.files import error_day
 error_day(self._today)
 """).body
         if isinstance(method, ast.AsyncFunctionDef) and not method.name.startswith("_"):
-            offset = int(ast.get_docstring(method) is not None)
             write = method.name.startswith("persist_")
-            method.body[offset:offset] = ast.parse(f"_check()\n_owner(write={write})").body
+            prepend(method, f"_check()\n_owner(write={write})")
     for node in ast.walk(tree):
         # Keep every SQLAlchemy operation on the authorized task.
         if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Await)
@@ -145,7 +141,7 @@ error_day(self._today)
                 and ast.unparse(node.value.value.func) == "asyncio.gather"):
             node.value = ast.Tuple([ast.Await(arg) for arg in node.value.value.args], ast.Load())
         if isinstance(node, ast.Try) and any(ast.unparse(h.type) == "Exception" for h in node.handlers if h.type):
-            node.handlers.insert(0, ast.ExceptHandler(ast.Name("_Unsupported", ast.Load()), None, [ast.Raise()]))
+            propagate_unsupported(node)
 
 
 def _price(tree):
@@ -167,8 +163,6 @@ except ModuleNotFoundError as exc:
 
 
 def _error_events(tree):
-    from sayu_build.ai.package import _guarded
-
     methods = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     tree.body.extend(ast.parse("from plugin_ai.files import error_day as _day, error_folder as _folder").body)
     methods["events_dir"].body = ast.parse("location = _folder()\nreturn location.checked(location.path)").body
@@ -178,12 +172,12 @@ def _error_events(tree):
     append.body.insert(0, ast.parse("path = _day(day)").body[0])
     loop = next(n for n in methods["read_error_events"].body if isinstance(n, ast.For))
     loop.body[:0] = ast.parse("_folder().checked(path)").body
-    return ast.parse(_guarded(ast.unparse(tree), "statistics/error_events.py"))
+    return ast.parse(guarded(ast.unparse(tree), "statistics/error_events.py"))
 
 
 def add_store_api(files):
     for name in DIGESTS:
-        tree = ast.parse(source(name))
+        tree = ast.parse(read_ai(DIGESTS, name))
         if name == "state_store/__init__.py":
             _state(tree)
         elif name == "state_store/models.py":
@@ -203,8 +197,6 @@ def add_store_api(files):
         elif name == "statistics/price.py":
             _price(tree)
         code = ast.unparse(tree)
-        compile(code, name, "exec")
         target = "plugin_ai_resources/" + name
         files[target.rpartition("/")[0] + "/"] = b""
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files[target] = (notice + code).encode("utf8")
+        files[target] = compile_ai(name, code)

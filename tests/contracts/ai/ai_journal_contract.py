@@ -23,7 +23,7 @@ from contracts.ai.fixtures import (
     select_side,
 )
 from contracts.support.worker_cases import compare_storage, denied, denied_call, refused
-from sayu_build.ai import package as ai_assets
+from sayu_build.ai import declarations
 from sayu_build.ai.journal_prompts import templates
 
 KEY = ("101", "a", "pilot")
@@ -57,7 +57,7 @@ async def oracle(root):
                 tree.body = tree.body[:index + 1]
             elif name == "journal.dream":
                 # Only the lossless archive parser is needed, never the scheduler.
-                tree = ast.parse(ai_assets._declarations(journal_reference(path), """
+                tree = ast.parse(declarations(journal_reference(path), """
 from __future__ import annotations
 import json, re
 from dataclasses import dataclass

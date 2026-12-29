@@ -2,12 +2,15 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations
+from sayu_build.ai.guards import guarded, lazy_exports
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 
 def _manager(data):
     tree = ast.parse(data)
-    manager = next(n for n in tree.body if getattr(n, "name", "") == "MCPConfigManager")
+    manager = definition(tree, "MCPConfigManager")
     for fn in manager.body:
         if not isinstance(fn, ast.FunctionDef):
             continue
@@ -22,7 +25,7 @@ def _manager(data):
                 node.func = ast.parse("_catalog.remove", mode="eval").body
                 node.args = [ast.Name(id="config_path")]
             if isinstance(node, ast.Try):
-                node.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+                propagate_unsupported(node)
     return ast.unparse(tree).encode()
 
 
@@ -30,24 +33,24 @@ def _client(data):
     tree = ast.parse(data)
     # A remote endpoint or a preinstalled command has no checkout step.
     # Do not clone repositories or repair another application's entrypoint.
-    checkout = next(n for n in tree.body if getattr(n, "name", "") == "ensure_checkout_for_config")
+    checkout = definition(tree, "ensure_checkout_for_config")
     index = next(i for i, stmt in enumerate(checkout.body) if isinstance(stmt, ast.Assign)
                  and isinstance(stmt.value, ast.Await))
-    checkout.body[index:] = ast.parse("raise _Unsupported('MCP checkout needs an authorized installer')").body
-    client = next(n for n in tree.body if getattr(n, "name", "") == "MCPClient")
+    checkout.body[index:] = unsupported("MCP checkout needs an authorized installer")
+    client = definition(tree, "MCPClient")
     for fn in client.body:
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if fn.name == "_create_transport":
             # Neither a subprocess nor an unauthenticated connection can be
             # derived from a tool definition. Never initialize FastMCP here.
-            fn.body = ast.parse("raise _Unsupported('MCP transport requires an authorized host')").body
+            fn.body = unsupported("MCP transport requires an authorized host")
         if fn.name in ("list_tools", "call_tool"):
             end = next(i for i, stmt in enumerate(fn.body) if isinstance(stmt, ast.Assign)
                        and ast.unparse(stmt.value) == "self._create_transport()")
             fn.body = fn.body[:end] + ast.parse("self._create_transport()").body
         if fn.name != "_truncate_args":
-            fn.body.insert(int(ast.get_docstring(fn) is not None), ast.parse("_check_active()").body[0])
+            prepend(fn, "_check_active()")
     return ast.unparse(tree).encode()
 
 
@@ -60,16 +63,14 @@ def _gated(data, names):
         offset = int(ast.get_docstring(fn) is not None)
         if not ast.unparse(fn.body[offset]).startswith("require_ai_enabled("):
             raise ValueError(f"{fn.name} no longer enters through the native AI gate")
-        fn.body = fn.body[:offset + 1] + ast.parse(
-            "raise _Unsupported('AI execution requires an authorized host backend')"
-        ).body
+        fn.body = fn.body[:offset + 1] + unsupported("AI execution requires an authorized host backend")
         tree.body.append(fn)
     if len(tree.body) != len(names) + 2:
         raise ValueError("unexpected native provider exports")
     return ast.unparse(tree).encode()
 
 
-def _startup(data, declarations):
+def _startup(data):
     """The startup path reads stored schemas. Never fall back after a denied handshake."""
     tree = ast.parse(declarations(data, """from __future__ import annotations
 import inspect
@@ -131,7 +132,7 @@ except ImportError as exc:
 """).body[0])
             for attempt in ast.walk(fn):
                 if isinstance(attempt, ast.Try):
-                    attempt.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+                    propagate_unsupported(attempt)
         if fn.name == "drop_user_client_cache":
             fn.body[1:1] = ast.parse("""
 from plugin_ai.store import owner as _owner
@@ -143,14 +144,14 @@ elif not require_identity(bot_id, user_id, write=True).mcp_credentials:
 """).body
         if fn.name in ("unregister_mcp_server", "register_single_mcp_server", "register_all_mcp_tools",
                        "shutdown_mcp_clients"):
-            fn.body.insert(int(ast.get_docstring(fn) is not None), ast.parse("require_management()").body[0])
+            prepend(fn, "require_management()")
         for node in ast.walk(fn):
             if isinstance(node, ast.Call) and ast.unparse(node.func) == "register_agent_node":
                 node.func.id = "register_catalog_node"
     return ast.unparse(tree).encode()
 
 
-def add_service_api(files, declarations, guarded):
+def add_service_api(files):
     gates = {
         "web_fetch/__init__.py": (
             "7503f0bcd15a6fdafd8dee82b6be595cf2c15720b6555435d7a21ecade07adf2",
@@ -168,16 +169,14 @@ def add_service_api(files, declarations, guarded):
         if path == "evidence/providers.py":
             code = raw
         elif path == "mcp/startup.py":
-            code = _startup(raw, declarations)
+            code = _startup(raw)
         else:
             code = _gated(raw, names)
             if path == "mcp/mcp_tool_caller.py":
                 code = b"from .client import MCPToolResult\n" + code
         code = guarded(code, path)
-        compile(code, path, "exec")
         files["plugin_ai_resources/" + path.rpartition("/")[0] + "/"] = b""
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files["plugin_ai_resources/" + path] = notice.encode() + code
+        files["plugin_ai_resources/" + path] = compile_ai(path, code)
 
 
 def finalize_tools(files):
@@ -225,11 +224,11 @@ def __getattr__(name):
 """
 
 
-def catalog_layer(data, name, _declarations, _guarded, _lazy_exports):
+def catalog_layer(data, name):
     """Load only the private catalogue, local tools and native disabled-state API."""
     if name == "mcp/__init__.py":
         # Preserve lazy imports. Reading a tool definition must not create settings.
-        return _lazy_exports(data, name, """
+        return lazy_exports(data, name, """
 MCPClient MCPConfigManager mcp_config_manager call_mcp_tool_checked
 get_mcp_server get_mcp_server_status register_all_mcp_tools register_single_mcp_server unregister_mcp_server
 MCPToolInfo MCPToolResult MCPConfig MCPToolDefinition MCP_PRESETS McpServerStatus parse_mcp_tool_id
@@ -244,7 +243,7 @@ unregister_mcp_export_filter get_mcp_trigger_count get_mcp_exported_tool_count
 """)
     if name == "mcp/server.py":
         # Report the inactive server and verifier registry without starting a listener.
-        return _guarded(_declarations(data, """from __future__ import annotations
+        return guarded(declarations(data, """from __future__ import annotations
 import inspect
 from typing import Awaitable, Callable, Dict, List, Mapping, Optional
 from .transport import McpServerStatus, McpAuthMode, normalize_mcp_path as _normalize_mcp_path
@@ -262,7 +261,7 @@ register_mcp_event_enricher unregister_mcp_event_enricher register_mcp_export_fi
 unregister_mcp_export_filter get_mcp_trigger_count get_mcp_exported_tool_count
 """), name)
     if name == "mcp/config_manager.py":
-        return _guarded(_manager(_declarations(data, """import re, json
+        return guarded(_manager(declarations(data, """import re, json
 from pathlib import Path
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.resource import MCP_CONFIGS_PATH
@@ -281,13 +280,13 @@ _SECRET_NAME_RE _SHARED_HINT_RE suggest_shared_env_keys MCPConfigManager mcp_con
 """)), name)
     if name == "mcp/credential_store.py":
         from sayu_build.ai.credential import credential_store
-        return _guarded(credential_store(data), name)
+        return guarded(credential_store(data), name)
     if name == "mcp/bind_command.py":
-        return _guarded(data, name)
+        return guarded(data, name)
     if name == "mcp/mcp_presets.py":
-        return _declarations(data, "from typing import Any", "MCP_PRESETS")
+        return declarations(data, "from typing import Any", "MCP_PRESETS")
     if name == "mcp/client.py":
-        return _guarded(_client(_declarations(data, """from __future__ import annotations
+        return guarded(_client(declarations(data, """from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -295,7 +294,7 @@ from .transport import MCP_TRANSPORT_STDIO, resolve_mcp_transport
 from gsuid_core.ai_core.gate import require_ai_enabled
 """, "MCPToolInfo MCPToolResult MCPClient ensure_checkout_for_config")), name)
     if name == "mcp/utils.py":
-        return _guarded(_declarations(data, """import re
+        return guarded(declarations(data, """import re
 from typing import Any, Optional
 from gsuid_core.i18n import t
 from gsuid_core.utils.plugins_config.models import GsStrConfig
@@ -310,7 +309,7 @@ build_mcp_arguments call_mcp_tool_checked is_mcp_provider _INSTRUCTION_WRAPPER_R
         return data.replace(b"from gsuid_core.utils.plugins_config.gs_config import StringConfig",
                             b"from gsuid_core.ai_core import AIConfig as StringConfig")
     if name == "mcp/node_profile.py":
-        return _declarations(data, """import re, hashlib
+        return declarations(data, """import re, hashlib
 from typing import Any, List, Literal, Optional
 from ..agent_node import TASK_BASICS_PACK, AgentNode
 from ..capability_agents.persistence import MCPNodeOverlay, load_mcp_overlay
@@ -323,7 +322,7 @@ gen_brand_keywords gen_match_keywords mcp_tool_covers build_mcp_node_base apply_
 _overlay_str_field _overlay_list_field _overlay_bool_field compute_mcp_overlay build_mcp_node
 """)
     if name == "mcp/profile_generator.py":
-        tree = ast.parse(_declarations(data, """from __future__ import annotations
+        tree = ast.parse(declarations(data, """from __future__ import annotations
 import json, re
 from typing import Any, List, Literal, Optional
 from pydantic import BaseModel, ValidationError
@@ -333,14 +332,12 @@ from .config_manager import MCPConfig, mcp_config_manager
 ProfileStatus _PENDING _FAILED _ProfilePayload get_profile_status _llm_enabled _registered_names
 _needs_generation schedule_profile_generation _clean_description _clean_keywords _parse_payload
 """))
-        schedule = next(n for n in tree.body if getattr(n, "name", "") == "schedule_profile_generation")
+        schedule = definition(tree, "schedule_profile_generation")
         stop = next(i for i, n in enumerate(schedule.body) if ast.unparse(n).startswith("_FAILED.discard"))
-        schedule.body[stop:] = ast.parse(
-            'raise _Unsupported("profile generation requires an authorized model provider")'
-        ).body
-        return _guarded(ast.unparse(tree), name)
+        schedule.body[stop:] = unsupported("profile generation requires an authorized model provider")
+        return guarded(ast.unparse(tree), name)
     if name == "mcp/pii.py":
-        return _guarded(data, name)
+        return guarded(data, name)
     if name == "mcp/transport.py":
         return data
     raise ValueError(f"unreviewed MCP module: {name}")

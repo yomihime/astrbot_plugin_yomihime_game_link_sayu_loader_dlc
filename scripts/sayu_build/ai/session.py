@@ -2,6 +2,8 @@
 
 import ast
 
+from sayu_build.syntax import definition, propagate_unsupported
+
 
 _PATHS = {"AI_SESSION_LOGS_PATH": "", "AI_SUBAGENT_LOGS_PATH": "subagents", "AI_SESSION_IMAGES_PATH": "images"}
 
@@ -53,13 +55,13 @@ class _ScopedPaths(ast.NodeTransformer):
     def visit_Try(self, node):
         self.generic_visit(node)
         if any(getattr(h.type, "id", "") == "Exception" for h in node.handlers):
-            node.handlers.insert(0, ast.ExceptHandler(expr("_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(node)
         return node
 
 
 def session_logger(data):
     tree = _ScopedPaths().visit(ast.parse(data))
-    cls = next(n for n in tree.body if getattr(n, "name", "") == "AISessionLogger")
+    cls = definition(tree, "AISessionLogger")
     # Object finalization can run on any task. Close remaining loggers from
     # conversation retirement even when a caller omits close or the loop stops.
     cls.body = [n for n in cls.body if getattr(n, "name", "") != "__del__"]

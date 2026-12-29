@@ -2,9 +2,11 @@
 
 import ast
 
+from sayu_build.ai import compile_ai, declarations, read_ai
 from sayu_build.ai import outbound
+from sayu_build.ai.guards import guarded
 from sayu_build.ai.store import _models
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.syntax import definition, propagate_unsupported, unsupported
 
 
 DIGESTS = {
@@ -29,15 +31,11 @@ DIGESTS = {
 }
 
 
-def source(name):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + name, DIGESTS[name])
-
-
 def _relationship_table(tree):
     from sayu_build.ai.knowledge import knowledge_table
 
     code = tree.body
-    cls = next(n for n in tree.body if getattr(n, "name", "") == "UserFavorability")
+    cls = definition(tree, "UserFavorability")
     tree.body = tree.body[:tree.body.index(cls) + 1]
     # All methods of this pinned class use the caller's private database.
     # Keep @with_session on bulk operations so restored rows are checked at flush.
@@ -97,9 +95,9 @@ class _Journal(ast.NodeTransformer):
         return ast.Call(ast.parse("_scope.checked", mode="eval").body, [path], [ast.keyword("write", ast.Constant(write))])
 
 
-def _journal(tree, name, declarations):
+def _journal(tree, name):
     if name == "journal/dream.py":
-        tree = ast.parse(declarations(source(name), """from __future__ import annotations
+        tree = ast.parse(declarations(read_ai(DIGESTS, name), """from __future__ import annotations
 import json, re
 from dataclasses import dataclass
 from datetime import timedelta
@@ -116,7 +114,7 @@ compact_journal check_and_compact_all_journals init_journal_scheduler stop_journ
             if getattr(node, "name", "") == "archive_shard_entries":
                 node.body[1:1] = ast.parse("archives_dir = _scope.archives(archives_dir, write=True)").body
             elif isinstance(node, ast.AsyncFunctionDef):
-                node.body = ast.parse("raise _Unsupported('journal consolidation requires a host AI service')").body
+                node.body = unsupported("journal consolidation requires a host AI service")
     elif name == "journal/storage.py":
         index = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.AnnAssign))
         tree.body[index:index] = ast.parse("""
@@ -165,37 +163,33 @@ class _MigrationState(ast.NodeTransformer):
         return ast.Attribute(ast.parse("_scope.current()", mode="eval").body, self.fields[node.id], node.ctx)
 
 
-def add_journal_api(files, declarations, guarded):
+def add_journal_api(files):
     for name in DIGESTS:
-        tree = ast.parse(source(name))
+        tree = ast.parse(read_ai(DIGESTS, name))
         if name == "database/outbound.py":
             outbound.ledger(tree)
         elif name.startswith("migrations/"):
             tree.body.insert(2, ast.parse("from ..journal.storage import _scope").body[0])
             tree = _MigrationState().visit(tree)
             if name == "migrations/persona_scope_v1.py":
-                method = next(n for n in tree.body if getattr(n, "name", "") == "migrate_legacy_persona_scopes")
+                method = definition(tree, "migrate_legacy_persona_scopes")
                 start = next(i for i, n in enumerate(method.body) if isinstance(n, ast.Try))
                 method.body[start:start] = ast.parse("from plugin_ai.journal import authorize_migration\nauthorize_migration()").body
-                method.body[start + 2].handlers.insert(
-                    0, ast.ExceptHandler(type=ast.Name("_Unsupported"), body=[ast.Raise()])
-                )
+                propagate_unsupported(method.body[start + 2])
         elif name == "memory/retrieval/relevance.py":
             outbound.relevance(tree)
         elif name == "database/models.py":
             _relationship_table(tree)
         elif name == "relationship/engine.py":
-            method = next(n for n in tree.body if getattr(n, "name", "") == "apply_admin_set")
-            method.body = ast.parse("raise _Unsupported('score administration requires a host master grant')").body
+            method = definition(tree, "apply_admin_set")
+            method.body = unsupported("score administration requires a host master grant")
         elif name == "relationship/view.py":
             for node in ast.walk(tree):
                 if isinstance(node, ast.Try):
-                    node.handlers.insert(0, ast.ExceptHandler(ast.Name("_Unsupported", ast.Load()), None, [ast.Raise()]))
+                    propagate_unsupported(node)
         elif name in ("journal/storage.py", "journal/manager.py", "journal/dream.py"):
-            tree = _journal(tree, name, declarations)
+            tree = _journal(tree, name)
         code = guarded(ast.unparse(tree), name)
-        compile(code, name, "exec")
         target = "plugin_ai_resources/" + name
         files[target.rpartition("/")[0] + "/"] = b""
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files[target] = notice.encode() + code
+        files[target] = compile_ai(name, code)

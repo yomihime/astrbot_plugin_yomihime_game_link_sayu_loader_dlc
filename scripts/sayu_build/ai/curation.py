@@ -2,7 +2,7 @@
 
 import ast
 
-from sayu_build.ai.retrieval import _get, _prepend
+from sayu_build.syntax import definition, prepend
 
 
 def _detail(fn):
@@ -36,7 +36,7 @@ def _edit(fn, *, patch):
     block.body.pop()  # No entity needs to escape the transaction for vector sync.
     if patch:
         fn.body[0].value = ast.Constant("Edit a private SQL entity without a vector index or group profile update.")
-        _prepend(fn, """
+        prepend(fn, """
 _private.ids(value for value in (name, summary, entity_kind, promote_pending_alias, dismiss_pending_alias)
              if value is not None)
 if aliases is not None:
@@ -48,7 +48,7 @@ await _private.commit(session)
 return True, "ok", payload
 """).body)
     else:
-        _prepend(fn, "_private.ids([new_name, summary, entity_kind])\nedge_ids = _private.ids(edge_ids)")
+        prepend(fn, "_private.ids([new_name, summary, entity_kind])\nedge_ids = _private.ids(edge_ids)")
         selection, = (n for n in block.body if isinstance(n, ast.If) and ast.unparse(n.test) == "not edge_rows")
         i = block.body.index(selection) + 1
         block.body[i:i] = ast.parse("""
@@ -120,18 +120,18 @@ from plugin_ai import curation as _private
 from plugin_ai.bulk import snapshot as _snapshot
 from port_errors import Unsupported
 from . import _check
-""").body + [_get(tree, name) for name in (*exports, "_serialize_edge_for_drawer")] + [tree.body[-1]]
-    counts = _get(tree, "batch_entity_edge_counts")
-    _prepend(counts, "entity_ids = _private.ids(entity_ids)")
+""").body + [definition(tree, name) for name in (*exports, "_serialize_edge_for_drawer")] + [tree.body[-1]]
+    counts = definition(tree, "batch_entity_edge_counts")
+    prepend(counts, "entity_ids = _private.ids(entity_ids)")
     block, = (n for n in counts.body if isinstance(n, ast.AsyncWith))
     block.body[:0] = ast.parse("await _private.check_graph(session, ids)").body
-    _prepend(_get(tree, "resolve_participants_batch"), "groups = _private.participants(groups)")
-    _prepend(_get(tree, "resolve_thread_participants_batch"), "threads = tuple(threads)")
-    tree.body.append(_detail(_get(tree, "load_entity_detail_payload")))
-    _edit(_get(tree, "patch_entity_record"), patch=True)
-    _edit(_get(tree, "split_entity_records"), patch=False)
-    _merge(_get(tree, "merge_entity_records"))
-    _reconcile(_get(tree, "reconcile_scope_index_full"))
+    prepend(definition(tree, "resolve_participants_batch"), "groups = _private.participants(groups)")
+    prepend(definition(tree, "resolve_thread_participants_batch"), "threads = tuple(threads)")
+    tree.body.append(_detail(definition(tree, "load_entity_detail_payload")))
+    _edit(definition(tree, "patch_entity_record"), patch=True)
+    _edit(definition(tree, "split_entity_records"), patch=False)
+    _merge(definition(tree, "merge_entity_records"))
+    _reconcile(definition(tree, "reconcile_scope_index_full"))
     for fn in tree.body:
         if isinstance(fn, ast.AsyncFunctionDef) and fn.name in exports:
             # No process-wide maker. The private session checks for an active
@@ -147,4 +147,4 @@ from . import _check
             guard = "_check()\n_private.available()"
             if fn.name in {"patch_entity_record", "split_entity_records", "merge_entity_records"}:
                 guard += "\n_private.owner(write=True)"
-            _prepend(fn, guard)
+            prepend(fn, guard)

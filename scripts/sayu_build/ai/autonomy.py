@@ -2,6 +2,9 @@
 
 import ast
 
+from sayu_build.ai import declarations
+from sayu_build.syntax import propagate_unsupported
+
 
 _IMPORTS = """from __future__ import annotations
 import re
@@ -20,7 +23,7 @@ if _find_spec("pydantic_ai") is not None:
 """
 
 
-def observer(data, declarations):
+def observer(data):
     """Project current binding tables and local history into the native observer."""
     tree = ast.parse(declarations(data, """from __future__ import annotations
 import time
@@ -54,7 +57,7 @@ return [model for model in found if model in active]
         if isinstance(statement, ast.Try):
             # Unsupported is a ValueError. Preserve authority failures instead
             # of treating them like the native per-table data-format errors.
-            statement.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(statement)
     return ast.unparse(tree).encode()
 
 
@@ -63,7 +66,7 @@ def _before(body, assignment):
                       if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == assignment)]
 
 
-def autonomy(data, declarations):
+def autonomy(data):
     tree = ast.parse(declarations(data, _IMPORTS, """
 USER_PM MAX_SPEAK_ATTEMPTS ARTIFACT_LIMIT_BYTES AUTONOMY_CALL_TOOL_GUARD_KEY AUTONOMY_TOOL_ALLOWLIST
 _EXECUTABLE _RANK CommandHit CommandChoice GuardState CommandExecutor _GUARD

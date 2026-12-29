@@ -187,12 +187,10 @@ def oracle_module(name, prefix="gsuid_core.ai_core."):
 
 
 def journal_reference(name):
-    from sayu_build.ai import package as assets
-    from sayu_build.ai.journal import source
+    from sayu_build.ai import journal, package, read_ai
 
-    if name not in assets.DIGESTS:
-        return source(name)
-    return assets.verified_source(assets.REFERENCE, "gsuid_core/ai_core/" + name, assets.DIGESTS[name])
+    pins = package.DIGESTS if name in package.DIGESTS else journal.DIGESTS
+    return read_ai(pins, name)
 
 
 @asynccontextmanager

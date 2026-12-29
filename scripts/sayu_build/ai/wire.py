@@ -2,7 +2,8 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations, read_ai
+from sayu_build.ai.guards import guarded
 
 
 DIGESTS = {
@@ -72,7 +73,7 @@ if _local_tools and _find_spec({provider!r}) is not None:
     return tree.body
 
 
-def _wire(data, declarations, provider):
+def _wire(data, provider):
     sdk_types = _sdk_types(data, provider)
     if provider == "openai":
         data = declarations(data, _PRELUDE + "import re\nfrom dataclasses import replace", _OPENAI)
@@ -100,12 +101,10 @@ except ImportError as exc:
     return ast.unparse(tree).encode()
 
 
-def add_wire_api(files, declarations, guarded):
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-    for path, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + path, digest)
+def add_wire_api(files):
+    for path in DIGESTS:
+        data = read_ai(DIGESTS, path)
         if path.startswith("configs/"):
-            data = _wire(data, declarations, path.removeprefix("configs/").removesuffix("_wire.py"))
+            data = _wire(data, path.removeprefix("configs/").removesuffix("_wire.py"))
         result = guarded(data, path)
-        compile(result, path, "exec")
-        files["plugin_ai_resources/" + path] = notice.encode() + result + b"\n"
+        files["plugin_ai_resources/" + path] = compile_ai(path, result) + b"\n"

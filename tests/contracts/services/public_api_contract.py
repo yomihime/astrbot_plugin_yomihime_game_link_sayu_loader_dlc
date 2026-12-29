@@ -1,6 +1,6 @@
 """Compare native and worker public API calls, caching and transport errors.
 
-Use the reference interpreter. MiniGG also accepts a packaged worker.
+Use the reference interpreter. Both comparisons accept a packaged worker.
 """
 
 import asyncio
@@ -173,14 +173,14 @@ async def exercise(cache_name):
         return {"requests": requests, "cases": results}
 
 
-async def compare(work):
+async def compare(work, worker):
     sys.addaudithook(offline)
     original = await exercise("native-fixture")
     providers = ("akashadata", "ambr", "enka", "hhw")
     for name in list(sys.modules):
         if any(name.startswith("gsuid_core.utils.api." + provider) for provider in providers):
             del sys.modules[name]
-    sys.path.insert(0, str(ROOT / "worker"))
+    sys.path.insert(0, str(worker))
     from plugin_public_api import install_public_api
 
     api = importlib.import_module("gsuid_core.utils.api")
@@ -190,6 +190,10 @@ async def compare(work):
             delattr(api, provider)
     install_public_api()
     actual = await exercise("worker-fixture")
+    for provider in providers:
+        request = sys.modules[f"gsuid_core.utils.api.{provider}.request"]
+        if not Path(request.__file__).is_relative_to(worker):
+            raise AssertionError(f"{provider} did not use the worker implementation")
     if actual != original:
         raise ValueError((original, actual))
     return actual
@@ -333,23 +337,29 @@ async def compare_minigg(work, worker):
     return {**result, "urls": urls}
 
 
-def compare_providers(parser, observe, *, packaged=False):
+def compare_providers(parser, observe, *, minigg=False):
     parser.add_argument("--reference", type=Path, default=REFERENCE)
     parser.paths("output", required=False)
-    if packaged:
-        parser.add_argument("--worker", type=Path, default=ROOT / "worker")
+    parser.add_argument("--worker", type=Path, default=ROOT / "worker" if minigg else None)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="public-providers-") as tmp:
         work = Path(tmp)
         verified = copy_reference(args.reference, work)
-        extra = [args.worker.resolve()] if packaged else []
+        if args.worker is None:
+            # Use only the already verified checkout, even with a custom --reference.
+            from build_local import archive
+            from sayu_build.bundle import worker_sources
+            from sayu_build.hakush import verified_public_apis
+
+            args.worker = work / "providers.pyz"
+            args.worker.write_bytes(archive(worker_sources() | verified_public_apis(work)))
         sys.path.insert(0, str(work))
         try:
-            result = asyncio.run(observe(work, *extra))
+            result = asyncio.run(observe(work, args.worker.resolve()))
         finally:
             logging.shutdown()
             sys.excepthook = sys.__excepthook__
-    if packaged:
+    if minigg:
         receipt = {
             "reference_commit": COMMIT,
             **verified,
@@ -363,7 +373,7 @@ def compare_providers(parser, observe, *, packaged=False):
         receipt = {"reference": COMMIT, **result}
         print(f"Matched {len(result['cases'])} public API cases.")
     if args.output:
-        args.output.write_text(json.dumps(receipt, indent=2, ensure_ascii=not packaged), "utf8")
+        args.output.write_text(json.dumps(receipt, indent=2, ensure_ascii=not minigg), "utf8")
 
 
 def run_case(parser):
@@ -373,4 +383,4 @@ def run_case(parser):
 
 
 def run_minigg(parser):
-    compare_providers(parser, compare_minigg, packaged=True)
+    compare_providers(parser, compare_minigg, minigg=True)

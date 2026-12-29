@@ -3,6 +3,7 @@
 import ast
 
 from sayu_build.ai.store import _models
+from sayu_build.syntax import definition, propagate_unsupported
 
 
 def credential_store(raw):
@@ -40,13 +41,13 @@ return cipher
 """).body
         elif name == "_decrypt":
             block = next(n for n in fn.body if isinstance(n, ast.Try))
-            block.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(block)
         elif name == "_select_row":
             fn.body[:0] = ast.parse("_check_session(session)\n_identity(bot_id, user_id)").body
         elif name in ("get_creds", "masked_summary"):
             fn.body[1:1] = ast.parse("if row.creds_json: _identity(row.bot_id, row.user_id)").body
         elif name == "MCPUserCredential":
-            ensure = next(n for n in fn.body if getattr(n, "name", "") == "ensure_table")
+            ensure = definition(fn, "ensure_table")
             ensure.body = ast.parse("_ai.check_active()\nawait _ensure_table(cls, session)\n_ai.check_active()").body
     _models(tree, "ai-mcp", "Bind")
     # Only these model methods get a credential transaction. Module-level

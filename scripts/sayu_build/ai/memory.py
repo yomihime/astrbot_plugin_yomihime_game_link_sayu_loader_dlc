@@ -2,6 +2,9 @@
 
 import ast
 
+from sayu_build.ai import declarations
+
+
 DIGESTS = {
     "memory/retrieval/lexical_query.py": "2768c9d3815b29886db7b8197f0e831fd2a0d4421745d0da7c29cd64a3c7be79",
     "memory/retrieval/event_time.py": "6677fcc78155c466bc05c7f05307c5d99f7112c9b8dd34791855ab8fe4a3ebf5",
@@ -11,7 +14,7 @@ DIGESTS = {
 }
 
 
-def observer(data, declarations):
+def observer(data):
     # All mutable observer state follows the history delivery partition, even
     # when a plugin holds a callback imported before that delivery.
     tree = ast.parse(declarations(data, """from __future__ import annotations
@@ -43,9 +46,9 @@ format_pending_line pending_episodes_for_scopes
     return ast.unparse(Partition().visit(tree)).encode()
 
 
-def build(name, data, declarations):
+def build(name, data):
     if name == "memory/observer.py":
-        return observer(data, declarations)
+        return observer(data)
     if name == "memory/startup.py":
         return declarations(data, """from __future__ import annotations
 from gsuid_core.i18n import t

@@ -2,8 +2,11 @@
 
 import ast
 
+from sayu_build.ai import declarations
+from sayu_build.syntax import prepend
 
-def model_settings(data, declarations):
+
+def model_settings(data):
     tree = ast.parse(
         declarations(
             data,
@@ -74,8 +77,7 @@ _MODEL_BUILDERS _build_model_by_full_name get_model_by_full_name get_model_for_t
         if isinstance(fn, ast.FunctionDef):
             _bind_factory(fn)
         elif getattr(fn, "name", "") in ("list_vertex_models", "list_provider_models"):
-            index = int(ast.get_docstring(fn) is not None)
-            fn.body[index:index] = ast.parse("require_local_model()").body
+            prepend(fn, "require_local_model()")
     return ast.unparse(tree).encode()
 
 

@@ -2,7 +2,10 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations
+from sayu_build.ai.guards import GUARD_IMPORTS
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 DIGESTS = {
     "html_render_tools": "36775945bf23012d6a6b99fc6f78a14da2ac37b7e668052d57ec72ab3b1ebe45",
@@ -14,6 +17,7 @@ DIGESTS = {
 CSS = "5ce2f940805f61fa17a87dd910063f0ca148716504b986a49b8a136c80d8ea7a"
 OBSERVER = "7939e37edda37a2f1b004d30bba486224c5db4d4573214ab013f9fa4c9a54562"
 MEME_CONFIG = "29d9ed2d1ffb082074e7761a744900ae3696b48f96a9cb150efad05093520a46"
+DELIVERY = "63168a848d2ce8b58c448d03b17ddc07854a4bd83034f02f89adb69a3a31c192"
 PRESENT = "e07137ab40d0facadb48a1e8167cc1035f1ad4dd62eb2d85a435cfb17c1aac4f"
 
 PRELUDE = """from __future__ import annotations
@@ -36,10 +40,6 @@ except ModuleNotFoundError:
 
 def _source(path, digest):
     return verified_source(REFERENCE, "gsuid_core/" + path, digest).decode("utf8")
-
-
-def _function(tree, name):
-    return next(n for n in tree.body if getattr(n, "name", None) == name)
 
 
 def _until(fn, prefix):
@@ -70,11 +70,11 @@ from plugin_ai.media import render_markdown
             "_prefetch_iconify_batch", "_resolve_embed_source_bytes",
         }:
             tree.body.append(n)
-    send = _function(tree, "_try_send_image")
+    send = definition(tree, "_try_send_image")
     # The native fallback to a Kanban artifact is unavailable. Do not turn a
     # rejected send into a rendered byte response as if it had no bot.
     send.body = _until(send, "try:") + ast.parse("require_tool_reply(ctx)").body + send.body[-1].body
-    finish = _function(tree, "_finish_image")
+    finish = definition(tree, "_finish_image")
     quota = next(n for n in finish.body if ast.unparse(n).startswith("emit_key ="))
     finish.body = (
         ast.parse("""
@@ -94,7 +94,7 @@ if await _try_send_image(ctx, image_bytes):
 return image_bytes
 """).body
     )
-    uri = _function(tree, "_source_to_data_uri")
+    uri = definition(tree, "_source_to_data_uri")
     uri.args.kwonlyargs.pop()
     uri.args.kw_defaults.pop()
     uri.body = ast.parse("""
@@ -104,7 +104,7 @@ from gsuid_core import _media_scope
 _media_scope.check_image(data)
 mime = _sniff_image_mime(data)
 """).body + uri.body[3:]
-    embed = _function(tree, "_auto_embed_html_images")
+    embed = definition(tree, "_auto_embed_html_images")
     idx = next(i for i, n in enumerate(embed.body) if getattr(n, "name", None) == "_repl_img")
     embed.body = ast.parse("""
 resolved = {}
@@ -120,7 +120,7 @@ for src in _collect_auto_embed_sources(html):
                 if ast.unparse(statement).startswith("image_bytes = await render_html_to_bytes("):
                     n.body.insert(i, ast.parse("require_inline_images(html)").body[0])
                     break
-    md = _function(tree, "render_markdown_to_image")
+    md = definition(tree, "render_markdown_to_image")
     block = next(n for n in md.body if isinstance(n, ast.Try))
     block.body = [n for n in block.body if not (
         isinstance(n, ast.ImportFrom) and n.module == "gsuid_core.utils.html_render"
@@ -132,7 +132,7 @@ for src in _collect_auto_embed_sources(html):
     return tree
 
 
-def _meme(data, declarations):
+def _meme(data):
     config = _source("ai_core/meme/config.py", MEME_CONFIG)
     observer = _source("ai_core/meme/observer.py", OBSERVER)
     prelude = declarations(config, PRELUDE, "MEME_MAX_FILE_KB").decode()
@@ -142,20 +142,20 @@ from gsuid_core.utils.image.image_io import sniff_image_mime, decode_data_or_bas
     tree = ast.parse(declarations(data, prelude, """
 _collect_event_image_payloads collect_meme _get_persona_for_event search_meme record_meme
 """))
-    materialize = _function(tree, "_materialize_image_source")
+    materialize = definition(tree, "_materialize_image_source")
     materialize.body = _until(materialize, "if raw.startswith(('http://") + ast.parse("""
 raise _Unsupported("remote meme collection requires a host transport")
 """).body
-    payloads = _function(tree, "_collect_event_image_payloads")
+    payloads = definition(tree, "_collect_event_image_payloads")
     payloads.body = [n for n in payloads.body if not (
         isinstance(n, ast.ImportFrom) and n.module.endswith("meme.observer")
     )]
-    read = next(n for n in _function(payloads, "_append_rm_id").body if isinstance(n, ast.Try))
+    read = next(n for n in definition(payloads, "_append_rm_id").body if isinstance(n, ast.Try))
     read.body.insert(0, ast.parse("require_local_image(RM, rid)").body[0])
-    collect = _function(tree, "collect_meme")
+    collect = definition(tree, "collect_meme")
     collect.body = [n for n in _until(collect, "collected_pack =") if not isinstance(n, ast.ImportFrom)]
-    collect.body += ast.parse('raise _Unsupported("meme collection requires an authorized tagger")').body
-    search = _function(tree, "search_meme")
+    collect.body += unsupported("meme collection requires an authorized tagger")
+    search = definition(tree, "search_meme")
     start = next(i for i, n in enumerate(search.body) if ast.unparse(n).startswith("pack_ids:"))
     search.body[start:start] = ast.parse("""
 from plugin_ai.meme_files import check_message
@@ -163,7 +163,7 @@ check_message(ev)
 from gsuid_core.ai_core.meme.config import meme_config
 from gsuid_core.ai_core.meme.library import MemeLibrary
 """).body
-    record = _function(tree, "record_meme")
+    record = definition(tree, "record_meme")
     index = next(i for i, n in enumerate(record.body) if ast.unparse(n).startswith("scope_key ="))
     record.body[index:index] = ast.parse("""
 from plugin_ai.meme_files import check_message
@@ -172,12 +172,11 @@ check_message(ev, write=True)
     return tree
 
 
-def _sender(data, declarations):
+def _sender(data):
     """Retain the native input, speech, throttle, safety, and settlement gates."""
-    from sayu_build.ai.package import DIGESTS as ai_digests
     from sayu_build.ai.planning import DIGESTS as planning_digests
 
-    prelude = declarations(_source("ai_core/delivery.py", ai_digests["delivery.py"]), PRELUDE + """
+    prelude = declarations(_source("ai_core/delivery.py", DELIVERY), PRELUDE + """
 import re
 from gsuid_core.bot import Bot
 from gsuid_core.ai_core.control.lines import CODE_SPAN_RE, CODE_FENCE_RE
@@ -197,14 +196,14 @@ _settle_delivery_image_ids _build_tool_delivery_metadata _refuse_outbound send_m
 """))
     # All inputs are local handles or inline image bytes. No Kanban claims,
     # URL retrieval, artifact copies or uploads are involved.
-    load = _function(tree, "_load_image_segments")
+    load = definition(tree, "_load_image_segments")
     loop = next(n for n in load.body if isinstance(n, ast.For))
     loop.body = [ast.parse("require_local_image(RM, img_id)").body[0], loop.body[0], loop.body[-1]]
-    label = _function(tree, "_send_media_with_label")
+    label = definition(tree, "_send_media_with_label")
     imports = next(n for n in label.body if isinstance(n, ast.ImportFrom))
     imports.names = [n for n in imports.names if n.name != "ensure_outbound_topic_from_artifact"]
     label.body = [n for n in label.body if not isinstance(n, ast.For)]
-    fn = _function(tree, "send_message_by_ai")
+    fn = definition(tree, "send_message_by_ai")
     original_try = next(n for n in fn.body if isinstance(n, ast.Try))
     fn.body = _until(fn, "occupied_res_ids:")
     speech = next(n for n in fn.body if ast.unparse(n).startswith("if text:"))
@@ -285,13 +284,7 @@ file_failed_notes = []
 
 
 def _guard(tree):
-    idx = int(ast.get_docstring(tree) is not None)
-    while isinstance(tree.body[idx], ast.ImportFrom) and tree.body[idx].module == "__future__":
-        idx += 1
-    tree.body[idx:idx] = ast.parse("""
-from gsuid_core.ai_core import check_active as _check_active, resume as _resume
-from port_errors import Unsupported as _Unsupported
-""").body
+    prepend(tree, GUARD_IMPORTS)
     for node in ast.walk(tree):
         if isinstance(node, ast.Await):
             node.value = ast.Call(func=ast.Name(id="_resume"), args=[node.value], keywords=[])
@@ -299,30 +292,26 @@ from port_errors import Unsupported as _Unsupported
             isinstance(n, ast.Name) and n.id in ("Exception", "ValueError")
             for h in node.handlers if h.type for n in ast.walk(h.type)
         ):
-            node.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(node)
         if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node in tree.body
                 and (not node.name.startswith("_") or isinstance(node, ast.AsyncFunctionDef))):
-            node.body.insert(int(ast.get_docstring(node) is not None), ast.parse("_check_active()").body[0])
+            prepend(node, "_check_active()")
     return ast.unparse(tree)
 
 
 def add_media_api(files):
-    from sayu_build.ai.package import _declarations
-
     for name, digest in DIGESTS.items():
         data = _source("ai_core/buildin_tools/" + name + ".py", digest)
         if name == "html_render_tools":
             tree = _render(data)
         elif name == "meme_tools":
-            tree = _meme(data, _declarations)
+            tree = _meme(data)
         elif name == "rag_search":
-            tree = ast.parse(_declarations(data, PRELUDE + "from gsuid_core.ai_core.rag import search_images",
+            tree = ast.parse(declarations(data, PRELUDE + "from gsuid_core.ai_core.rag import search_images",
                                            "search_image"))
         elif name == "message_sender":
-            tree = _sender(data, _declarations)
+            tree = _sender(data)
         else:
             tree = ast.parse(data)
         source = _guard(tree)
-        compile(source, name, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files[f"plugin_ai_resources/buildin_tools/{name}.py"] = (notice + source).encode()
+        files[f"plugin_ai_resources/buildin_tools/{name}.py"] = compile_ai(name, source)

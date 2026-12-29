@@ -2,8 +2,11 @@
 
 import ast
 
+from sayu_build.ai import compile_ai, declarations
+from sayu_build.ai.guards import guarded
 from sayu_build.ai.store import _models
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 
 DIGESTS = {
@@ -34,13 +37,8 @@ class ScopeIndexes(ast.NodeTransformer):
         self.generic_visit(node)
         # An expired grant is not a plugin callback failure.
         if any(getattr(h.type, "id", None) == "Exception" for h in node.handlers):
-            node.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(node)
         return node
-
-
-def _prepend(fn, code):
-    offset = int(ast.get_docstring(fn) is not None)
-    fn.body[offset:offset] = ast.parse(code).body
 
 
 def _approval_models(tree):
@@ -50,9 +48,9 @@ from plugin_ai.approval import ApprovalScope
 from gsuid_core.ai_core import check_active
 _scope = ApprovalScope(check_active)
 """).body
-    model = next(n for n in tree.body if getattr(n, "name", "") == "AIApprovalRequest")
-    add = next(n for n in model.body if getattr(n, "name", "") == "add")
-    _prepend(add, "_scope.operator(kw.get('operator_user_id'), adapter=kw.get('bot_id'), write=True)")
+    model = definition(tree, "AIApprovalRequest")
+    add = definition(model, "add")
+    prepend(add, "_scope.operator(kw.get('operator_user_id'), adapter=kw.get('bot_id'), write=True)")
 
 
 def _approval_center(tree):
@@ -82,7 +80,7 @@ def _approval_center(tree):
         if not isinstance(fn, (ast.AsyncFunctionDef, ast.FunctionDef)):
             continue
         if fn.name in access:
-            _prepend(fn, access[fn.name])
+            prepend(fn, access[fn.name])
         if fn.name == "resolve_row":
             claim = next(i for i, stmt in enumerate(fn.body) if isinstance(stmt, ast.Assign)
                          and ast.unparse(stmt.targets[0]) == "new_status")
@@ -100,7 +98,7 @@ if linked_task_id:
     raise _Unsupported("AI planning requires an authorized executor")
 """).body
         elif fn.name in ("hold_kanban_task_waiting", "_spawn_approved_followup", "_run_approved_followup"):
-            fn.body = ast.parse("raise _Unsupported('approval continuation requires the host AI executor')").body
+            fn.body = unsupported("approval continuation requires the host AI executor")
         elif fn.name == "_fail_linked_task":
             fn.body = ast.parse("""
 from .delivery import _linked_task_id, teardown_suspended_capability
@@ -112,7 +110,7 @@ await teardown_suspended_capability(row, reason)
 """).body
 
 
-def _approval_delivery(data, declarations):
+def _approval_delivery(data):
     selected = declarations(data, """from __future__ import annotations
 import time, json
 from typing import Optional
@@ -136,11 +134,11 @@ send_confirm_dm notify_approver notify_closed ack_direct _linked_task_id teardow
             )]
         elif fn.name == "teardown_suspended_capability":
             end = next(i for i, n in enumerate(fn.body) if isinstance(n, ast.ImportFrom))
-            fn.body[end:] = ast.parse("raise _Unsupported('no suspended agent session in this worker')").body
+            fn.body[end:] = unsupported("no suspended agent session in this worker")
     return tree
 
 
-def add_approval_api(files, declarations, guarded):
+def add_approval_api(files):
     root = "plugin_ai_resources/approval/"
     files[root] = b""
     for path, digest in DIGESTS.items():
@@ -152,8 +150,6 @@ def add_approval_api(files, declarations, guarded):
         elif path == "center.py":
             _approval_center(tree)
         elif path == "delivery.py":
-            tree = _approval_delivery(raw, declarations)
+            tree = _approval_delivery(raw)
         data = guarded(ast.unparse(ScopeIndexes().visit(tree)), name)
-        compile(data, name, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files[root + path] = notice.encode() + data
+        files[root + path] = compile_ai(name, data)

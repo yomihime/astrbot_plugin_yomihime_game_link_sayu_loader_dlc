@@ -2,10 +2,7 @@
 
 import ast
 
-
-def _prepend(method, code):
-    i = int(ast.get_docstring(method) is not None)
-    method.body[i:i] = ast.parse(code).body
+from sayu_build.syntax import prepend
 
 
 def _limit_select(method, predicate="col(cls.scope_key).in_(_writes.available())"):
@@ -22,9 +19,9 @@ def _lookup(method):
     name = method.name
     params = {a.arg for a in method.args.args + method.args.kwonlyargs}
     if "scope_key" in params:
-        _prepend(method, "_writes.readable([scope_key])")
+        prepend(method, "_writes.readable([scope_key])")
     elif "scope_keys" in params:
-        _prepend(method, "scope_keys = _writes.readable(scope_keys)")
+        prepend(method, "scope_keys = _writes.readable(scope_keys)")
         if name == "list_top_topics_in_period":
             # The endpoint IDs came from scoped edges, but the entity on a
             # legacy edge may itself be in a different scope.
@@ -33,7 +30,7 @@ def _lookup(method):
                         and ast.unparse(call.func.value).startswith(("select(cls)", "select(col(cls.id), deg_cnt)"))):
                     call.args.append(ast.parse("col(cls.scope_key).in_(valid)", mode="eval").body)
     elif name == "list_turn_context_for_episode":
-        _prepend(method, "if ep: _writes.readable([ep.scope_key])")
+        prepend(method, "if ep: _writes.readable([ep.scope_key])")
     elif name == "get_one":
         method.body[-1:] = ast.parse("""
 await _writes.check_lookup(session, cls, col(cls.id), episode_id)
@@ -41,7 +38,7 @@ stmt = select(cls).where(col(cls.id) == episode_id, _writes.visible(cls))
 return (await session.execute(stmt)).scalar_one_or_none()
 """).body
     elif name == "get_session":
-        _prepend(method, "if session_id: await _writes.check_lookup(session, cls, col(cls.session_id), session_id)")
+        prepend(method, "if session_id: await _writes.check_lookup(session, cls, col(cls.session_id), session_id)")
         _limit_select(method, "_writes.visible(cls)")
     elif name == "list_distinct_scope_keys":
         distinct, = [n for n in ast.walk(method) if isinstance(n, ast.Attribute) and n.attr == "distinct"]
@@ -55,7 +52,7 @@ return (await session.execute(stmt)).scalar_one_or_none()
 
 
 def _hybrid(method):
-    _prepend(method, "_writes.exact([scope_key])")
+    prepend(method, "_writes.exact([scope_key])")
     for node in ast.walk(method):
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "asyncio.gather":
             # Gathering in child tasks would detach the delivery's vector grant.
@@ -67,7 +64,7 @@ def _hybrid(method):
 def _read(method):
     method.decorator_list[-1] = ast.Name("with_read_session", ast.Load())
     if method.name == "find_existing":
-        _prepend(method, "_writes.exact([scope_key])")
+        prepend(method, "_writes.exact([scope_key])")
         return
     # Keep the native ordering and per-scope victim query. Restrict the
     # initial GROUP BY so another conversation never supplies candidates.
@@ -98,7 +95,7 @@ def prepare(method):
         normalize, = [n for n in method.body if isinstance(n, ast.Expr)
                       and ast.unparse(n.value) == "cls._normalize_entity_data_names(entities_data)"]
         method.body.remove(normalize)
-        _prepend(method, """
+        prepend(method, """
 entities_data, speaker_ids, hybrid_name_ids = await _writes.validate_extract(
     cls, session, scope_key, entities_data, episode_id, speaker_ids, hybrid_name_ids)
 """)
@@ -116,14 +113,14 @@ entities_data, speaker_ids, hybrid_name_ids = await _writes.validate_extract(
             predicate.elts.append(ast.parse("col(cls.scope_key).in_(keys)", mode="eval").body)
         if name in ("_expire_due_edges_db", "_archive_stale_staging_edges_db"):
             _limit_select(method)
-        _prepend(method, _GUARDS[name])
+        prepend(method, _GUARDS[name])
     elif f"_{name}_db" in _GUARDS:
         gate, = [n for n in method.body if isinstance(n, ast.AsyncWith)]
         assert ast.unparse(gate.items[0].context_expr) == "sqlite_write_gate"
         i = method.body.index(gate)
         method.body[i:i+1] = gate.body
-        _prepend(method, "_writes.owner(write=True)")
+        prepend(method, "_writes.owner(write=True)")
     else:
         return False
-    _prepend(method, "_check_active()")
+    prepend(method, "_check_active()")
     return True

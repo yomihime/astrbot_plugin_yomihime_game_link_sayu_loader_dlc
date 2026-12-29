@@ -2,7 +2,9 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations, read_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 
 _PROVIDERS = {
@@ -19,11 +21,7 @@ _PROVIDERS = {
 }
 
 
-def _source(path, digest):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + path, digest)
-
-
-def _parallel(raw, declarations):
+def _parallel(raw):
     # Keep the native tool arguments, strict schemas and response handling.
     # Only the remote RPC needs the MCP and FastMCP client stacks.
     tree = ast.parse(declarations(raw, """
@@ -40,9 +38,9 @@ _PARALLEL_MCP_URL _BOUNDARY_TAG_RE _ParallelHit _ParallelResponse _ParallelExtra
 _ParallelExtractError _ParallelExtractResponse ParallelSearchResult _clean_result_text
 _call_parallel_mcp parallel_search _extract_fetch_markdown parallel_fetch_markdown
 """))
-    rpc, = (n for n in tree.body if getattr(n, "name", "") == "_call_parallel_mcp")
+    rpc = definition(tree, "_call_parallel_mcp")
     rpc.returns = None
-    rpc.body = ast.parse("raise _Unsupported('external search requires host authority')").body
+    rpc.body = unsupported("external search requires host authority")
     return tree
 
 
@@ -76,28 +74,25 @@ def _aio_session(**kwargs):
                      .replace(b"httpx2.AsyncClient(", b"_http_client("))
 
 
-def add_web_api(files, declarations, guarded):
+def add_web_api(files):
     modules = {
         "web_http.py": "f7cfbccafeda71093427eb33dcc148d3fe66e8d553efa5780d281714f83e5323",
         "web_search/search.py": "86a9f276f7a3b0c281f7a71bdf0d6eb28c0b7e369de39f4c5019bdc963dcbb99",
         **{f"web_search/{provider}_search.py": digest for provider, digest in _PROVIDERS.items()},
     }
-    for path, digest in modules.items():
-        raw = _source(path, digest)
+    for path in modules:
+        raw = read_ai(modules, path)
         if path == "web_search/parallel_search.py":
-            tree = _parallel(raw, declarations)
+            tree = _parallel(raw)
         else:
             tree = _http(raw, shared=path == "web_http.py")
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("_"):
-                index = int(ast.get_docstring(node) is not None)
-                node.body[index:index] = ast.parse("_check_active()").body
+                prepend(node, "_check_active()")
         # Unsupported derives from ValueError. Never classify a revoked grant
         # as a retryable failure, including callbacks with broad retry_errors.
         for node in ast.walk(tree):
             if isinstance(node, ast.Try) and node.handlers:
-                node.handlers.insert(0, ast.ExceptHandler(type=ast.Name("_Unsupported"), body=[ast.Raise()]))
+                propagate_unsupported(node)
         code = guarded(ast.unparse(tree), path)
-        compile(code, path, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files["plugin_ai_resources/" + path] = notice.encode() + code
+        files["plugin_ai_resources/" + path] = compile_ai(path, code)

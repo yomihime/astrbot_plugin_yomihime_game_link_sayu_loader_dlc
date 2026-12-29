@@ -2,6 +2,8 @@
 
 import ast
 
+from sayu_build.syntax import prepend, propagate_unsupported
+
 TASK_MODEL_DIGESTS = {
     "webconsole/ai_task_models_api.py": "20dddc06229c9fbb06ae2af84c1c4848030afe10497ff583d0971b734cfecbbb",
     "webconsole/provider_config_api.py": "b7ac95af30df798c10e2662d62f6ff60dc75a8b723817f1eee9b04e5ed30dd30",
@@ -33,15 +35,13 @@ from port_errors import Unsupported as _Unsupported
             # Even a read may reveal a private configuration. A SessionRecord
             # supplied by a plugin never grants access to a different profile.
             guard += "\n_local_tools()"
-        index = int(ast.get_docstring(fn) is not None)
-        fn.body[index:index] = ast.parse(guard).body
+        prepend(fn, guard)
         if providers:
             for node in ast.walk(fn):
                 if isinstance(node, ast.Await):
                     node.value = ast.Call(ast.Name("_resume", ast.Load()), [node.value], [])
                 elif isinstance(node, ast.Try):
-                    node.handlers.insert(0, ast.ExceptHandler(type=ast.Name("_Unsupported", ast.Load()),
-                                                             body=[ast.Raise()]))
+                    propagate_unsupported(node)
 
 
 def task_graph(tree):

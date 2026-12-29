@@ -2,8 +2,10 @@
 
 import ast
 
+from sayu_build.ai import declarations
 
-def agent_errors(data, declarations):
+
+def agent_errors(data):
     return declarations(data, """import re
 from .const import ERROR_QUOTA_EXHAUSTED
 """, """
@@ -15,7 +17,7 @@ is_agent_error_text strip_framework_user_leaks sanitize_error_for_user classify_
 """)
 
 
-def catalog(data, declarations):
+def catalog(data):
     from sayu_build.ai.journal_prompts import catalog as prompt_catalog
 
     return prompt_catalog(data)

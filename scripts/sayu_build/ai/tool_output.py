@@ -2,12 +2,10 @@
 
 import ast
 
-from sayu_build.ai.media import _function, _until
+from sayu_build.ai import declarations
+from sayu_build.ai.media import _until
 from sayu_build.ai.store import _models
-
-
-def _unsupported(message):
-    return ast.parse(f"raise _Unsupported({message!r})").body
+from sayu_build.syntax import definition, prepend, unsupported
 
 
 def _disabled_vectors(tree):
@@ -18,17 +16,17 @@ def _disabled_vectors(tree):
         "index_artifact", "delete_tool_output_index", "backfill_artifact_vectors_from_sql",
         "backfill_tool_output_vectors_from_sql",
     ):
-        fn = _function(tree, name)
+        fn = definition(tree, name)
         gate = next(n for n in fn.body if isinstance(n, ast.If))
         assert ast.unparse(gate.test).startswith("client is None")
         fn.body = [n for n in fn.body[:fn.body.index(gate)] if not isinstance(n, ast.ImportFrom)
                    or n.module in {"gsuid_core.ai_core.rag.base", "gsuid_core.utils.database.base_models"}]
-        fn.body += [gate] + _unsupported("vector operations require an authorized backend")
-    _function(tree, "stop_hybrid_collection_tasks").body = _unsupported(
+        fn.body += [gate] + unsupported("vector operations require an authorized backend")
+    definition(tree, "stop_hybrid_collection_tasks").body = unsupported(
         "shared vector jobs require host lifecycle authority")
 
 
-def output_store(data, declarations):
+def output_store(data):
     tree = ast.parse(declarations(data, """
 import re
 from datetime import datetime
@@ -58,7 +56,7 @@ ensure_tool_output_collection index_tool_output_chunks search_tool_outputs delet
 ensure_artifact_collection index_artifact search_artifacts_hybrid stop_hybrid_collection_tasks
 backfill_artifact_vectors_from_sql backfill_tool_output_vectors_from_sql
 """))
-    insert = _function(_function(tree, "_ToolOutputCRUD"), "batch_insert_data")
+    insert = definition(definition(tree, "_ToolOutputCRUD"), "batch_insert_data")
     insert.body[:0] = ast.parse("""
 rows = list(rows)
 for row in rows:
@@ -67,16 +65,15 @@ for row in rows:
     if row.payload_path:
         _payload(row.payload_path)
 """).body
-    model = _function(tree, "AIToolOutputRecord")
+    model = definition(tree, "AIToolOutputRecord")
     for name in ("get_by_hash", "search", "list_admin", "list_admin_dicts"):
-        method = _function(model, name)
-        offset = int(ast.get_docstring(method) is not None)
-        method.body[offset:offset] = ast.parse("""
+        method = definition(model, name)
+        prepend(method, """
 if owner_user_id and owner_user_id != _owner().actor:
     raise _Unsupported("tool output query belongs to another owner")
-""").body
+""")
     for name in ("delete_by_ids", "delete_by_root_task_ids", "delete_expired"):
-        method = _function(model, name)
+        method = definition(model, name)
         method.decorator_list[-1] = ast.parse("_private.delete_session(_check_active)", mode="eval").body
         unlink, = (n for n in method.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.Await))
         call = unlink.value.value
@@ -85,7 +82,7 @@ if owner_user_id and owner_user_id != _owner().actor:
         call.args.insert(0, ast.Name("session", ast.Load()))
         unlink.value = call
     for name in ("list_admin", "list_admin_dicts"):
-        for call in ast.walk(_function(model, name)):
+        for call in ast.walk(definition(model, name)):
             # SQLite's authorizer needs a column read. The primary key is never null.
             if isinstance(call, ast.Call) and ast.unparse(call.func) == "func.count":
                 call.args = [ast.parse("col(cls.id)", mode="eval").body]
@@ -95,7 +92,7 @@ if owner_user_id and owner_user_id != _owner().actor:
     return tree
 
 
-def output_helper(data, declarations):
+def output_helper(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 import re, hashlib, uuid, asyncio
 from datetime import datetime, timedelta
@@ -120,11 +117,11 @@ persist_tool_return persist_subagent_result _REMEMBER_FACT_TRUNC _SKIP_SHORT_FAC
 _remember_short_tool_fact persist_and_fold_tool_return _write_record _index_chunks_safe
 _distill_to_cognition schedule_persist_tool_return
 """))
-    persist = _function(tree, "persist_tool_return")
+    persist = definition(tree, "persist_tool_return")
     persist.body[1:1] = ast.parse("_private.check_event(ev)").body
-    short = _function(tree, "_remember_short_tool_fact")
+    short = definition(tree, "_remember_short_tool_fact")
     short.body[-1:-1] = ast.parse("_private.check_event(ev)\n_private.check_record(owner, cog_scope)").body
-    write = _function(tree, "_write_record")
+    write = definition(tree, "_write_record")
     write.body[:0] = ast.parse("_private.check_record(owner_user_id, cog_scope_key)").body
     index = len(_until(write, "from gsuid_core.ai_core.time_display"))
     write.body[index:index] = ast.parse("_private.check_index()").body
@@ -141,10 +138,10 @@ _distill_to_cognition schedule_persist_tool_return
     job = write.body[-2]
     assert ast.unparse(job.value.func) == "asyncio.create_task"
     job.value = ast.Await(job.value.args[0])
-    schedule = _function(tree, "schedule_persist_tool_return")
-    schedule.body = _until(schedule, "async def _job") + _unsupported(
+    schedule = definition(tree, "schedule_persist_tool_return")
+    schedule.body = _until(schedule, "async def _job") + unsupported(
         "detached tool persistence requires a host worker")
-    subagent = _function(tree, "persist_subagent_result")
-    subagent.body = _until(subagent, "root =") + _unsupported(
+    subagent = definition(tree, "persist_subagent_result")
+    subagent.body = _until(subagent, "root =") + unsupported(
         "subagent journals require a host execution grant")
     return tree

@@ -2,7 +2,9 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations, read_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.syntax import definition, prepend, propagate_unsupported
 
 
 DIGESTS = {
@@ -39,15 +41,14 @@ def _private_tables(data, tables):
             continue
         # Keep the native initial value as a template. _states, _gate_stats
         # and _stores are ordinary mappings, never populated outside this scope.
-        declarations = "from plugin_ai.conversation import table as _table\n"
+        bindings = "from plugin_ai.conversation import table as _table\n"
         for name in sorted(used):
-            declarations += f"{name} = _table(__name__, {name!r}, globals()[{name!r}])\n"
-        start = int(ast.get_docstring(fn) is not None)
-        fn.body[start:start] = ast.parse(declarations).body
+            bindings += f"{name} = _table(__name__, {name!r}, globals()[{name!r}])\n"
+        prepend(fn, bindings)
     return ast.unparse(tree).encode()
 
 
-def _tools(data, name, declarations):
+def _tools(data, name):
     if name.endswith("control_tools.py"):
         data = declarations(data, """from __future__ import annotations
 from gsuid_core.ai_core.models import ToolContext
@@ -124,7 +125,7 @@ def _scope_methods(cls):
                 # command. Only this partition's original history may be read.
                 n.func = ast.parse("self._scope.history", mode="eval").body
             elif isinstance(n, ast.Try) and fn.name == "_cleanup_loop":
-                n.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+                propagate_unsupported(n)
 
 
 def _delivery(data):
@@ -152,7 +153,7 @@ def _delivery(data):
 def _background(data):
     tree = ast.parse(data)
     tree.body.extend(ast.parse("from plugin_ai.conversation import tool_scope as _tool_scope").body)
-    run = next(n for n in tree.body if getattr(n, "name", "") == "run_with_background_grace")
+    run = definition(tree, "run_with_background_grace")
     key = next(n for n in run.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "key")
     run.body[run.body.index(key):run.body.index(key)] = ast.parse("""
 if not should_detach_background(deps):
@@ -168,9 +169,9 @@ _scope = _tool_scope(deps)
     return ast.unparse(tree).encode()
 
 
-def add_conversation_api(files, declarations, guarded):
-    for name, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
+def add_conversation_api(files):
+    for name in DIGESTS:
+        data = read_ai(DIGESTS, name)
         if name == "async_delivery.py":
             data = _delivery(data)
         elif name == "background_tools.py":
@@ -182,8 +183,6 @@ def add_conversation_api(files, declarations, guarded):
         elif name in ("session_registry.py", "inbox/scheduler.py"):
             data = _scope_service(data, name == "inbox/scheduler.py")
         elif name.startswith("buildin_tools/"):
-            data = _tools(data, name, declarations)
+            data = _tools(data, name)
         code = guarded(data, name)
-        compile(code, name, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files["plugin_ai_resources/" + name] = notice.encode() + code
+        files["plugin_ai_resources/" + name] = compile_ai(name, code)

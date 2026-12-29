@@ -2,7 +2,9 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations, read_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 
 DIGESTS = {
@@ -15,7 +17,7 @@ DIGESTS = {
 }
 
 
-def _operations(data, declarations):
+def _operations(data):
     tree = ast.parse(declarations(data, """
 import json
 import re
@@ -44,12 +46,12 @@ delete_skill SkillInstallResult _safe_name install_skill update_skill_markdown g
         path.value = ast.parse("_files.editable(skill_name)", mode="eval").body
         op = next(n for n in fn.body if isinstance(n, ast.Try))
         op.body[0] = ast.parse(f"_files.{method}").body[0]
-        op.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+        propagate_unsupported(op)
     save = by_name["save_disabled_skills"]
     payload = next(n for n in save.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "payload")
     save.body[1:] = [payload, ast.parse("_files.save(state_path, payload)").body[0]]
     install = by_name["install_skill"]
-    install.body[2:] = ast.parse("raise _Unsupported('network skill installation requires host authorization')").body
+    install.body[2:] = unsupported("network skill installation requires host authorization")
     # Workers contain no standalone core documentation tree. Never search
     # the archive's parent directories for a host's .agents/skills.
     by_name["register_builtin_core_skills"].body[1:] = ast.parse("return 0").body
@@ -58,10 +60,7 @@ delete_skill SkillInstallResult _safe_name install_skill update_skill_markdown g
 
 
 def _guard_files(tree):
-    pos = int(ast.get_docstring(tree) is not None)
-    while isinstance(tree.body[pos], ast.ImportFrom) and tree.body[pos].module == "__future__":
-        pos += 1
-    tree.body[pos:pos] = ast.parse("from gsuid_core.ai_core import skill_files as _files").body
+    prepend(tree, "from gsuid_core.ai_core import skill_files as _files")
     rules = {
         "load_skill_from_dir": "_files.scan(skill_dir)",
         "load_skills_from_directories": "for folder in directories: _files.scan(folder)",
@@ -76,15 +75,14 @@ def _guard_files(tree):
     }
     for fn in tree.body:
         if getattr(fn, "name", None) in rules:
-            offset = int(ast.get_docstring(fn) is not None)
-            fn.body[offset:offset] = ast.parse(rules[fn.name]).body
+            prepend(fn, rules[fn.name])
 
 
-def add_skill_api(files, declarations, guarded):
-    for name, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
+def add_skill_api(files):
+    for name in DIGESTS:
+        data = read_ai(DIGESTS, name)
         if name == "skills/operations.py":
-            tree = _operations(data, declarations)
+            tree = _operations(data)
         else:
             tree = ast.parse(data)
         if name.startswith("buildin_tools/"):
@@ -100,11 +98,9 @@ except ModuleNotFoundError as exc:
         raise
 """).body
         if name == "buildin_tools/skill_tools.py":
-            fn = next(n for n in tree.body if getattr(n, "name", None) == "run_skill_script")
+            fn = definition(tree, "run_skill_script")
             # The real tool still validates selection, permissions and script lookup.
-            fn.body[6:] = ast.parse("raise _Unsupported('skill scripts require a host execution grant')").body
+            fn.body[6:] = unsupported("skill scripts require a host execution grant")
         _guard_files(tree)
         code = guarded(ast.unparse(tree), name)
-        compile(code, name, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files["plugin_ai_resources/" + name] = notice.encode() + code
+        files["plugin_ai_resources/" + name] = compile_ai(name, code)

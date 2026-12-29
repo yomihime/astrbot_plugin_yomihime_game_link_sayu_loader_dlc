@@ -4,7 +4,10 @@ import ast
 from hashlib import sha256
 from pathlib import Path
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations
+from sayu_build.ai.guards import guarded
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 DIGESTS = {
     "cognition/nodes": "75bc9dfefebee81e95997a0dca8a59cc6e2a5b7a6889b3ad1eb68f74756ba233",
@@ -36,13 +39,9 @@ def _source(name):
     return verified_source(REFERENCE, path, DIGESTS[name])
 
 
-def _find(tree, name):
-    return next(n for n in tree.body if getattr(n, "name", None) == name)
-
-
 def _restore(node):
     """Run the pinned chunk algorithms inside one private writer transaction."""
-    method = _find(node, "restore_exported")
+    method = definition(node, "restore_exported")
     method.body[:1] = ast.parse("""
 nodes = _access.snapshot_rows(nodes, CogNodeExportRow)
 edges = _access.snapshot_rows(edges, CogEdgeExportRow)
@@ -51,7 +50,7 @@ attachments = _access.snapshot_rows(attachments, CogAttExportRow)
     # Local helpers cannot be called outside the management grant. Flush at
     # native chunk boundaries, committing only when every endpoint is valid.
     for chunk in ("_restore_nodes_chunk", "_restore_edges_chunk", "_restore_attachments_chunk"):
-        fn = _find(node, chunk)
+        fn = definition(node, chunk)
         node.body.remove(fn)
         fn.decorator_list.clear()
         del fn.args.args[:2]
@@ -63,7 +62,7 @@ attachments = _access.snapshot_rows(attachments, CogAttExportRow)
         if chunk == "_restore_nodes_chunk":
             loop.body[2:2] = ast.parse("_access.check_restore(item, existing)").body
         elif chunk == "_restore_edges_chunk":
-            resolver = _find(fn, "_resolve")
+            resolver = definition(fn, "_resolve")
             resolver.body[-2].body[:0] = ast.parse("_access.check_row(row)").body
         else:
             loop.body[3:3] = ast.parse("""
@@ -80,23 +79,20 @@ _check_attachment(parent, a["source"], a["writable"], a["ref"], a["handle"])
 def _scoped_nodes(node):
     _restore(node)
     for name in ("count_by_scope_keys", "export_by_scope_keys", "purge_scope_keys"):
-        method = _find(node, name)
+        method = definition(node, name)
         purge = name == "purge_scope_keys"
         method.decorator_list[-1] = ast.Name("_maintenance" if purge else "_snapshot", ast.Load())
-        pos = int(ast.get_docstring(method) is not None)
-        method.body[pos:pos] = ast.parse(
-            f"scope_keys = await _access.scopes(session, scope_keys, purge={purge})"
-        ).body
-    purge = _find(node, "purge_scope_keys")
+        prepend(method, f"scope_keys = await _access.scopes(session, scope_keys, purge={purge})")
+    purge = definition(node, "purge_scope_keys")
     cascade, = [n for n in purge.body if isinstance(n, ast.For)]
     cascade.body[1:1] = ast.parse("await _access.check_cascade(session, chunk)").body
-    export = _find(node, "export_by_scope_keys")
+    export = definition(node, "export_by_scope_keys")
     extras, = [n for n in ast.walk(export) if isinstance(n, ast.For) and ast.unparse(n.target) == "extra"]
     extras.body[:0] = ast.parse("_access.check_row(extra)").body
-    listing = _find(node, "list_scope_keys_by_prefixes")
+    listing = definition(node, "list_scope_keys_by_prefixes")
     listing.decorator_list[-1] = ast.Name("_snapshot", ast.Load())
     listing.body[-1:-1] = ast.parse("await _access.scopes(session, found)").body
-    delete = _find(node, "delete_by_ref")
+    delete = definition(node, "delete_by_ref")
     delete.decorator_list[-1] = ast.Name("_maintenance", ast.Load())
     delete.body[:0] = ast.parse("await _access.check_delete(session, kind, ref)").body
 
@@ -106,10 +102,10 @@ def _nodes(data):
     from sayu_build.ai.store import _models
 
     tree = ast.parse(data)
-    node = _find(tree, "AICogNode")
-    edge = _find(tree, "AICogEdge")
-    attachment = _find(tree, "AICogAttachment")
-    schemas = [_find(tree, name) for name in ("CogNodeExportRow", "CogEdgeExportRow", "CogAttExportRow")]
+    node = definition(tree, "AICogNode")
+    edge = definition(tree, "AICogEdge")
+    attachment = definition(tree, "AICogAttachment")
+    schemas = [definition(tree, name) for name in ("CogNodeExportRow", "CogEdgeExportRow", "CogAttExportRow")]
     tree.body = [n for n in tree.body[:tree.body.index(node) + 1] if not (
         isinstance(n, ast.ImportFrom) and n.module.startswith("gsuid_core.utils.database")
     )]
@@ -123,11 +119,11 @@ with_read_session = node_session(write=False)
 _maintenance = _access.with_session(write=True)
 _snapshot = _access.with_session(write=False)
 """).body
-    upsert = _find(node, "upsert")
+    upsert = definition(node, "upsert")
     upsert.body.insert(1, ast.parse("check_scope(scope_key, owner_user_id)").body[0])
     pos = next(i for i, stmt in enumerate(upsert.body) if ast.unparse(stmt).startswith("existing ="))
     upsert.body.insert(pos + 1, ast.parse("check_node(existing)").body[0])
-    search = _find(node, "search")
+    search = definition(node, "search")
     search.body[1:1] = ast.parse("""
 check_scope(owner_user_id=owner_user_id)
 for key in scope_keys:
@@ -140,9 +136,9 @@ for key in scope_keys:
 """).body
     # Mirror cleanup uses an internal mount grant. Direct maintenance uses
     # the current private owner plus an independent management grant.
-    delete = _find(node, "delete_by_ref")
+    delete = definition(node, "delete_by_ref")
     node.body.remove(delete)
-    titles = [_find(attachment, name) for name in ("find_writable_by_title", "find_by_node_and_title")]
+    titles = [definition(attachment, name) for name in ("find_writable_by_title", "find_by_node_and_title")]
     hub_models(tree, node, attachment, edge)
     node.body.append(delete)
     _scoped_nodes(node)
@@ -157,12 +153,12 @@ if parent is None:
 _access.check_row(parent)
 """).body
         attachment.body.append(method)
-    _find(edge, "link").body[1:1] = ast.parse("""
+    definition(edge, "link").body[1:1] = ast.parse("""
 for node_id in (src_id, dst_id):
     if not check_node(await session.get(AICogNode, node_id)):
         return False
 """).body
-    adjacent = _find(edge, "neighbors")
+    adjacent = definition(edge, "neighbors")
     adjacent.body[1:1] = ast.parse("""
 if not check_node(await session.get(AICogNode, node_id)):
     return []
@@ -177,35 +173,29 @@ return [(uid, kind) for uid, kind in pairs[:limit] if check_node(await session.g
 
 
 def _guard(data):
-    from sayu_build.ai.package import _guarded
-
     tree = ast.parse(data)
     for n in ast.walk(tree):
         if isinstance(n, ast.Try) and any(isinstance(t, ast.Name) and t.id in {"ValueError", "Exception"}
                                           for h in n.handlers if h.type for t in ast.walk(h.type)):
-            n.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(n)
         if isinstance(n, ast.Await):
             n.value = ast.Call(func=ast.Name(id="_resume"), args=[n.value], keywords=[])
-    return _guarded(ast.unparse(tree).encode(), "cognition.py")
+    return guarded(ast.unparse(tree).encode(), "cognition.py")
 
 
 def _emit(files, name, data):
     target = "plugin_ai_resources/" + name + ".py"
     files[target.rpartition("/")[0] + "/"] = b""
     code = _guard(data)
-    compile(code, name, "exec")
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-    files[target] = notice.encode() + code
+    files[target] = compile_ai(name, code)
 
 
 def add_cognition_api(files):
-    from sayu_build.ai.package import _declarations
-
     for name in ("cognition/types", "cognition/render", "cognition/remember"):
         _emit(files, name, _source(name))
     data = _source("cognition/nodes")
     _emit(files, "cognition/models", _nodes(data))
-    _emit(files, "cognition/nodes", _declarations(data, """
+    _emit(files, "cognition/nodes", declarations(data, """
 from typing import List, Optional, TypedDict, Tuple
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
@@ -220,24 +210,17 @@ from .remember import MemoryWrite, remember
 from .render import kinds_from_names, render_cognition_block
 from .facade import search_cognition, probe_handle_alive, resolve_recall_kinds, query_mentions_speaker, strip_speaker_from_query
 """)
-    _add_dossier(files, _declarations)
-    _emit(files, "cognition/memory_backend", _memory(_declarations))
+    _add_dossier(files)
+    _emit(files, "cognition/memory_backend", _memory())
     _emit(files, "cognition/extra_backends", _extra())
     _emit(files, "cognition/facade", _facade())
     from sayu_build.ai.ingestion import add_hub_api
     add_hub_api(files, _source("cognition/hub"))
-    _rag(files, _declarations)
+    _rag(files)
 
 
 
-def _imports(tree, code):
-    index = int(ast.get_docstring(tree) is not None)
-    if isinstance(tree.body[index], ast.ImportFrom) and tree.body[index].module == "__future__":
-        index += 1
-    tree.body[index:index] = ast.parse(code).body
-
-
-def _add_dossier(files, declarations):
+def _add_dossier(files):
     _emit(files, "cognition/_sensitive", declarations(_source("memory/retrieval/prompt_render"), """
 import re
 from typing import Sequence
@@ -258,7 +241,7 @@ _join_lines_budget _take_lines _excerpt_dialogue_window
                 n.names = [item for item in n.names if item.name == "prefix_group_tag"]
             if n.module.endswith(".memory.retrieval.prompt_render"):
                 n.module = "gsuid_core.ai_core.cognition._sensitive"
-        _imports(tree, """
+        prepend(tree, """
 from plugin_ai.cognition import check_context as _check_context, identity_session as async_maker, resolve_user_group_scopes
 try:
     from pydantic_ai import RunContext
@@ -266,14 +249,14 @@ except ModuleNotFoundError as exc:
     if exc.name != "pydantic_ai":
         raise
 """)
-        fn = _find(tree, tool)
+        fn = definition(tree, tool)
         gate = next(i for i, stmt in enumerate(fn.body) if isinstance(stmt, ast.If))
         fn.body.insert(gate + 1, ast.parse("_check_context(ctx)").body[0])
         if name == "memory_period":
-            scan = _find(tree, "_scan_journal_archives_sync")
+            scan = definition(tree, "_scan_journal_archives_sync")
             # A session without a persona never touches the archive backend.
             guard = next(n for n in scan.body if isinstance(n, ast.If))
-            scan.body = [guard, *ast.parse('raise _Unsupported("period journals require a host archive")').body]
+            scan.body = [guard, *unsupported("period journals require a host archive")]
             scan.decorator_list = []
             tree.body[tree.body.index(scan)] = ast.parse("async " + ast.unparse(scan)).body[0]
             tree.body.append(ast.parse("resolve_user_entity_ids = AIMemEntity.get_ids_for_user_in_scopes").body[0])
@@ -283,18 +266,18 @@ except ModuleNotFoundError as exc:
 def privacy(data):
     """Expose the original filters and joins, using only the caller's private rows."""
     tree = ast.parse(data)
-    resolve = _find(tree, "resolve_user_group_scopes")
+    resolve = definition(tree, "resolve_user_group_scopes")
     resolve.body[1:] = ast.parse("""
 from plugin_ai.cognition import resolve_user_group_scopes as resolve
 return await resolve(user_id, bot_id=bot_id, cap=cap)
 """).body
-    _find(tree, "resolve_user_entity_ids").body[1:1] = ast.parse("""
+    definition(tree, "resolve_user_entity_ids").body[1:1] = ast.parse("""
 if user_id.strip() and group_scopes:
     from plugin_ai.cognition import check_scope
     for key in group_scopes:
         check_scope(key, user_id)
 """).body
-    _find(tree, "enforce_memory_privacy").body[1:1] = ast.parse("""
+    definition(tree, "enforce_memory_privacy").body[1:1] = ast.parse("""
 from plugin_ai.cognition import check_scope
 if user_id or group_id:
     check_scope(f"group:{group_id}" if group_id else f"user_global:{user_id}", user_id)
@@ -302,11 +285,11 @@ if user_id or group_id:
     return _guard(ast.unparse(tree))
 
 
-def _memory(declarations):
+def _memory():
     tree = ast.parse(_source("cognition/memory_backend"))
     # Local SQL and lexical recall operate on the same actor's database.
     # A scoped session replaces the native process-wide session factory.
-    _imports(tree, "from plugin_ai.cognition import identity_session as async_maker, check_federated")
+    prepend(tree, "from plugin_ai.cognition import identity_session as async_maker, check_federated")
     tree.body.extend(ast.parse(declarations(_source("memory/vector/ops"), "", "rich_entity_tags")).body)
     for fn in tree.body:
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -320,14 +303,14 @@ def _memory(declarations):
     # first actual episode expansion, as with the native vector backends.
     lexical = next(n for n in tree.body if isinstance(n, ast.ImportFrom) and n.module.endswith(".lexical"))
     tree.body.remove(lexical)
-    _find(tree, "_expand_episode_recall").body.insert(1, lexical)
-    _find(tree, "_search_memory").body.insert(1, ast.parse("check_federated(scope)").body[0])
+    definition(tree, "_expand_episode_recall").body.insert(1, lexical)
+    definition(tree, "_search_memory").body.insert(1, ast.parse("check_federated(scope)").body[0])
     return ast.unparse(tree)
 
 
 def _extra():
     tree = ast.parse(_source("cognition/extra_backends"))
-    _imports(tree, "from plugin_ai.cognition import check_federated")
+    prepend(tree, "from plugin_ai.cognition import check_federated")
     for n in tree.body:
         if isinstance(n, ast.AsyncFunctionDef):
             n.body.insert(0, ast.parse("check_federated(scope)").body[0])
@@ -342,29 +325,29 @@ def _facade():
     from sayu_build.ai.journal import _Journal
 
     tree = ast.parse(_source("cognition/facade"))
-    _imports(tree, "from plugin_ai.cognition import check_federated, search_sources")
+    prepend(tree, "from plugin_ai.cognition import check_federated, search_sources")
     # Keep the original source selection, filters and RRF fusion. The host
     # binds authority to the delivery task, so await the same coroutines in
     # submission order instead of granting the sibling tasks owner access.
-    fn = _find(tree, "search_cognition")
+    fn = definition(tree, "search_cognition")
     queue = next(n for n in fn.body if isinstance(n, ast.AnnAssign) and n.target.id == "tasks")
     fn.body.insert(fn.body.index(queue), ast.parse("check_federated(scope)").body[0])
     queue.annotation = ast.parse("List[Coroutine[object, object, _BackendResult]]", mode="eval").body
-    enqueue = _find(fn, "_spawn")
+    enqueue = definition(fn, "_spawn")
     enqueue.body[0] = ast.parse("tasks.append(coro)").body[0]
     collect = next(n for n in fn.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "results")
     collect.value = ast.parse("await search_sources(tasks)", mode="eval").body
     # Preserve the journal's shard filters. The exported wrapper keeps
     # archive reads and their ownership checks on the same task.
-    journal = _find(tree, "_collect_journal_hits_sync")
+    journal = definition(tree, "_collect_journal_hits_sync")
     _Journal().visit(journal)
     journal.body[:0] = ast.parse("from gsuid_core.ai_core.journal.storage import _scope").body
-    backend = _find(tree, "_search_journal_backend")
+    backend = definition(tree, "_search_journal_backend")
     pool = next(n for n in backend.body if isinstance(n, ast.ImportFrom) and n.module == "gsuid_core.pool")
     pool.module = "gsuid_core.ai_core.journal.storage"
     # Only the selected bot's own scope is authorized. Do not resolve
     # aliases that might include a legacy persona from another identity.
-    nodes = _find(tree, "_search_nodes")
+    nodes = definition(tree, "_search_nodes")
     scopes = next(n for n in nodes.body if isinstance(n, ast.ImportFrom) and n.module.endswith(".scope"))
     scopes.names = [ast.alias(name="self_scope_key")]
     return ast.unparse(tree).replace(
@@ -373,14 +356,14 @@ def _facade():
     )
 
 
-def _rag(files, declarations):
+def _rag(files):
     tree = ast.parse(_source("buildin_tools/rag_search"))
     # Keep the reviewed image implementation already emitted by ai_media_assets.
     tree.body = [n for n in tree.body if not (
         isinstance(n, ast.ImportFrom) and (n.module == "pydantic_ai" or n.module.endswith("rag.qmodels"))
         or getattr(n, "name", "") == "search_image"
     )]
-    _imports(tree, """
+    prepend(tree, """
 from __future__ import annotations
 from datetime import datetime, timezone
 from time import monotonic_ns as _now
@@ -393,15 +376,15 @@ except ModuleNotFoundError as exc:
         raise
 """)
     tree.body.extend(ast.parse(declarations(_source("turn_pipeline"), "", "_CLOCK_AT_RE parse_clock_at")).body)
-    scope = _find(tree, "_scope_from_ctx")
+    scope = definition(tree, "_scope_from_ctx")
     scope.body = [n for n in scope.body if not (isinstance(n, ast.ImportFrom) and n.module.endswith("turn_pipeline"))]
-    catalog = _find(tree, "_render_catalog")
+    catalog = definition(tree, "_render_catalog")
     catalog.body = ast.parse("""
 if any(row.handle.startswith("kb_kbdoc:") and row.chunk_index > 0 for row in rows):
     raise _Unsupported("document offsets require a mounted knowledge base")
 return format_knowledge_catalog(rows, {})
 """).body
-    fn = _find(tree, "search_cognition")
+    fn = definition(tree, "search_cognition")
     pos = next(i for i, n in enumerate(fn.body) if ast.unparse(n).startswith("scope = _scope_from_ctx"))
     fn.body[pos:pos] = ast.parse("if ctx.deps.ev and ctx.deps.ev.user_id: check_context(ctx)").body
     seen = next(i for i, n in enumerate(fn.body) if ast.unparse(n).startswith("seen ="))
@@ -410,7 +393,5 @@ return format_knowledge_catalog(rows, {})
     ).body
     name = "buildin_tools/rag_search"
     prior = ast.parse(files["plugin_ai_resources/" + name + ".py"])
-    result = _guard(ast.unparse(tree)).decode() + "\n" + ast.unparse(_find(prior, "search_image"))
-    compile(result, name, "exec")
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-    files["plugin_ai_resources/" + name + ".py"] = (notice + result).encode()
+    result = _guard(ast.unparse(tree)).decode() + "\n" + ast.unparse(definition(prior, "search_image"))
+    files["plugin_ai_resources/" + name + ".py"] = compile_ai(name, result)

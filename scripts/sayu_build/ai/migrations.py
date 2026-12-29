@@ -2,8 +2,9 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
-from sayu_build.ai.retrieval import _get
+from sayu_build.ai import compile_ai, declarations, read_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.syntax import definition, unsupported
 
 
 ALIAS = "migrations/memory_alias_cleanup_v1.py"
@@ -16,10 +17,6 @@ DIGESTS = {
     REPAIR: "12150219691a658a411aad856dc4a47fbb6bf1ca45538cd9bceda3fffcba90c7",
     SLEEP: "dbe26aeb5e503ba66b9b085bb6ba2c1eba10ce93305134179b356408c7af029d",
 }
-
-
-def _source(name):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + name, DIGESTS[name])
 
 
 def _assignment(nodes, name):
@@ -45,8 +42,8 @@ class _Scoped(ast.NodeTransformer):
 
 
 def _alias():
-    tree = ast.parse(_source(ALIAS))
-    fn = _get(tree, "migrate_memory_alias_cleanup_v1")
+    tree = ast.parse(read_ai(DIGESTS, ALIAS))
+    fn = definition(tree, "migrate_memory_alias_cleanup_v1")
     fn.body = [n for n in fn.body if getattr(n, "module", "") not in (
         "gsuid_core.utils.database.write_gate", "gsuid_core.utils.database.models",
     )]
@@ -64,9 +61,9 @@ def _alias():
     return tree
 
 
-def _repair(declarations):
-    thresholds = declarations(_source(SLEEP), "", "THREAD_DORMANT_HOURS THREAD_ARCHIVE_DAYS")
-    tree = ast.parse(declarations(_source(REPAIR), """from __future__ import annotations
+def _repair():
+    thresholds = declarations(read_ai(DIGESTS, SLEEP), "", "THREAD_DORMANT_HOURS THREAD_ARCHIVE_DAYS")
+    tree = ast.parse(declarations(read_ai(DIGESTS, REPAIR), """from __future__ import annotations
 import re, time, uuid, json
 from datetime import datetime, timezone, timedelta
 from typing import Optional, TypedDict
@@ -82,12 +79,12 @@ _MARKER_SCOPE _MARKER_KEY _DELETE_CHUNK _SCAN_BATCH _NON_HUMAN_ENTITY_KINDS _NON
 _SPEAKER_HINT_RE MigrationV21Report _parse_report get_migration_v2_1_report _write_audit_jsonl
 _aware_utc _extract_speaker_hints _clean_human_tags _has_non_human_tag migrate_memory_nondestructive_v2_1 __all__
 """))
-    audit = _get(tree, "_write_audit_jsonl")
+    audit = definition(tree, "_write_audit_jsonl")
     audit.decorator_list.clear()
     audit.body[:0] = ast.parse("path = _local.audit_path(path)").body
-    fn = _get(tree, "migrate_memory_nondestructive_v2_1")
+    fn = definition(tree, "migrate_memory_nondestructive_v2_1")
     exists, = [n for n in fn.body if isinstance(n, ast.If) and ast.unparse(n.test) == "existing_report is not None"]
-    exists.body[0].body = ast.parse("raise _Unsupported('vector backfill requires a host task')").body
+    exists.body[0].body = unsupported("vector backfill requires a host task")
     start = _assignment(fn.body, "backup_str")
     fn.body[start:_assignment(fn.body, "audit_path")+1] = ast.parse("""
 audit_path = _local.audit_path(audit_log_path)
@@ -108,7 +105,7 @@ table_names = _local.table_names()
     assert _assignment(users.body, "cu_rows") == 0
     i = body.index(users)
     body[i:i+1] = users.body[1:]
-    start = body.index(_get(block, "_lookup_cu")) + 1
+    start = body.index(definition(block, "_lookup_cu")) + 1
     end = next(i for i, n in enumerate(body) if getattr(getattr(n, "target", None), "id", "") == "live_episode_ids")
     del body[start:end]
     cog, = [n for n in body if isinstance(n, ast.If) and ast.unparse(n.test) == "'aicognode' in table_names"]
@@ -127,8 +124,8 @@ if spawn_vector_backfill and (pending_vector_ids or pending_patch_entity_ids):
     return tree
 
 
-def _grounding(declarations):
-    tree = ast.parse(declarations(_source(GROUND), """from __future__ import annotations
+def _grounding():
+    tree = ast.parse(declarations(read_ai(DIGESTS, GROUND), """from __future__ import annotations
 import asyncio
 from typing import Mapping, Protocol, TypedDict
 from datetime import datetime, timezone
@@ -144,40 +141,39 @@ _run_grounding_migration stop_grounding_migration migrate_memory_entity_groundin
 """))
     # Foreground completion is valid only when the native candidate scan finds
     # no work. Even an injected LLM cannot authorize a vector write or deletion.
-    scan = _get(tree, "_load_migration_candidates")
+    scan = definition(tree, "_load_migration_candidates")
     end = next(i for i, n in enumerate(scan.body) if isinstance(n, ast.If))
     assert ast.unparse(scan.body[end].test) == "not enrich_pool or int(live_edge_cnt_raw or 0) == 0"
-    scan.body[end+1:] = ast.parse("raise _Unsupported('entity enrichment requires vector migration')").body
+    scan.body[end+1:] = unsupported("entity enrichment requires vector migration")
     for block in ast.walk(scan):
         if isinstance(block, ast.AsyncWith):
             block.items[0].context_expr = ast.parse("_local.identity_session()", mode="eval").body
     count, = [n for n in ast.walk(scan) if isinstance(n, ast.Call) and ast.unparse(n.func) == "func.count"]
     count.args = [ast.parse("col(AIMemEdge.id)", mode="eval").body]
-    run = _get(tree, "_run_grounding_migration")
+    run = definition(tree, "_run_grounding_migration")
     done, = [n for n in run.body if isinstance(n, ast.If) and ast.unparse(n.test).startswith("not to_enrich")]
-    run.body = [run.body[0], run.body[_assignment(run.body, "enriched_skip")],
-                run.body[run.body.index(done)-1], done, *ast.parse(
-                    "raise _Unsupported('grounding requires an authorized vector migration')"
-                ).body]
-    fn = _get(tree, "migrate_memory_entity_grounding_v1")
+    run.body = [
+        run.body[0], run.body[_assignment(run.body, "enriched_skip")],
+        run.body[run.body.index(done) - 1], done,
+        *unsupported("grounding requires an authorized vector migration"),
+    ]
+    fn = definition(tree, "migrate_memory_entity_grounding_v1")
     fn.body = [n for n in fn.body if not isinstance(n, ast.Global)]
     spawn, = [n for n in fn.body if isinstance(n, ast.If) and ast.unparse(n.test).startswith("spawn_background")]
-    spawn.body = ast.parse("raise _Unsupported('background grounding requires a host task')").body
+    spawn.body = unsupported("background grounding requires a host task")
     fn.body[-1:-1] = ast.parse("_local.owner(write=True)\n_local.backup_path(backup_db_path)").body
-    stop = _get(tree, "stop_grounding_migration")
+    stop = definition(tree, "stop_grounding_migration")
     # Only the native idle branch is reachable. An unexpected live handle
     # is never sufficient authority to cancel a task owned by someone else.
     idle, = [n for n in stop.body if isinstance(n, ast.If)]
     stop.body = [stop.body[0], *ast.parse("_local.owner(write=True)").body,
                  stop.body[_assignment(stop.body, "task")], idle,
-                 *ast.parse("raise _Unsupported('cannot cancel a host grounding task')").body]
+                 *unsupported("cannot cancel a host grounding task")]
     return tree
 
 
-def add_migrations_api(files, declarations, guarded):
-    for name, tree in ((ALIAS, _alias()), (GROUND, _grounding(declarations)), (REPAIR, _repair(declarations))):
+def add_migrations_api(files):
+    for name, tree in ((ALIAS, _alias()), (GROUND, _grounding()), (REPAIR, _repair())):
         tree.body.extend(ast.parse("from plugin_ai import migrations as _local").body)
         code = guarded(ast.unparse(_Scoped().visit(tree)), name)
-        compile(code, name, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files["plugin_ai_resources/" + name] = notice.encode() + code
+        files["plugin_ai_resources/" + name] = compile_ai(name, code)

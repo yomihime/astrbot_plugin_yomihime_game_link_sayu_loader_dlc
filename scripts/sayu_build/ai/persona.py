@@ -2,6 +2,10 @@
 
 import ast
 
+from sayu_build.ai import declarations
+from sayu_build.syntax import definition, prepend, unsupported
+
+
 DIGESTS = {
     "persona/placeholder_preview.py": "a4b2c76c1611119b373533812c7c9382b123a7b35a7622f94821016041111501",
     "persona/__init__.py": "27a8a37106e448a5e32e3d7b3d0c2412ccc6ed5e0f3cab2e01e0fe440af87eed",
@@ -21,12 +25,9 @@ DIGESTS = {
     "prompt_group/store.py": "f6396985345c98363940cd0e3554b5c407da423582e230a4c16f9b8be25cdaa2",
 }
 
-def _method(tree, name):
-    return next(n for n in ast.walk(tree) if getattr(n, "name", "") == name)
-
-
 def _methods(tree, cls):
-    return [f for f in _method(tree, cls).body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    model = definition(tree, cls, recursive=True)
+    return [f for f in model.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
 
 def _persona(data):
@@ -86,7 +87,7 @@ from plugin_settings import _check_write
     if not settings:
         # Keep legacy channel conversion, failure retries and rollback. Only
         # the final write goes through the private atomic file publisher.
-        migrate = _method(tree, "_migrate_legacy_scope_file")
+        migrate = definition(tree, "_migrate_legacy_scope_file", recursive=True)
         migrate.body[:0] = ast.parse("config_path = checked(config_path)").body
         attempt = next(n for n in migrate.body if isinstance(n, ast.For))
         retry = next(n for n in attempt.body if isinstance(n, ast.Try))
@@ -94,13 +95,11 @@ from plugin_settings import _check_write
         retry.body = ast.parse("_store(config_path, payload)\nlast_err = None\nbreak").body
     for method in _methods(tree, cls):
         if method.name.startswith(("set_", "delete_", "restore_", "assign_", "apply_")):
-            method.body.insert(int(ast.get_docstring(method) is not None), ast.parse("_check_write()").body[0])
+            prepend(method, "_check_write()")
         if method.name == "get_persona_for_session":
             # Public routing reads channel deployment. Only a matching
             # private delivery can additionally select its own DM lease.
-            method.body.insert(int(ast.get_docstring(method) is not None), ast.parse(
-                "from plugin_ai.proactive import has_private_preferences"
-            ).body[0])
+            prepend(method, "from plugin_ai.proactive import has_private_preferences")
             for branch in method.body[:]:
                 if not isinstance(branch, ast.If):
                     continue
@@ -115,7 +114,7 @@ from plugin_settings import _check_write
             method.body[:0] = ast.parse("private_root()").body
         method.body[:0] = ast.parse("_check_active()").body
     if settings:
-        fn = _method(tree, "get_persona_setting")
+        fn = definition(tree, "get_persona_setting", recursive=True)
         fn.body[:0] = ast.parse("""
 if persona_name and is_safe_filename(persona_name) and directory(persona_name).exists():
     from plugin_ai.persona import existing
@@ -129,7 +128,7 @@ if persona_name and is_safe_filename(persona_name) and directory(persona_name).e
     return ast.unparse(tree).encode()
 
 
-def resource(data, declarations):
+def resource(data):
     result = declarations(data, """from __future__ import annotations
 import re, json
 from typing import Tuple, Optional
@@ -152,12 +151,12 @@ get_voice_anchor get_tone_markers migrate_voice_anchor_from_config _write_json_a
 _load_voice_anchor_from_disk copy_persona delete_persona
 """)
     tree = ast.parse(result)
-    _method(tree, "_write_json_atomic").body = ast.parse(
+    definition(tree, "_write_json_atomic", recursive=True).body = ast.parse(
         "store(path, json.dumps(data, indent=4, ensure_ascii=False).encode('utf8'))"
     ).body
     for name in ("get_voice_anchor", "get_tone_markers", "migrate_voice_anchor_from_config",
                  "_load_voice_anchor_from_disk"):
-        method = _method(tree, name)
+        method = definition(tree, name, recursive=True)
         method.body[1:1] = ast.parse("if persona_name: directory(persona_name)").body
         for call in ast.walk(method):
             if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "open":
@@ -166,7 +165,7 @@ _load_voice_anchor_from_disk copy_persona delete_persona
                 call.func.value = ast.Call(ast.Name("checked", ast.Load()), [call.func.value], [])
     # Copy only known profile files. Managed marketplace sources, links and
     # unexpected content are rejected before anything is written.
-    copy = _method(tree, "copy_persona")
+    copy = definition(tree, "copy_persona", recursive=True)
     copy.body[1:1] = ast.parse("manage(source_name)").body
     first = next(i for i, node in enumerate(copy.body)
                  if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "dest_dir")
@@ -179,11 +178,11 @@ _load_voice_anchor_from_disk copy_persona delete_persona
     copy.body.remove(reset)
     copy.body = [n for n in copy.body if not isinstance(n, ast.Import)
                  and not (isinstance(n, ast.ImportFrom) and n.module == "gsuid_core.utils.path_safety")]
-    delete = _method(tree, "delete_persona")
+    delete = definition(tree, "delete_persona", recursive=True)
     delete.body[1:1] = ast.parse("manage(char_name)").body
     attempt = next(n for n in delete.body if isinstance(n, ast.Try))
     attempt.body[:1] = ast.parse("persona_config_manager.drop_cache(char_name)").body
-    save = _method(tree, "save_persona")
+    save = definition(tree, "save_persona", recursive=True)
     # Authorize both stores before the first write. Rewrites of an existing
     # Markdown card do not touch the private default-pack table.
     persist = next(i for i, stmt in enumerate(save.body) if isinstance(stmt, ast.Expr)
@@ -193,7 +192,7 @@ if not existed:
     from plugin_ai.store import owner
     owner(write=True)
 """).body
-    fn = _method(tree, "get_persona_metadata")
+    fn = definition(tree, "get_persona_metadata", recursive=True)
     fn.body[-5:] = ast.parse("""
 if checked(persona.dir_path / "persona_store.json").exists():
     raise _Unsupported("managed persona installations require a host")
@@ -203,7 +202,7 @@ return data
     return ast.unparse(tree).encode()
 
 
-def _source_metadata(data, declarations):
+def _source_metadata(data):
     """Only the private source marker is mutable. Git and installers stay outside the worker."""
     tree = ast.parse(declarations(data, """
 import json
@@ -222,18 +221,18 @@ def __getattr__(name):
 SOURCE_MARKER PERSONA_STORE_LIB LOCAL_OVERRIDE_KEYS PersonaSource _source_path read_source
 is_git_managed write_source drop_source installed_git_personas is_repo_pack find_bundle_root
 """))
-    _method(tree, "find_bundle_root").body[1:1] = ast.parse("""
+    definition(tree, "find_bundle_root", recursive=True).body[1:1] = ast.parse("""
 from .bundle import BundleError
 repo_dir = _bundle.inspect_tree(repo_dir)
 """).body
-    _method(tree, "_source_path").body = ast.parse(
+    definition(tree, "_source_path", recursive=True).body = ast.parse(
         "return checked(directory(persona_name) / SOURCE_MARKER)"
     ).body
-    _method(tree, "write_source").body = ast.parse(
+    definition(tree, "write_source", recursive=True).body = ast.parse(
         "store(_source_path(persona_name), json.dumps(source, ensure_ascii=False, indent=2).encode('utf8'))"
     ).body
-    _method(tree, "drop_source").body[:0] = ast.parse("_check_write()").body
-    _method(tree, "installed_git_personas").body[:0] = ast.parse("private_root()").body
+    definition(tree, "drop_source", recursive=True).body[:0] = ast.parse("_check_write()").body
+    definition(tree, "installed_git_personas", recursive=True).body[:0] = ast.parse("private_root()").body
     for stmt in ast.walk(tree):
         if isinstance(stmt, ast.Try):
             stmt.handlers[:0] = [ast.ExceptHandler(type=ast.Name("_Unsupported"), body=[ast.Raise()])]
@@ -246,39 +245,37 @@ def _appearance(data):
     tree.body.extend(ast.parse(
         "from plugin_ai.persona import checked, directory, portrait_directory, private_root"
     ).body)
-    _method(tree, "appearance_path").body = ast.parse(
+    definition(tree, "appearance_path", recursive=True).body = ast.parse(
         "return checked(directory(persona_name) / 'appearance.txt')"
     ).body
-    _method(tree, "_persona_dir").body = ast.parse(
+    definition(tree, "_persona_dir", recursive=True).body = ast.parse(
         "return portrait_directory(persona_name, _CANONICAL_STEMS, _IMAGE_EXTS, _SELF_REFS_DIR)"
     ).body
-    refresh = _method(tree, "refresh_appearance_card")
+    refresh = definition(tree, "refresh_appearance_card", recursive=True)
     start = next(i for i, node in enumerate(refresh.body)
                  if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "prompt")
-    refresh.body[start:] = ast.parse(
-        "raise _Unsupported('portrait analysis requires an authorized vision provider')"
-    ).body
-    _method(tree, "refresh_all_appearance_cards").body.insert(0, ast.parse("private_root()").body[0])
+    refresh.body[start:] = unsupported("portrait analysis requires an authorized vision provider")
+    definition(tree, "refresh_all_appearance_cards", recursive=True).body.insert(0, ast.parse("private_root()").body[0])
     return ast.unparse(tree).encode()
 
 
-def build(name, data, declarations):
+def build(name, data):
     if name == "persona/bundle.py":
         from sayu_build.ai.persona_bundle import build_bundle
 
         return build_bundle(data)
     if name == "persona/__init__.py":
         tree = ast.parse(data)
-        _method(tree, "__getattr__").body[:0] = ast.parse("_check_active()").body
+        definition(tree, "__getattr__", recursive=True).body[:0] = ast.parse("_check_active()").body
         return ast.unparse(tree).encode()
     if name == "persona/startup.py":
         tree = ast.parse(declarations(data, """from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.configs.ai_config import ai_config
 """, "init_default_personas"))
-        init = _method(tree, "init_default_personas")
+        init = definition(tree, "init_default_personas", recursive=True)
         off = next(i for i, n in enumerate(init.body) if isinstance(n, ast.If) and "ai_config" in ast.unparse(n.test))
-        init.body[off + 1:] = ast.parse("raise _Unsupported('AI persona startup requires a host')").body
+        init.body[off + 1:] = unsupported("AI persona startup requires a host")
         return ast.unparse(tree).encode()
     if name == "persona/persona.py":
         return _persona(data)
@@ -289,7 +286,7 @@ from gsuid_core.ai_core.configs.ai_config import ai_config
     if name in ("persona/config.py", "persona/settings.py"):
         return _config(data, name == "persona/settings.py")
     if name == "persona/resource.py":
-        return resource(data, declarations)
+        return resource(data)
     if name == "persona/appearance.py":
         return _appearance(data)
     if name == "persona/mood.py":
@@ -304,5 +301,5 @@ INNER_OS_MARKER CHARACTER_BUILDING_TEMPLATE""")
 
         return store(data)
     if name == "persona/store.py":
-        return _source_metadata(data, declarations)
+        return _source_metadata(data)
     return data

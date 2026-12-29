@@ -2,10 +2,12 @@
 
 import ast
 
+from sayu_build.ai import declarations
 from sayu_build.ai.conversation import _private_tables
+from sayu_build.syntax import prepend, propagate_unsupported, unsupported
 
 
-def runtime(data, declarations):
+def runtime(data):
     tree = ast.parse(declarations(data, """
 from __future__ import annotations
 import asyncio
@@ -39,8 +41,7 @@ attach_inbound_tracks make_capture_bot run_http_agent_turn register_http_agent_r
     for fn in tree.body:
         name = getattr(fn, "name", "")
         if name in checks:
-            start = int(ast.get_docstring(fn) is not None)
-            fn.body[start:start] = ast.parse(checks[name]).body
+            prepend(fn, checks[name])
         if name == "make_capture_bot":
             fn.body[0].value.args[0] = ast.Constant(None)
         elif name == "attach_inbound_tracks":
@@ -50,7 +51,7 @@ attach_inbound_tracks make_capture_bot run_http_agent_turn register_http_agent_r
             schedule.args = schedule.args[0].args
         elif name == "_persona_exists":
             attempt = next(n for n in fn.body if isinstance(n, ast.Try))
-            attempt.handlers.insert(0, ast.ExceptHandler(ast.Name("_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(attempt)
         elif name in ("run_http_agent_turn", "register_http_agent_routes"):
-            fn.body = ast.parse('raise _Unsupported("HTTP Agent service is unavailable")').body
+            fn.body = unsupported("HTTP Agent service is unavailable")
     return _private_tables(ast.unparse(tree), {"_runs", "_by_session", "_HTTP_PERSONA_OVERRIDES"})

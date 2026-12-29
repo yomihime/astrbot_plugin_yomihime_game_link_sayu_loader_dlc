@@ -6,6 +6,7 @@ from sayu_build.ai.curation import curation
 from sayu_build.ai.task_models import TASK_MODEL_DIGESTS, task_graph, task_slot
 from sayu_build.private_settings import SETTINGS, settings_helpers, settings_method
 from sayu_build.scheduler_api import scheduler_api
+from sayu_build.syntax import prepend
 
 MANAGEMENT_DIGESTS = {
     **TASK_MODEL_DIGESTS,
@@ -27,11 +28,6 @@ MANAGEMENT_DIGESTS = {
 }
 
 
-def _guard(node, code):
-    offset = int(ast.get_docstring(node) is not None)
-    node.body[offset:offset] = ast.parse(code).body
-
-
 def _chat_history(tree):
     """Keep only local request conversion. No HTTP routes, ingestion or model calls."""
     selected = ast.parse("""
@@ -46,7 +42,7 @@ from . import _check
             continue
         names.remove(node.name)
         if isinstance(node, ast.FunctionDef):
-            _guard(node, "_check()")
+            prepend(node, "_check()")
         selected.append(node)
     if names:
         raise ValueError(f"missing history conversion helpers: {sorted(names)}")
@@ -67,7 +63,7 @@ def _session_types(tree):
             retained.append(node)
         elif getattr(node, "name", "") in {"SessionUser", "SessionRecord", "max_sessions_per_user"}:
             if node.name == "max_sessions_per_user":
-                _guard(node, "_check()")
+                prepend(node, "_check()")
             retained.append(node)
         elif isinstance(node, ast.ClassDef) and node.name == "SessionStore":
             node.body = [method for method in node.body if getattr(method, "name", "") in methods]
@@ -96,10 +92,10 @@ def _auth(tree):
         elif getattr(node, "name", "") == "require_admin":
             # Retain native 403 for insufficient role. A caller-provided dict
             # is never proof of an authenticated administrator.
-            _guard(node, "_check()")
+            prepend(node, "_check()")
             node.body[-1] = ast.parse("_require_auth()").body[0]
         elif getattr(node, "name", "") == "set_temp_dict":
-            _guard(node, "_check()")
+            prepend(node, "_check()")
     tree.body.extend(ast.parse("from . import _check, _require_auth").body)
 
 
@@ -108,7 +104,7 @@ def _static(tree):
     # the plugin. No host frontend, font directory or listener is attached.
     for node in tree.body:
         if getattr(node, "name", "") == "select_encoded_file":
-            _guard(node, "file_path = _static_path(file_path)")
+            prepend(node, "file_path = _static_path(file_path)")
             for call in ast.walk(node):
                 if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "is_file":
                     call.func.value = ast.parse("_static_path(encoded)", mode="eval").body
@@ -117,13 +113,13 @@ def _static(tree):
         elif getattr(node, "name", "") == "default_console_fonts_dir":
             node.body = ast.parse('raise Unsupported("host console fonts are unavailable")').body
         elif getattr(node, "name", "") == "build_console_fonts_router":
-            _guard(node, "_manage_pages()")
+            prepend(node, "_manage_pages()")
             serve, = [item for item in node.body if isinstance(item, ast.AsyncFunctionDef)]
             node.body.insert(node.body.index(serve), ast.parse("_page_root(directory, nested=True)").body[0])
-            _guard(serve, "_page_root(directory, nested=True)")
+            prepend(serve, "_page_root(directory, nested=True)")
             serve.body[-1].value.func = ast.Name("_CheckedResponse", ast.Load())
         elif getattr(node, "name", "") == "build_frontend_router":
-            _guard(node, "_manage_pages()\nfrom .plugin_page import ALLOWED_STATIC_SUFFIXES")
+            prepend(node, "_manage_pages()\nfrom .plugin_page import ALLOWED_STATIC_SUFFIXES")
             serve, = [item for item in node.body if isinstance(item, ast.AsyncFunctionDef)]
             node.body.insert(node.body.index(serve), ast.parse("_page_root(holder.path)").body[0])
             # FrontendDist is intentionally mutable. Revalidate on every use.
@@ -164,7 +160,7 @@ def _pages(tree):
     tree.body.extend(ast.parse("from . import _static_path, _manage_pages").body)
     for node in tree.body:
         if getattr(node, "name", "") == "api_list_plugin_pages":
-            _guard(node, "_manage_pages()")
+            prepend(node, "_manage_pages()")
         elif getattr(node, "name", "") in {"_dist_version", "resolve_hub_sdk_path"}:
             for call in ast.walk(node):
                 if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "is_file":
@@ -213,7 +209,7 @@ async def _stream(access, rows):
         guard = "_manage_pages()"
         if node.name not in {"get_database_plugins", "get_plugin_tables", "get_table_metadata"}:
             guard += "\naccess = _authority()"
-        _guard(node, guard)
+        prepend(node, guard)
         for child in ast.walk(node):
             if isinstance(child, ast.ExceptHandler) and getattr(child.type, "id", "") == "Exception":
                 child.body[:0] = ast.parse("if isinstance(e, Unsupported): raise").body
@@ -249,12 +245,12 @@ def _prefs(tree):
         if not isinstance(node, ast.FunctionDef):
             continue
         if node.name == "_load_locked":
-            _guard(node, "PLUGIN_PREFS_PATH = _prefs_path()")
+            prepend(node, "PLUGIN_PREFS_PATH = _prefs_path()")
         elif node.name == "_save_locked":
             node.body = node.body[:1] + ast.parse("_save_prefs(doc)\nreturn True").body
         elif node.name == "record_recent_plugin_sync":
             # Publish the new cached snapshot only after the atomic save succeeds.
-            _guard(node, "global _cache")
+            prepend(node, "global _cache")
             locked = node.body[-1].body
             locked[0:1] = ast.parse("state = _PluginPrefsState(**_snapshot(_load_locked()))").body
             locked.insert(-1, ast.parse("_cache = state").body[0])
@@ -282,7 +278,7 @@ def _usage(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 node.body[0] = ast.Nonlocal(names=node.body[0].names)
         elif name in {"keyword_plugin_map", "live_today_keyword_counts", "compute_plugin_usage"}:
-            _guard(node, "_check()")
+            prepend(node, "_check()")
     helpers = ast.parse("""
 from . import _check
 from gsuid_core.global_val import _history
@@ -377,7 +373,7 @@ return None
                 call.keywords.append(ast.keyword("store_map", ast.parse(
                     "await load_store_map(allow_network=False)", mode="eval"
                 ).body))
-            _guard(node, guard)
+            prepend(node, guard)
         kept.append(node)
     if public:
         raise ValueError(f"missing native plugin management definitions: {sorted(public)}")
@@ -434,7 +430,7 @@ from ._api_tags import MESSAGE
             "_parse_push_bot_list", "_parse_push_bot_self_ids", "_append_send_target",
             "_append_push_visible_text", "_html_to_push_messages", "_parse_target_token",
         }:
-            _guard(node, "_images._current()")
+            prepend(node, "_images._current()")
             selected.append(node)
         elif getattr(node, "name", "") == "_load_resource_image_sync":
             node.body = ast.parse("""
@@ -446,7 +442,7 @@ return None if result is None else result[0]
             node.body = ast.parse("await _images.delete(image_path, int(pic_expire_time))").body
             selected.append(node)
         elif getattr(node, "name", "") == "get_resource_image":
-            _guard(node, "_manage_pages()")
+            prepend(node, "_manage_pages()")
             # Preserve the native path and response shape. Bind deferred
             # cleanup to the file that was actually encoded and this worker.
             load = next(i for i, n in enumerate(node.body)
@@ -526,15 +522,15 @@ elif not is_safe_relpath(rel_path):
 target = _check_stats(base / rel_path)
 """).body
         elif node.name == "_entry_node":
-            _guard(node, "_manage_pages()\nif not _visible(Path(entry.path)): return None")
+            prepend(node, "_manage_pages()\nif not _visible(Path(entry.path)): return None")
             count, = (n for n in ast.walk(node) if isinstance(n, ast.Call)
                       and getattr(n.func, "id", "") == "len")
             count.args = [ast.parse("[h for h in hints_under(rel) if _own_hint(h)]", mode="eval").body]
         elif node.name == "_hint_info":
-            _guard(node, "_manage_pages()")
+            prepend(node, "_manage_pages()")
             node.body[2].test = ast.parse("hint is None or not _own_hint(hint)", mode="eval").body
         elif node.name == "_hint_entries":
-            _guard(node, "_manage_pages()\npaths = _selected_paths()")
+            prepend(node, "_manage_pages()\npaths = _selected_paths()")
             loop, = (n for n in node.body if isinstance(n, ast.For))
             loop.body[1:1] = ast.parse(
                 "if not _own_hint(hint): continue"
@@ -546,7 +542,7 @@ target = _check_stats(base / rel_path)
             # Reading suggestions never applies defaults to the plugin's selection.
             node.body[1:2] = ast.parse("_manage_pages()").body
         elif node.name == "get_backup_file_tree":
-            _guard(node, "_manage_pages()")
+            prepend(node, "_manage_pages()")
         if node.name in {"list_backup_dir", "_hint_entries", "get_backup_file_tree", "get_backup_hint_entries"}:
             node.body[-1:-1] = ast.parse("_manage_pages()").body
         selected.append(node)

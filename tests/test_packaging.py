@@ -1,5 +1,6 @@
 """Reproducible build inputs, snapshots and immutable worker bindings."""
 
+import ast
 import hashlib
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_local import archive
-from sayu_build import bundle, reference
+from sayu_build import ai, bundle, reference, syntax
 from sayu_build.environments import prepare_environment, selected
 from sayu_build.snapshot import file_digest, pinned_snapshot, safe_name, write_snapshot
 
@@ -160,6 +161,64 @@ class SnapshotTest(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 self.assertFalse(safe_name(bad))
+
+
+class PinnedSourceTest(unittest.TestCase):
+    def test_ai_sources_require_an_explicit_pin_and_match_the_original_bytes(self):
+        checkout = Path(self.enterContext(TemporaryDirectory()))
+        source = checkout / "gsuid_core/ai_core/example.py"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"allowed = True\n")
+        pins = {source.name: sha256(source.read_bytes()).hexdigest()}
+        with patch.object(ai, "REFERENCE", checkout):
+            self.assertEqual(ai.read_ai(pins, source.name), source.read_bytes())
+            with self.assertRaises(KeyError):
+                ai.read_ai(pins, "unlisted.py")
+            source.write_bytes(b"allowed = False\n")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                ai.read_ai(pins, source.name)
+
+    def test_declared_exports_and_compilation(self):
+        source = b"private = 1\npublic: int = 2\n__all__ = ['private', 'public']\n"
+        code = ai.declarations(source, "", "public __all__")
+        namespace = {}
+        exec(ai.compile_ai("example.py", code), namespace)
+        self.assertEqual(namespace["__all__"], ["public"])
+        self.assertNotIn("private", namespace)
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            ai.declarations(source, "", "unknown")
+        with self.assertRaises(SyntaxError):
+            ai.compile_ai("example.py", "return 0")
+
+    def test_scope_docstrings_and_future_imports_survive_edits(self):
+        tree = ast.parse('''"module"
+from __future__ import annotations
+class Helper:
+    async def callback(self):
+        "original"
+        return 0
+''')
+        with self.assertRaisesRegex(ValueError, "callback"):
+            syntax.definition(tree, "callback")
+        method = syntax.definition(tree, "callback", recursive=True)
+        syntax.replace_body(syntax.definition(tree, "Helper"), "callback", "return result")
+        syntax.prepend(method, "result = value")
+        syntax.prepend(tree, "value = 42")
+        self.assertEqual(ast.get_docstring(tree), "module")
+        self.assertEqual(ast.get_docstring(method), "original")
+        self.assertEqual([ast.unparse(n) for n in method.body[1:]], ["result = value", "return result"])
+        compile(ast.unparse(tree), "example.py", "exec")
+
+    def test_ordinary_recovery_cannot_swallow_a_host_denial(self):
+        class Denied(ValueError):
+            pass
+
+        tree = ast.parse("try: pass\nexcept ValueError: pass")
+        block = tree.body[0]
+        block.body = syntax.unsupported("permission required")
+        syntax.propagate_unsupported(block)
+        with self.assertRaisesRegex(Denied, "permission required"):
+            exec(ast.unparse(tree), {"_Unsupported": Denied})
 
 
 class BundleInputsTest(unittest.TestCase):

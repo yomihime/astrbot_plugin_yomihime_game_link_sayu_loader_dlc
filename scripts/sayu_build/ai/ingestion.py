@@ -2,7 +2,8 @@
 
 import ast
 
-from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.ai import read_ai
+from sayu_build.syntax import definition, prepend, unsupported
 
 
 DIGESTS = {
@@ -13,14 +14,6 @@ DIGESTS = {
     "memory/prompts.py": "dd0476a1dfef9ce29726ddca6aa5b06b646497e306b7e63f00ea25edb510b011",
     "cognition/__init__.py": "d57ceada98030bcc86298ee57115ddc63407b4d246bf79aaec127bbf47bf1e95",
 }
-
-
-def source(name):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + name, DIGESTS[name])
-
-
-def _get(tree, name):
-    return next(n for n in tree.body if getattr(n, "name", "") == name)
 
 
 def _imports(tree, code):
@@ -42,7 +35,7 @@ raise _Unsupported("memory model execution requires the host")
 
 
 def _window_router(tree):
-    _disabled_model(_get(tree, "route_window"))
+    _disabled_model(definition(tree, "route_window"))
 
 
 def _algebra(tree):
@@ -55,13 +48,13 @@ def _algebra(tree):
 from plugin_ai.ingestion import check_records as _check_records
 from plugin_ai.identity import identity_session as _session
 """)
-    sem = _get(tree, "_semantic_prefetch_edges")
+    sem = definition(tree, "_semantic_prefetch_edges")
     sem.body = [n for n in sem.body if getattr(n, "module", "") != "gsuid_core.ai_core.memory.vector.ops"]
     pos = next(i for i, n in enumerate(sem.body) if isinstance(n, ast.If) and "rag_base.client" in ast.unparse(n))
-    sem.body[pos + 1:] = ast.parse("raise _Unsupported('semantic prefetch requires the host')").body
-    block, = [n for n in _get(tree, "_prefetch").body if isinstance(n, ast.AsyncWith)]
+    sem.body[pos + 1:] = unsupported("semantic prefetch requires the host")
+    block, = [n for n in definition(tree, "_prefetch").body if isinstance(n, ast.AsyncWith)]
     block.items[0].context_expr = ast.parse("_session()", mode="eval").body
-    cluster = _get(tree, "extract_cluster")
+    cluster = definition(tree, "extract_cluster")
     _disabled_model(cluster)
     cluster.body[2:2] = ast.parse("_check_records(scope_key, records, write=True)").body
 
@@ -75,13 +68,13 @@ from plugin_ai.ingestion import check_records as _check_records
 from plugin_ai.identity import identity_session as _session
 from plugin_ai.store import owner as _owner
 """)
-    ingest = _get(tree, "ingest_window")
+    ingest = definition(tree, "ingest_window")
     budget = next(n for n in ingest.body if getattr(n, "module", "") == "gsuid_core.ai_core.gs_agent")
     budget.module = "gsuid_core.ai_core.agent_run.budget_ctx"
     ingest.body[2:2] = ast.parse("_check_records(scope_key, records, write=True)").body
-    touch, = [n for n in _get(tree, "_touch_thread_activity").body if isinstance(n, ast.AsyncWith)]
+    touch, = [n for n in definition(tree, "_touch_thread_activity").body if isinstance(n, ast.AsyncWith)]
     touch.items = ast.parse("async with _session(write=True) as session: pass").body[0].items
-    inner = _get(tree, "_ingest_window_inner")
+    inner = definition(tree, "_ingest_window_inner")
     inner.body = [n for n in inner.body if getattr(n, "module", "") != "gsuid_core.ai_core.memory.ingestion.algebra"]
     index = next(i for i, n in enumerate(inner.body) if ast.unparse(n).startswith("route ="))
     inner.body[index + 1:index + 1] = ast.parse("""
@@ -92,21 +85,20 @@ if any(c["action"] == "extract" or c["thread_ref"] is not None for c in route["c
     assert "extract_cluster" in ast.unparse(clusters.body[-1])
     clusters.body.pop()
 
-    cls = _get(tree, "IngestionWorker")
+    cls = definition(tree, "IngestionWorker")
     cls.body = [m for m in cls.body if not (isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and m.name.startswith("_") and m.name != "__init__")]
     for m in cls.body:
         if not isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if m.name == "start":
-            m.body = ast.parse("raise _Unsupported('background ingestion requires the host lifecycle')").body
+            m.body = unsupported("background ingestion requires the host lifecycle")
         if m.name in ("flush_all", "request_priority_flush"):
             # A stopped native worker ignores these requests.
-            m.body = [m.body[0]] + ast.parse("raise _Unsupported('background flush requires the host')").body
+            m.body = [m.body[0]] + unsupported("background flush requires the host")
         if m.name == "drop_frozen_buffers":
             m.body[1:1] = ast.parse("if not self._queue.empty(): _owner(write=True)").body
-        offset = int(ast.get_docstring(m) is not None)
-        m.body[offset:offset] = ast.parse("_check_active()").body
+        prepend(m, "_check_active()")
 
 
 def add_ingestion_api(files):
@@ -115,7 +107,7 @@ def add_ingestion_api(files):
     for name in DIGESTS:
         if not name.startswith("memory/"):
             continue
-        tree = ast.parse(source(name))
+        tree = ast.parse(read_ai(DIGESTS, name))
         builder = {"worker": _worker, "algebra": _algebra, "window_router": _window_router}.get(
             name.split("/")[-1][:-3]
         )
@@ -129,8 +121,8 @@ def hub_models(tree, node, attachment, edge):
         "from plugin_ai.ingestion import require_mount as _require_mount, check_attachment as _check_attachment"
     ).body
     for name in ("list_env_nodes_by_canon", "list_world_canons_in_scope"):
-        _get(node, name).body[:0] = ast.parse("check_scope(scope_key)").body
-    listing = _get(node, "list_by_ref_prefixes")
+        definition(node, name).body[:0] = ast.parse("check_scope(scope_key)").body
+    listing = definition(node, "list_by_ref_prefixes")
     listing.body[-1:] = ast.parse(f"return [check_node(row) for row in {ast.unparse(listing.body[-1].value)}]").body
     # Plugin mirrors and links to a private search result have separate
     # grants. Neither authorizes arbitrary document writes or purges.
@@ -141,13 +133,11 @@ def hub_models(tree, node, attachment, edge):
         for fn in model.body:
             if isinstance(fn, ast.AsyncFunctionDef) and fn.name.startswith("delete_"):
                 fn.body[:0] = ast.parse("_require_mount()").body
-    _get(attachment, "upsert").body[:0] = ast.parse("""
+    definition(attachment, "upsert").body[:0] = ast.parse("""
 parent = check_node(await session.get(AICogNode, node_id))
 _check_attachment(parent, source, writable, ref, handle)
 """).body
-    _get(attachment, "delete_all").body = ast.parse(
-        "raise _Unsupported('use a private knowledge rebuild to clear the index')"
-    ).body
+    definition(attachment, "delete_all").body = unsupported("use a private knowledge rebuild to clear the index")
     tree.body.append(attachment)
 
 
@@ -164,35 +154,34 @@ from plugin_ai.ingestion import private_mount as _private_mount, reset_plugin_in
 from plugin_ai.ingestion import web_record as _web_record
 from plugin_ai.cognition import check_federated as _check_scope
 """)
-    web = _get(tree, "maybe_attach_web_record")
+    web = definition(tree, "maybe_attach_web_record")
     pos = next(i for i, n in enumerate(web.body) if ast.unparse(n).startswith("hub ="))
     link = ast.parse("async with _web_record(record_id): pass").body[0]
     link.body, web.body[pos:] = web.body[pos:], [link]
-    mount = _get(tree, "mount_plugin_and_manual")
+    mount = definition(tree, "mount_plugin_and_manual")
     mount.body = [n for n in mount.body if getattr(n, "module", "") != "gsuid_core.ai_core.database.models"
                   and not (isinstance(n, ast.For) and ast.unparse(n.target) == "source")]
     # A plugin may also store unrelated notes with a world-like ref.
-    prune = _get(tree, "_prune_empty_world_hubs")
+    prune = definition(tree, "_prune_empty_world_hubs")
     loop, = [s for s in prune.body if isinstance(s, ast.For)]
     loop.body[:0] = ast.parse("""
 if hub.kind != CogKind.ENTITY.value or hub.source != "plugin" or hub.owner_user_id or hub.scope_key:
     continue
 """).body
-    _get(tree, "spawn_cognition_mount").body = ast.parse(
-        "raise _Unsupported('background knowledge indexing requires the host lifecycle')"
-    ).body
+    mount = definition(tree, "spawn_cognition_mount")
+    mount.body = unsupported("background knowledge indexing requires the host lifecycle")
     # Private document storage has narrower visibility than the world graph.
     # Keep the native unresolved/ambiguous branches. Never publish a private
     # document, or even its title, as a world node.
-    resolver = _get(tree, "_resolve_doc_hub")
+    resolver = definition(tree, "_resolve_doc_hub")
     denied = "raise _Unsupported('a private document cannot be attached to the world graph')"
     resolver.body[0].body = ast.parse(denied).body
     assert "_ensure_world_hub" in ast.unparse(resolver.body[-1])
     resolver.body[-1:] = ast.parse(denied).body
     # The disabled native mount exits before any storage operation.
-    block = next(n for n in _get(tree, "_run_cognition_mount_body").body if isinstance(n, ast.Try))
+    block = next(n for n in definition(tree, "_run_cognition_mount_body").body if isinstance(n, ast.Try))
     block.body = [ast.With(items=ast.parse("with _private_mount(): pass").body[0].items, body=block.body)]
-    rebuild = _get(tree, "rebuild_cognition_mount")
+    rebuild = definition(tree, "rebuild_cognition_mount")
     lock, = [n for n in rebuild.body if isinstance(n, ast.AsyncWith)]
     # A single transaction can safely reset plugin mirrors only. Never
     # remove an unrelated edge, runtime article or another scope's node.
@@ -202,9 +191,9 @@ if hub.kind != CogKind.ENTITY.value or hub.source != "plugin" or hub.owner_user_
     wrapper = ast.parse("with _private_mount(): pass").body[0]
     wrapper.body = [lock]
     rebuild.body[-1] = wrapper
-    _get(tree, "expand_hub").body[1:1] = ast.parse("_check_scope(scope)").body
+    definition(tree, "expand_hub").body[1:1] = ast.parse("_check_scope(scope)").body
     _emit(files, "cognition/hub", ast.unparse(ast.fix_missing_locations(tree)))
-    native = ast.parse(source("cognition/__init__.py"))
+    native = ast.parse(read_ai(DIGESTS, "cognition/__init__.py"))
     exports = [n for n in native.body if getattr(n, "module", "") == "gsuid_core.ai_core.cognition.hub"
                or isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__all__"]
     files["plugin_ai_resources/cognition/__init__.py"] += b"\n" + ast.unparse(ast.Module(exports, [])).encode()

@@ -3,6 +3,7 @@
 import ast
 
 from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.syntax import prepend
 
 
 _DIGESTS = {
@@ -30,16 +31,11 @@ def _source(name):
     ))
 
 
-def _before(node, source):
-    start = int(ast.get_docstring(node) is not None)
-    node.body[start:start] = ast.parse(source).body
-
-
 def _guards(tree):
     # Captured methods and callbacks must not outlive their installed module.
     for node in tree.body:
         if isinstance(node, _FUNCTION) and not node.name.startswith("_"):
-            _before(node, "_ports.check()")
+            prepend(node, "_ports.check()")
         if not isinstance(node, ast.ClassDef) or node.name not in _CLIENT:
             continue
         for method in node.body:
@@ -47,7 +43,7 @@ def _guards(tree):
                 continue
             if method.name == "__init__":
                 if _CLIENT[node.name] == "self":
-                    _before(method, """
+                    prepend(method, """
 plugin_name = _ports.owner(plugin_name)
 spool_dir = _ports.bind(self, plugin_name, spool_dir)
 """)
@@ -56,7 +52,7 @@ spool_dir = _ports.bind(self, plugin_name, spool_dir)
                               if ast.unparse(stmt) == "self._runtime = runtime")
                     method.body[at:at] = ast.parse("_ports.require(runtime)").body
             elif not method.name.startswith("_"):
-                _before(method, f"_ports.require({_CLIENT[node.name]})")
+                prepend(method, f"_ports.require({_CLIENT[node.name]})")
     for node in ast.walk(tree):
         if isinstance(node, ast.Await):
             node.value = ast.Call(ast.parse("_ports.resume", mode="eval").body, [node.value], [])
@@ -67,7 +63,7 @@ spool_dir = _ports.bind(self, plugin_name, spool_dir)
                 node.func = ast.parse("_ports.spawn", mode="eval").body
                 node.args.insert(0, ast.Name(id="loop"))
         elif isinstance(node, ast.FunctionDef) and node.name in {"_kick", "_spawn"}:
-            _before(node, "if _ports.retired: return")
+            prepend(node, "if _ports.retired: return")
 
 
 def _proxies(tree):
@@ -86,7 +82,7 @@ _active.set(runtime)
             ).body[0]
         elif isinstance(node, ast.ClassDef) and node.name == "WorkerBotProxy":
             init = next(m for m in node.body if getattr(m, "name", "") == "__init__")
-            _before(init, "_ACTIVE_WORKER_RUNTIME = _active.get()")
+            prepend(init, "_ACTIVE_WORKER_RUNTIME = _active.get()")
 
 
 def _worker_state(state):
@@ -94,7 +90,7 @@ def _worker_state(state):
     # timer may drain already-enqueued records without an active invocation.
     flush = next(n for n in state.body if getattr(n, "name", "") == "flush_logs")
     flush.name = "_flush_queued_logs"
-    _before(flush, "_ports.check()")
+    prepend(flush, "_ports.check()")
     for node in ast.walk(state):
         if not isinstance(node, ast.Call):
             continue
@@ -140,11 +136,11 @@ def _spool(tree):
         if name == "get_ipc_spool_dir":
             node.body = ast.parse("return _ports.spool()").body
         elif name == "write_spool_blob_sync":
-            _before(node, "spool_dir = _ports.check_blob(spool_dir, plugin_name)")
+            prepend(node, "spool_dir = _ports.check_blob(spool_dir, plugin_name)")
         elif name in {"read_and_unlink_spool_blob_sync", "unlink_spool_blob_sync"}:
-            _before(node, "spool_dir = _ports.check_blob(spool_dir, plugin_name, ref)")
+            prepend(node, "spool_dir = _ports.check_blob(spool_dir, plugin_name, ref)")
         elif name == "cleanup_worker_spool_sync":
-            _before(node, "_ports.check_blob(None, plugin_name)")
+            prepend(node, "_ports.check_blob(None, plugin_name)")
 
 
 def _rpc(tree):
@@ -165,12 +161,12 @@ def _rpc(tree):
         elif name == "_fetch_validated_public_url":
             node.body = ast.parse("return await _ports.fetch(url)").body
         elif name == "handle_rm_async_rpc":
-            _before(node, "plugin_name = _ports.owner(plugin_name)")
+            prepend(node, "plugin_name = _ports.owner(plugin_name)")
             pin = next(n for n in ast.walk(node) if isinstance(n, ast.If)
                        and ast.unparse(n.test) == "req.op == 'pin'")
             pin.body.insert(-2, ast.parse("RM._store.check_write(req.resource_id)").body[0])
         elif name == "handle_rm_batch_flush_rpc":
-            _before(node, "authenticated_plugin = _ports.owner(authenticated_plugin)")
+            prepend(node, "authenticated_plugin = _ports.owner(authenticated_plugin)")
             attempt = next(n for n in node.body if isinstance(n, ast.Try))
             publish = next(i for i, n in enumerate(attempt.body)
                            if isinstance(n, ast.For) and ast.unparse(n.iter) == "staged")
@@ -201,7 +197,7 @@ from gsuid_core.runtime_bridge.spool import read_and_unlink_spool_blob
 """).body
     for node in selected:
         if "segment" in node.name:
-            _before(node, "plugin_name = _ports.owner(plugin_name)")
+            prepend(node, "plugin_name = _ports.owner(plugin_name)")
         tree.body.append(node)
 
 

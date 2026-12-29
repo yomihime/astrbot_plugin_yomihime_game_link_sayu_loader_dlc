@@ -2,6 +2,8 @@
 
 import ast
 
+from sayu_build.syntax import definition
+
 
 def guard_callbacks(data):
     tree = ast.parse(data)
@@ -48,7 +50,7 @@ def attribution(data):
 
 def request_settings(data):
     tree = ast.parse(data)
-    fn = next(n for n in tree.body if getattr(n, "name", None) == "resolve_model_request_settings")
+    fn = definition(tree, "resolve_model_request_settings")
     fn.body[1:1] = ast.parse("""
 try:
     from pydantic_ai.settings import ModelSettings, merge_model_settings

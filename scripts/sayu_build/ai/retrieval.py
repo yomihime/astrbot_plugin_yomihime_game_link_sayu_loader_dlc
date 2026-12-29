@@ -2,8 +2,10 @@
 
 import ast
 
+from sayu_build.ai import compile_ai, declarations, read_ai
+from sayu_build.ai.guards import guarded
 from sayu_build.ai.knowledge import knowledge
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 
 DIGESTS = {
@@ -32,19 +34,6 @@ DIGESTS = {
     "rag/hybrid.py": "dd533a9b79b15abf407997b4d178a2842ddb839152fb4cda11e76aa2ab9699be",
     "rag/collection_migration.py": "3e744452e80e14a454993beccf63050b8370fbf5a8eaadd46db661cc57c2ff66",
 }
-
-
-def _source(path):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + path, DIGESTS[path])
-
-
-def _get(tree, name):
-    return next(item for item in tree.body if getattr(item, "name", "") == name)
-
-
-def _prepend(fn, code):
-    start = int(ast.get_docstring(fn) is not None)
-    fn.body[start:start] = ast.parse(code).body
 
 
 class _BoundCalls(ast.NodeTransformer):
@@ -83,7 +72,7 @@ class _BoundCalls(ast.NodeTransformer):
     def visit_Try(self, node):
         self.generic_visit(node)
         if node.handlers:
-            node.handlers.insert(0, ast.ExceptHandler(type=ast.Name("_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(node)
         return node
 
 
@@ -94,14 +83,14 @@ def _operations(data):
             continue
         params = {arg.arg for arg in fn.args.args + fn.args.kwonlyargs}
         if "scope_keys" in params:
-            _prepend(fn, "_local.scopes(scope_keys)")
+            prepend(fn, "_local.scopes(scope_keys)")
         elif "scope_key" in params:
-            _prepend(fn, "_local.scopes([scope_key])")
+            prepend(fn, "_local.scopes([scope_key])")
         elif fn.name.startswith("upsert_") and fn.name.endswith("_batch"):
             arg = fn.args.args[0].arg
-            _prepend(fn, f'_local.scopes([row["scope_key"] for row in {arg}] if _local.client() else [])')
+            prepend(fn, f'_local.scopes([row["scope_key"] for row in {arg}] if _local.client() else [])')
         elif fn.name == "build_enriched_edge_payloads_for_rows":
-            _prepend(fn, """
+            prepend(fn, """
 from plugin_ai.timeline import require_scopes
 require_scopes([row.scope_key for row in edges])
 """)
@@ -117,7 +106,7 @@ from importlib.util import find_spec
 if find_spec("qdrant_client") is not None:
     from qdrant_client import models as qm
 """).body
-    cls = _get(tree, "LocalQdrant")
+    cls = definition(tree, "LocalQdrant")
     for fn in cls.body:
         if not isinstance(fn, (ast.AsyncFunctionDef, ast.FunctionDef)):
             continue
@@ -136,17 +125,17 @@ _local.open_store(self, path)
                 "delete_collection", "update_collection", "recreate_collection", "create_payload_index",
                 "delete_payload_index",
             }
-            _prepend(fn, f"_check_active()\n_local.checked(self, write={write!r})")
+            prepend(fn, f"_check_active()\n_local.checked(self, write={write!r})")
     return tree
 
 
-def _startup(data, declarations):
+def _startup(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 from sqlmodel import select, func
 from .ops import MEMORY_COLLECTIONS, MEMORY_EPISODES_COLLECTION, MEMORY_ENTITIES_COLLECTION, MEMORY_EDGES_COLLECTION
 from plugin_ai.identity import identity_session
 """, "_vector_names_for_collection _extra_keyword_indexes _count_sql_memory_rows ensure_memory_collections"))
-    count = _get(tree, "_count_sql_memory_rows")
+    count = definition(tree, "_count_sql_memory_rows")
     block = next(item for item in count.body if isinstance(item, ast.Try))
     count.body = [n for n in count.body if isinstance(n, ast.ImportFrom) and n.module.endswith("database.models")]
     session = next(n for n in block.body if isinstance(n, ast.AsyncWith))
@@ -159,7 +148,7 @@ from plugin_ai.identity import identity_session
     count.body.append(session)
     # An in-memory store has no disk optimisation, migration stamps, or
     # autonomous indexing worker. Never destroy a mismatched collection.
-    fn = _get(tree, "ensure_memory_collections")
+    fn = definition(tree, "ensure_memory_collections")
     fn.body = ast.parse("""
 from ...rag.base import get_strict_dimension
 from ...rag.qmodels import Distance, Modifier, VectorParams, SparseVectorParams
@@ -194,31 +183,31 @@ return pending
 
 def _reranker():
     """Keep scoring, document selection and disabled-provider semantics independent of model access."""
-    tree = ast.parse(_source("rag/reranker.py"))
+    tree = ast.parse(read_ai(DIGESTS, "rag/reranker.py"))
     tree.body = [
         n for n in tree.body
         if not (isinstance(n, ast.Import) and n.names[0].name == "httpx2")
     ]
-    local = _get(tree, "LocalRerankerProvider")
-    _get(local, "__init__").body = ast.parse("""
+    local = definition(tree, "LocalRerankerProvider")
+    definition(local, "__init__").body = ast.parse("""
 _check_active()
 raise _Unsupported("loading a local reranker requires an authorized model store")
 """).body
-    remote = _get(tree, "RemoteRerankerProvider")
-    _prepend(_get(remote, "__init__"), "_check_active()")
+    remote = definition(tree, "RemoteRerankerProvider")
+    prepend(definition(remote, "__init__"), "_check_active()")
     # Construction and URL normalization are local. Do not import an HTTP client,
     # or allow the native exception handlers to hide an authorization failure.
     for provider in (local, remote):
-        fn = _get(provider, "rerank")
+        fn = definition(provider, "rerank")
         if not ast.unparse(fn.body[0]).startswith("require_ai_enabled("):
             raise ValueError("reranker no longer checks the AI gate")
-        fn.body = fn.body[:1] + ast.parse("raise _Unsupported('reranking requires model access')").body
+        fn.body = fn.body[:1] + unsupported("reranking requires model access")
     return tree
 
 
-def _fingerprints(declarations):
+def _fingerprints():
     """A disposable vector store owns its migration state for exactly its lifetime."""
-    tree = ast.parse(declarations(_source("rag/embedding_migration.py"), """
+    tree = ast.parse(declarations(read_ai(DIGESTS, "rag/embedding_migration.py"), """
 from __future__ import annotations
 from copy import deepcopy
 from threading import RLock
@@ -230,17 +219,17 @@ _read_state_unlocked _write_state_unlocked load_embedding_state is_collection_em
 mark_collection_embedding_synced clear_collection_pending_backfill is_collection_pending_backfill
 record_active_embedding_fingerprint
 """))
-    _get(tree, "current_embedding_fingerprint").body = ast.parse("""
+    definition(tree, "current_embedding_fingerprint").body = ast.parse("""
 provider = _local.provider()
 return "" if provider is None else build_embedding_fingerprint(provider)
 """).body
-    _get(tree, "_read_state_unlocked").body = ast.parse("""
+    definition(tree, "_read_state_unlocked").body = ast.parse("""
 client = _local.client()
 if client is None:
     return _empty_state()
 return deepcopy(vars(client).get("_embedding_state", _empty_state()))
 """).body
-    _get(tree, "_write_state_unlocked").body = ast.parse("""
+    definition(tree, "_write_state_unlocked").body = ast.parse("""
 client = _local.client()
 if client is None:
     raise _Unsupported("embedding state requires an active local store")
@@ -258,12 +247,11 @@ from plugin_ai import retrieval as _local
 from .shell import ai_enabled, shell_attr, warn_rag_shell
 _registered_main_tools = get_main_agent_tools
 """).body)
-    guarded = _BoundCalls().visit(tree)
-    return ast.unparse(guarded)
+    return ast.unparse(_BoundCalls().visit(tree))
 
 
-def _migration(declarations):
-    tree = ast.parse(declarations(_source("rag/collection_migration.py"), """
+def _migration():
+    tree = ast.parse(declarations(read_ai(DIGESTS, "rag/collection_migration.py"), """
 import sqlite3, inspect, json
 from pathlib import Path
 from datetime import datetime, timezone
@@ -279,71 +267,69 @@ force_recreate_collection ensure_vector_on_disk collection_vector_mismatched
 count_collection_points scroll_all_payloads _json_default save_payload_backup remove_payload_backup
 find_latest_payload_backup load_payload_backup ensure_payload_indexes
 """))
-    _prepend(_get(tree, "find_latest_payload_backup"), """
+    prepend(definition(tree, "find_latest_payload_backup"), """
 _folder = _local.backups(collection_name)
 MIGRATION_BACKUP_DIR = _folder.path
 """)
-    lookup = _get(tree, "find_latest_payload_backup")
+    lookup = definition(tree, "find_latest_payload_backup")
     for node in ast.walk(lookup):
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "MIGRATION_BACKUP_DIR.glob":
             node.func = ast.Name("_candidates")
-    _prepend(lookup, """
+    prepend(lookup, """
 def _candidates(pattern):
     for path in _folder.path.glob(pattern):
         yield _local.backup_file(path, collection_name)
 """)
-    save = _get(tree, "save_payload_backup")
-    _prepend(save, "MIGRATION_BACKUP_DIR = _local.backups(collection_name, write=True).path")
+    save = definition(tree, "save_payload_backup")
+    prepend(save, "MIGRATION_BACKUP_DIR = _local.backups(collection_name, write=True).path")
     target, = (n for n in save.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "backup_path")
     target.value = ast.parse(
         "_local.backup_file(" + ast.unparse(target.value) + ", collection_name, write=True)", mode="eval"
     ).body
-    _prepend(_get(tree, "remove_payload_backup"), """
+    prepend(definition(tree, "remove_payload_backup"), """
 if backup_path is not None:
     backup_path = _local.backup_file(backup_path, collection_name, write=True)
 """)
-    _prepend(_get(tree, "load_payload_backup"), "backup_path = _local.backup_file(backup_path, collection_name)")
+    prepend(definition(tree, "load_payload_backup"), "backup_path = _local.backup_file(backup_path, collection_name)")
     return tree
 
 
 def _images():
-    tree = ast.parse(_source("rag/image_rag.py"))
-    load = _get(tree, "load_image_from_path")
-    _prepend(load, "path = str(_local.image_file(path))")
+    tree = ast.parse(read_ai(DIGESTS, "rag/image_rag.py"))
+    load = definition(tree, "load_image_from_path")
+    prepend(load, "path = str(_local.image_file(path))")
     return tree
 
 
-def _vectors(emit, declarations):
-    startup = ast.parse(declarations(_source("rag/startup.py"), """
+def _vectors(emit):
+    startup = ast.parse(declarations(read_ai(DIGESTS, "rag/startup.py"), """
 from gsuid_core.logger import logger
 from gsuid_core.i18n import t
 from ..configs.ai_config import ai_config
 """, "init_all"))
-    init = _get(startup, "init_all")
+    init = definition(startup, "init_all")
     boot = next(i for i, n in enumerate(init.body) if ast.unparse(n) == "await pre_download_models()")
-    init.body[boot:] = ast.parse(
-        "raise _Unsupported('automatic RAG startup requires a managed model store')"
-    ).body
+    init.body[boot:] = unsupported("automatic RAG startup requires a managed model store")
     emit("rag/startup.py", startup)
-    emit("rag/qmodels.py", ast.parse(_source("rag/qmodels.py")), bound=False)
+    emit("rag/qmodels.py", ast.parse(read_ai(DIGESTS, "rag/qmodels.py")), bound=False)
     emit("rag/reranker.py", _reranker())
-    emit("rag/embedding_migration.py", _fingerprints(declarations))
+    emit("rag/embedding_migration.py", _fingerprints())
     emit("rag/qhttp.py", ast.parse(declarations(
-        _source("rag/qhttp.py"), "", "QdrantTransportError UnexpectedResponse ResponseHandlingException"
+        read_ai(DIGESTS, "rag/qhttp.py"), "", "QdrantTransportError UnexpectedResponse ResponseHandlingException"
     )), bound=False)
-    emit("rag/collection_migration.py", _migration(declarations))
+    emit("rag/collection_migration.py", _migration())
     emit("rag/image_rag.py", _images())
-    emit("rag/knowledge.py", knowledge(_source("rag/knowledge.py"), declarations))
-    emit("rag/qlocal.py", _qlocal(_source("rag/qlocal.py")))
-    emit("rag/hybrid.py", ast.parse(_source("rag/hybrid.py")))
-    emit("memory/vector/__init__.py", ast.parse(_source("memory/vector/__init__.py")), bound=False)
-    emit("memory/vector/ops.py", _operations(_source("memory/vector/ops.py")))
-    emit("memory/vector/startup.py", _startup(_source("memory/vector/startup.py"), declarations))
-    emit("memory/retrieval/system1.py", ast.parse(_source("memory/retrieval/system1.py")))
-    emit("memory/retrieval/__init__.py", ast.parse(_source("memory/retrieval/__init__.py")), bound=False)
+    emit("rag/knowledge.py", knowledge(read_ai(DIGESTS, "rag/knowledge.py")))
+    emit("rag/qlocal.py", _qlocal(read_ai(DIGESTS, "rag/qlocal.py")))
+    emit("rag/hybrid.py", ast.parse(read_ai(DIGESTS, "rag/hybrid.py")))
+    emit("memory/vector/__init__.py", ast.parse(read_ai(DIGESTS, "memory/vector/__init__.py")), bound=False)
+    emit("memory/vector/ops.py", _operations(read_ai(DIGESTS, "memory/vector/ops.py")))
+    emit("memory/vector/startup.py", _startup(read_ai(DIGESTS, "memory/vector/startup.py")))
+    emit("memory/retrieval/system1.py", ast.parse(read_ai(DIGESTS, "memory/retrieval/system1.py")))
+    emit("memory/retrieval/__init__.py", ast.parse(read_ai(DIGESTS, "memory/retrieval/__init__.py")), bound=False)
 
 
-def _pending(data, declarations):
+def _pending(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 from ..scope import ScopeType, make_scope_key, self_scope_key
 from .prompt_render import MemoryContext
@@ -366,7 +352,7 @@ if include_self and bot_self_id.strip():
     scope_keys.append(self_scope_key(bot_self_id.strip(), persona_name))
 episodes = []
 """).body
-    native = next(n for n in ast.parse(data).body if getattr(n, "name", "") == "_gather_candidate_episodes")
+    native = definition(ast.parse(data), "_gather_candidate_episodes")
     block = next(n for n in native.body if isinstance(n, ast.Try))
     index = next(i for i, node in enumerate(block.body) if isinstance(node, ast.Assign)
                  and getattr(node.targets[0], "id", None) == "pending")
@@ -382,7 +368,7 @@ return MemoryContext(episodes=episodes, is_private=True, memory_intent=memory_in
     return fn
 
 
-def _route(data, declarations):
+def _route(data):
     tree = ast.parse(declarations(data, """from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional, Sequence
@@ -405,18 +391,18 @@ from .route_helpers import _merge_episodes, _fts_episodes, _rrf_fuse_episodes, _
     tree.body.append(exports)
     # Keep the same API's pending-only startup mode for callers without
     # delivery authority. The native implementation discards enable_system2.
-    tree.body.append(_pending(data, declarations))
-    schedule = _get(tree, "schedule_touch_edges_accessed")
+    tree.body.append(_pending(data))
+    schedule = definition(tree, "schedule_touch_edges_accessed")
     first = next(i for i, n in enumerate(schedule.body) if isinstance(n, ast.ImportFrom))
-    schedule.body[first:] = ast.parse('raise _Unsupported("background writes cannot inherit a memory grant")').body
-    prefs = _get(tree, "_fetch_user_preferences")
+    schedule.body[first:] = unsupported("background writes cannot inherit a memory grant")
+    prefs = definition(tree, "_fetch_user_preferences")
     block = next(n for n in ast.walk(prefs) if isinstance(n, ast.If) and ast.unparse(n.test) == "pref_rows")
     block.body[-2:] = ast.parse("await _touch_prefs()").body
-    gather = _get(ast.parse(data), "_gather_candidate_episodes")
+    gather = definition(ast.parse(data), "_gather_candidate_episodes")
     branch = next(n for n in gather.body if isinstance(n, ast.Try))
     i = next(i for i, n in enumerate(branch.body) if isinstance(n, ast.Assign)
              and ast.unparse(n.targets[0]) == "pending")
-    fn = _get(tree, "dual_route_retrieve")
+    fn = definition(tree, "dual_route_retrieve")
     fn.body[int(ast.get_docstring(fn) is not None):] = ast.parse("""
 del enable_system2
 actor = owner(optional=True)
@@ -477,7 +463,7 @@ mem = MemoryContext(episodes=episodes, entities=entities, edges=edges, preferenc
                     retrieval_meta=dict(scope_keys=scope_keys, s1_episodes=len(s1.episodes), s2_episodes=0),
                     is_private=not group_id, asker_id=user_id if group_id else "", memory_intent=memory_intent)
 """).body)
-    native = _get(ast.parse(data), "_finalize_memory_context")
+    native = definition(ast.parse(data), "_finalize_memory_context")
     tail = next(i for i,n in enumerate(native.body) if isinstance(n,ast.Expr) and
                 "_annotate_retracted_episodes" in ast.unparse(n))
     fn.body.extend(native.body[tail:])
@@ -486,8 +472,8 @@ mem = MemoryContext(episodes=episodes, entities=entities, edges=edges, preferenc
 
 def _thread_recall(data):
     tree = ast.parse(data)
-    candidates = _get(tree, "recall_thread_candidates")
-    span = _get(tree, "recall_span_threads")
+    candidates = definition(tree, "recall_thread_candidates")
+    span = definition(tree, "recall_span_threads")
     # Search can return no points when vectors are disabled. Validate the
     # complete scope selection before either search or SQL expansion.
     validate = """
@@ -516,22 +502,23 @@ if user_id:
     return tree
 
 
-def _render(emit, declarations):
+def _render(emit):
     for module in ("lexical_excerpt", "lexical_cover", "lexical_pack", "order_reconstruct", "prompt_render"):
         path = "memory/retrieval/" + module + ".py"
-        tree = ast.parse(_source(path))
+        tree = ast.parse(read_ai(DIGESTS, path))
         if module == "prompt_render":
-            context = _get(tree, "MemoryContext")
-            _prepend(_get(context, "to_prompt_text"), "_check_active()")
+            context = definition(tree, "MemoryContext")
+            prepend(definition(context, "to_prompt_text"), "_check_active()")
             # Ingestion imports the observer, which itself imports retrieval.
             algebra = next(item for item in tree.body if isinstance(item, ast.ImportFrom)
                            and item.module.endswith("ingestion.algebra"))
             tree.body.remove(algebra)
-            _prepend(_get(context, "_render_edges_block"), ast.unparse(algebra))
+            prepend(definition(context, "_render_edges_block"), ast.unparse(algebra))
         emit(path, tree)
     path = "memory/retrieval/thread_recall.py"
-    emit(path, _thread_recall(_source(path)))
-    route = ast.parse(declarations(_source("memory/retrieval/route_helpers.py"), """from __future__ import annotations
+    emit(path, _thread_recall(read_ai(DIGESTS, path)))
+    path = "memory/retrieval/route_helpers.py"
+    route = ast.parse(declarations(read_ai(DIGESTS, path), """from __future__ import annotations
 from typing import Sequence
 from datetime import datetime
 from .types import Episode, Edge
@@ -541,17 +528,16 @@ _merge_episodes _merge_edges _rrf_fuse_episodes _fts_episodes _edge_to_typed _re
 _apply_intent_edges _cap_self_scope_edges rerank_window
 """))
     # Recheck scope while loading the rows, even if IDs were previously indexed.
-    lookup, = [n for n in ast.walk(_get(route, "_fts_episodes")) if isinstance(n, ast.Call)
+    lookup, = [n for n in ast.walk(definition(route, "_fts_episodes")) if isinstance(n, ast.Call)
                and getattr(n.func, "attr", "") == "where"]
     lookup.args.append(ast.parse("col(AIMemEpisode.scope_key).in_(scope_keys)", mode="eval").body)
-    emit("memory/retrieval/route_helpers.py", route)
+    emit(path, route)
     path = "memory/retrieval/dual_route.py"
-    emit(path, _route(_source(path), declarations))
+    emit(path, _route(read_ai(DIGESTS, path)))
 
 
-def add_retrieval_api(files, declarations, guarded):
+def add_retrieval_api(files):
     prefix = "plugin_ai_resources/"
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n".encode()
 
     def emit(path, tree, *, bound=True):
         if bound:
@@ -560,9 +546,8 @@ def add_retrieval_api(files, declarations, guarded):
         data = ast.unparse(tree).encode()
         if bound:
             data = guarded(data, path)
-        compile(data, path, "exec")
-        files[prefix + path] = notice + data + b"\n"
+        files[prefix + path] = compile_ai(path, data) + b"\n"
 
     files[prefix + "memory/vector/"] = b""
-    _vectors(emit, declarations)
-    _render(emit, declarations)
+    _vectors(emit)
+    _render(emit)

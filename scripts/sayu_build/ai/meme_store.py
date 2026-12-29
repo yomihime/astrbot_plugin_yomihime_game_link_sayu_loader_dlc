@@ -5,6 +5,7 @@ import ast
 from sayu_build.reference import REFERENCE, verified_source
 from sayu_build.ai.store import _models
 from sayu_build.orm import DIGEST, PATH
+from sayu_build.syntax import definition
 
 
 def _sessions(cls):
@@ -62,18 +63,18 @@ def storage(pack_source, record_source):
     # Only inherit the two native columns. Generic BaseBotIDModel mutation
     # helpers would bypass the dictionary's adapter and scope checks.
     base = ast.parse(verified_source(REFERENCE, PATH, DIGEST))
-    knowledge = next(n for n in models.body if getattr(n, "name", "") == "AiMemeKnowledge")
+    knowledge = definition(models, "AiMemeKnowledge")
     knowledge.bases = [ast.Name("SQLModel", ast.Load())]
     knowledge.body[1:1] = [
         field for cls in base.body if getattr(cls, "name", "") in {"BaseIDModel", "BaseBotIDModel"}
         for field in cls.body if isinstance(field, ast.AnnAssign) and field.target.id in {"id", "bot_id"}
     ]
-    models.body.insert(1, next(n for n in base.body if getattr(n, "name", "") == "escape_like"))
+    models.body.insert(1, definition(base, "escape_like"))
     models.body.extend(ast.parse("from sqlalchemy import UniqueConstraint").body)
     models.body.extend(tables)
     _models(models, "ai-persona", "SQLModel")
 
-    record = next(n for n in models.body if getattr(n, "name", "") == "AiMemeRecord")
+    record = definition(models, "AiMemeRecord")
     # COUNT(*) without a WHERE also issues an unattributed rowid read.
     # The non-null primary key counts exactly the same records.
     for node in ast.walk(record):

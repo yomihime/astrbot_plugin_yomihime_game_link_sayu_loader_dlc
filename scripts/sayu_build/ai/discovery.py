@@ -2,7 +2,9 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations, read_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.syntax import prepend, propagate_unsupported
 
 
 DIGESTS = {
@@ -14,16 +16,12 @@ DIGESTS = {
 }
 
 
-def _source(path):
-    return verified_source(REFERENCE, "gsuid_core/ai_core/" + path, DIGESTS[path])
-
-
 def _guard_calls(tree):
     for node in ast.walk(tree):
         if isinstance(node, ast.Await):
             node.value = ast.Call(func=ast.Name(id="_resume"), args=[node.value], keywords=[])
         if isinstance(node, ast.Try) and any(getattr(h.type, "id", "") == "Exception" for h in node.handlers):
-            node.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(node)
     return ast.unparse(tree).encode()
 
 
@@ -42,7 +40,7 @@ def _local_tools(data):
     return (local + "\n" + "\n".join(shell)).encode()
 
 
-def _turns(data, declarations):
+def _turns(data):
     return _guard_calls(ast.parse(declarations(data, """from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol, Sequence
@@ -90,8 +88,7 @@ def _gap_counts():
 """).body)
     for item in tree.body:
         if getattr(item, "name", "") in ("_record_capability_gap", "get_capability_gaps"):
-            offset = int(ast.get_docstring(item) is not None)
-            item.body[offset:offset] = ast.parse("_CAPABILITY_GAP_COUNTS = _gap_counts()").body
+            prepend(item, "_CAPABILITY_GAP_COUNTS = _gap_counts()")
         elif isinstance(item, ast.AnnAssign) and getattr(item.target, "id", "") == "_CAPABILITY_GAP_COUNTS":
             tree.body[tree.body.index(item)] = ast.parse("_unbound_gaps = {}").body[0]
     for node in ast.walk(tree):
@@ -100,14 +97,11 @@ def _gap_counts():
     return _guard_calls(tree)
 
 
-def add_discovery_api(files, declarations, guarded):
+def add_discovery_api(files):
     prefix = "plugin_ai_resources/"
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n".encode()
 
     def emit(path, data):
-        result = guarded(data, path)
-        compile(result, path, "exec")
-        files[prefix + path] = notice + result + b"\n"
+        files[prefix + path] = compile_ai(path, guarded(data, path)) + b"\n"
 
     # In the native AI-off import hook all of rag.tools becomes async.
     # Synchronous permission predicates must stay synchronous: a coroutine
@@ -116,12 +110,12 @@ def add_discovery_api(files, declarations, guarded):
     tree = ast.parse(files[shell])
     finder = next(item for item in ast.walk(tree) if isinstance(item, ast.FunctionDef) and item.name == "find_spec")
     finder.body[:0] = ast.parse('if fullname == "gsuid_core.ai_core.rag.tools": return None').body
-    files[shell] = notice + ast.unparse(tree).encode() + b"\n"
-    emit("rag/tools.py", _local_tools(_source("rag/tools.py")))
-    emit("agent_run/tools.py", _turns(_source("agent_run/tools.py"), declarations))
-    emit("buildin_tools/find_tools_rank.py", _source("buildin_tools/find_tools_rank.py"))
+    files[shell] = compile_ai(shell, ast.unparse(tree)) + b"\n"
+    emit("rag/tools.py", _local_tools(read_ai(DIGESTS, "rag/tools.py")))
+    emit("agent_run/tools.py", _turns(read_ai(DIGESTS, "agent_run/tools.py")))
+    emit("buildin_tools/find_tools_rank.py", read_ai(DIGESTS, "buildin_tools/find_tools_rank.py"))
     path = "buildin_tools/dynamic_tool_discovery.py"
-    emit(path, _discovery(_source(path)))
+    emit(path, _discovery(read_ai(DIGESTS, path)))
     path = "mcp/node_profile.py"
-    gate = declarations(_source(path), "", "mcp_hint_allowed_for_turn mcp_desc_origin")
+    gate = declarations(read_ai(DIGESTS, path), "", "mcp_hint_allowed_for_turn mcp_desc_origin")
     files[prefix + path] += b"\n" + guarded(_guard_calls(ast.parse(gate)), path) + b"\n"

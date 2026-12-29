@@ -2,8 +2,10 @@
 
 import ast
 
-from sayu_build.ai.media import PRELUDE, _function, _guard, _source, _until
-from sayu_build.reference import COMMIT
+from sayu_build.ai import NOTICE, declarations
+from sayu_build.ai.media import PRELUDE, _guard, _source, _until
+from sayu_build.ai.tool_output import output_helper, output_store
+from sayu_build.syntax import definition, unsupported
 
 DIGESTS = {
     "planning/tool_output_tools.py": "88d933d96fca083662755e5d5f3ced84f4875244a57e1ecd2562366714a2923f",
@@ -19,7 +21,7 @@ DIGESTS = {
 }
 
 
-def _utils(data, declarations):
+def _utils(data):
     tree = ast.parse(declarations(data, """
 import re, json
 from .delivery import send_chat_result
@@ -27,7 +29,7 @@ from .multimodal.payload import prepare_media_payload
 from .agent_errors import sanitize_error_for_user
 from .protocol_text import _find_json_span
 """, "extract_json_from_text"))
-    fn = _function(tree, "extract_json_from_text")
+    fn = definition(tree, "extract_json_from_text")
     repair = [node for node in fn.body if isinstance(node, ast.For)][1]
     index = fn.body.index(repair)
     fn.body[index:index] = ast.parse("""
@@ -40,11 +42,11 @@ except ImportError as exc:
     return tree
 
 
-def add_content_api(files, digests, declarations):
+def add_content_api(files, digests):
     for name, builder in (
         ("utils.py", _utils),
-        ("planning/tool_output_store.py", _output_store),
-        ("planning/tool_output_helper.py", _output_decisions),
+        ("planning/tool_output_store.py", output_store),
+        ("planning/tool_output_helper.py", output_helper),
         ("planning/handle_resolver.py", _resolver),
         ("planning/tool_output_tools.py", _output_tools),
         ("cognition/hub.py", _hub),
@@ -55,15 +57,14 @@ def add_content_api(files, digests, declarations):
         ("buildin_tools/video_reader.py", _video),
     ):
         data = _source("ai_core/" + name, DIGESTS.get(name) or digests[name])
-        source = _guard(builder(data, declarations))
+        source = _guard(builder(data))
         key = "plugin_ai_resources/" + name
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files[key] = files.get(key, notice.encode()) + b"\n" + source.encode()
+        files[key] = files.get(key, NOTICE) + b"\n" + source.encode()
         compile(files[key], name, "exec")
 
 
 
-def _finder(data, declarations):
+def _finder(data):
     tree = ast.parse(declarations(data, PRELUDE + """
 import asyncio, hashlib, html, json, re, httpx2
 from pathlib import Path
@@ -84,16 +85,16 @@ _str_field remote_image_candidate size_acceptable parse_so360_payload normalize_
 _normalize_in_thread plugin_image_matches _payload_text _plugin_candidates _Verifier _configured_sources
 _orientation format_found format_found_for_chat search_and_verify_images find_images search_web_images
 """))
-    block = next(n for n in _function(tree, "normalize_image").body if isinstance(n, ast.Try))
+    block = next(n for n in definition(tree, "normalize_image").body if isinstance(n, ast.Try))
     block.body[1:1] = ast.parse("_pixels(im.size)").body
-    read = _function(tree, "_read_local")
+    read = definition(tree, "_read_local")
     read.decorator_list = []
     read.body[0] = ast.parse("p = checked_payload(path)").body[0]
-    verify = _function(_function(tree, "_Verifier"), "verify")
+    verify = definition(definition(tree, "_Verifier"), "verify")
     branch = verify.body[0].body[0]
     branch.body = ast.parse("norm = await self._accept(_read_local(cand.path))").body
-    branch.orelse = _unavailable("online image search requires a network provider")
-    search = _function(tree, "search_and_verify_images")
+    branch.orelse = unsupported("online image search requires a network provider")
+    search = definition(tree, "search_and_verify_images")
     # Do not share the native URL cache between actors. The plugin catalogue
     # can only provide files checked inside the active task's own workspace.
     search.body = _until(search, "async with") + ast.parse("""
@@ -116,7 +117,7 @@ return results, ""
     return tree
 
 
-def _image(data, declarations):
+def _image(data):
     from sayu_build.ai.media import DIGESTS as media
 
     sender = _source("ai_core/buildin_tools/message_sender.py", media["message_sender"])
@@ -143,31 +144,31 @@ _current_task_route _current_model_supports_image _current_provider _current_per
 wants_self_visual _self_visual_note visible_when_read_image _mark_image_id_read _schedule_digest_backfill
 _IMAGE_MEME_NOTE _build_direct_image_return read_image
 """))
-    art = _function(tree, "_resolve_kanban_artifact")
+    art = definition(tree, "_resolve_kanban_artifact")
     path = next(n for n in art.body if ast.unparse(n).startswith("if art.payload_path:"))
     path.body[0] = ast.parse("p = checked_payload(art.payload_path)").body[0]
     path.body[2] = ast.parse("data = await asyncio.to_thread(checked_payload(p).read_bytes)").body[0]
-    raw = _function(tree, "_resolve_raw_image_bytes")
+    raw = definition(tree, "_resolve_raw_image_bytes")
     next(n for n in raw.body if ast.unparse(n).startswith("if raw.startswith('res_')")).body.pop(0)
     get = next(n for n in raw.body if isinstance(n, ast.Try))
     get.body[:0] = ast.parse("if RM.has(raw): require_local_image(RM, raw)").body
-    digest = _function(tree, "_schedule_digest_backfill")
+    digest = definition(tree, "_schedule_digest_backfill")
     digest.body = _until(digest, "from gsuid_core.ai_core.memory.ingestion") + ast.parse("""
 from ..gate import is_ai_enabled
 if is_ai_enabled() and image_id.strip().startswith("img_"):
     raise _Unsupported("background image memory requires host authorization")
 """).body
-    visual = _function(tree, "_self_visual_note")
-    visual.body = _until(visual, "from gsuid_core.ai_core.persona.appearance") + _unavailable(
+    visual = definition(tree, "_self_visual_note")
+    visual.body = _until(visual, "from gsuid_core.ai_core.persona.appearance") + unsupported(
         "visual persona matching requires a private appearance index")
-    direct = _function(tree, "_build_direct_image_return")
+    direct = definition(tree, "_build_direct_image_return")
     # A refused optional backfill or appearance lookup must not mark the
     # image as seen. The image_io conversions already checked for the SDK.
     mark = direct.body.pop(1)
     direct.body.insert(-1, mark)
-    fn = _function(tree, "read_image")
+    fn = definition(tree, "read_image")
     fn.body[1:1] = ast.parse("if unwrap_image_url(image_id).startswith('res_'): check_reader(ctx)").body
-    fn.body = _until(fn, "from gsuid_core.ai_core.history_compact") + _unavailable(
+    fn.body = _until(fn, "from gsuid_core.ai_core.history_compact") + unsupported(
         "image understanding requires an authorized model")
     branch = next(n for n in fn.body if ast.unparse(n).startswith("if not disable_direct"))
     branch.body[-1].orelse = []
@@ -178,7 +179,7 @@ if http_url is not None:
     return tree
 
 
-def _video(data, declarations):
+def _video(data):
     tree = ast.parse(declarations(data, PRELUDE + """
 from typing import TYPE_CHECKING
 from .visibility import context_has_video
@@ -191,35 +192,19 @@ try:
 except ImportError:
     pass
 """, "sniff_video_mime resolve_video_bytes _agent_for_session load_video_for_agent read_video"))
-    fetch = _function(tree, "resolve_video_bytes")
+    fetch = definition(tree, "resolve_video_bytes")
     get = next(n for n in fetch.body if isinstance(n, ast.Try))
     get.body[:0] = ast.parse("if RM.has(raw): require_local_image(RM, raw)").body
-    load = _function(tree, "load_video_for_agent")
+    load = definition(tree, "load_video_for_agent")
     # A local video may be parsed, but never pass a URL or binary on to a
     # caller-provided inference agent.
     local = _until(load, "video = BinaryContent")
-    load.body = [load.body[0], *local[len(_until(load, "data, err =")):]] + _unavailable(
+    load.body = [load.body[0], *local[len(_until(load, "data, err =")):]] + unsupported(
         "video injection requires an authorized model")
     return tree
 
 
-def _output_store(data, declarations):
-    from sayu_build.ai.tool_output import output_store
-
-    return output_store(data, declarations)
-
-
-def _output_decisions(data, declarations):
-    from sayu_build.ai.tool_output import output_helper
-
-    return output_helper(data, declarations)
-
-
-def _unavailable(reason):
-    return ast.parse(f"raise _Unsupported({reason!r})").body
-
-
-def _resolver(data, declarations):
+def _resolver(data):
     tree = ast.parse(data)
     tree.body = [n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                  or n.name in {"handle_kind_of", "_mime_for_tool_output", "_from_tool_output", "_from_artifact",
@@ -229,7 +214,7 @@ def _resolver(data, declarations):
     # The low-level resolver is public as well as reachable via read_handle.
     # A caller-supplied viewer cannot extend a delivery's read grant.
     for kind, row in (("thread", "th"), ("episode", "ep")):
-        resolve = _function(tree, f"resolve_{kind}_handle")
+        resolve = definition(tree, f"resolve_{kind}_handle")
         lookup = next(i for i, stmt in enumerate(resolve.body)
                       if isinstance(stmt, ast.Assign) and ast.unparse(stmt.targets[0]) == row)
         resolve.body[lookup:lookup] = ast.parse("""
@@ -241,17 +226,17 @@ if viewer_user_id and viewer_user_id.strip() != owner().actor:
         missing = next(i for i, stmt in enumerate(resolve.body)
                        if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == f"{row} is None")
         resolve.body[missing+1:missing+1] = ast.parse(f"exact([{row}.scope_key])").body
-    fn = _function(tree, "resolve_handle")
+    fn = definition(tree, "resolve_handle")
     for node in fn.body:
         if not isinstance(node, ast.If):
             continue
         test = ast.unparse(node.test)
         if test == "hid.startswith('note:')":
-            node.body[2].body = _unavailable("private notes require an authorized note store")
+            node.body[2].body = unsupported("private notes require an authorized note store")
     return tree
 
 
-def _output_tools(data, declarations):
+def _output_tools(data):
     tree = ast.parse(declarations(data, PRELUDE + """
 from datetime import datetime, timedelta
 from plugin_ai.content import check_reader
@@ -263,36 +248,36 @@ _owner_scope _require_owner _tool_output_access_allowed _handle_access_allowed _
 _SHORT_HANDLE_DIRECT_CHARS _extract_query_snippets _read_single_handle read_handle
 list_persisted_outputs grep_persisted_outputs
 """))
-    auth = _function(tree, "_handle_access_allowed")
+    auth = definition(tree, "_handle_access_allowed")
     auth.body = [n for n in auth.body if not (isinstance(n, ast.If) and
                  ast.unparse(n.test) == "resolved.source == 'note'")]
-    fn = _function(tree, "_read_single_handle")
+    fn = definition(tree, "_read_single_handle")
     fn.body[:0] = ast.parse("check_reader(ctx)").body
-    owner = _function(tree, "_require_owner")
+    owner = definition(tree, "_require_owner")
     owner.body[-1:-1] = ast.parse("check_reader(ctx)").body
     return tree
 
 
-def _hub(data, declarations):
+def _hub(data):
     tree = ast.parse(declarations(data, "", "attach_article_to_hub"))
-    fn = _function(tree, "attach_article_to_hub")
+    fn = definition(tree, "attach_article_to_hub")
     fn.body = [n for n in _until(fn, "as_of =") if not isinstance(n, ast.ImportFrom)]
-    fn.body += _unavailable("publishing a public knowledge article requires a host knowledge grant")
+    fn.body += unsupported("publishing a public knowledge article requires a host knowledge grant")
     return tree
 
 
-def _article(data, declarations):
+def _article(data):
     return ast.parse(declarations(data, PRELUDE, "attach_article"))
 
 
-def _avatar(data, declarations):
+def _avatar(data):
     tree = ast.parse(declarations(data, PRELUDE + """
 import httpx2
 from PIL import Image
 from gsuid_core.utils.image.convert import convert_img
 from gsuid_core.utils.image.image_tools import get_event_avatar
 """, "_resolve_avatar_image get_user_avatar"))
-    fn = _function(tree, "_resolve_avatar_image")
+    fn = definition(tree, "_resolve_avatar_image")
     fn.body = _until(fn, "if is_self:") + ast.parse("""
 if is_self:
     if (ev.bot_id == "qqgroup" or ev.bot_id == "onebot" and (ev.at or not ev.sender)

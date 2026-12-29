@@ -2,15 +2,14 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai
+from sayu_build.ai.guards import guarded
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, propagate_unsupported, unsupported
 
 
 PATH = "planning/outputs_fts.py"
 DIGEST = "57161e1bec870c1150270bc789fd8fa4fd9fadbe633028bf7b5897a7a781bb11"
-
-
-def _get(tree, name):
-    return next(n for n in tree.body if getattr(n, "name", "") == name)
 
 
 def _store(cls):
@@ -20,40 +19,40 @@ def _store(cls):
             fn.decorator_list.append(ast.parse(
                 f"_private.scoped(_check_active, write={fn.name not in readers})", mode="eval"
             ).body)
-    _get(cls, "__init__").body[:0] = ast.parse("""
+    definition(cls, "__init__").body[:0] = ast.parse("""
 _check_active()
 self._partition = _key()
 db_path = _private.checked_path(db_path)
 """).body
-    connect = _get(cls, "_connect")
+    connect = definition(cls, "_connect")
     connect.body[:2] = ast.parse("""
 _check_active()
 conn = _private.connect(self._db_path, read_only)
 """).body
     # A read-only command must never trigger file creation, schema changes,
     # recovery, WAL initialization or a reset through ensure_initialized().
-    _get(cls, "search").body = [
+    definition(cls, "search").body = [
         ast.parse("if _can_write(_owner()): self.ensure_initialized()").body[0]
-        if ast.unparse(n) == "self.ensure_initialized()" else n for n in _get(cls, "search").body
+        if ast.unparse(n) == "self.ensure_initialized()" else n for n in definition(cls, "search").body
     ]
-    _get(cls, "_ensure_write_conn_locked").body[:0] = ast.parse("""
+    definition(cls, "_ensure_write_conn_locked").body[:0] = ast.parse("""
 _check_active()
 _private.checked_path(self._db_path)
 if not _can_write(_owner()):
     self._write_conn = self._connect(read_only=True)
     return self._write_conn
 """).body
-    _get(cls, "_reset_corrupt_files").body[:0] = ast.parse("""
+    definition(cls, "_reset_corrupt_files").body[:0] = ast.parse("""
 _check_active()
 _owner(write=True)
 _private.checked_path(self._db_path)
 """).body
-    _get(cls, "upsert_batch").body[:0] = ast.parse("""
+    definition(cls, "upsert_batch").body[:0] = ast.parse("""
 entries = tuple(entries)
 for entry in entries:
     _private.check_entry(entry.owner_user_id)
 """).body
-    _get(cls, "search").body[:0] = ast.parse("_private.check_entry(owner_user_id)").body
+    definition(cls, "search").body[:0] = ast.parse("_private.check_entry(owner_user_id)").body
 
 
 class _OwnerTask(ast.NodeTransformer):
@@ -95,11 +94,11 @@ class _OwnerTask(ast.NodeTransformer):
     def visit_Try(self, node):
         node = self.generic_visit(node)
         if any(isinstance(handler.type, ast.Name) and handler.type.id == "Exception" for handler in node.handlers):
-            node.handlers.insert(0, ast.ExceptHandler(ast.Name("_Unsupported"), None, [ast.Raise()]))
+            propagate_unsupported(node)
         return node
 
 
-def add_fts_api(files, declarations, guarded):
+def add_fts_api(files):
     raw = verified_source(REFERENCE, "gsuid_core/ai_core/" + PATH, DIGEST)
     tree = ast.parse(raw)
     # The host backup registry and background jobs are not private resources.
@@ -126,40 +125,37 @@ def __getattr__(name):
         return _private.database_path()
     raise AttributeError(name)
 """).body)
-    _store(_get(tree, "OutputsFtsStore"))
-    read = _get(tree, "read_safe_payload_text")
+    _store(definition(tree, "OutputsFtsStore"))
+    read = definition(tree, "read_safe_payload_text")
     check = next(i for i, n in enumerate(read.body) if isinstance(n, ast.Try))
     read.body[check] = ast.parse("safe_path = _payload(payload_path)").body[0]
     for kind in ("artifact", "tool_output"):
-        build = _get(tree, f"build_{kind}_entry")
+        build = definition(tree, f"build_{kind}_entry")
         user = "owner_user_id" if kind == "tool_output" else "None"
         build.body[:0] = ast.parse(f"_private.check_entry({user}, payload_path)").body
-        _get(tree, f"schedule_{kind}_upsert").body = ast.parse(f"""
+        definition(tree, f"schedule_{kind}_upsert").body = ast.parse(f"""
 if snapshots:
     _build_and_upsert_{kind}s_sync(get_outputs_fts_store(), tuple(snapshots))
 """).body
-    _get(tree, "get_outputs_fts_store").body = ast.parse("return _store()").body
-    _get(tree, "init_outputs_fts_storage").body = ast.parse("get_outputs_fts_store().ensure_initialized()").body
-    _get(tree, "shutdown_outputs_fts").body = ast.parse("""
+    definition(tree, "get_outputs_fts_store").body = ast.parse("return _store()").body
+    definition(tree, "init_outputs_fts_storage").body = ast.parse("get_outputs_fts_store().ensure_initialized()").body
+    definition(tree, "shutdown_outputs_fts").body = ast.parse("""
 store = _store(remove=True)
 if store is not None:
     store.close()
 """).body
     for name in ("register_outputs_backup_hints", "spawn_outputs_fts_reconcile"):
-        _get(tree, name).body = ast.parse("raise _Unsupported('host backup and detached FTS jobs unavailable')").body
+        definition(tree, name).body = unsupported("host backup and detached FTS jobs unavailable")
     for fn in tree.body:
         if isinstance(fn, ast.AsyncFunctionDef):
             _OwnerTask().visit(fn)
             if any(arg.arg == "store" for arg in fn.args.kwonlyargs):
                 write = fn.name != "search_outputs_fts"
-                offset = int(ast.get_docstring(fn) is not None)
-                fn.body[offset:offset] = ast.parse(f"""
+                prepend(fn, f"""
 _check_active()
 _owner(write={write})
 if store is not None and (type(store) is not OutputsFtsStore or store._partition != _key()):
     raise _Unsupported("invalid private output index")
-""").body
+""")
     body = guarded(ast.unparse(tree).encode(), PATH)
-    compile(body, PATH, "exec")
-    notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-    files["plugin_ai_resources/" + PATH] = notice.encode() + body
+    files["plugin_ai_resources/" + PATH] = compile_ai(PATH, body)

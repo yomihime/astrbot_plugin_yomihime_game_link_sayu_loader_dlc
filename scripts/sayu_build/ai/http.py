@@ -2,8 +2,11 @@
 
 import ast
 
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.ai import compile_ai, declarations
+from sayu_build.ai.guards import guarded
 from sayu_build.ai.http_runs import runtime
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import definition, prepend, unsupported
 
 DIGESTS = {
     "config": "64bdef07bce8fd3dc9d74446b9def77e9c46ca2779dfb0835c3d0074f0a86bc9",
@@ -15,7 +18,7 @@ DIGESTS = {
 
 def _protocol(data):
     tree = ast.parse(data)
-    build = next(n for n in tree.body if getattr(n, "name", "") == "build_http_agent_event")
+    build = definition(tree, "build_http_agent_event")
     # No key has been authenticated. Apply the same input boundary as the
     # native route before registering any inline resource in msg_process.
     build.body[:0] = ast.parse("""
@@ -31,11 +34,11 @@ if any(not is_inline_agent_image(image) for image in images):
 
 def _capture(data):
     tree = ast.parse(data)
-    bot = next(n for n in tree.body if getattr(n, "name", "") == "CaptureBot")
+    bot = definition(tree, "CaptureBot")
     methods = {n.name: n for n in bot.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
     # Never inherit a real connection, waiters or moderation permissions.
     methods["__init__"].body[0] = ast.parse("super().__init__(None, ev)").body[0]
-    methods["target_send"].body = ast.parse('raise _Unsupported("HTTP Agent cannot deliver to an adapter")').body
+    methods["target_send"].body = unsupported("HTTP Agent cannot deliver to an adapter")
     history = methods["_record_history"]
     add, = [n for n in ast.walk(history) if isinstance(n, ast.If) and isinstance(n.test, ast.BoolOp)
             and ast.unparse(n.test).startswith("content and ")]
@@ -46,11 +49,11 @@ from plugin_ai.http_runs import check_event
 check_event(self, self.ev)
 """).body
     for method in methods.values():
-        method.body.insert(int(ast.get_docstring(method) is not None), ast.parse("_check_active()").body[0])
+        prepend(method, "_check_active()")
     return ast.unparse(tree)
 
 
-def add_http_api(files, declarations, guarded):
+def add_http_api(files):
     base = "plugin_ai_resources/http_agent/"
     files[base] = b""
     files[base + "__init__.py"] = b'"""Local HTTP Agent protocol without a server or key store."""\n'
@@ -75,8 +78,6 @@ def load_http_agent_settings() -> HttpAgentSettings:
     return _settings_from_parsed({})
 """
         else:
-            source = runtime(data, declarations)
+            source = runtime(data)
         output = guarded(source, f"http_agent/{name}.py")
-        compile(output, name, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files[base + name + ".py"] = notice.encode() + output
+        files[base + name + ".py"] = compile_ai(name, output)

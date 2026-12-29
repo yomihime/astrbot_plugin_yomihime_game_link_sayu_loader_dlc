@@ -2,12 +2,8 @@
 
 import ast
 
-from sayu_build.ai import agent
-from sayu_build.ai import conversation
-from sayu_build.ai import extension
-from sayu_build.ai import memory
-from sayu_build.ai import message
-from sayu_build.ai import persona
+from sayu_build.ai import agent, conversation, extension, memory, message, persona
+from sayu_build.ai import compile_ai, declarations, read_ai
 from sayu_build.ai import self as self_api
 from sayu_build.ai.approval import add_approval_api
 from sayu_build.ai.autonomy import autonomy, observer
@@ -16,9 +12,10 @@ from sayu_build.ai.catalog import add_service_api, catalog_layer, finalize_tools
 from sayu_build.ai.cognition import add_cognition_api
 from sayu_build.ai.command import add_command_api
 from sayu_build.ai.content import add_content_api
-from sayu_build.ai.fts import add_fts_api
 from sayu_build.ai.delivery import add_delivery_api, delivery
 from sayu_build.ai.discovery import add_discovery_api
+from sayu_build.ai.fts import add_fts_api
+from sayu_build.ai.guards import guarded, lazy_exports
 from sayu_build.ai.host_tools import add_host_tools
 from sayu_build.ai.http import add_http_api
 from sayu_build.ai.identity import add_identity_api
@@ -26,7 +23,7 @@ from sayu_build.ai.ingestion import add_ingestion_api
 from sayu_build.ai.journal import add_journal_api
 from sayu_build.ai.kit import add_kit_api
 from sayu_build.ai.lexical import add_lexical_api
-from sayu_build.ai.media import add_media_api
+from sayu_build.ai.media import DELIVERY, add_media_api
 from sayu_build.ai.meme import add_meme_api
 from sayu_build.ai.migrations import add_migrations_api
 from sayu_build.ai.multimodal import add_multimodal_api, provider_files
@@ -41,7 +38,7 @@ from sayu_build.ai.timeline import add_timeline_api
 from sayu_build.ai.trigger import trigger_bridge
 from sayu_build.ai.web import add_web_api
 from sayu_build.ai.wire import add_wire_api
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.syntax import unsupported
 
 DIGESTS = {
     **agent.DIGESTS,
@@ -62,7 +59,7 @@ DIGESTS = {
     "tool_safety.py": "f59f2a1e3dfa87fb09d9dd8d0924ae26ca8d3a1e11507fc7a169b9c7da246afc",
     "persona/settings.py": "6e88800dbedf9c3e0dd6da9796d576e81adddb183bd5db4c99e889d1fa7e6c6a",
     "prompt_group/render.py": "695dde78d6dff2526d1c0dbdde9af3d97a15267eaf7cc4ea57a1cf882c73ecb0",
-    "delivery.py": "63168a848d2ce8b58c448d03b17ddc07854a4bd83034f02f89adb69a3a31c192",
+    "delivery.py": DELIVERY,
     "utils.py": "34f255a3561e97c570b34a5f18086c775b07fb982fe4ed77067ec4bb5ba7c28e",
     "planning/runtime.py": "82680d5e03a7ff4906fe9951ea938cffae55807bd46aeee6df20f5691f4e0baf",
     "buildin_tools/call_tool.py": "34964008b4e0d907217eb9c260f1039120d4461af2b9b273e89c1df8e42cb2c5",
@@ -217,7 +214,7 @@ def _provider(data, local):
     if local:
         # The built-in model catalogue is pure metadata. Stop before the
         # optional SDK lookup and never import the filesystem-backed loader.
-        tree = ast.parse(_declarations(data, """from dataclasses import dataclass
+        tree = ast.parse(declarations(data, """from dataclasses import dataclass
 from gsuid_core.ai_core.gate import require_ai_enabled
 from .base import EmbeddingProvider
 from .static_mmap import find_known_static_model
@@ -244,29 +241,6 @@ from port_errors import Unsupported
     return ast.unparse(tree).encode()
 
 
-def _declarations(data, prelude, names):
-    missing = set(names.split())
-    visible = missing.copy()
-    parts = [prelude]
-    for node in ast.parse(data).body:
-        if isinstance(node, ast.Assign):
-            key = getattr(node.targets[0], "id", None)
-        elif isinstance(node, ast.AnnAssign):
-            key = getattr(node.target, "id", None)
-        else:
-            key = getattr(node, "name", None)
-        if key in missing:
-            missing.remove(key)
-            if key == "__all__":
-                public = [item for item in ast.literal_eval(node.value) if item in visible]
-                parts.append(f"__all__ = {public!r}")
-            else:
-                parts.append(ast.unparse(node))
-    if missing:
-        raise ValueError(f"missing AI declarations: {sorted(missing)}")
-    return "\n\n".join(parts).encode()
-
-
 def _node_layer(data, name):
     """Only the current plugin's in-memory nodes and default prompt templates."""
     tree = ast.parse(data)
@@ -274,7 +248,7 @@ def _node_layer(data, name):
         if isinstance(node, ast.AsyncFunctionDef) and node.name in ("_embed_texts", "_embed_query"):
             # A disabled worker may build local retrieval text, but never
             # dispatch an embedding request through a plugin-replaced model.
-            node.body[-1:] = ast.parse("raise _Unsupported('semantic embeddings require a host backend')").body
+            node.body[-1:] = unsupported("semantic embeddings require a host backend")
         if not isinstance(node, ast.FunctionDef):
             continue
         if node.name == "_fill_plugin_if_empty":
@@ -298,60 +272,7 @@ checked(directory(persona_name) / "persona.md")
 from gsuid_core.ai_core.prompt_group.catalog import _ROSTER_WRAP
 return _ROSTER_WRAP.replace('{{lines}}', '\\n'.join(lines))
 """).body
-    return _guarded(ast.unparse(tree).encode(), name)
-
-
-def _local_execution(fn):
-    """Keep native checks, timeouts, health and result handling for a direct call."""
-    # ToolReturn is optional for the basic worker. Compare against the actual
-    # SDK class when supplied, without loading an SDK merely to handle text.
-    sdk = next(n for n in fn.body if isinstance(n, ast.ImportFrom) and n.module == "pydantic_ai")
-    fn.body.remove(sdk)
-    # Let GsCore decide when to run inline. A command-only transport is
-    # never an independent delivery channel, even while it is connected.
-    inner = next(n for n in fn.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "_execute_post_approval")
-    inline = next(n for n in inner.body if isinstance(n, ast.If) and ast.unparse(n.test) == "not ran_in_bg_grace")
-    result = next(n for n in inner.body if isinstance(n, ast.If) and ast.unparse(n.test) == "isinstance(raw_result, ToolReturn)")
-    # The callback itself may have performed the first lazy SDK import.
-    inner.body.insert(inner.body.index(result), ast.parse(
-        'ToolReturn = getattr(sys.modules.get("pydantic_ai.messages"), "ToolReturn", ())'
-    ).body[0])
-    # Both reply routes and private state grants belong to the calling task.
-    # Apply the deadline there. Never hand either grant to a child task.
-    timed = next(n for n in inline.body if isinstance(n, ast.If) and ast.unparse(n.test) == "timeout is None")
-    original = timed.orelse
-    timeout_handler = next(n for n in original if isinstance(n, ast.Try)).handlers[0]
-    expired = next(n for n in timeout_handler.body if isinstance(n, ast.If) and "_task.done" in ast.unparse(n.test))
-    local = ast.parse("""
-if current_reply() is not None or has_task_owner():
-    limit = asyncio.timeout(timeout)
-    try:
-        async with limit:
-            if timeout <= 0:
-                await asyncio.sleep(0)
-            raw_result = await _invoke()
-    except asyncio.TimeoutError as inner_exc:
-        pass
-""").body[0]
-    # Retain the two distinct native messages for inner and wrapper timeouts.
-    local.body[-1].handlers[0].body = [
-        n for n in timeout_handler.body
-        if not (isinstance(n, ast.Expr) and "_drop_running_task" in ast.unparse(n))
-    ]
-    branch = local.body[-1].handlers[0].body
-    branch[branch.index(expired)] = ast.If(test=ast.parse("not limit.expired()", mode="eval").body,
-                                           body=expired.body[1:], orelse=[])
-    local.orelse = original
-    timed.orelse = [local]
-    inner.body[:0] = ast.parse("""
-from target_transport import current_reply
-from plugin_ai.store import has_task_owner
-""").body
-    approval = next(n for n in fn.body if isinstance(n, ast.If) and ast.unparse(n.test).startswith("approval in"))
-    fn.body[fn.body.index(approval)] = ast.parse("""
-if approval is not None:
-    raise _Unsupported('tool approval requires an authorized host')
-""").body[0]
+    return guarded(ast.unparse(tree).encode(), name)
 
 
 def _tool_module(data, name):
@@ -379,123 +300,7 @@ except ModuleNotFoundError as exc:
 from gsuid_core.ai_core import bind_tool_bot
 eff_bot = bind_tool_bot(deps.bot, eff_ev)
 """).body
-    return _guarded(ast.unparse(tree).encode(), name)
-
-
-def _guarded(data, name):
-    """Bind registry calls and delayed decorators to the originating worker."""
-    tree = ast.parse(data)
-    start = int(ast.get_docstring(tree) is not None)
-    while isinstance(tree.body[start], ast.ImportFrom) and tree.body[start].module == "__future__":
-        start += 1
-    tree.body[start:start] = ast.parse(
-        "from gsuid_core.ai_core import check_active as _check_active, resume as _resume\n"
-        "from port_errors import Unsupported as _Unsupported"
-    ).body
-    if name == "register.py":
-        tree.body.insert(start, ast.parse("from gsuid_core.ai_core import check_local_tools as _check_tools").body[0])
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Await) and (name.startswith(("web_search/", "migrations/", "runtime_bridge/")) or name in (
-            "register.py", "startup.py", "trigger_bridge.py", "delivery.py",
-            "tool_risk.py", "tool_safety.py", "buildin_tools/call_tool.py",
-            "background_tools.py", "async_delivery.py",
-            "command_aside/capture.py", "hooks/dispatch.py", "kits/compose.py", "kits/__init__.py",
-            "agent_node/semantic_routing.py", "configs/provider_router.py", "meme/filter.py", "meme/selector.py",
-            "configs/openai_wire.py", "configs/anthropic_wire.py", "configs/models.py",
-            "journal/manager.py",
-            "rag/base.py", "rag/reranker.py", "control/policy_ring.py",
-            "web_http.py", "planning/context.py", "planning/pocket_planner.py", "mcp/bind_command.py",
-            "handle_ai.py", "capability_agents/runner.py",
-            "buildin_tools/subagent.py", "buildin_tools/self_info.py", "self_cognition.py", "cognition/distill.py",
-            "buildin_tools/scheduler.py", "scheduled_task/executor.py", "scheduled_task/startup.py",
-            "buildin_tools/approval_tools.py", "buildin_tools/web_search.py", "buildin_tools/web_fetch.py",
-            "buildin_tools/skill_tools.py", "buildin_tools/skill_installer.py",
-            "proactive/emitter.py", "proactive/policy.py", "proactive/speak.py",
-            "heartbeat/decision.py", "heartbeat/inspector.py", "autonomy/micro_arc.py", "autonomy/observer.py",
-            "ai_router.py", "context_assembly.py", "persona/homeostasis.py", "persona/presence.py",
-            "persona/processor.py", "persona/resource.py", "persona/mood.py", "persona/bundle.py",
-            "mcp/utils.py", "multimodal/asr.py", "multimodal/video.py", "multimodal/document.py",
-            "multimodal/payload.py", "multimodal/inbound_prepare.py", "web_fetch/url_safety.py",
-        )):
-            # A stopped callback must not resume into another generation's
-            # registry, send its result, or proceed from prepare to execution.
-            node.value = ast.Call(func=ast.Name(id="_resume"), args=[node.value], keywords=[])
-        if isinstance(node, ast.Try) and (name in (
-                "configs/models.py", "cognition/distill.py", "planning/context.py", "mcp/bind_command.py"
-        ) or (
-                name == "register.py" and isinstance(node.body[0], ast.ImportFrom)
-                and node.body[0].module == "gsuid_core.ai_core.configs.ai_config")):
-            # Native optional imports catch Exception. A denied host capability
-            # must not turn into permission to proceed with registration.
-            node.handlers.insert(0, ast.ExceptHandler(
-                type=ast.Name(id="_Unsupported"), body=[ast.Raise()]
-            ))
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if name == "startup.py" and node.name == "_init_plugin_ai_registers":
-            # Only the legacy hooks and the in-process SDK catalog belong to
-            # this generation. GsCore's own child processes have no YGL grant.
-            remote = node.body[-1]
-            if not isinstance(remote, ast.If) or "gsuid_core.runtime_bridge.supervisor" not in ast.unparse(remote.test):
-                raise ValueError("native AI worker registration phase changed")
-            node.body.pop()
-            node.body[:0] = ast.parse("_check_active()\nif not is_ai_enabled(): return").body
-        elif name == "register.py" and node.name in ("wrapped_tool", "_call_with_ctx", "_prepare"):
-            # A tool can be disabled while its asynchronous permission check runs.
-            node.body[:0] = ast.parse("_check_tools()").body
-            if node.name == "_prepare":
-                # Native predicate failures default to visible. A retired callback
-                # or a denied capability cannot grant visibility.
-                attempt = next(n for n in node.body if isinstance(n, ast.Try))
-                attempt.handlers.insert(0, ast.ExceptHandler(type=ast.Name(id="_Unsupported"), body=[ast.Raise()]))
-        elif name == "gate.py" and node.name == "require_ai_enabled":
-            node.body.insert(int(ast.get_docstring(node) is not None), ast.parse("_check_active()").body[0])
-            node.body.extend(ast.parse(
-                "raise _Unsupported('external AI capabilities require a host backend')"
-            ).body)
-        elif node.name == "_import_builtin_kits":
-            node.body.insert(int(ast.get_docstring(node) is not None), ast.parse("_check_active()").body[0])
-        elif node.name == "user_has_active_schedules":
-            node.body[1:1] = ast.parse("""
-_check_active()
-from plugin_ai.store import owner
-if user_id != owner().actor:
-    raise _Unsupported("foreign schedule query")
-""").body
-        elif ((node in tree.body and not node.name.startswith("_"))
-              or (name == "runtime_bridge/ai_bridge.py" and node.name in (
-                  "save_catalog", "remove_plugin", "pop_all", "list_plugins"
-              ))
-              or node.name in ("_get_current_date", "_invoke")
-              or (name in ("configs/provider_router.py", "quota_guard.py") and not node.name.startswith("_"))
-              or (name == "tool_safety.py" and isinstance(node, ast.AsyncFunctionDef))
-              or (name == "rag/tool_lexical.py" and node.name in ("__init__", "rebuild", "size", "scores"))
-              or (name == "rag/shell.py" and node.name in ("_sync", "_async", "__getattr__"))
-              or (name == "rag/__init__.py" and node.name == "__getattr__")
-              or (name in ("mcp/__init__.py", "multimodal/__init__.py") and node.name == "__getattr__")
-              or node.name == "decorator" or (name == "kits/base.py" and node.name == "unregister")
-              or (name == "agent_node/tool_scope.py" and node.name == "tool_enabled")):
-            if node.name == "execute_guarded_tool":
-                _local_execution(node)
-            offset = int(ast.get_docstring(node) is not None)
-            node.body.insert(offset, ast.parse("_check_active()").body[0])
-    return ast.unparse(tree).encode()
-
-
-def _lazy_exports(data, name, public):
-    """Keep native lazy imports for reviewed exports bound to this generation."""
-    export_map = next(n for n in ast.parse(data).body if isinstance(n, ast.AnnAssign)
-                      and n.target.id == "_EXPORTS")
-    exports = ast.literal_eval(export_map.value)
-    native = next(ast.literal_eval(n.value) for n in ast.parse(data).body
-                  if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "__all__")
-    if set(native) != set(public.split()):
-        raise ValueError(f"review the exported names in {name}")
-    subset = {key: exports[key] for key in native}
-    return _guarded(_declarations(data, f"""import importlib
-_EXPORTS = {subset!r}
-__all__ = list(_EXPORTS)
-""", "__getattr__"), name)
+    return guarded(ast.unparse(tree).encode(), name)
 
 
 def verified_ai():
@@ -514,28 +319,28 @@ def verified_ai():
             b"from .retrieval.dual_route import MemoryContext, dual_route_retrieve\n"
         ),
     }
-    for name, digest in DIGESTS.items():
-        data = verified_source(REFERENCE, "gsuid_core/ai_core/" + name, digest)
+    for name in DIGESTS:
+        data = read_ai(DIGESTS, name)
         if name in agent.DIGESTS:
-            data = _guarded(agent.build(name, data, _declarations), name)
+            data = guarded(agent.build(name, data), name)
         elif name == "startup.py":
             # Only the registration phase runs locally. Do not install the
             # upstream startup hooks for model clients, migrations or RAG.
-            data = _guarded(_declarations(
+            data = guarded(declarations(
                 data, "from gsuid_core.ai_core.gate import is_ai_enabled, is_module_loaded",
                 "_init_plugin_ai_registers",
             ), name)
         elif name == "tool_risk.py" or name.startswith("buildin_tools/"):
             data = _tool_module(data, name)
         elif name == "autonomy/tools.py":
-            data = _guarded(autonomy(data, _declarations), name)
+            data = guarded(autonomy(data), name)
         elif name == "autonomy/observer.py":
-            data = _guarded(observer(data, _declarations), name)
+            data = guarded(observer(data), name)
         elif name == "evidence/capture.py":
             # The evidence store itself enforces the active private session.
-            data = _guarded(data, name)
+            data = guarded(data, name)
         elif name == "utils.py":
-            data = _guarded(_declarations(data, """import unicodedata
+            data = guarded(declarations(data, """import unicodedata
 from typing import Optional
 from .protocol_text import SILENCE_MARKERS, is_silence_marker
 """, "_is_master_user _INVISIBLE_NAME_CHARS _STRIP_UNICODE_CATS sanitize_display_name "
@@ -543,27 +348,25 @@ from .protocol_text import SILENCE_MARKERS, is_silence_marker
         elif name == "delivery.py":
             data = delivery(data)
         elif name == "memory/scope.py":
-            data = _guarded(data, name)
+            data = guarded(data, name)
         elif name in memory.DIGESTS or name == "memory/observer.py":
-            data = _guarded(memory.build(name, data, _declarations), name)
+            data = guarded(memory.build(name, data), name)
         elif name == "memory/privacy.py":
             from sayu_build.ai.cognition import privacy
 
             data = privacy(data)
         elif name.startswith("mcp/"):
-            data = catalog_layer(data, name, _declarations, _guarded, _lazy_exports)
+            data = catalog_layer(data, name)
         elif name == "control/policy_ring.py":
             tree = ast.parse(data)
             pending = next(n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
                            and n.module == "gsuid_core.ai_core.buildin_tools.message_sender")
             parent = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and pending in n.body)
-            parent.body = ast.parse(
-                "raise _Unsupported('queued delivery requires an authorized image store')"
-            ).body
-            data = _guarded(ast.unparse(tree), name)
+            parent.body = unsupported("queued delivery requires an authorized image store")
+            data = guarded(ast.unparse(tree), name)
         elif name == "multimodal/__init__.py":
             # Use the same worker-bound codecs as the public image module.
-            data = _lazy_exports(data, name, """
+            data = lazy_exports(data, name, """
 transcribe_audio extract_video_frames understand_video extract_document_content extract_frames_ffmpeg
 upload_media_to_gemini upload_media_for_task video_bytes_to_openai_content
 provider_prefers_binary_image image_bytes_to_provider_part to_provider_image_content adapt_messages_images_for_model
@@ -572,40 +375,40 @@ unwrap_image_url encode_pil_image decode_data_or_base64_uri bytes_from_inline_im
 decode_local_or_inline_image_bytes normalize_inline_image bytes_to_data_uri
 """)
         elif name in ("multimodal/gemini_files.py", "multimodal/openai_files.py"):
-            data = _guarded(provider_files(data, name, _declarations), name)
+            data = guarded(provider_files(data, name), name)
         elif name == "capability_agents/registry.py":
-            data = _guarded(data, name)
+            data = guarded(data, name)
         elif name in persona.DIGESTS or name in ("persona/models.py", "persona/resource.py",
                                                          "persona/settings.py"):
-            data = _guarded(persona.build(name, data, _declarations), name)
+            data = guarded(persona.build(name, data), name)
         elif name == "thinking.py":
-            data = _declarations(data, "", "_normalize_thinking_tags ThinkTagSplitter _partial_token_suffix")
+            data = declarations(data, "", "_normalize_thinking_tags ThinkTagSplitter _partial_token_suffix")
         elif name == "trigger_bridge.py":
-            data = _guarded(trigger_bridge(data, _declarations), name)
+            data = guarded(trigger_bridge(data), name)
         elif name.startswith("agent_node/") and not name.endswith("__init__.py"):
             data = _node_layer(data, name)
         elif name == "base_prompts.py":
-            data = _guarded(_declarations(data, "", """
+            data = guarded(declarations(data, "", """
 FRAMEWORK_CORE_CONSTRAINTS framework_constraints join_framework_constraints INBOX_READING_PROTOCOL
 """), name)
         elif name == "prompt_group/catalog.py":
-            data = _guarded(message.catalog(data, _declarations), name)
+            data = guarded(message.catalog(data), name)
         elif name == "prompt_group/render.py":
-            data = _guarded(data, name)
+            data = guarded(data, name)
         elif name == "interaction_scaffold.py":
-            data = _guarded(message.scaffold(data), name)
+            data = guarded(message.scaffold(data), name)
         elif name == "agent_errors.py":
-            data = _guarded(message.agent_errors(data, _declarations), name)
+            data = guarded(message.agent_errors(data), name)
         elif name == "tool_safety.py":
-            data = _guarded(message.tool_safety(data), name)
+            data = guarded(message.tool_safety(data), name)
         elif name == "configs/models.py":
-            data = _guarded(model_settings(data, _declarations), name)
+            data = guarded(model_settings(data), name)
         elif name in ("configs/provider_router.py", "quota_guard.py"):
-            data = _guarded(data, name)
+            data = guarded(data, name)
         elif name == "configs/attribution.py":
-            data = _guarded(extension.attribution(data), name)
+            data = guarded(extension.attribution(data), name)
         elif name == "configs/request_headers.py":
-            data = _declarations(data, """from __future__ import annotations
+            data = declarations(data, """from __future__ import annotations
 import re, uuid
 from collections.abc import Mapping
 from gsuid_core.i18n import t
@@ -620,9 +423,9 @@ is_valid_header_name validate_session_id_header is_valid_session_header_name
 new_session_affinity_id format_session_header_value read_session_id_header
 merge_extra_headers normalize_google_genai_headers _extract_extra_headers resolve_model_request_settings __all__
 """)
-            data = _guarded(extension.request_settings(data), name)
+            data = guarded(extension.request_settings(data), name)
         elif name == "outbound.py":
-            data = _guarded(_declarations(data, """from __future__ import annotations
+            data = guarded(declarations(data, """from __future__ import annotations
 import re
 from typing import Match, Iterator, Callable
 from contextvars import ContextVar, Token
@@ -636,14 +439,14 @@ has_run_delivered_image take_run_image_delivered reset_run_image_delivered
 _AT_ID_RE _PLATFORM_ID_RE _MENTION_OPEN _MENTION_CLOSE _MENTION_RE _CQ_AT_RE _DELIVERY_TASK_TITLE_RE
 normalize_mention_token is_mention_id iter_mentions sub_mentions strip_mention_tags rewrite_cq_at
 _clean_topic_head topic_from_extra remember_outbound_topic proactive_directed_target
-""") + b"\n" + self_api.outbound(data, _declarations) + b"\n" + outbound(data, _declarations), name)
+""") + b"\n" + self_api.outbound(data) + b"\n" + outbound(data), name)
         elif name == "agent_run/support.py":
-            files["plugin_ai_resources/history_compact.py"] += b"\n" + _declarations(data, "", """
+            files["plugin_ai_resources/history_compact.py"] += b"\n" + declarations(data, "", """
 _STALE_CHAT_IMAGE_PRUNE_MARK _is_framework_notice_turn _is_inline_image_item _prune_inline_images_in_parts
 _split_history_turns _user_prompt_is_framework _first_real_user_prompt_part
 """)
             # Keep support importable without the optional model SDK.
-            prune = ast.parse(_declarations(data, "", "prune_stale_chat_images")).body[0]
+            prune = ast.parse(declarations(data, "", "prune_stale_chat_images")).body[0]
             prune.body[1:1] = ast.parse("""
 try:
     from pydantic_ai.messages import ModelRequest, UserPromptPart
@@ -654,7 +457,7 @@ try:
 except ImportError as exc:
     raise _Unsupported("agent message history requires the plugin's PydanticAI dependency") from exc
 """).body
-            data = _guarded(_declarations(data, """from __future__ import annotations
+            data = guarded(declarations(data, """from __future__ import annotations
 import re
 from typing import Dict, Optional, Literal, Sequence
 from gsuid_core.models import Event
@@ -668,9 +471,9 @@ _INTERACTIVE_CREATE_BY _INFLIGHT_PROMISE_RE _claims_inflight_without_backend
 tool_output_is_error tool_return_is_hard_error
 """), name)
         elif name == "rag/base.py":
-            data = _guarded(_rag_base(data), name)
+            data = guarded(_rag_base(data), name)
         elif name == "rag/embedding/static_mmap.py":
-            data = _declarations(data, "from dataclasses import dataclass",
+            data = declarations(data, "from dataclasses import dataclass",
                                  "STATIC_MAX_LENGTH KnownStaticModel KNOWN_STATIC_MODELS find_known_static_model")
         elif name in ("rag/embedding/local.py", "rag/embedding/openai.py"):
             data = _provider(data, name.endswith("/local.py"))
@@ -690,41 +493,39 @@ tool_output_is_error tool_return_is_hard_error
                       "kits/__init__.py", "kits/compose.py", "kits/registry.py"):
             if name == "hooks/dispatch.py":
                 data = extension.guard_callbacks(data)
-            data = _guarded(data, name)
-        compile(data, name, "exec")
+            data = guarded(data, name)
         target = "plugin_ai_resources/" + name
         if "/" in name and not name.startswith("rag/"):
             files[target.rpartition("/")[0] + "/"] = b""
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files[target] = notice.encode() + data
-    add_service_api(files, _declarations, _guarded)
+        files[target] = compile_ai(name, data)
+    add_service_api(files)
     add_store_api(files)
-    add_approval_api(files, _declarations, _guarded)
-    add_host_tools(files, _declarations, _guarded)
+    add_approval_api(files)
+    add_host_tools(files)
     add_media_api(files)
-    add_skill_api(files, _declarations, _guarded)
-    add_identity_api(files, _guarded)
-    conversation.add_conversation_api(files, _declarations, _guarded)
-    add_proactive_api(files, _declarations, _guarded)
+    add_skill_api(files)
+    add_identity_api(files)
+    conversation.add_conversation_api(files)
+    add_proactive_api(files)
     add_cognition_api(files)
-    add_planning_api(files, _declarations, _guarded)
-    add_journal_api(files, _declarations, _guarded)
-    add_timeline_api(files, _declarations, _guarded)
+    add_planning_api(files)
+    add_journal_api(files)
+    add_timeline_api(files)
     add_ingestion_api(files)
-    add_multimodal_api(files, DIGESTS, _declarations, _guarded)
-    add_meme_api(files, _declarations, _guarded)
-    add_http_api(files, _declarations, _guarded)
-    add_discovery_api(files, _declarations, _guarded)
-    add_command_api(files, _declarations, _guarded)
+    add_multimodal_api(files, DIGESTS)
+    add_meme_api(files)
+    add_http_api(files)
+    add_discovery_api(files)
+    add_command_api(files)
     add_delivery_api(files)
-    add_content_api(files, DIGESTS, _declarations)
-    add_fts_api(files, _declarations, _guarded)
-    add_retrieval_api(files, _declarations, _guarded)
-    add_lexical_api(files, _declarations, _guarded)
-    add_kit_api(files, _declarations, _guarded)
-    add_web_api(files, _declarations, _guarded)
-    add_wire_api(files, _declarations, _guarded)
-    add_bridge_api(files, _guarded)
-    add_migrations_api(files, _declarations, _guarded)
+    add_content_api(files, DIGESTS)
+    add_fts_api(files)
+    add_retrieval_api(files)
+    add_lexical_api(files)
+    add_kit_api(files)
+    add_web_api(files)
+    add_wire_api(files)
+    add_bridge_api(files)
+    add_migrations_api(files)
     finalize_tools(files)
     return files

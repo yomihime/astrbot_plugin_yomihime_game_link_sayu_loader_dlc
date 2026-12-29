@@ -2,9 +2,12 @@
 
 import ast
 
+from sayu_build.ai import compile_ai, declarations
 from sayu_build.ai.conversation import _private_tables, _scope_methods
+from sayu_build.ai.guards import guarded
 from sayu_build.ai.session import session_logger
-from sayu_build.reference import COMMIT, REFERENCE, verified_source
+from sayu_build.reference import REFERENCE, verified_source
+from sayu_build.syntax import prepend, propagate_unsupported, unsupported
 
 
 DIGESTS = {
@@ -32,11 +35,6 @@ DIGESTS = {
 }
 
 
-def _prepend(fn, code):
-    index = int(ast.get_docstring(fn) is not None)
-    fn.body[index:index] = ast.parse(code).body
-
-
 def _dm(data):
     tree = ast.parse(data)
     for fn in tree.body:
@@ -55,7 +53,7 @@ def _dm(data):
                 if isinstance(node, ast.Assign) and ast.unparse(node.value) == "_path()":
                     node.value = ast.parse("_lease_file(AI_CORE_PATH, write=True)", mode="eval").body
         elif not fn.name.startswith("_"):
-            _prepend(fn, f"_identity(user_id, bot_id, write={fn.name != 'get_active_dm_lease'})")
+            prepend(fn, f"_identity(user_id, bot_id, write={fn.name != 'get_active_dm_lease'})")
     tree.body.extend(ast.parse(
         "from plugin_ai.proactive import lease_file as _lease_file, require_identity as _identity"
     ).body)
@@ -96,11 +94,11 @@ if generator_log_files and any(Path(p).name != p for p in generator_log_files):
                 # Settle the current owner's journal before releasing its grant.
                 node.value = ast.Await(node.value.args[0])
         if isinstance(node, ast.Try):
-            node.handlers.insert(0, ast.ExceptHandler(ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(node)
     return ast.unparse(ast.fix_missing_locations(tree)).encode()
 
 
-def _assembly(data, declarations):
+def _assembly(data):
     data = declarations(data, """from __future__ import annotations
 import time
 from typing import Dict, List, Optional, Tuple
@@ -120,14 +118,14 @@ master_title_turn_hint _inject_master_title_hint build_session_system_prompt_wit
     tree = ast.parse(data)
     for fn in tree.body:
         if isinstance(fn, ast.FunctionDef) and fn.name == "master_title_turn_hint":
-            _prepend(fn, "if ctx.ev is not None: _target(ctx.ev)")
+            prepend(fn, "if ctx.ev is not None: _target(ctx.ev)")
         if isinstance(fn, ast.AsyncFunctionDef):
             if fn.name == "assemble_dynamic_context":
-                _prepend(fn, "_dynamic(user_id, bot_id, group_id, event, hook_ctx, bot)")
+                prepend(fn, "_dynamic(user_id, bot_id, group_id, event, hook_ctx, bot)")
             elif fn.name == "_populate_tail_blocks":
-                _prepend(fn, "_dynamic(user_id, bot_id, group_id, event, ctx)")
+                prepend(fn, "_dynamic(user_id, bot_id, group_id, event, ctx)")
             else:
-                _prepend(fn, "_target(event)")
+                prepend(fn, "_target(event)")
             for node in ast.walk(fn):
                 if isinstance(node, ast.Call) and ast.unparse(node.func) == "asyncio.gather":
                     node.func = ast.Name(id="_blocks")
@@ -136,7 +134,7 @@ master_title_turn_hint _inject_master_title_hint build_session_system_prompt_wit
     return ast.unparse(ast.fix_missing_locations(tree)).encode()
 
 
-def _router(data, declarations):
+def _router(data):
     data = declarations(data, """from __future__ import annotations
 import time
 from typing import Optional
@@ -156,7 +154,7 @@ _check_persona_changed _get_or_create_ai_session get_ai_session""")
     tree = ast.parse(data)
     for fn in tree.body:
         if getattr(fn, "name", "") == "_get_or_create_ai_session":
-            _prepend(fn, "_target(event, session_id)")
+            prepend(fn, "_target(event, session_id)")
         elif getattr(fn, "name", "") == "_get_persona_mtime":
             for node in fn.body:
                 if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "persona_dir":
@@ -170,29 +168,27 @@ def _heartbeat(data):
     tree = ast.parse(data)
     for node in ast.walk(tree):
         if isinstance(node, ast.Try) and any(getattr(h.type, "id", "") == "Exception" for h in node.handlers):
-            node.handlers.insert(0, ast.ExceptHandler(ast.Name(id="_Unsupported"), body=[ast.Raise()]))
+            propagate_unsupported(node)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name == "run_heartbeat":
-                _prepend(node, """
+                prepend(node, """
 if history and persona_name:
     from plugin_ai.proactive import check_session_target
     check_session_target(event)
 """)
             elif node.name in ("start_for_persona", "stop_for_persona", "start_all", "stop", "is_running"):
-                _prepend(node, "_check_active()")
+                prepend(node, "_check_active()")
             if node.name == "start_for_persona":
                 # A module's permission to schedule its own jobs never
                 # authorizes enumerating other callers' private histories.
                 setup = next(item for item in node.body if isinstance(item, ast.Try))
                 index = next(i for i, item in enumerate(setup.body)
                              if isinstance(item, ast.Expr) and ast.unparse(item.value).startswith("scheduler.add_job("))
-                setup.body[index:] = ast.parse(
-                    'raise _Unsupported("heartbeat inspections require a cross-session history grant")'
-                ).body
+                setup.body[index:] = unsupported("heartbeat inspections require a cross-session history grant")
     return ast.unparse(ast.fix_missing_locations(tree)).encode()
 
 
-def add_proactive_api(files, declarations, guarded):
+def add_proactive_api(files):
     for name, digest in DIGESTS.items():
         path = "gsuid_core/ai_core/" + name
         if name == "proactive/_scope.py":
@@ -216,16 +212,14 @@ def add_proactive_api(files, declarations, guarded):
             tree = ast.parse(data)
             for fn in tree.body:
                 if getattr(fn, "name", None) in ("peek_autonomy_merge", "ack_autonomy_merge"):
-                    _prepend(fn, "_target(event)")
+                    prepend(fn, "_target(event)")
             tree.body.extend(ast.parse("from plugin_ai.proactive import check_session_target as _target").body)
             data = ast.unparse(tree).encode()
         elif name == "ai_router.py":
-            data = _router(data, declarations)
+            data = _router(data)
         elif name == "context_assembly.py":
-            data = _assembly(data, declarations)
+            data = _assembly(data)
         elif name == "persona/group_context.py":
             data = _private_tables(data, {"_group_context_cache"})
         code = guarded(data, name)
-        compile(code, name, "exec")
-        notice = f"# Genshin-bots/gsuid_core {COMMIT}, GPL-3.0, see licenses/gsuid_core-COPYING.txt.\n"
-        files["plugin_ai_resources/" + name] = notice.encode() + code
+        files["plugin_ai_resources/" + name] = compile_ai(name, code)
