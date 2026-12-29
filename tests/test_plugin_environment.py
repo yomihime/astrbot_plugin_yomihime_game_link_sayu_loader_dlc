@@ -170,6 +170,60 @@ class PluginEnvironmentTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 environments.selected(root, lock)
 
+    def test_windows_upgrade_keeps_legacy_environment_and_rebuilds_only_when_needed(self):
+        home = Path(self.enterContext(TemporaryDirectory())).resolve()
+        profile, depot = home / "profiles/Notes", home / "cache/key"
+        depot.parent.mkdir()
+        old = profile / "env-previous"
+        exe = environments.python_path(old)
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        old_lock, new_lock = b"pkg==1", b"pkg==2"
+        (old / "requirements.txt").write_bytes(old_lock)
+        previous = json.dumps({
+            "environment": old.name,
+            "requirements": hashlib.sha256(old_lock).hexdigest(),
+            "base": [str(Path(sys._base_executable).resolve()), sys.version],
+        }).encode()
+        pointer = profile / "environment.json"
+        pointer.write_bytes(previous)
+
+        def prepare(lock):
+            return environments.prepare_binding(profile, lock, worker=True, stage=home, depot=depot)
+
+        def create(path):
+            candidate = environments.python_path(path)
+            candidate.parent.mkdir()
+            candidate.touch()
+            self.assertEqual(
+                json.loads((home / "creating.json").read_bytes()), ["Notes", path.name, "local"]
+            )
+
+        with (
+            patch.object(environments, "verify_versions") as versions,
+            patch.object(environments, "verify_environment") as validate,
+            patch.object(environments.venv, "EnvBuilder") as builder,
+            patch.object(environments.subprocess, "run") as install,
+        ):
+            builder.return_value.create.side_effect = create
+            self.assertEqual(prepare(old_lock)[0], exe)
+            versions.assert_called_once_with(exe, old_lock)
+            validate.assert_called_once_with(exe, old_lock, worker=True)
+            self.assertFalse(depot.exists())
+            install.side_effect = subprocess.CalledProcessError(1, "pip")
+            with self.assertRaises(subprocess.CalledProcessError):
+                prepare(new_lock)
+            self.assertEqual(list(depot.iterdir()), [])
+            self.assertFalse((home / "creating.json").exists())
+            install.side_effect = None
+            candidate, record = prepare(new_lock)
+            self.assertTrue(candidate.is_relative_to(depot))
+            self.assertEqual(prepare(new_lock), (candidate, record))
+            self.assertEqual(install.call_count, 2)
+            self.assertEqual(pointer.read_bytes(), previous)
+            self.assertEqual((old / "requirements.txt").read_bytes(), old_lock)
+            self.assertEqual(json.loads((depot / "environment.json").read_bytes()), record)
+
     def test_unhealthy_install_keeps_previous_selection(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

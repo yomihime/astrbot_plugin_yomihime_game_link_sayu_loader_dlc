@@ -45,9 +45,10 @@ class Factory:
 
 
 class Module:
-    def __init__(self, key, services, *, prepared=None):
+    def __init__(self, key, services, *, prepared=None, generation_root=None):
         self.key = key
         self.prepared = prepared
+        self.generation_root = generation_root
         self.service_reads = {}
         self.service_exports = set()
         for operation, (caller, provider, plugin, service) in getattr(runtime, "SERVICE_READS", {}).items():
@@ -145,7 +146,8 @@ class Module:
     async def _boot_once(self, binding, activate):
         revision = self.revision
         exe, *_, data = binding
-        folder = tempfile.TemporaryDirectory(prefix="sayu-generation-")
+        prefix = "run-" if self.generation_root is not None else "sayu-generation-"
+        folder = tempfile.TemporaryDirectory(prefix=prefix, dir=self.generation_root)
         root = Path(folder.name)
         process = None
 

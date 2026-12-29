@@ -18,7 +18,7 @@ RETIRE_FEATURE = "control.retire/1"
 ROOT = Path(__file__).resolve().parent
 
 
-@register(PLUGIN_NAME, "yomihime", "如月怜的游戏连结：Sayu Loader DLC", "0.1.0")
+@register(PLUGIN_NAME, "yomihime", "如月怜的游戏连结：Sayu Loader DLC", "0.1.1")
 class SayuLoaderDLC(Star):
     REQUEST_TIMEOUT = 3.0
     RETRY_INTERVAL = 2.0

@@ -31,7 +31,8 @@ MESSAGES = {
     "requirements": "依赖列表需要完整且固定的版本，不能包含安装选项。",
     "environment": "创建独立环境失败，请检查 PyPI 访问、依赖版本和 Python 环境。",
     "worker": "生成插件进程失败，请核对安装包和 Python 版本。",
-    "storage": "请检查插件数据目录的权限和可用空间。",
+    "storage": "请检查插件数据目录和当前用户本地缓存目录的权限与可用空间。",
+    "path": "文件路径过长，请缩短 AstrBot 安装路径或插件目录名。Windows 也可启用长路径支持。",
     "timeout": "准备超时，请检查下载连接。",
 }
 
@@ -201,15 +202,19 @@ def _discard_pending(data, stage):
     marker = stage / "creating.json"
     if not marker.is_file():
         return
-    name, env = json.loads(marker.read_bytes())
-    directory = data / "profiles" / name
-    target = directory / env
+    info = json.loads(marker.read_bytes())
     if (
-        not name.isidentifier()
-        or not re.fullmatch(r"env-[a-z0-9_-]+", env)
-        or target.resolve() != target
-        or not target.is_dir()
+        not isinstance(info, list)
+        or len(info) not in (2, 3)
+        or not all(isinstance(field, str) for field in info)
+        or not info[0].isidentifier()
+        or not re.fullmatch(r"env-[a-z0-9_-]+", info[1])
     ):
+        return
+    name, env = info[:2]
+    directory = activation.environment_root(data, name, info[2] if len(info) == 3 else "profile")
+    target = directory / env
+    if target.resolve() != target or not target.is_dir():
         return
     selected = directory / "environment.json"
     if selected.exists() and json.loads(selected.read_bytes())["environment"] == env:
@@ -229,6 +234,8 @@ def _provision(root, data, stage, config, cancelled):
     try:
         release, identity = stage_inputs(root, stage)
     except Exception as exc:
+        if isinstance(exc, OSError) and activation.path_too_long(exc):
+            raise SetupError("path") from exc
         raise SetupError("integrity") from exc
     for name in ("plugins", "profiles", "runtime"):
         path = data / name
@@ -252,15 +259,21 @@ def _provision(root, data, stage, config, cancelled):
 
 
 def _prepare(root, data, config, owner, cancelled):
-    with _exclusive(data):
-        activation.active_file(data).unlink(missing_ok=True)
-        with tempfile.TemporaryDirectory(prefix="setup-", dir=data) as tmp:
-            release, entries = _provision(root, data, Path(tmp), config, cancelled)
-        if cancelled.is_set():
-            raise asyncio.CancelledError
-        if activation.release_id(root) != release:
-            raise SetupError("integrity")
-        activation.publish(data, release, owner, entries)
+    try:
+        with _exclusive(data):
+            activation.active_file(data).unlink(missing_ok=True)
+            cache = activation.windows_cache()
+            if cache is not None:
+                cache.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="setup-", dir=cache or data) as tmp:
+                release, entries = _provision(root, data, Path(tmp), config, cancelled)
+            if cancelled.is_set():
+                raise asyncio.CancelledError
+            if activation.release_id(root) != release:
+                raise SetupError("integrity")
+            activation.publish(data, release, owner, entries)
+    except OSError as exc:
+        raise SetupError("path" if activation.path_too_long(exc) else "storage") from exc
 
 
 async def prepare(root, config, owner):

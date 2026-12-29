@@ -12,12 +12,14 @@ class ManagedFactory:
     async def create(self, services):
         def selected():
             root = Path(__file__).resolve().parents[3]
-            return activation.bindings(activation.data_root(), activation.release_id(root))
+            bindings = activation.bindings(activation.data_root(), activation.release_id(root))
+            return bindings, activation.windows_cache()
 
-        workers = await asyncio.to_thread(selected)
-        return ManagedModule(
-            {name: Module("sayu", services, prepared=binding) for name, binding in workers.items()}
-        )
+        workers, cache = await asyncio.to_thread(selected)
+        return ManagedModule({
+            name: Module("sayu", services, prepared=binding, generation_root=cache)
+            for name, binding in workers.items()
+        })
 
 
 class ManagedModule:

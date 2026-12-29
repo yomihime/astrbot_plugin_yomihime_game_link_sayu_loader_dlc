@@ -1,7 +1,7 @@
 name: astrbot_plugin_yomihime_game_link_sayu_loader_dlc
 display_name: 如月怜的游戏连结：Sayu Loader DLC
 desc: 通过 Yomihime Game Link 运行早柚插件，保留原有指令、权限与消息顺序，无需启动 GsCore。
-version: v0.1.0
+version: v0.1.1
 author: yomihime
 repo: https://github.com/yomihime/astrbot_plugin_yomihime_game_link_sayu_loader_dlc
 astrbot_version: ">=4.29.1"

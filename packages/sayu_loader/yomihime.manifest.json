@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "package_id": "sayu_loader",
-  "package_version": "0.1.0",
+  "package_version": "0.1.1",
   "contract_version": "2.0",
   "author": "yomihime",
   "license": "AGPL-3.0-only",
@@ -12,7 +12,7 @@
       "route": "sayu",
       "category": "platform",
       "factory_entry": "sayu.managed:ManagedFactory",
-      "module_version": "0.1.0",
+      "module_version": "0.1.1",
       "display": {
         "default_name": "早柚插件"
       },
@@ -55,7 +55,7 @@
   "module_order": [
     "sayu"
   ],
-  "release": "0.1.0",
+  "release": "0.1.1",
   "module_contract": {
     "major": 2,
     "minimum_minor": 0

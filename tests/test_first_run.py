@@ -1,5 +1,6 @@
 """Offline contracts for an AstrBot installation and its private state."""
 
+import errno
 from hashlib import sha256
 from importlib import import_module
 from io import BytesIO
@@ -16,7 +17,7 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-with patch.object(sys, "path", [str(ROOT.parent), str(ROOT / "scripts"), *sys.path]):
+with patch.object(sys, "path", [str(ROOT.parent), str(ROOT), str(ROOT / "scripts"), *sys.path]):
     installer = import_module(ROOT.name + ".installer")
     import provision
     from build_local import MANIFEST
@@ -60,10 +61,49 @@ class FirstRunTest(unittest.TestCase):
     def test_refused_setup_cannot_publish_or_keep_a_stale_activation(self):
         activation.publish(self.home, "old", "previous", {"Notes": {}})
         config = {"plugins": [], "allow_network": False}
-        with self.assertRaisesRegex(installer.SetupError, "config"):
+        cache = self.home / "cache"
+        with (
+            patch.object(activation, "windows_cache", return_value=cache),
+            self.assertRaisesRegex(installer.SetupError, "config"),
+        ):
             installer._prepare(ROOT, self.home, config, "new", threading.Event())
         self.assertFalse(activation.active_file(self.home).exists())
+        self.assertEqual(list(cache.iterdir()), [])
         self.assertFalse(list(self.home.glob("setup-*")))
+
+    def test_path_failure_is_distinct_from_integrity_and_network_errors(self):
+        win_error = OSError()
+        win_error.winerror = 206
+        for error, expected in (
+            (win_error, True),
+            (OSError(errno.ENAMETOOLONG, "too long"), True),
+            (FileNotFoundError(errno.ENOENT, "missing", "input.py"), False),
+            (subprocess.CalledProcessError(1, "pip", stderr=b"HINT: /enable-long-paths"), True),
+            (subprocess.CalledProcessError(1, "pip", stderr=b"no matching distribution"), False),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(provision.path_failure(error), expected)
+        with (
+            patch.object(activation, "windows_cache", return_value=self.home),
+            patch.object(installer, "stage_inputs", side_effect=win_error),
+            self.assertRaisesRegex(installer.SetupError, "path"),
+        ):
+            installer._prepare(ROOT, self.home, {}, "new", threading.Event())
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths")
+    def test_windows_paths_count_utf16_and_keep_unc_share_names(self):
+        for size in (259, 260):
+            name = "C:\\" + "\U0001f30d" + "a" * (size - 5)
+            error = FileNotFoundError(errno.ENOENT, "missing", name)
+            self.assertEqual(activation.path_too_long(error), size == 260)
+        unc = r"\\server\share\path"
+        extended = r"\\?\UNC\server\share\path"
+        self.assertEqual(activation.native_path(unc), extended)
+        self.assertEqual(activation.native_path(extended), extended)
+        with patch.object(os, "environ", {"LOCALAPPDATA": str(self.home)}):
+            self.assertEqual(activation.windows_cache(), self.home / "YGL/Sayu")
+        with patch.object(os, "environ", {"LOCALAPPDATA": "relative"}), self.assertRaises(OSError):
+            activation.windows_cache()
 
     def test_only_explicit_valid_unique_plugins(self):
         for names in ([], "a", ["a", "A"], ["../A"], [0], ["a/b"], ["CON"]):
@@ -183,16 +223,45 @@ class FirstRunTest(unittest.TestCase):
             self.assertEqual(process.communicate(timeout=2)[0], b"")
 
     def test_cancel_only_reclaims_unpublished_environment(self):
-        directory = self.home / "profiles/Notes"
-        old, new = directory / "env-old", directory / "env-new"
-        old.mkdir(parents=True)
-        new.mkdir()
-        (directory / "environment.json").write_text(json.dumps({"environment": old.name}))
-        for env in (old, new):
-            (self.home / "creating.json").write_text(json.dumps(["Notes", env.name]))
-            installer._discard_pending(self.home, self.home)
-        self.assertTrue(old.exists())
-        self.assertFalse(new.exists())
+        with patch.object(activation, "windows_cache", return_value=self.home / "cache"):
+            for layout in ("profile", "local"):
+                directory = activation.environment_root(self.home, "Notes", layout)
+                old, new = directory / "env-old", directory / "env-new"
+                old.mkdir(parents=True)
+                new.mkdir()
+                (directory / "environment.json").write_text(json.dumps({"environment": old.name}))
+                for env in (old, new):
+                    marker = ["Notes", env.name] + (["local"] if layout == "local" else [])
+                    (self.home / "creating.json").write_text(json.dumps(marker))
+                    installer._discard_pending(self.home, self.home)
+                self.assertTrue(old.exists())
+                self.assertFalse(new.exists())
+
+    def test_short_environment_is_bound_to_one_install_and_keeps_the_profile(self):
+        self.enterContext(patch.object(activation, "windows_cache", return_value=self.home / "cache"))
+        data = self.home / ("instance" * 8)
+        data.mkdir()
+        depot = activation.environment_root(data, "Notes", "local")
+        for other, name in ((data, "Other"), (self.home, "Notes")):
+            self.assertNotEqual(depot, activation.environment_root(other, name, "local"))
+        private = depot / "env-test"
+        exe = python_path(private)
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        (private / "requirements.txt").write_bytes(b"pkg==1")
+        entry = dict(
+            environment=private.name, layout="local", package="Notes",
+            worker="1" * 64, snapshot="2" * 64, requirements=sha256(b"pkg==1").hexdigest(),
+        )
+        activation.publish(data, "v1", "owner", {"Notes": entry})
+        binding = activation.bindings(data, "v1")["Notes"]
+        self.assertEqual(binding[0], activation.native_path(exe))
+        self.assertEqual(binding[-1], str(data / "profiles/Notes/data"))
+        for invalid in (str(depot), "../other", None):
+            entry["layout"] = invalid
+            activation.publish(data, "v1", "owner", {"Notes": entry})
+            with self.assertRaises(ValueError):
+                activation.bindings(data, "v1")
 
     def test_prepare_lock_is_exclusive_and_released_on_failure(self):
         with self.assertRaises(installer.SetupError), installer._exclusive(self.home):
