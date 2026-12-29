@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "package_id": "sayu_loader",
+  "package_version": "0.1.0",
+  "contract_version": "2.0",
+  "author": "yomihime",
+  "license": "AGPL-3.0-only",
+  "source": "https://github.com/yomihime/astrbot_plugin_yomihime_game_link_sayu_loader_dlc",
+  "modules": [
+    {
+      "module_id": "sayu",
+      "route": "sayu",
+      "category": "platform",
+      "factory_entry": "sayu.managed:ManagedFactory",
+      "module_version": "0.1.0",
+      "display": {
+        "default_name": "早柚插件"
+      },
+      "capabilities": [
+        {
+          "capability_id": "direct",
+          "effect": "write",
+          "privacy_floor": "owner",
+          "invocation_policy": "command_only",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "text"
+            ],
+            "properties": {
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              }
+            }
+          }
+        }
+      ],
+      "commands": [
+        {
+          "operation_path": "direct",
+          "capability_id": "direct",
+          "parameter_mapping": {},
+          "parameter_mode": "raw_tail",
+          "raw_tail_parameter": "text",
+          "help_text": "私聊执行原插件指令"
+        }
+      ],
+      "sources": []
+    }
+  ],
+  "display_name": "Sayu Loader DLC",
+  "module_order": [
+    "sayu"
+  ],
+  "release": "0.1.0",
+  "module_contract": {
+    "major": 2,
+    "minimum_minor": 0
+  },
+  "required_features": [
+    "output.cards/1"
+  ],
+  "optional_features": [],
+  "data": {
+    "schema": 1,
+    "readable": [
+      1
+    ],
+    "writes": 1
+  }
+}

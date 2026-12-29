@@ -1,0 +1,182 @@
+{
+  "schema": "ygl.release/2",
+  "plugin_id": {
+    "author": "yomihime",
+    "name": "astrbot_plugin_yomihime_game_link_sayu_loader_dlc"
+  },
+  "package_id": "sayu_loader",
+  "release": "0.1.0",
+  "payload_digest": "32e501595338bcc8688017e478992dea76076e6e63359c6e637639ec0d581bbb",
+  "files": [
+    {
+      "path": "CHANGELOG.md",
+      "size": 986,
+      "sha256": "c44659231f4f41afe45dda86357704219fbccdb75ab8773e715be243715ddb01"
+    },
+    {
+      "path": "LICENSE",
+      "size": 34531,
+      "sha256": "f440d399276dcbd8a845dee6e873a54c1f59ff44b502b45f3bc9352224ed5789"
+    },
+    {
+      "path": "README.md",
+      "size": 16127,
+      "sha256": "1ef67a6c9541ac534425f9aa44efde5a2c807bc6bfc0d106fd6cb44aae446ba5"
+    },
+    {
+      "path": "__init__.py",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "_conf_schema.json",
+      "size": 983,
+      "sha256": "79e07258e00685246796f285e67a3a323fad1bc0b6f3b5f23693dab5736d9f84"
+    },
+    {
+      "path": "installer.py",
+      "size": 9998,
+      "sha256": "d2d9a5a1cf39858c61b3c55971dfda493ee61cae7158d77e111be03c1eb830af"
+    },
+    {
+      "path": "logo.png",
+      "size": 144813,
+      "sha256": "ba2b48f15cc485b7be0f1e1e35864c3b53e4f71b3f2956d4a094f0c5e01d3f7e"
+    },
+    {
+      "path": "main.py",
+      "size": 14735,
+      "sha256": "b7ac720b415c82b1924ffdbbb26921d568bce2bb4545096693c352f3a4a2a61a"
+    },
+    {
+      "path": "metadata.yaml",
+      "size": 465,
+      "sha256": "6cd671996572fa801333fd8a60f0da7eb4f8e589e2c9b4656fdfd7bc21c340b8"
+    },
+    {
+      "path": "packages/sayu_loader/__init__.py",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/__init__.py",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/activation.py",
+      "size": 3068,
+      "sha256": "7a74f7b0a7fc1689ad24ce68c42c4dc9b49338eed03532f61cbdf707f16ef3c6"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/anonymous_http.py",
+      "size": 7145,
+      "sha256": "362705acf58ff02617c33937feb3161dd50aaf92b463043ac0a892895e7b79f2"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/anonymous_sources.py",
+      "size": 5584,
+      "sha256": "1e86f90e4cc750500505c3bc64b0836640d4c58ed69bebaa30c74b512c0ac569"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/bridge.py",
+      "size": 12810,
+      "sha256": "536f3cc36f7d9db3deb10a506bc9cb4d623ff65d602ea89e32020d6e96370e3b"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/catalog_sources.py",
+      "size": 3265,
+      "sha256": "43c58f47eade17df94cb230c41a08ec67623f7cd5214ec694bda3b4384546205"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/commands.py",
+      "size": 12641,
+      "sha256": "21661ae83435eb4549ea2f88463bba52664eb33c13e517400721a9d78282d7d1"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/events.py",
+      "size": 4467,
+      "sha256": "7cd0e4d8151ef5a4e83e2c69a455758c2990d8e2780f8c5621c5cdac7024a157"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/linked_media.py",
+      "size": 10172,
+      "sha256": "a274a0a4c6f5e8a4b05bdfe8afe7c80e51e33295c625db4a7fcaee75b38a4c2c"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/managed.py",
+      "size": 2337,
+      "sha256": "7fd481c8fdfd53b52a3e1a259b54eae0debf6a080c5f9ede38da68ba2aede215"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/media_sources.py",
+      "size": 5339,
+      "sha256": "bd6b707f6a5e90b8d8998e7264cdecae71f84957504e361c7d25677004070fad"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/module.py",
+      "size": 17693,
+      "sha256": "ab9fbb569d4983044307e129d78fe657fd0c8e04bdab52c4325068a469112f4b"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/notifications.py",
+      "size": 8689,
+      "sha256": "a1916515ac603cc8addb0c68621ceec8560663f724f8402b94e5f56fc68a89bf"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/player_http.py",
+      "size": 21239,
+      "sha256": "3c3426c8417234da32c3019f3de1a32df162ca5faa5a1bfd2f661b105d966730"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/player_sources.py",
+      "size": 28536,
+      "sha256": "0c42397d2483cbbe4807c386ee1521ce5c4bf211c5c0dcae34b7df4d80a3fafc"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/plugins.py",
+      "size": 1735,
+      "sha256": "a87087ea76cdab487df9fa3974a1a345657b456d9d9e9f987d9f323c7dad8b0e"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/process.py",
+      "size": 6899,
+      "sha256": "96cbf85c30d992987a135b9a402c741e286aefc83f274ea8105e54ff4574aa12"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/replies.py",
+      "size": 5220,
+      "sha256": "34e51450ee972750a3cf2005ef30abcde9a67fd251e5fddc1fe556bf592e1374"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/runtime.py",
+      "size": 159,
+      "sha256": "3c7ba1a4f49d7537d1f6901c974f7442c38a3bdab4e6fe786ffb05348efd8467"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/service_reads.py",
+      "size": 9608,
+      "sha256": "14f3b158506e9047e276c4f60bf40e3c86e2cd0b3bf7b7b1e2c33bb0ddac5308"
+    },
+    {
+      "path": "packages/sayu_loader/sayu/subject_rules.py",
+      "size": 376,
+      "sha256": "4c7f0af6889d0f66843e72e092fd4d872b11d99a8eff5e0c51bd6cafb0749665"
+    },
+    {
+      "path": "packages/sayu_loader/yomihime.manifest.json",
+      "size": 1723,
+      "sha256": "3e5b00eb95d2a88e989a1693aba46ced78023afe91eee11b93e3070a88679192"
+    },
+    {
+      "path": "worker.lock",
+      "size": 37215,
+      "sha256": "959751391076afc23765680b1537b2589ca495fe6c3f8e41f14f578bfb7e8413"
+    },
+    {
+      "path": "ygl-plugin.json",
+      "size": 211,
+      "sha256": "14a03ce986e9b34bcf2dc6c39862a362a13ff6c8f2dd3f417b681a75d3dc087e"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "plugins": {
+    "description": "启用的早柚插件",
+    "type": "list",
+    "items": { "type": "string" },
+    "default": ["HelloSayu"],
+    "hint": "每行一个插件名。HelloSayu 是内置问候示例。starrail、genshin、waves 会下载对应固定版本。自有插件请先放入本插件数据目录的 plugins 子目录。仅选择可信源码。"
+  },
+  "allow_network": {
+    "description": "允许已选插件直接访问网络",
+    "type": "bool",
+    "default": false,
+    "hint": "默认离线运行。首次准备仍需下载依赖和固定资源。开启后插件代码可以直接联网，不会获得 YGL 的额外授权。"
+  },
+  "python": {
+    "description": "用于创建独立环境的 Python 解释器",
+    "type": "string",
+    "default": "",
+    "hint": "留空使用宿主 Python 创建独立环境，不向宿主安装依赖。精简版 Python 缺少 venv 或 ensurepip 时，可指定完整 Python 3.12 解释器的绝对路径。"
+  }
+}
