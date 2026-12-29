@@ -5,13 +5,13 @@
     "name": "astrbot_plugin_yomihime_game_link_sayu_loader_dlc"
   },
   "package_id": "sayu_loader",
-  "release": "0.1.0",
-  "payload_digest": "32e501595338bcc8688017e478992dea76076e6e63359c6e637639ec0d581bbb",
+  "release": "0.1.1",
+  "payload_digest": "e46c7e3c14349aaf3fa4d88a3314a6f7ef269760ba402e33913484bd39cd2b28",
   "files": [
     {
       "path": "CHANGELOG.md",
-      "size": 986,
-      "sha256": "c44659231f4f41afe45dda86357704219fbccdb75ab8773e715be243715ddb01"
+      "size": 1313,
+      "sha256": "8d8d463495749071a06c5a490578b5e119638ec6c06235737a8986f36b304dce"
     },
     {
       "path": "LICENSE",
@@ -20,8 +20,8 @@
     },
     {
       "path": "README.md",
-      "size": 16127,
-      "sha256": "1ef67a6c9541ac534425f9aa44efde5a2c807bc6bfc0d106fd6cb44aae446ba5"
+      "size": 16855,
+      "sha256": "76fc52f0a65462250e9ab952e6a03c76615b0438020c07b0b09ab2e5b6552e48"
     },
     {
       "path": "__init__.py",
@@ -35,8 +35,8 @@
     },
     {
       "path": "installer.py",
-      "size": 9998,
-      "sha256": "d2d9a5a1cf39858c61b3c55971dfda493ee61cae7158d77e111be03c1eb830af"
+      "size": 10805,
+      "sha256": "dd0191217c8f3309536da9d920feca5b16a7cb650e4d740ea2b91b4bd410ea36"
     },
     {
       "path": "logo.png",
@@ -46,12 +46,12 @@
     {
       "path": "main.py",
       "size": 14735,
-      "sha256": "b7ac720b415c82b1924ffdbbb26921d568bce2bb4545096693c352f3a4a2a61a"
+      "sha256": "e95b700613ebcc2fe07bd3ca0e6d5315008717b5cc4398a917f5d196012f794f"
     },
     {
       "path": "metadata.yaml",
       "size": 465,
-      "sha256": "6cd671996572fa801333fd8a60f0da7eb4f8e589e2c9b4656fdfd7bc21c340b8"
+      "sha256": "9331491af316ebb8bde9825c198eae42dd92ef5f45f69d1de416b04b6989e03a"
     },
     {
       "path": "packages/sayu_loader/__init__.py",
@@ -65,8 +65,8 @@
     },
     {
       "path": "packages/sayu_loader/sayu/activation.py",
-      "size": 3068,
-      "sha256": "7a74f7b0a7fc1689ad24ce68c42c4dc9b49338eed03532f61cbdf707f16ef3c6"
+      "size": 4667,
+      "sha256": "b9a52a9379b1afd77f996d55b0b78d0756bce234459740e95af474f20e924ce8"
     },
     {
       "path": "packages/sayu_loader/sayu/anonymous_http.py",
@@ -105,8 +105,8 @@
     },
     {
       "path": "packages/sayu_loader/sayu/managed.py",
-      "size": 2337,
-      "sha256": "7fd481c8fdfd53b52a3e1a259b54eae0debf6a080c5f9ede38da68ba2aede215"
+      "size": 2439,
+      "sha256": "a4bc8eecb5e8b3dde625b4296d7d0d37facb4c424ca133da6d439f4b3a530643"
     },
     {
       "path": "packages/sayu_loader/sayu/media_sources.py",
@@ -115,8 +115,8 @@
     },
     {
       "path": "packages/sayu_loader/sayu/module.py",
-      "size": 17693,
-      "sha256": "ab9fbb569d4983044307e129d78fe657fd0c8e04bdab52c4325068a469112f4b"
+      "size": 17860,
+      "sha256": "7aeaf7f07745e55ec62be1cce24dfc047af91fc996577462760127c3f1c6ba5e"
     },
     {
       "path": "packages/sayu_loader/sayu/notifications.py",
@@ -166,12 +166,12 @@
     {
       "path": "packages/sayu_loader/yomihime.manifest.json",
       "size": 1723,
-      "sha256": "3e5b00eb95d2a88e989a1693aba46ced78023afe91eee11b93e3070a88679192"
+      "sha256": "3cc4c8fad589e8be1ce239c699a3fa0e8e10adb222dbd3b0458ecff7adf76aca"
     },
     {
       "path": "worker.lock",
-      "size": 37215,
-      "sha256": "959751391076afc23765680b1537b2589ca495fe6c3f8e41f14f578bfb7e8413"
+      "size": 37328,
+      "sha256": "325505d348670e044bc08edee41b4409ac5ab60f6d0ee95807cfbbdea8ba7eee"
     },
     {
       "path": "ygl-plugin.json",

@@ -16,6 +16,7 @@ automatic = [
 
 provision = [
     "examples/HelloSayu.py",
+    "packages/sayu_loader/sayu/activation.py",
     "profiles/lock.json",
     "profiles/worker-requirements.txt",
     "profiles/genshin-requirements.txt",

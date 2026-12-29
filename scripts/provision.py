@@ -1,14 +1,18 @@
 """First-run preparation. Execute with -IB in the verified staging directory."""
 
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    scripts = Path(__file__).resolve().parent
+    sys.path[:0] = [str(scripts), str(scripts.parent)]
 
 from build_local import MANIFEST, ROOT, digest, publish_archive, worker_archive
+from packages.sayu_loader.sayu import activation
 from sayu_build.artifacts import publish_bytes
 from sayu_build.downloads import download_reference, download_sample
 from sayu_build.environments import prepare_binding
@@ -91,7 +95,10 @@ def provision(data, options):
         raise ValueError("invalid plugin selection")
     samples = sample_locks()
     (module,) = json.loads((ROOT / MANIFEST).read_bytes())["modules"]
-    runtime = data / "runtime"
+    # Only use extended paths for file I/O. Venv, pip and SQLite also
+    # interpret paths as URLs and need ordinary filesystem names.
+    runtime = Path(activation.native_path(data / "runtime"))
+    plugins = Path(activation.native_path(data / "plugins"))
     bindings = {}
     for name in names:
         directory = data / "profiles" / name
@@ -107,13 +114,16 @@ def provision(data, options):
             requirements = ROOT / "profiles" / f"{name}-requirements.txt"
         else:
             progress("plugin")
-            spec, requirements = local_source(name, data / "plugins", runtime)
+            spec, requirements = local_source(name, plugins, runtime)
         spec["module_id"] = module["module_id"]
         progress("requirements")
         inputs = requirements.read_bytes()
         check_requirements(inputs)
         progress("environment")
-        _, env = prepare_binding(directory, inputs, worker=True, stage=ROOT)
+        # The parent stages directly under the private cache. The helper
+        # sees a disposable LOCALAPPDATA and must not rediscover it.
+        depot = ROOT.parent / activation.cache_key(data, name) if os.name == "nt" else None
+        exe, env = prepare_binding(directory, inputs, worker=True, stage=ROOT, depot=depot)
         checksum = worker_for(directory, runtime, spec, module, offline, options["identity"])
         bindings[name] = {
             "environment": env["environment"],
@@ -122,12 +132,29 @@ def provision(data, options):
             "snapshot": spec["snapshot_sha256"],
             "worker": checksum,
         }
+        if depot is not None and exe.is_relative_to(depot):
+            bindings[name]["layout"] = "local"
     return bindings
+
+
+def path_failure(error):
+    if isinstance(error, OSError):
+        return activation.path_too_long(error)
+    # pip reports some MAX_PATH failures as ENOENT with a specific hint.
+    diagnostic = str(error.stderr or error.output or "").lower()
+    return any(hint in diagnostic for hint in (
+        "winerror 206", "file name too long", "filename too long", "enable-long-paths",
+    ))
 
 
 if __name__ == "__main__":
     if sys.stdin.buffer.read(1) != b"1":
         raise SystemExit("setup owner unavailable")
     request = json.loads((ROOT / "request.json").read_bytes())
-    result = provision(Path(request["data"]), request)
-    publish_bytes(ROOT / "ready.json", json.dumps(result).encode())
+    try:
+        result = provision(Path(request["data"]), request)
+        publish_bytes(ROOT / "ready.json", json.dumps(result).encode())
+    except (OSError, subprocess.CalledProcessError) as exc:
+        if path_failure(exc):
+            progress("path")
+        raise

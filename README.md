@@ -5,7 +5,7 @@
 ## 第一次安装
 
 1. 在 AstrBot 中安装并启用 [Yomihime Game Link](https://github.com/yomihime/astrbot_plugin_yomihime_game_link)。需要 AstrBot 4.29.1 或更高版本、YGL Core 0.2.13 或更高版本。建议使用 YGL Core 0.2.16 和完整的 Python 3.12。
-2. 在 AstrBot 插件管理中上传 `astrbot_plugin_yomihime_game_link_sayu_loader_dlc-v0.1.0.zip`。也可使用「从链接安装」选择包含本版安装清单的[插件仓库](https://github.com/yomihime/astrbot_plugin_yomihime_game_link_sayu_loader_dlc)。
+2. 在 AstrBot 插件管理中上传 `astrbot_plugin_yomihime_game_link_sayu_loader_dlc-v0.1.1.zip`。也可使用「从链接安装」选择包含本版安装清单的[插件仓库](https://github.com/yomihime/astrbot_plugin_yomihime_game_link_sayu_loader_dlc)。
 3. 启用 DLC。首次启动在后台为内置问候插件准备独立环境，下载依赖和固定版本的接口资源。看到「独立环境已就绪」后等待 YGL 接入，在获授权的私聊中发送 `/ygl sayu direct 你好早柚`。应收到「你好！早柚已收到你的消息。」
 
 普通安装无需 Git、手动构建或运行 GsCore。首次准备需要访问 PyPI 和 GitHub，可能需要几分钟。依赖只装到各插件自己的虚拟环境。已有环境和插件快照在校验通过后复用。准备失败会写明失败阶段，修复后请在 AstrBot 中重载本插件。如果宿主的精简版 Python 缺少 `venv` 或 `ensurepip`，可在插件配置的 `python` 项填写完整 Python 3.12 解释器的绝对路径。
@@ -19,7 +19,13 @@
 - **命令**。仅启用一个插件时，使用 `/ygl sayu direct <原插件指令>`。启用多个时加上列表中的名称，如 `/ygl sayu direct starrail sr三月七别名`。原插件仍负责触发器匹配和回复。
 - **权限**。直装版只声明私聊 `direct`。默认限制插件运行时联网。开启 `allow_network` 会允许所选插件直接访问网络，YGL 的账号、来源和公开投递授权保持不变。需要单独声明这些权限时请看下方的自定义构建。
 
-数据目录由 AstrBot 分配，通常是 `data/plugin_data/astrbot_plugin_yomihime_game_link_sayu_loader_dlc/`。插件源文件放在 `plugins/`，私有环境和数据在 `profiles/<名称>/`，已校验的运行文件在 `runtime/`。容器中请持久化此目录。停用会回收进程，保留业务数据。
+数据目录由 AstrBot 分配，通常是 `data/plugin_data/astrbot_plugin_yomihime_game_link_sayu_loader_dlc/`。插件源文件放在 `plugins/`，配置和数据库在 `profiles/<名称>/data/`，已校验的运行文件在 `runtime/`。容器中请持久化此目录。停用会回收进程，保留业务数据。
+
+### Windows 安装与升级
+
+从 v0.1.1 起，自动安装用当前运行用户的 `%LOCALAPPDATA%\YGL\Sayu\` 解压构建资源并创建新的虚拟环境。每个实例和插件使用独立子目录，通常无需开启系统长路径支持。其他平台仍在 `profiles/<名称>/` 下创建环境。
+
+从 v0.1.0 直接覆盖升级即可。校验通过的旧环境会原地复用，依赖或解释器变更时会创建新环境。不要手动搬移虚拟环境。升级可能需要重新下载固定的构建资源。若清除了本机依赖缓存，重载时会重新校验并按需下载。自定义插件和资源的路径仍受系统与第三方工具限制，遇到路径过长时可缩短安装目录或插件名。
 
 自有插件默认使用 `profiles/worker-requirements.txt` 中的通用依赖。需要额外依赖时，在源文件旁放置 `plugins/Notes.requirements.txt`，内容为包含通用依赖的完整版本锁。每行一个 `名称==版本`，包括传递依赖。自动安装仅使用可用的 wheel，禁止安装选项和未固定的版本。
 

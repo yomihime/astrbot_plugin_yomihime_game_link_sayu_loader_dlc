@@ -1,5 +1,6 @@
 """Publish complete private environments without modifying previously bound paths."""
 
+import errno
 import hashlib
 import json
 import os
@@ -83,7 +84,7 @@ import aiosqlite, greenlet
 
 
 def verify_environment(exe, inputs, *, worker=False):
-    subprocess.run([str(exe), "-I", "-m", "pip", "--isolated", "check"], check=True)
+    subprocess.run([str(exe), "-IB", "-m", "pip", "--isolated", "check"], check=True)
     # These upstream imports use APIs whose version constraints in wheel
     # metadata alone do not guarantee compatibility (notably PageSchema).
     probes = {
@@ -150,6 +151,8 @@ def selected(directory, requirements, *, record=_CURRENT):
         raise ValueError("Redirected private environment")
     exe = python_path(env)
     private_lock = env / "requirements.txt"
+    if os.name == "nt" and any(p.resolve() != p.absolute() for p in (exe, private_lock)):
+        raise ValueError("Redirected private interpreter or requirements")
     if (
         record.get("requirements") != hashlib.sha256(requirements).hexdigest()
         or not exe.is_file()
@@ -166,16 +169,27 @@ def prepare_environment(directory, requirements, *, worker=False):
     return exe
 
 
-def prepare_binding(directory, inputs, *, worker, stage=None):
+def prepare_binding(directory, inputs, *, worker, stage=None, depot=None):
     """Bind the exact interpreter we checked, even if another prepare runs."""
     base = [str(Path(sys._base_executable).resolve()), sys.version]
+    target = depot or directory
+    if depot is not None and depot.resolve() != depot:
+        raise ValueError("redirected environment depot")
+    # Existing venvs embed absolute paths. Keep the old pointer available
+    # for rollback, even after the first successful short-path rebuild.
+    current = target if (target / "environment.json").exists() else directory
     try:
-        exe, record = selected(directory, inputs)
+        exe, record = selected(current, inputs)
         if record.get("base") == base:
             verify_environment(exe, inputs, worker=worker)
             return exe, record
     except (RuntimeError, subprocess.CalledProcessError):
         pass
+    except OSError as exc:
+        if current == target or (
+            exc.errno != errno.ENAMETOOLONG and getattr(exc, "winerror", None) != 206
+        ):
+            raise
 
     # Venv launchers embed absolute paths. Build at the final unique location
     # and only publish the selection once installation has succeeded.
@@ -183,18 +197,23 @@ def prepare_binding(directory, inputs, *, worker, stage=None):
     # plugins, then discarded along with the private staging directory.
     cache = (stage or directory) / "wheel-cache"
     pending = stage / "creating.json" if stage is not None else None
-    env = Path(tempfile.mkdtemp(dir=directory, prefix="env-"))
+    if depot is not None:
+        depot.mkdir(exist_ok=True)
+    env = Path(tempfile.mkdtemp(dir=target, prefix="env-"))
     exe = python_path(env)
     try:
         if pending is not None:
-            publish_bytes(pending, json.dumps([directory.name, env.name]).encode())
+            marker = [directory.name, env.name]
+            if depot is not None:
+                marker.append("local")
+            publish_bytes(pending, json.dumps(marker).encode())
         venv.EnvBuilder(with_pip=True).create(env)
         lock = env / "requirements.txt"
         lock.write_bytes(inputs)
         subprocess.run(
             [
                 str(exe),
-                "-I",
+                "-IB",
                 "-m",
                 "pip",
                 "--isolated",
@@ -205,12 +224,14 @@ def prepare_binding(directory, inputs, *, worker, stage=None):
                 "--disable-pip-version-check",
                 "--only-binary=:all:",
                 "--no-deps",
+                "--no-compile",
                 "--cache-dir",
                 str(cache),
                 "-r",
                 str(lock),
             ],
             check=True,
+            stderr=subprocess.PIPE if stage is not None else None,
         )
         verify_environment(exe, inputs, worker=worker)
         verify_versions(exe, inputs)
@@ -219,7 +240,7 @@ def prepare_binding(directory, inputs, *, worker, stage=None):
             "requirements": hashlib.sha256(inputs).hexdigest(),
             "base": base,
         }
-        publish_bytes(directory / "environment.json", json.dumps(record).encode())
+        publish_bytes(target / "environment.json", json.dumps(record).encode())
     except Exception:
         shutil.rmtree(env)
         raise
