@@ -22,6 +22,7 @@ from sayu_build.plugin_profiles import (
     local_binding,
     registry,
     sample_locks,
+    sample_manifest,
     select_profiles,
 )
 from sayu_build.snapshot import file_digest, pinned_snapshot, zip_entry
@@ -88,7 +89,7 @@ def worker_archive(
         policy = resources.get(lock["package"], {})
     if module is None:
         # Standalone contract probes can supply a bundled route without a full build.
-        modules = json.loads((ROOT / MANIFEST).read_bytes())["modules"]
+        modules = sample_manifest()["modules"]
         module = next(
             (row for row in modules if row["module_id"] == lock.get("module_id")), None
         )
@@ -229,7 +230,7 @@ def build(
     read_services=(),
 ):
     local = local or LOCAL
-    source_manifest = json.loads((ROOT / MANIFEST).read_bytes())
+    source_manifest = sample_manifest()
     locks, manifest = select_profiles(
         local, source_manifest, profiles=profiles, plugins=plugins
     )
@@ -307,6 +308,10 @@ def assemble_payload(workers, definitions, manifest, locks, offline, *, service_
             raise ValueError("conflicting public catalog vocabularies")
         if indexes:
             files["packages/sayu_loader/sayu/catalog_index.py"] = indexes.pop()
+    return release_files(files, manifest)
+
+
+def release_files(files, manifest):
     rows = [
         {"path": name, "size": len(data), "sha256": digest(data)}
         for name, data in sorted(files.items())

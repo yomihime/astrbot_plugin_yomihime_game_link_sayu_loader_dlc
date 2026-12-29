@@ -45,8 +45,9 @@ class Factory:
 
 
 class Module:
-    def __init__(self, key, services):
+    def __init__(self, key, services, *, prepared=None):
         self.key = key
+        self.prepared = prepared
         self.service_reads = {}
         self.service_exports = set()
         for operation, (caller, provider, plugin, service) in getattr(runtime, "SERVICE_READS", {}).items():
@@ -197,7 +198,9 @@ class Module:
     async def start(self):
         async with self.lifecycle:
             if self.generation is None:
-                binding = tuple(runtime.WORKERS[self.key])
+                binding = self.prepared
+                if binding is None:
+                    binding = tuple(runtime.WORKERS[self.key])
                 self.generation, self.process, self.salt = await self._launch(binding)
                 self.binding = binding
                 self.supervisor = asyncio.create_task(self._supervise(self.revision), context=Context())

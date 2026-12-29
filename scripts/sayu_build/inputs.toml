@@ -3,10 +3,18 @@
 # Shared files live under packages/sayu_loader/sayu/ and the worker imports them
 # from its archive root.
 
-# The portable builder also includes the tracked sayu_build Python modules.
-builder = [
+# The source checkout and direct ZIP share this host entry and helper inputs.
+automatic = [
     "CHANGELOG.md",
     "README.md",
+    "_conf_schema.json",
+    "installer.py",
+    "packages/sayu_loader/sayu/activation.py",
+    "packages/sayu_loader/sayu/managed.py",
+    "packages/sayu_loader/sayu/runtime.py",
+]
+
+provision = [
     "examples/HelloSayu.py",
     "profiles/lock.json",
     "profiles/worker-requirements.txt",
@@ -16,7 +24,7 @@ builder = [
     "profiles/public_catalogs.json",
     "profiles/public_resources.json",
     "profiles/genshin-equipment-icons.json",
-    "scripts/prepare.py",
+    "scripts/provision.py",
     "scripts/build_local.py",
     "scripts/sayu_build/inputs.toml",
 ]

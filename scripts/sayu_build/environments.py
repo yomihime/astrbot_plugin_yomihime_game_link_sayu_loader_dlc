@@ -115,7 +115,13 @@ def verify_environment(exe, inputs, *, worker=False):
     if worker:
         checks.append(_WORKER_IMPORTS)
     if checks:
-        command = [str(exe), "-IB", "-c", "\n".join(checks)]
+        # Windows' DLL loader needs the extended path in deeply nested venvs.
+        # Keep the normal path for venv and pip, which also parse file URLs.
+        executable = str(exe)
+        if os.name == "nt" and not executable.startswith("\\\\?\\"):
+            name = "UNC\\" + executable[2:] if executable.startswith("\\\\") else executable
+            executable = "\\\\?\\" + name
+        command = [executable, "-IB", "-c", "\n".join(checks)]
         if worker:
             command.append(str(ROOT / "worker"))
         subprocess.run(command, check=True)
@@ -160,7 +166,7 @@ def prepare_environment(directory, requirements, *, worker=False):
     return exe
 
 
-def prepare_binding(directory, inputs, *, worker):
+def prepare_binding(directory, inputs, *, worker, stage=None):
     """Bind the exact interpreter we checked, even if another prepare runs."""
     base = [str(Path(sys._base_executable).resolve()), sys.version]
     try:
@@ -173,9 +179,15 @@ def prepare_binding(directory, inputs, *, worker):
 
     # Venv launchers embed absolute paths. Build at the final unique location
     # and only publish the selection once installation has succeeded.
+    # During automatic setup, cached wheels can be shared by the selected
+    # plugins, then discarded along with the private staging directory.
+    cache = (stage or directory) / "wheel-cache"
+    pending = stage / "creating.json" if stage is not None else None
     env = Path(tempfile.mkdtemp(dir=directory, prefix="env-"))
     exe = python_path(env)
     try:
+        if pending is not None:
+            publish_bytes(pending, json.dumps([directory.name, env.name]).encode())
         venv.EnvBuilder(with_pip=True).create(env)
         lock = env / "requirements.txt"
         lock.write_bytes(inputs)
@@ -194,7 +206,7 @@ def prepare_binding(directory, inputs, *, worker):
                 "--only-binary=:all:",
                 "--no-deps",
                 "--cache-dir",
-                str(directory / "wheel-cache"),
+                str(cache),
                 "-r",
                 str(lock),
             ],
@@ -211,4 +223,7 @@ def prepare_binding(directory, inputs, *, worker):
     except Exception:
         shutil.rmtree(env)
         raise
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
     return exe, record

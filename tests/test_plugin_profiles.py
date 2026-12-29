@@ -22,6 +22,7 @@ from sayu_build.plugin_profiles import (  # noqa: E402
     local_lock,
     registry,
     sample_locks,
+    sample_manifest,
     select_profiles,
 )
 from sayu_build.snapshot import snapshot_local  # noqa: E402
@@ -32,9 +33,7 @@ from sayu_build.service_reads import declare_service_reads  # noqa: E402
 class PluginProfiles(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        self.manifest = json.loads(
-            (ROOT / "packages/sayu_loader/yomihime.manifest.json").read_bytes()
-        )
+        self.manifest = sample_manifest()
 
     def test_dashboard_logo_is_in_the_release_inventory(self):
         from build_local import assemble_payload

@@ -11,7 +11,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 
-from build_local import MANIFEST, ROOT, archive, worker_archive
+from build_local import ROOT, archive, worker_archive
+from sayu_build.plugin_profiles import sample_manifest
 
 from contracts.messaging.command_fixture import (
     command_arguments, native_reference, mounted, packaged_fixture, drain, process_messages,
@@ -98,7 +99,7 @@ def account_fixture(root, python):
     sys.modules["sayu_loader.sayu.runtime"] = SimpleNamespace(
         WORKERS={"starrail": binding}, PLUGINS=sample_plugins()
     )
-    return (ROOT / MANIFEST).read_bytes()
+    return json.dumps(sample_manifest(), ensure_ascii=False, indent=2).encode("utf8")
 
 
 async def exercise(root, checkout, python, local):

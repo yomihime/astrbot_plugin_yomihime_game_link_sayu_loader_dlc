@@ -13,8 +13,8 @@ from unittest.mock import patch
 
 from contracts.support.native_contract import offline
 from contracts.support.runtime_fixture import install_sample_runtime, player_channel
-from build_local import MANIFEST, ROOT, archive, digest, worker_archive
-from sayu_build.plugin_profiles import enable_account_apis, local_module, registry
+from build_local import ROOT, archive, digest, worker_archive
+from sayu_build.plugin_profiles import enable_account_apis, local_module, registry, sample_manifest
 
 
 def check_player_request(sdk, request, expected, method):
@@ -89,7 +89,7 @@ class Services:
 
 
 def local_probe(route, families):
-    catalog = json.loads((ROOT / MANIFEST).read_bytes())
+    catalog = sample_manifest()
     lock = dict(
         module_id=route, package="probe", prefix="pr", public=False, account=True, local_plugin=True
     )

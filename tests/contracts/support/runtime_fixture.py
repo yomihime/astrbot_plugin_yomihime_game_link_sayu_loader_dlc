@@ -182,12 +182,9 @@ def worker_bindings(archive):
 
 def sample_plugins():
     with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
-        from sayu_build.plugin_profiles import registry, sample_locks
+        from sayu_build.plugin_profiles import registry, sample_locks, sample_manifest
 
-    manifest = json.loads(
-        (ROOT / "packages/sayu_loader/yomihime.manifest.json").read_bytes()
-    )
-    return registry(sample_locks(), manifest)
+    return registry(sample_locks(), sample_manifest())
 
 
 def install_sample_runtime(sdk):

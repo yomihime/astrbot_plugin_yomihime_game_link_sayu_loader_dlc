@@ -16,6 +16,15 @@ def sample_locks():
     return json.loads((ROOT / "profiles/lock.json").read_bytes())
 
 
+def sample_manifest():
+    """The optional multi-route build shares the installed package's version."""
+    manifest = json.loads((ROOT / "packages/sayu_loader/yomihime.manifest.json").read_bytes())
+    modules = json.loads((ROOT / "profiles/sample-modules.json").read_bytes())
+    for module in modules:
+        module["module_version"] = manifest["package_version"]
+    return dict(manifest, modules=modules, module_order=[m["module_id"] for m in modules])
+
+
 def check_route(route):
     samples = sample_locks()
     reserved = {"help", *samples, *(item["module_id"] for item in samples.values())}
@@ -25,6 +34,15 @@ def check_route(route):
         or route in reserved
     ):
         raise ValueError(f"invalid or reserved plugin route: {route!r}")
+
+
+def check_requirements(inputs):
+    # --no-deps accepts a complete lock, never paths, includes or pip options.
+    lines = inputs.decode("utf-8").splitlines()
+    pin = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*==[a-zA-Z0-9][a-zA-Z0-9_.+!-]*")
+    if not lines or not all(pin.fullmatch(line) for line in lines):
+        raise ValueError("expected a complete lock with one name==version per line")
+    require_plugin_sdk(inputs)
 
 
 def prepare_plugin(
@@ -46,14 +64,7 @@ def prepare_plugin(
     directory = local / "plugins" / route
     directory.mkdir(parents=True, exist_ok=True)
     inputs = requirements.read_bytes()
-    # The environment installer uses --no-deps. Do not accept includes, editable
-    # paths or pip options whose contents would escape the recorded lock.
-    lines = inputs.decode("utf-8").splitlines()
-    if not lines or not all(
-        re.fullmatch(r"[\w.-]+==[\w.+!-]+", line) for line in lines
-    ):
-        raise ValueError("expected a complete lock with one name==version per line")
-    require_plugin_sdk(inputs)
+    check_requirements(inputs)
     sha = snapshot_local(source, package, local / "runtime")
     exe, env = prepare_binding(directory, inputs, worker=True)
     record = {

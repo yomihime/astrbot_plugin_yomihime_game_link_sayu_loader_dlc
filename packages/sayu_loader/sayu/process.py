@@ -60,18 +60,8 @@ async def cleanup_generation(folder):
     await finish_cleanup(asyncio.to_thread(folder.cleanup))
 
 
-async def spawn(exe, generation, data, *, parked=False, notifications=None):
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k.upper() in {"SYSTEMROOT", "WINDIR", "LANG"}
-    }
-    work = str(generation)
-    env.update(TMP=work, TEMP=work, TMPDIR=work)
-    tag = os.urandom(16).hex()
-    env["SAYU_GENERATION"] = tag
-    if parked:
-        env["SAYU_WAIT_FOR_ACTIVATION"] = "1"
+def launch_interpreter(exe, env):
+    """Own the actual CPython process even when the path names a venv launcher."""
     if os.name == "nt":
         executable = Path(exe).absolute()
         config = executable.parent.parent / "pyvenv.cfg"
@@ -90,6 +80,22 @@ async def spawn(exe, generation, data, *, parked=False, notifications=None):
                 raise FileNotFoundError("private base interpreter unavailable")
             env["__PYVENV_LAUNCHER__"] = str(executable)
             exe = str(base)
+    return exe
+
+
+async def spawn(exe, generation, data, *, parked=False, notifications=None):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() in {"SYSTEMROOT", "WINDIR", "LANG"}
+    }
+    work = str(generation)
+    env.update(TMP=work, TEMP=work, TMPDIR=work)
+    tag = os.urandom(16).hex()
+    env["SAYU_GENERATION"] = tag
+    if parked:
+        env["SAYU_WAIT_FOR_ACTIVATION"] = "1"
+    exe = launch_interpreter(exe, env)
     parent = peer = process = None
     descriptors = {}
     if notifications is not None:

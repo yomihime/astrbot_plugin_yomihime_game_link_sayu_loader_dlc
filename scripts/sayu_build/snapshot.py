@@ -187,6 +187,44 @@ def check_package(package):
         raise ValueError("expected a Python package name or a single .py file")
 
 
+def snapshot_directory(source, package, runtime):
+    """Freeze a trusted, unpacked plugin explicitly selected in AstrBot."""
+    check_package(package)
+    names = set()
+    with pending_file(runtime) as pending:
+        with zipfile.ZipFile(pending, "w") as archive:
+            for folder, dirs, files in source.walk(on_error=_raise_walk_error):
+                dirs[:] = sorted(d for d in dirs if d not in {".git", ".venv", "__pycache__"})
+                for name in sorted(dirs + files):
+                    path = folder / name
+                    if not safe_name(name) or path.resolve(strict=True) != path:
+                        raise ValueError("invalid local plugin path")
+                for name in sorted(files):
+                    path = folder / name
+                    if name.endswith((".pyc", ".pyo")):
+                        continue
+                    rel = path.relative_to(source).as_posix()
+                    if not path.is_file() or rel.casefold() in names:
+                        raise ValueError("invalid local plugin member")
+                    names.add(rel.casefold())
+                    archive.writestr(zip_entry(f"{package}/{rel}"), path.read_bytes())
+        if not any(name.endswith(".py") for name in names):
+            raise ValueError("empty plugin tree")
+        return _publish_snapshot(pending, package, runtime)
+
+
+def _raise_walk_error(error):
+    raise error
+
+
+def _publish_snapshot(pending, package, runtime):
+    sha = file_digest(pending)
+    target = runtime / f"{package}-{sha}.zip"
+    if not target.exists() or file_digest(target) != sha:
+        pending.replace(target)
+    return sha
+
+
 def snapshot_local(source, package, runtime):
     """Freeze a standalone file or the exact committed tree, never the working tree."""
     check_package(package)
@@ -201,11 +239,7 @@ def snapshot_local(source, package, runtime):
             write_snapshot(source, {"package": package, "commit": commit}, pending)
         else:
             raise ValueError("expected a .py file or the root of a local Git checkout")
-        sha = file_digest(pending)
-        target = runtime / f"{package}-{sha}.zip"
-        if not target.exists() or file_digest(target) != sha:
-            pending.replace(target)
-        return sha
+        return _publish_snapshot(pending, package, runtime)
 
 
 def pinned_snapshot(directory, spec, runtime):

@@ -24,9 +24,13 @@ class SayuLoaderDLC(Star):
     RETRY_INTERVAL = 2.0
     POLL_INTERVAL = 0.1
 
-    def __init__(self, context: Context):
+    def __init__(self, context: Context, config=None):
         super().__init__(context)
         self._context = context
+        self._config = config
+        self._owner = uuid.uuid4().hex
+        self._data = None
+        self._initialized = False
         self._closed = False
         self._task = None
         self._wake = asyncio.Event()
@@ -42,10 +46,11 @@ class SayuLoaderDLC(Star):
         self.connection_state = "waiting_core"
 
     async def initialize(self):
+        self._initialized = True
         self._schedule()
 
     def _schedule(self):
-        if self._closed:
+        if self._closed or not self._initialized or self.connection_state == "setup_failed":
             return
         self._wake.set()
         if self._task is None or self._task.done():
@@ -234,6 +239,26 @@ class SayuLoaderDLC(Star):
         return self.POLL_INTERVAL
 
     async def _run(self):
+        if self._closed:
+            return
+        try:
+            manifest = json.loads((ROOT / "packages/sayu_loader/yomihime.manifest.json").read_bytes())
+            if any(m["factory_entry"] == "sayu.managed:ManagedFactory" for m in manifest["modules"]):
+                from .installer import MESSAGES, SetupError, prepare
+
+                self.connection_state = "preparing_workers"
+                logger.info("Sayu Loader 正在准备独立环境，首次下载可能需要几分钟。")
+                try:
+                    self._data = await prepare(ROOT, self._config, self._owner)
+                except SetupError as exc:
+                    self.connection_state = "setup_failed"
+                    logger.error(f"Sayu Loader 准备失败。{MESSAGES[exc.args[0]]}修复后请重载插件。")
+                    return
+                logger.info("Sayu Loader 独立环境已就绪，正在连接 YGL。")
+        except Exception as exc:
+            self.connection_state = "setup_failed"
+            logger.error(f"Sayu Loader 初始化失败（{type(exc).__name__}），请检查安装包和数据目录后重载。")
+            return
         while not self._closed:
             self._wake.clear()
             delay = self.RETRY_INTERVAL
@@ -283,6 +308,18 @@ class SayuLoaderDLC(Star):
         self._closed = True
         self._wake.set()
         task, self._task = self._task, None
+        if task is not None and self.connection_state == "preparing_workers":
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            task = None
+        if self._data is not None:
+            from .packages.sayu_loader.sayu.activation import retire
+
+            try:
+                retire(self._data, self._owner)
+            except (OSError, ValueError, KeyError, TypeError):
+                logger.warning("Sayu Loader 无法清除当前环境记录，将继续断开连接。")
+            self._data = None
         endpoint, lease = self._endpoint, self._lease
         supports_retire = self._supports_retire
         retiring = self._retiring

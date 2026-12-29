@@ -17,7 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from build_local import archive
-from build_release import builder_archive, release_version
+from build_release import inputs_for, install_archive, installation, release_version
 from sayu_build import ai, bundle, reference, syntax
 from sayu_build.environments import prepare_environment, selected
 from sayu_build.snapshot import file_digest, pinned_snapshot, safe_name, write_snapshot
@@ -240,32 +240,28 @@ class Helper:
 
 
 class BundleInputsTest(unittest.TestCase):
-    def test_portable_builder_excludes_bound_installs_and_checks_versions(self):
-        with bundle.MANIFEST.open("rb") as stream:
-            inputs = tomllib.load(stream)
-        files = bundle.source_files("host")
-        files.update({name: (ROOT / name).read_bytes() for name in inputs["builder"]})
-        files.update(
-            {"worker/" + name: (ROOT / "worker" / name).read_bytes() for name in inputs["worker"]}
-        )
-        files["scripts/sayu_build/__init__.py"] = b""
-        stray = (
-            ".sayu-local/environment.json",
-            "dist/old.zip",
-            "tests/test_local.py",
-            bundle.SHARED + "runtime.py",
-            "worker/obsolete.py",
-        )
-        with zipfile.ZipFile(
-            BytesIO(archive({**files, **dict.fromkeys(stray, b"private")}))
-        ) as tree:
-            title, blob = builder_archive(tree)
-        self.assertEqual(title, f"sayu-loader-{release_version(files)}-builder")
+    def test_release_shipments_match_sources_and_exclude_machine_bindings(self):
+        paths = [p.relative_to(ROOT).as_posix() for p in (ROOT / "scripts/sayu_build").rglob("*.py")]
+        host, tools = inputs_for(lambda name: (ROOT / name).read_bytes(), paths)
+        source = installation(host, tools, packed=False)
+        for name in ("release.json", "worker.lock"):
+            self.assertEqual((ROOT / name).read_bytes(), source[name], "run build_release.py --sync")
+        stray = (".sayu-local/environment.json", "dist/old.zip", "tests/test_local.py", "worker/obsolete.py")
+        files = {**source, **tools, **dict.fromkeys(stray, b"private")}
+        with zipfile.ZipFile(BytesIO(archive(files))) as tree:
+            title, blob = install_archive(tree)
+        self.assertTrue(title.endswith("-" + release_version(host)))
         with zipfile.ZipFile(BytesIO(blob)) as kit:
-            self.assertEqual(set(kit.namelist()), {f"{title}/{name}" for name in files})
+            self.assertEqual(set(kit.namelist()), {*source, "worker-sources.zip"})
+            self.assertNotIn("requirements.txt", kit.namelist())
+            with zipfile.ZipFile(BytesIO(kit.read("worker-sources.zip"))) as inner:
+                self.assertEqual({n: inner.read(n) for n in inner.namelist()}, tools)
+        files["scripts/provision.py"] += b"# stale"
+        with zipfile.ZipFile(BytesIO(archive(files))) as tree, self.assertRaisesRegex(ValueError, "stale"):
+            install_archive(tree)
         for name, value in (("metadata.yaml", b"version: v0.0.0-dev\n"), ("CHANGELOG.md", b"")):
             with self.subTest(name=name), self.assertRaises(ValueError):
-                release_version({**files, name: value})
+                release_version({**host, name: value})
 
     def test_read_worker_map_by_name_without_executing_the_runtime(self):
         from contracts.support.runtime_fixture import worker_bindings

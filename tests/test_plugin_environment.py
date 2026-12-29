@@ -97,6 +97,8 @@ class PluginEnvironmentTests(unittest.TestCase):
             lock = root / "requirements.txt"
             lock.write_bytes(b"msgspec==0.19.0\n")
             exe = environments.python_path(root / "env-existing")
+            exe.parent.mkdir(parents=True)
+            exe.touch()
             record = {"base": [str(Path(sys._base_executable).resolve()), sys.version]}
             with (
                 patch.object(environments, "selected", return_value=(exe, record)),
@@ -106,7 +108,12 @@ class PluginEnvironmentTests(unittest.TestCase):
                     environments.prepare_environment(root, lock, worker=True), exe
                 )
             command = run.call_args.args[0]
-            self.assertEqual(command[:3], [str(exe), "-IB", "-c"])
+            self.assertEqual(command[1:3], ["-IB", "-c"])
+            self.assertTrue(exe.samefile(command[0]))
+            if os.name == "nt":
+                self.assertTrue(command[0].startswith("\\\\?\\"))
+            else:
+                self.assertEqual(command[0], str(exe))
             self.assertIn("plugin_runtime", command[3])
             self.assertNotIn("pydantic_ai", command[3])
             self.assertEqual(Path(command[4]), ROOT / "worker")

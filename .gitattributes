@@ -1,2 +1,13 @@
 * text=auto eol=lf
 *.png binary
+
+# Keep GitHub's source installation free of development-only inputs.
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/.github export-ignore
+/tests export-ignore
+ruff.toml export-ignore
+/profiles/cases.json export-ignore
+/profiles/sample-modules.json export-ignore
+/scripts/build_release.py export-ignore
+/scripts/prepare.py export-ignore
